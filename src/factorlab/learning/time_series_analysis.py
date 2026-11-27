@@ -1,3 +1,4 @@
+from typing import Any, Callable, List, Optional, Union
 import pandas as pd
 import numpy as np
 from typing import Optional, Union, Any, Callable, Dict
@@ -11,95 +12,71 @@ from statsmodels.tsa.stattools import adfuller, grangercausalitytests
 # from factorlab.feature_engineering.transformations import Transform
 
 
-def rolling_window(callable_obj: Callable,
-                   data: Union[pd.DataFrame, np.array],
-                   window_size: int,
-                   method: Optional[str] = None,
-                   *args,
-                   **kwargs) -> Any:
-    """
-    Computes rolling window function.
+def rolling_window(
+    callable_obj: Callable,
+    data: Union[pd.DataFrame, pd.Series, np.ndarray],
+    window_size: int,
+    method: Optional[str] = None,
+    *args,
+    **kwargs,
+) -> Any:
+    """Applies a callable or (class, method) over chronological rolling windows of `data`."""
+    is_pandas = isinstance(data, (pd.DataFrame, pd.Series))
+    work = data.sort_index() if is_pandas else np.asarray(data)
+    n_rows = work.shape[0]
+    w_sz = int(window_size)
+    if n_rows < 1 or w_sz > n_rows or w_sz < 1:
+        raise ValueError(f"window_size must be in [1, {n_rows}], got {window_size}.")
 
-    Parameters
-    ----------
-    callable_obj: Callable
-        Function or class to be implemented as rolling window.
-    data: DataFrame or np.array
-        DataFrame or array of data.
-    window_size: int
-        Size of rolling window (number of observations).
-    method: str, default None
-        Method to be applied to callable_obj if callable_obj is a class.
-    *args: Optional arguments, for function.
-    **kwargs: Optional keyword arguments, for function.
+    df_rows, arr_rows, list_rows = [], [], []
+    tuple_acc: Optional[List[list]] = None
+    out_kind: Optional[str] = None
 
-    Returns
-    -------
-    out: np.array
-        Output from function applied to rolling window.
-    """
-    # check window size
-    if window_size > data.shape[0]:
-        raise ValueError(f"Window size {window_size} is greater than length of data {data.shape[0]}.")
-    if window_size < 1:
-        raise ValueError(f"Window size {window_size} must be greater than 0.")
-
-    # output
-    out = None
-
-    # loop through rows of df
-    for i in range(data.shape[0] - window_size + 1):
-
-        # get results from callable
-        if inspect.isfunction(callable_obj):
-            res = callable_obj(data[i:i + window_size], *args, **kwargs)
+    for i in range(n_rows - w_sz + 1):
+        window_slice = work.iloc[i : i + w_sz] if is_pandas else work[i : i + w_sz]
+        if inspect.isfunction(callable_obj) or (callable(callable_obj) and not inspect.isclass(callable_obj)):
+            res = callable_obj(window_slice, *args, **kwargs)
         elif inspect.isclass(callable_obj) and method is not None:
-            # extract relevant kwargs for the class and method
-            class_kwargs = {k: v for k, v in kwargs.items() if hasattr(callable_obj, k)}
-            method_kwargs = {k: v for k, v in kwargs.items() if hasattr(callable_obj(data[i:i + window_size],
-                                                                                     **class_kwargs), method)}
-            res = getattr(callable_obj(data[i:i + window_size], **class_kwargs), method)(**method_kwargs)
+            sig_init = inspect.signature(callable_obj.__init__).parameters
+            init_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_init.values())
+            init_kw = dict(kwargs) if init_has_varkw else {k: v for k, v in kwargs.items() if k in sig_init}
+            inst = callable_obj(window_slice, **init_kw)
+            meth = getattr(inst, method)
+            sig_meth = inspect.signature(meth).parameters
+            meth_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_meth.values())
+            meth_kw = dict(kwargs) if meth_has_varkw else {k: v for k, v in kwargs.items() if k in sig_meth}
+            res = meth(*args, **meth_kw)
         else:
-            raise TypeError(f"Object {callable_obj} is not a function or class. If class, method must be specified.")
+            raise TypeError("callable_obj must be a callable or (class + method).")
 
-        # pd.dataframe
         if isinstance(res, pd.DataFrame):
-            if i == 0:
-                out = pd.DataFrame(res.iloc[-1]).T
-            else:
-                out = pd.concat([out, pd.DataFrame(res.iloc[-1]).T])
+            out_kind = "df"
+            if len(res) > 0:
+                df_rows.append(res.iloc[[-1]])
+        elif isinstance(res, pd.Series):
+            out_kind = "series"
+            idx_label = window_slice.index[-1] if is_pandas else i + w_sz - 1
+            df_rows.append(pd.DataFrame([res.to_numpy()], index=[idx_label], columns=res.index))
+        elif isinstance(res, np.ndarray):
+            out_kind = "ndarray"
+            arr_rows.append(res.reshape(1, -1) if res.ndim <= 1 else res[-1:])
+        elif isinstance(res, tuple):
+            out_kind = "tuple"
+            if tuple_acc is None:
+                tuple_acc = [[] for _ in range(len(res))]
+            for slot, item in enumerate(res):
+                tuple_acc[slot].append(item)
+        else:
+            out_kind = "list"
+            list_rows.append(res)
 
-        # pd.series
-        if isinstance(res, pd.Series):
-            if i == 0:
-                out = pd.DataFrame(res, columns=[data[i:i + window_size].index[-1]]).T
-            else:
-                out = pd.concat([out, pd.DataFrame(res, columns=[data[i:i + window_size].index[-1]]).T])
-
-        # np array
-        if isinstance(res, np.ndarray):
-            if i == 0:
-                if len(res.shape) == 1:
-                    out = res.reshape(1, -1)
-                else:
-                    out = res[-1]
-            else:
-                # add output to array
-                if len(res.shape) == 1:  # reshape to 2d arr
-                    res = res.reshape(1, -1)
-                out = np.vstack([out, res[-1]])
-
-        # list
-        if isinstance(res, list):
-            pass
-            # TODO: add condition to check if first output
-
-        # tuple
-        if isinstance(res, tuple):
-            pass
-            # TODO: add condition to check if first output is tuple
-
-    return out
+    if out_kind in {"df", "series"}:
+        return pd.concat(df_rows, axis=0) if df_rows else pd.DataFrame()
+    if out_kind == "ndarray":
+        return np.vstack(arr_rows) if arr_rows else np.empty((0, 0), dtype=float)
+    if out_kind == "tuple" and tuple_acc is not None:
+        return tuple(tuple_acc)
+    return list_rows
 
 
 def expanding_window(callable_obj: Callable, data: Union[pd.DataFrame, np.ndarray], min_obs: int, *args,
@@ -944,3 +921,5 @@ class TimeSeriesAnalysis:
                     self.results.loc[f"{feature}_L{i}", 'p-val'] = res[i][0][test][1]
 
         return self.results.astype(float).round(decimals=4).sort_values(by=test, ascending=False)
+
+rolling_window_complete = rolling_window

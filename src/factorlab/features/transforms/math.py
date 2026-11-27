@@ -65,7 +65,7 @@ class Log(BaseTransform):
             The input data with the new log column(s) appended.
         """
         # log transformation logic
-        df_slice = df_input[self.input_cols].mask(df_input <= 0)
+        df_slice = df_input[self.input_cols].mask(df_input[self.input_cols] <= 0)
         log_df = np.log(df_slice).replace([np.inf, -np.inf], np.nan)
 
         # rename cols
@@ -127,7 +127,7 @@ class SquareRoot(BaseTransform):
         Private method containing the core square root calculation logic and accumulation.
         """
         # sqrt transformation logic
-        df_slice = df_input[self.input_cols].mask(df_input < 0)
+        df_slice = df_input[self.input_cols].mask(df_input[self.input_cols] < 0)
         sqrt_df = np.sqrt(df_slice).replace([np.inf, -np.inf], np.nan)
 
         # rename cols

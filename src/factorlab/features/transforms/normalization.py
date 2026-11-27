@@ -23,7 +23,7 @@ class Normalization(BaseTransform):
     appropriate, specific normalization class.
     """
     def __init__(self,
-                 method: str = 'z-score',
+                 method: str = 'zscore',
                  **kwargs):
         """
         Constructor.
@@ -43,6 +43,7 @@ class Normalization(BaseTransform):
         # Map method names to their corresponding classes
         self._method_map = {
             'zscore': ZScore,
+            'z-score': ZScore,
             'robust_zscore': RobustZScore,
             'mod_zscore': ModZScore,
             'percentile': Percentile,

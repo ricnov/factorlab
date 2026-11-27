@@ -1,229 +1,150 @@
-from __future__ import annotations
+"""Auto-installed by apply_factorlab_upgrades.py from core_features_signals_fixed.py."""
+
+from typing import List, Tuple, Union
+
+import numpy as np
 import pandas as pd
-from typing import Optional, List, Union
 
-from factorlab.features.base import Feature
+from factorlab.core.base_transform import BaseTransform
 from factorlab.core.utils.utils import to_dataframe
-from factorlab.learning.time_series_analysis import TimeSeriesAnalysis as TSA
 
 
-class Residuals(Feature):
-    """
-    Computes the residuals from regressing target_col on feature_col.
+class RollingOLSFeatureBase(BaseTransform):
+    """Index-agnostic vectorized rolling & expanding OLS base for Betas and Residuals."""
 
-    Parameters
-    ----------
-    target_col : str
-        The name of the column to be used as the target (dependent variable).
-    feature_col : str
-        The name of the column to be used as the feature (independent variable).
-    output_col : str, default 'idio_ret'
-        The name of the output column to store the computed idiosyncratic returns.
-    model: str, default 'linear'
-        The regression model to use.
-    window_type : str, {'rolling', 'ewm'}, default "rolling"
-        Window type for regression.
-    window_size : int, default 60
-        Window size for regression.
-    **kwargs :
-        Additional keyword arguments for the base class.
-
-    Notes
-    -----
-    Instance variables match the parameters. Use the class constructor
-    to set them, and access them directly via attributes if needed.
-    """
-
-    def __init__(self,
-                 target_col: str,
-                 feature_col: str,
-                 output_col: str = 'residual',
-                 model: str = 'linear',
-                 window_type: str = 'rolling',
-                 window_size: int = 360,
-                 **kwargs):
-        super().__init__(**kwargs)
-        self.name = 'Residual',
-        self.description = 'Computes the residual from regressing target_col on feature_col.',
+    def __init__(self, target_col: str, feature_col: str, output_col: str, window_size: int = 60, window_type: str = "rolling", name: str = "RollingOLS", description: str = ""):
+        if window_type not in {"rolling", "expanding"}:
+            raise ValueError("window_type must be 'rolling' or 'expanding'.")
+        super().__init__(name=name, description=description)
         self.target_col = target_col
         self.feature_col = feature_col
         self.output_col = output_col
-        self.model = model
+        self.window_size = int(window_size)
         self.window_type = window_type
-        self.window_size = window_size
 
     @property
     def inputs(self) -> List[str]:
-        """Required input columns."""
         return [self.target_col, self.feature_col]
 
-    def fit(self,
-            X: Union[pd.Series, pd.DataFrame],
-            y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Residuals':
-        """
-        Fits the Residuals transformation.
-        """
-        df_input = to_dataframe(X)
-        self.validate_inputs(df_input)
+    def fit(self, X: Union[pd.Series, pd.DataFrame], y=None):
+        self.validate_inputs(to_dataframe(X))
         self._is_fitted = True
         return self
 
-    def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for computing the residual.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
-        if not self._is_fitted:
-            raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
-
-        # validate and create copy
-        df_input = to_dataframe(X).copy(deep=True)
-        self.validate_inputs(df_input)
-
-        # transform and return
-        return self._transform(df_input)
-
-    def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Applies the residual calculation using the fitted configuration.
-        """
-        df = X
-
-        # filter min window size for TSA
-        df = df.groupby(level='ticker').filter(lambda x: len(x) >= self.window_size)
-
-        # compute residuals
-        if self.model == 'linear':
-            resid = TSA(df[self.target_col],
-                        df[self.feature_col],
-                        window_type=self.window_type,
-                        window_size=self.window_size,
-                        trend='c').linear_regression(output='resid')
+    def _rolling_ols_1d(self, sub: pd.DataFrame) -> Tuple[pd.Series, pd.Series, pd.Series]:
+        y = sub[self.target_col].astype(float)
+        x = sub[self.feature_col].astype(float)
+        w = self.window_size
+        if self.window_type == "expanding":
+            cov_xy = y.expanding(min_periods=w).cov(x)
+            var_x = x.expanding(min_periods=w).var()
+            mean_y = y.expanding(min_periods=w).mean()
+            mean_x = x.expanding(min_periods=w).mean()
         else:
-            raise NotImplementedError(f"Model {self.model} not implemented.")
+            cov_xy = y.rolling(w, min_periods=w).cov(x)
+            var_x = x.rolling(w, min_periods=w).var()
+            mean_y = y.rolling(w, min_periods=w).mean()
+            mean_x = x.rolling(w, min_periods=w).mean()
+        beta = cov_xy / var_x.replace(0.0, np.nan)
+        alpha = mean_y - beta * mean_x
+        resid = y - (alpha + beta * x)
+        return alpha, beta, resid
 
-        # Convert to df
-        X[self.output_col] = resid
 
-        return X
+class Residuals(RollingOLSFeatureBase):
+    """Fixed Residuals feature: string name/description + SingleIndex & MultiIndex."""
+
+    def __init__(self, target_col: str, feature_col: str, output_col: str = "residual", model: str = "linear", window_type: str = "rolling", window_size: int = 60, incl_alpha: bool = False):
+        super().__init__(target_col=target_col, feature_col=feature_col, output_col=output_col, window_size=window_size, window_type=window_type, name="Residual", description="Rolling/expanding OLS residuals.")
+        self.model = model
+        self.window_type = window_type
+        self.incl_alpha = bool(incl_alpha)
+
+    def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
+        if not self._is_fitted:
+            raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform().")
+        df = to_dataframe(X).copy(deep=True)
+        self.validate_inputs(df)
+        df_s = df.sort_index()
+
+        def _extract(g: pd.DataFrame) -> pd.Series:
+            alpha, _, resid = self._rolling_ols_1d(g)
+            return (alpha + resid) if self.incl_alpha else resid
+
+        if isinstance(df_s.index, pd.MultiIndex):
+            parts = [_extract(g) for _, g in df_s[[self.target_col, self.feature_col]].groupby(level=1)]
+            res = pd.concat(parts) if parts else pd.Series(dtype=float)
+        else:
+            res = _extract(df_s)
+        df[self.output_col] = res.reindex(df.index)
+        return df
 
 
-class IdiosyncraticReturns(Feature):
-    """
-    Computes the idiosyncratic returns from regressing asset returns on the market returns.
+class IdiosyncraticReturns(BaseTransform):
+    """Modernized multi-factor IdiosyncraticReturns feature (required by ISkew & IVol)."""
 
-    This feature is commonly used in financial analytics to isolate the portion of an asset's returns
-    that is not explained by market movements. It represents the asset-specific risk and return,
-    independent of broader market trends used for factors like IVOL and ISKEW.
-
-    Parameters
-    ----------
-    return_col : str
-        The name of the column to be used as the asset returns.
-    factor_cols: str or list, default 'market'
-        Column name(s) of the systematic factor returns (e.g., 'MKT-RF').
-    output_col : str, default 'idio_ret'
-        The name of the output column to store the computed idiosyncratic returns.
-    model: str, default 'linear'
-        The regression model to use.
-    incl_alpha : bool, default True
-        If True, includes the alpha (intercept term) to the residual returns. This separates the returns into
-        1) beta returns and 2) idiosyncratic returns (alpha + residuals).
-    window_type : str, {'rolling', 'ewm'}, default "rolling"
-        Window type for regression.
-    window_size : int, default 60
-        Window size for regression.
-    **kwargs :
-        Additional keyword arguments for the base class.
-
-    Notes
-    -----
-    Instance variables match the parameters. Use the class constructor
-    to set them, and access them directly via attributes if needed.
-    """
-
-    def __init__(self,
-                 return_col: str,
-                 factor_cols: Union[str, List[str]],
-                 output_col: str = 'idio_ret',
-                 model: str = 'linear',
-                 incl_alpha: bool = True,
-                 window_type: str = 'rolling',
-                 window_size: int = 30,
-                 **kwargs):
-        super().__init__(**kwargs)
-        self.name = 'IdiosyncraticReturns',
-        self.description = 'Computes the idiosyncratic returns from regressing asset returns on the market returns.',
+    def __init__(self, return_col: str = "ret", factor_cols: Union[str, List[str]] = "market", output_col: str = "idio_ret", model: str = "linear", incl_alpha: bool = True, window_type: str = "rolling", window_size: int = 60, **kwargs):
+        if window_type not in {"rolling", "expanding"}:
+            raise ValueError("window_type must be 'rolling' or 'expanding'.")
+        super().__init__(name="IdiosyncraticReturns", description="Multi-factor rolling/expanding idiosyncratic returns.")
         self.return_col = return_col
-        self.factor_cols = factor_cols if isinstance(factor_cols, list) else [factor_cols]
+        self.factor_cols = [factor_cols] if isinstance(factor_cols, str) else list(factor_cols)
         self.output_col = output_col
         self.model = model
-        self.incl_alpha = incl_alpha
+        self.incl_alpha = bool(incl_alpha)
         self.window_type = window_type
-        self.window_size = window_size
+        self.window_size = int(window_size)
+        self.kwargs = kwargs
 
     @property
     def inputs(self) -> List[str]:
-        """Required input columns."""
         return [self.return_col] + self.factor_cols
 
-    def fit(self,
-            X: Union[pd.Series, pd.DataFrame],
-            y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'IdiosyncraticReturns':
-        """
-        Fits the IdiosyncraticReturns transformation (primarily stateless).
-        """
-        df_input = to_dataframe(X)
-        self.validate_inputs(df_input)
+    def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> "IdiosyncraticReturns":
+        self.validate_inputs(to_dataframe(X))
         self._is_fitted = True
         return self
 
-    def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for computing the residual.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
-        if not self._is_fitted:
-            raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
-
-        # validate and create copy
-        df_input = to_dataframe(X).copy(deep=True)
-        self.validate_inputs(df_input)
-
-        # transform and return
-        return self._transform(df_input)
-
-    def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Applies the idiosyncratic return calculation.
-        """
-        df = X
-
-        # Ensure minimum window size for TSA
-        df = df.groupby(level='ticker').filter(lambda x: len(x) >= self.window_size)
-
-        # fit linear regression
-        if self.model == 'linear':
+    def _compute_single_asset(self, sub: pd.DataFrame) -> pd.Series:
+        n, w, k = len(sub), self.window_size, len(self.factor_cols)
+        if n < max(w, k + 2):
+            return pd.Series(np.nan, index=sub.index, dtype=float)
+        if k == 1 and self.window_type == "rolling":
+            y, x = sub[self.return_col].astype(float), sub[self.factor_cols[0]].astype(float)
+            beta = y.rolling(w, min_periods=w).cov(x) / x.rolling(w, min_periods=w).var().replace(0.0, np.nan)
             if self.incl_alpha:
-                beta = TSA(df[self.return_col],
-                           df[self.factor_cols],
-                           window_type=self.window_type,
-                           window_size=self.window_size,
-                           trend='c').linear_regression(output='params')
-                # compute alpha returns
-                beta = beta.iloc[:, 1:]
-                beta_ret = beta.squeeze() * df[self.return_col].squeeze()
-                idio_ret = df[self.return_col].squeeze() - beta_ret
-            else:
-                idio_ret = TSA(df[self.return_col],
-                               df[self.factor_cols],
-                               window_type=self.window_type,
-                               window_size=self.window_size,
-                               trend='c').linear_regression(output='resid')
+                return y - beta * x
+            alpha = y.rolling(w, min_periods=w).mean() - beta * x.rolling(w, min_periods=w).mean()
+            return y - (alpha + beta * x)
+
+        y_arr = sub[self.return_col].to_numpy(dtype=float)
+        x_arr = sub[self.factor_cols].to_numpy(dtype=float)
+        out = np.full(n, np.nan, dtype=float)
+        start_i = (w - 1) if self.window_type == "rolling" else max(k + 2, 3)
+        for i in range(start_i, n):
+            lo = (i - w + 1) if self.window_type == "rolling" else 0
+            yw, xw = y_arr[lo : i + 1], x_arr[lo : i + 1]
+            valid = np.isfinite(yw) & np.all(np.isfinite(xw), axis=1)
+            if int(valid.sum()) < k + 2 or not (np.isfinite(y_arr[i]) and np.all(np.isfinite(x_arr[i]))):
+                continue
+            X_des = np.column_stack([np.ones(int(valid.sum())), xw[valid]])
+            coef, _, _, _ = np.linalg.lstsq(X_des, yw[valid], rcond=None)
+            beta_ret = float(np.dot(x_arr[i], coef[1:]))
+            out[i] = (y_arr[i] - beta_ret) if self.incl_alpha else (y_arr[i] - float(coef[0]) - beta_ret)
+        return pd.Series(out, index=sub.index, dtype=float)
+
+    def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
+        if not self._is_fitted:
+            raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform().")
+        df = to_dataframe(X).copy(deep=True)
+        self.validate_inputs(df)
+        df_s = df.sort_index()
+        cols = [self.return_col] + self.factor_cols
+        if isinstance(df_s.index, pd.MultiIndex):
+            parts = [self._compute_single_asset(g) for _, g in df_s[cols].groupby(level=1)]
+            idio = pd.concat(parts) if parts else pd.Series(dtype=float)
         else:
-            raise NotImplementedError(f"Model {self.model} not implemented.")
+            idio = self._compute_single_asset(df_s)
+        df[self.output_col] = idio.reindex(df.index)
+        return df
 
-        # add to df
-        X[self.output_col] = idio_ret
-
-        return X

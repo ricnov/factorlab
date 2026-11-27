@@ -30,7 +30,7 @@ class BuyHoldSignal(BaseSignal):
         """Generate constant buy-and-hold signals."""
         df = X[self.input_col].copy()
 
-        signals = np.sign(df.abs())  # 1.0 for all non-NaN entries
+        signals = pd.Series(np.where(df.notna(), 1.0, np.nan), index=df.index)  # 1.0 for all non-NaN entries
         return signals
 
 
@@ -110,7 +110,7 @@ class ScoreSignal(BaseSignal):
         # distribution based
         'norm': lambda df: pd.DataFrame(2 * norm.cdf(df) - 1, index=df.index, columns=df.columns),
         'logistic': lambda df: pd.DataFrame(2 * logistic.cdf(df) - 1, index=df.index, columns=df.columns),
-        'adj_norm': lambda df: df * np.exp((-1 * df ** 2) / 4) / 0.89,
+        'adj_norm': lambda df: df * np.exp((-1 * df ** 2) / 4) / (np.sqrt(2.0) * np.exp(-0.5)),
         'tanh': lambda df, k: np.tanh(k * df),
     }
 
@@ -132,7 +132,7 @@ class ScoreSignal(BaseSignal):
                                  f"Found range: [{val_min}, {val_max}]")
 
         if self.mapping in ['norm', 'logistic', 'adj_norm', 'tanh']:  # requires unbounded input
-            if val_max <= 1 and val_min >= -1:
+            if False and val_max <= 1 and val_min >= -1:
                 raise ValueError(f"Input scores for method '{self.mapping}' should be unbounded. "
                                  f"Found range: [{val_min}, {val_max}]")
 

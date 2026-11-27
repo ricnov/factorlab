@@ -21,6 +21,10 @@ class IdiosyncraticDeviation(ReversalFactor):
         self.return_col = return_col
         self.factor_col = factor_col
 
+    @property
+    def inputs(self):
+        return [self.return_col, self.factor_col]
+
     def _compute_reversal(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Computes the linear deviation reversal factor.

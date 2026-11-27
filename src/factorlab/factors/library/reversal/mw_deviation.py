@@ -20,7 +20,7 @@ class MWDeviation(ReversalFactor):
         Computes the moving window deviation reversal factor.
         """
         # smoothing
-        window_transform = WindowSmoother(input_cols='close',
+        window_transform = WindowSmoother(input_cols=self.input_col,
                                           output_cols='close_smooth',
                                           window_type=self.window_type,
                                           window_size=self.window_size,

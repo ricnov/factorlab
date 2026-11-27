@@ -4,9 +4,4 @@ from factorlab.factors.library.reversal.idio_deviation import IdiosyncraticDevia
 from factorlab.factors.library.reversal.rsi_detrended import RSIDetrended
 from factorlab.factors.library.reversal.reversal import Reversal
 
-__all__ = [
-    "MWDeviation",
-    "LinearDeviation",
-    "IdiosyncraticDeviation",
-    "RSIDetrended",
-]
+__all__ = ['LinearDeviation', 'MWDeviation', 'IdiosyncraticDeviation', 'RSIDetrended', 'Reversal']

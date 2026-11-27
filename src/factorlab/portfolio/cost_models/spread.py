@@ -1,0 +1,109 @@
+"""
+Spread-Based Transaction Cost Model for FactorLab:
+    src/factorlab/portfolio/cost_models/spread.py
+
+Audit Pass 4 Fixes:
+  - Sorts DataFrame `spreads` index once in `__init__` so `.loc[:date]` never raises
+    KeyError on unsorted inputs.
+  - Replaces `inf` / `-inf` with `np.nan` before fallback filling so anomalous
+    spread values cannot wipe out equity to 0.
+"""
+
+from typing import Optional, Union
+
+import numpy as np
+import pandas as pd
+
+from factorlab.portfolio.cost_models.base import CostModelBase
+
+
+class SpreadCostModel(CostModelBase):
+    """Bid-ask spread crossing cost model compatible with Rebalancer & BacktestEngine."""
+
+    def __init__(
+        self,
+        spreads: Optional[Union[float, pd.Series, pd.DataFrame]] = None,
+        default_spread: float = 0.0010,
+        half_spread_factor: float = 0.5,
+        commission_rate: float = 0.0,
+        min_spread: float = 0.0,
+        max_spread: float = 0.10,
+    ):
+        if default_spread < 0.0 or half_spread_factor < 0.0 or commission_rate < 0.0:
+            raise ValueError("default_spread, half_spread_factor, and commission_rate must be >= 0.")
+        if min_spread < 0.0 or min_spread > max_spread:
+            raise ValueError("Require 0.0 <= min_spread <= max_spread.")
+
+        super().__init__(name="SpreadCostModel")
+        self.spreads = spreads.sort_index() if isinstance(spreads, pd.DataFrame) else spreads
+        self.default_spread = float(default_spread)
+        self.half_spread_factor = float(half_spread_factor)
+        self.commission_rate = float(commission_rate)
+        self.min_spread = float(min_spread)
+        self.max_spread = float(max_spread)
+        self._current_spreads: Optional[Union[float, pd.Series]] = None
+
+    def update_market_state(
+        self,
+        spreads: Optional[Union[float, pd.Series]] = None,
+        date: Optional[pd.Timestamp] = None,
+    ) -> None:
+        if spreads is not None:
+            self._current_spreads = spreads
+        elif date is not None and isinstance(self.spreads, pd.DataFrame):
+            if date in self.spreads.index:
+                row = self.spreads.loc[date]
+                self._current_spreads = row.iloc[-1] if isinstance(row, pd.DataFrame) else row
+            else:
+                prior = self.spreads.loc[:date]
+                self._current_spreads = prior.iloc[-1] if not prior.empty else None
+
+    def _resolve_spreads(
+        self,
+        assets: pd.Index,
+        prices: Optional[pd.Series],
+        spreads_override: Optional[Union[float, pd.Series]] = None,
+        date: Optional[pd.Timestamp] = None,
+    ) -> pd.Series:
+        source = spreads_override if spreads_override is not None else self._current_spreads
+        if source is None:
+            if isinstance(self.spreads, pd.DataFrame):
+                lookup_date = date
+                if lookup_date is None and prices is not None and isinstance(prices.name, pd.Timestamp):
+                    lookup_date = prices.name
+                if lookup_date is not None:
+                    prior = self.spreads.loc[:lookup_date]
+                    source = prior.iloc[-1] if not prior.empty else None
+                else:
+                    source = self.spreads.iloc[-1]
+            else:
+                source = self.spreads
+
+        if source is None:
+            resolved = pd.Series(self.default_spread, index=assets, dtype=float)
+        elif np.isscalar(source):
+            val = float(source) if np.isfinite(source) else self.default_spread
+            resolved = pd.Series(val, index=assets, dtype=float)
+        elif isinstance(source, pd.Series):
+            resolved = source.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(self.default_spread)
+        else:
+            raise TypeError(f"Unsupported spreads type: {type(source)}")
+
+        return resolved.clip(lower=self.min_spread, upper=self.max_spread)
+
+    def compute_cost(
+        self,
+        current_weights: pd.Series,
+        target_weights: pd.Series,
+        prices: pd.Series,
+        portfolio_value: float,
+        spreads: Optional[Union[float, pd.Series]] = None,
+        date: Optional[pd.Timestamp] = None,
+    ) -> float:
+        if portfolio_value <= 0.0:
+            return 0.0
+        aligned = pd.concat([current_weights, target_weights], axis=1).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        turnover = (aligned.iloc[:, 1] - aligned.iloc[:, 0]).abs()
+        spread_vec = self._resolve_spreads(assets=turnover.index, prices=prices, spreads_override=spreads, date=date)
+        effective_rate = self.half_spread_factor * spread_vec + self.commission_rate
+        return float((turnover * effective_rate).sum() * float(portfolio_value))

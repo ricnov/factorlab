@@ -101,6 +101,8 @@ def safe_divide(numer: pd.DataFrame, denom: Union[pd.DataFrame, pd.Series]) -> p
     """
     # Ensure division by zero is handled
     denom = denom.replace(0, np.nan)
+    if isinstance(numer, pd.Series) and isinstance(denom, pd.Series):
+        return numer.div(denom)
 
     # Handle cases where numerator and denominator have different shapes or indices
     if numer.index.equals(denom.index) and numer.shape != denom.shape:

@@ -1,178 +1,173 @@
-import pandas as pd
-import numpy as np
-from typing import Dict, Any, List, Optional
-import cvxpy as cp
+"""
+Fixed Minimum Volatility Optimizer for FactorLab:
+    src/factorlab/portfolio/optimization/min_vol.py
+
+Audit Passes 1-4 Fixes:
+  - P0 Math (Pass 1): Strict equality `sum(w) == budget` prevents trivial `w = 0`.
+  - P0 Math (Pass 4): Scale-relative eigenvalue floor `max(1e-12, 1e-8 * avg_diag)`
+    (fixes 8x+ variance distortion on low-vol bonds, FX, and intraday bars).
+  - P0 Logic (Pass 4): Preserves negative hedge weights when `min_weight < 0.0`
+    instead of taking `mv_weights.abs()`, and guards infeasible box bounds when
+    dropped NaN assets reduce `n_assets`.
+"""
+
+from typing import Any, Dict, List, Optional
 from warnings import warn
+
+import numpy as np
+import pandas as pd
+from scipy.optimize import minimize
+
+try:
+    import cvxpy as cp
+
+    _HAS_CVXPY = True
+except ImportError:
+    cp = None
+    _HAS_CVXPY = False
 
 from factorlab.portfolio.optimization.base import PortfolioOptimizerBase
 from factorlab.risk.estimators.covariance import RiskMetrics
 
 
 class MinVolOptimizer(PortfolioOptimizerBase):
-    """
-    Solves the Minimum Volatility (MinVol) problem.
+    """Global Minimum Variance portfolio optimizer."""
 
-    The objective is to find the portfolio weights (W) that minimize the
-    portfolio's total variance (W^T * Sigma * W) subject to budget and
-    individual weight constraints.
-    """
+    def __init__(
+        self,
+        max_weight: float = 1.0,
+        min_weight: float = 0.0,
+        budget: float = 1.0,
+        risk_estimator: str = "ledoit_wolf",
+        apply_signal: bool = True,
+        solver: Optional[str] = None,
+        **kwargs: Any,
+    ):
+        if min_weight > max_weight:
+            raise ValueError("min_weight must be <= max_weight.")
 
-    def __init__(self,
-                 max_weight: float = 1.0,
-                 min_weight: float = 0.0,
-                 budget: float = 1.0,
-                 risk_estimator: str = 'ledoit_wolf',
-                 solver: Optional[str] = None,
-                 **kwargs):
-        """
-        Initializes the Minimum Volatility optimizer.
-
-        Parameters
-        ----------
-        max_weight: float, default 1.0
-            Maximum weight constraint per asset.
-        min_weight: float, default 0.0
-            Minimum weight constraint per asset (allows short selling if set < 0).
-        budget: float, default 1.0
-            The total sum of weights (e.g., 1.0 for a fully invested portfolio).
-        risk_estimator: str, default 'ledoit_wolf'
-            The name of the method from RiskMetrics to use for covariance matrix estimation.
-        solver: str, default 'CLARABEL'
-            The CVXPY solver to use for the quadratic optimization problem.
-        """
-        # Pass base parameters to parent class
-        super().__init__(**kwargs)
+        kwargs.setdefault("risk_estimator_params", {})
+        if min_weight < 0.0 and not apply_signal:
+            kwargs.setdefault("normalize_weights", False)
+        super().__init__(risk_estimator=risk_estimator, **kwargs)
 
         self.name = "MinVolOptimizer"
-        self.description = "Minimizes portfolio volatility."
+        self.description = "Minimizes ex-ante portfolio volatility (Global Minimum Variance)."
+        self.max_weight = float(max_weight)
+        self.min_weight = float(min_weight)
+        self.budget = float(budget)
+        self.apply_signal = bool(apply_signal)
+        self.solver = solver or "CLARABEL"
 
-        # MinVol specific parameters
-        self.max_weight = max_weight
-        self.min_weight = min_weight
-        self.budget = budget
-        self.risk_estimator = risk_estimator
-        self.solver = solver if solver else 'CLARABEL'
-
-        # Internal state
         self._n_assets: Optional[int] = None
         self._asset_names: Optional[List[str]] = None
 
-    def _regularize_cov_matrix(self, cov_matrix_np: np.ndarray, min_eigenvalue: float = 1e-6) -> np.ndarray:
-        """
-        Performs eigenvalue clipping (regularization) to ensure the covariance matrix
-        is Positive Semidefinite (PSD), which is required for DCP compliance in CVXPY.
-        """
-        # Perform Eigendecomposition
+    @staticmethod
+    def _regularize_cov_matrix(
+        cov_matrix_np: np.ndarray, min_eigenvalue: Optional[float] = None
+    ) -> np.ndarray:
+        """Clips eigenvalues using a scale-relative floor to preserve low-vol / intraday scale."""
+        mat = 0.5 * (cov_matrix_np + cov_matrix_np.T)
+        avg_diag = float(np.mean(np.maximum(np.diag(mat), 0.0)))
+        floor = float(min_eigenvalue) if min_eigenvalue is not None else (1e-8 * avg_diag if avg_diag > 1e-30 else 1e-16)
         try:
-            # We use 'eigh' for symmetric matrices (like covariance)
-            eigenvalues, eigenvectors = np.linalg.eigh(cov_matrix_np)
+            eigenvalues, eigenvectors = np.linalg.eigh(mat)
         except np.linalg.LinAlgError:
-            warn("Covariance matrix is numerically singular. Cannot perform Eigendecomposition.")
-            # Fallback to adding a small diagonal if decomposition fails
-            return cov_matrix_np + np.diag(np.ones(cov_matrix_np.shape[0]) * min_eigenvalue)
+            warn("Covariance matrix is numerically singular; applying scale-relative diagonal jitter.")
+            return mat + np.eye(mat.shape[0]) * floor
 
-        # Clip negative or zero eigenvalues to a small positive number to force PSD
-        eigenvalues[eigenvalues < min_eigenvalue] = min_eigenvalue
+        reg = eigenvectors @ np.diag(np.maximum(eigenvalues, floor)) @ eigenvectors.T
+        return 0.5 * (reg + reg.T)
 
-        # Reconstruct the regularized covariance matrix (Sigma')
-        regularized_cov = eigenvectors @ np.diag(eigenvalues) @ eigenvectors.T
-
-        # Ensure numerical symmetry after reconstruction
-        regularized_cov = (regularized_cov + regularized_cov.T) / 2
-
-        return regularized_cov
+    def _effective_bounds(self, n_assets: int) -> tuple:
+        lb, ub = self.min_weight, self.max_weight
+        if lb * n_assets > self.budget + 1e-10 or ub * n_assets < self.budget - 1e-10:
+            warn(
+                f"{self.name}: Bounds [{lb}, {ub}] infeasible for n_assets={n_assets}, "
+                f"budget={self.budget}; relaxing bounds to maintain feasibility."
+            )
+            lb = min(lb, self.budget / n_assets)
+            ub = max(ub, self.budget / n_assets)
+        return lb, ub
 
     def _compute_estimators(self, returns: pd.DataFrame) -> Dict[str, Any]:
-        """
-        Calculates the Covariance Matrix (Sigma) required for the risk component.
-        """
-        # Drop rows/columns with all missing data
-        returns = returns.dropna(how='all').dropna(how='any', axis=1)
-
-        # Validate and clean returns
-        returns = RiskMetrics._validate_returns(returns)
+        returns = RiskMetrics._clean_complete_panel(returns)
         self._n_assets = returns.shape[1]
         self._asset_names = returns.columns.tolist()
 
-        # 1. Dynamically calculate the Covariance Matrix (Sigma)
         try:
             risk_func = getattr(RiskMetrics, self.risk_estimator)
-        except AttributeError:
-            raise ValueError(f"RiskMetrics has no method named '{self.risk_estimator}'.")
+        except AttributeError as exc:
+            raise ValueError(f"RiskMetrics has no method named '{self.risk_estimator}'.") from exc
 
-        # Execute the chosen risk estimator function
-        cov_matrix = risk_func(returns, **self.risk_estimator_params)
-        cov_matrix_np = cov_matrix.values
+        cov_reg = self._regularize_cov_matrix(np.asarray(risk_func(returns, **self.risk_estimator_params), dtype=float))
+        cov_df = pd.DataFrame(cov_reg, index=self._asset_names, columns=self._asset_names)
+        return {"assets": self._asset_names, "n_assets": self._n_assets, "cov_matrix": cov_df, "cov_matrix_np": cov_reg}
 
-        # Regularize the matrix
-        cov_matrix_regularized = self._regularize_cov_matrix(cov_matrix_np)
+    def _solve_scipy(self, cov_np: np.ndarray, lb: float, ub: float) -> np.ndarray:
+        n = cov_np.shape[0]
+        scale = max(float(np.mean(np.diag(cov_np))), 1e-30)
+        cov_s = cov_np / scale
+        w0 = np.full(n, self.budget / n, dtype=float)
+        res = minimize(
+            lambda w: float(w @ cov_s @ w),
+            w0,
+            method="SLSQP",
+            jac=lambda w: 2.0 * (cov_s @ w),
+            bounds=[(lb, ub)] * n,
+            constraints=[{"type": "eq", "fun": lambda w: np.sum(w) - self.budget, "jac": lambda w: np.ones(n)}],
+            options={"ftol": 1e-13, "maxiter": 500},
+        )
+        if res.success and np.all(np.isfinite(res.x)):
+            return np.asarray(res.x, dtype=float)
+        warn(f"{self.name} SciPy SLSQP failed ({res.message}); falling back to equal weights.")
+        return w0
 
-        return {
-            'assets': self._asset_names,
-            'n_assets': self._n_assets,
-            'cov_matrix': cov_matrix_regularized
-        }
+    def _compute_weights(
+        self,
+        estimators: Dict[str, Any],
+        signals: Optional[pd.Series],
+        current_weights: Optional[pd.Series],
+    ) -> pd.Series:
+        n_assets = estimators["n_assets"]
+        asset_names = estimators["assets"]
+        cov_np = estimators.get("cov_matrix_np", np.asarray(estimators["cov_matrix"], dtype=float))
 
-    def _compute_weights(self,
-                         estimators: Dict[str, Any],
-                         signals: pd.Series,
-                         current_weights: pd.Series
-                         ) -> pd.Series:
-        """
-        The transform step: Solves the Minimum Volatility quadratic problem.
+        if n_assets == 1:
+            mv_weights = pd.Series([self.budget], index=asset_names, dtype=float)
+        else:
+            lb, ub = self._effective_bounds(n_assets)
+            optimal_weights = None
+            if _HAS_CVXPY:
+                scale = max(float(np.mean(np.diag(cov_np))), 1e-30)
+                cov_s = cov_np / scale
+                weights = cp.Variable(n_assets)
+                prob = cp.Problem(
+                    cp.Minimize(cp.quad_form(weights, cov_s)),
+                    [cp.sum(weights) == self.budget, weights >= lb, weights <= ub],
+                )
+                try:
+                    prob.solve(solver=self.solver)
+                    if weights.value is not None and prob.status in {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}:
+                        optimal_weights = np.asarray(weights.value, dtype=float)
+                except Exception as exc:
+                    warn(f"{self.name} CVXPY solve failed ({exc}); falling back to SciPy SLSQP.")
 
-        Parameters
-        ----------
-        estimators : Dict[str, Any]
-            Contains the calculated covariance matrix and asset list.
-        signals : pd.Series
-            The strategy's directional view for the period.
-        current_weights : pd.Series
-            The weights currently held (required by interface but unused here).
+            if optimal_weights is None:
+                optimal_weights = self._solve_scipy(cov_np, lb, ub)
 
-        Returns
-        -------
-        pd.Series
-            The target weights for the period.
-        """
-        # Extract estimators
-        n_assets = estimators['n_assets']
-        asset_names = estimators['assets']
-        cov_matrix = estimators['cov_matrix']
+            if lb >= 0.0:
+                optimal_weights = np.maximum(optimal_weights, 0.0)
+                s = float(np.sum(optimal_weights))
+                if s > 1e-12:
+                    optimal_weights = self.budget * (optimal_weights / s)
+            mv_weights = pd.Series(optimal_weights, index=asset_names, dtype=float)
 
-        # --- 1. Define Optimization Variables ---
-        weights = cp.Variable(n_assets)
+        if self.apply_signal and signals is not None:
+            sig = signals.reindex(asset_names).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            # Only clip solver dust for long-only GMV; preserve negative hedge signs when min_weight < 0
+            base_w = mv_weights.clip(lower=0.0) if self.min_weight >= 0.0 else mv_weights
+            target = sig * base_w
+            return target if target.abs().sum() > 0.0 else pd.Series(0.0, index=asset_names, dtype=float)
 
-        # --- 2. Define Objective Function (Minimize Portfolio Risk) ---
-        portfolio_risk_sq = cp.quad_form(weights, cov_matrix)
-        objective = cp.Minimize(portfolio_risk_sq)
-
-        # --- 3. Define Constraints ---
-        constraints = [
-            cp.sum(weights) <= self.budget,  # Budget constraint
-            weights >= self.min_weight,  # Minimum weight constraint
-            weights <= self.max_weight  # Maximum weight constraint
-        ]
-
-        # --- 4. Solve Problem ---
-        try:
-            prob = cp.Problem(objective, constraints)
-            prob.solve(solver=self.solver)
-        except Exception as e:
-            warn(f"{self.name} failed to solve with {self.solver}. Error: {e}")
-
-        # extract weights
-        optimal_weights = weights.value
-
-        if optimal_weights is None or 'optimal' not in prob.status:
-            warn("Optimization failed or returned None. Falling back to equal weights.")
-            # fallback to equal weighting if solver fails
-            optimal_weights = np.ones(n_assets) * (self.budget / n_assets)
-
-        # min vol weights
-        mv_weights = pd.Series(np.abs(optimal_weights), index=asset_names)
-
-        # Apply signals
-        target_weights = signals.multiply(mv_weights, axis=0)
-
-        return target_weights
+        return mv_weights

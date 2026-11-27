@@ -104,8 +104,15 @@ class DiscreteQuantileSignal(BaseSignal):
         """
         df = X.copy()
 
-        top_quantile = df[self.input_col].max()
-        bottom_quantile = df[self.input_col].min()
+        if self.axis == 'cs' and isinstance(df.index, pd.MultiIndex):
+            top_quantile = df.groupby(level=0)[self.input_col].transform('max')
+            bottom_quantile = df.groupby(level=0)[self.input_col].transform('min')
+        elif isinstance(df.index, pd.MultiIndex):
+            top_quantile = df.groupby(level=1, group_keys=False)[self.input_col].apply(lambda s: s.expanding().max())
+            bottom_quantile = df.groupby(level=1, group_keys=False)[self.input_col].apply(lambda s: s.expanding().min())
+        else:
+            top_quantile = df[self.input_col].expanding().max()
+            bottom_quantile = df[self.input_col].expanding().min()
 
         # signal col
         df[self.output_col] = 0.0

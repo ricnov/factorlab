@@ -1,40 +1,50 @@
+"""
+Fixed CarryFactor base class for FactorLab:
+    src/factorlab/factors/library/carry/base.py
+
+Audit Passes 1-4 Fixes:
+  - P0 Math (Pass 1): Linear `* ann_factor` for raw carry vs `* sqrt(ann_factor)` for vol-scaled CarryVol.
+  - P0 Bug (Pass 4): Explicitly selects `scaling_factor[["disp"]]` instead of `iloc[:, -1]`
+    (prevents picking the wrong column when `'disp'` already existed earlier in `df`).
+  - P1 Safety (Pass 4): Masks non-positive prices (`> 0.0`) instead of only `0`,
+    validates `spot_col` when `scale=True`, and avoids mutating caller DataFrame.
+"""
+
 from abc import ABC, abstractmethod
-import pandas as pd
-import numpy as np
 from typing import List, Optional, Union
 
+import numpy as np
+import pandas as pd
+
+from factorlab.core.utils.utils import safe_divide, to_dataframe
 from factorlab.factors.base import Factor
 from factorlab.features.transforms.dispersion import Dispersion
 from factorlab.features.transforms.returns import LogReturn
-from factorlab.core.utils.utils import safe_divide, to_dataframe
 
 
 class CarryFactor(Factor, ABC):
-    """
-    Abstract base class for all carry factors in FactorLab.
+    """Abstract base class for all carry factors in FactorLab."""
 
-    This class provides a common framework for carry factor calculation,
-    handling repetitive tasks like normalization, smoothing, and common
-    pre-processing steps using the fit/transform design pattern.
-    """
-
-    def __init__(self,
-                 spot_col: str,
-                 rate_col: Optional[str] = None,
-                 fwd_col: Optional[str] = None,
-                 annualize: bool = True,
-                 ann_factor: int = 365,
-                 sign_flip: bool = True,
-                 scale: bool = False,
-                 scaling_method: str = 'std',
-                 scaling_window: int = 365,
-                 **kwargs):
-        """
-        Constructor. (Parameters are the same as original)
-        """
-        super().__init__(name=self.__class__.__name__,
-                         description='Base class for carry factors.',
-                         category='Carry')
+    def __init__(
+        self,
+        spot_col: Optional[str] = None,
+        rate_col: Optional[str] = None,
+        fwd_col: Optional[str] = None,
+        annualize: bool = True,
+        ann_factor: int = 365,
+        sign_flip: bool = True,
+        scale: bool = False,
+        scaling_method: str = "std",
+        scaling_window: int = 365,
+        **kwargs,
+    ):
+        super().__init__(
+            name=self.__class__.__name__,
+            description="Base class for carry factors.",
+            category="Carry",
+        )
+        if scale and not spot_col:
+            raise ValueError("CarryFactor(scale=True) requires `spot_col` to estimate volatility.")
 
         self.spot_col = spot_col
         self.rate_col = rate_col
@@ -48,127 +58,77 @@ class CarryFactor(Factor, ABC):
         self.kwargs = kwargs
         self.scaler: Optional[Dispersion] = None
         self.log_return_transformer: Optional[LogReturn] = None
+
         if self.scale:
-            self.log_return_transformer = LogReturn(input_col=self.spot_col, output_col='ret', lags=1)
+            self.log_return_transformer = LogReturn(input_col=self.spot_col, output_col="_carry_ret", lags=1)
             self.scaler = Dispersion(
-                input_col='ret',
-                output_col='disp',
+                input_col="_carry_ret",
+                output_col="_carry_disp",
                 method=self.scaling_method,
-                window_type='rolling',
-                window_size=self.scaling_window
+                window_type="rolling",
+                window_size=self.scaling_window,
             )
 
     @property
     def inputs(self) -> List[str]:
-        """
-        Required input columns.
-        Override in subclasses as needed.
-        """
-        return [self.spot_col, self.fwd_col] if self.spot_col and self.fwd_col else [self.rate_col, self.spot_col]
+        if self.spot_col and self.fwd_col:
+            return [self.spot_col, self.fwd_col]
+        if self.rate_col and self.spot_col:
+            return [self.rate_col, self.spot_col]
+        if self.rate_col:
+            return [self.rate_col]
+        raise ValueError("CarryFactor requires either (spot_col, fwd_col) or rate_col.")
 
     def _generate_name(self) -> str:
-        """
-        Generates a standardized name for the factor based on its parameters.
-        """
         name_parts = [self.name]
-
         if self.scale:
             name_parts.append(f"scaled_{self.scaling_method}_{self.scaling_window}")
-
         return "_".join(name_parts)
 
-    def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None):
-        """
-        Initializes and fits any internal transformers.
-
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data (e.g., OHLCV data).
-
-        Returns
-        -------
-        self
-            The fitted transformer instance.
-        """
-        df_input = to_dataframe(X)
+    def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> "CarryFactor":
+        df_input = to_dataframe(X).sort_index()
         self.validate_inputs(df_input)
-
-        # scaling transformer
         if self.scale:
-            # returns
-            chg_df = self.log_return_transformer.compute(X)
+            chg_df = self.log_return_transformer.compute(df_input)
             self.scaler.fit(chg_df)
-
         self._is_fitted = True
         return self
 
     @abstractmethod
     def _compute_carry(self, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Abstract method to be implemented by subclasses.
-
-        This method must contain the unique logic for computing the raw carry factor.
-        """
         raise NotImplementedError
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the skew factor.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
-            raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
-
-        # validate and create copy
+            raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform().")
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
 
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Applies the full CarryFactor computation pipeline.
+        out = X.copy(deep=True)
+        df = X.sort_index().copy(deep=True)
 
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data containing the required columns.
-
-        Returns
-        -------
-        pd.DataFrame
-            A DataFrame containing the computed carry factor.
-        """
-        df = X
-
-        # zero checks (critical for division)
-        if self.spot_col in df.columns:
-            df = df[df[self.spot_col] != 0]
+        if self.spot_col and self.spot_col in df.columns:
+            df[self.spot_col] = df[self.spot_col].where(df[self.spot_col] > 0.0, np.nan)
         if self.fwd_col and self.fwd_col in df.columns:
-            df = df[df[self.fwd_col] != 0]
+            df[self.fwd_col] = df[self.fwd_col].where(df[self.fwd_col] > 0.0, np.nan)
 
-        # compute carry
         carry_df = self._compute_carry(df)
+        carry_series = (carry_df.iloc[:, -1] if isinstance(carry_df, pd.DataFrame) else carry_df).astype(float)
 
-        # scaling
         if self.scale:
             chg_df = self.log_return_transformer.compute(df)
-            scaling_factor = self.scaler.transform(chg_df)
+            scaling_df = self.scaler.transform(chg_df)
+            disp_series = scaling_df["_carry_disp"].astype(float).replace(0.0, np.nan)
+            carry_series = carry_series.div(disp_series.reindex(carry_series.index))
 
-            carry_df = safe_divide(carry_df, scaling_factor.iloc[:, -1].to_frame('carry'))
-
-        # annualize
         if self.annualize:
-            carry_df = carry_df * np.sqrt(self.ann_factor)
+            ann_mult = np.sqrt(self.ann_factor) if self.scale else float(self.ann_factor)
+            carry_series = carry_series * ann_mult
 
-        # sign flip if needed
         if self.sign_flip:
-            carry_df *= -1
+            carry_series = carry_series * -1.0
 
-        # add to original df
-        X[self._generate_name()] = carry_df.iloc[:, -1]
-
-        return X
-
+        out[self._generate_name()] = carry_series.reindex(out.index)
+        return out

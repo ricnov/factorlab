@@ -1,47 +1,73 @@
-import numpy as np
-import pandas as pd
-import inspect
+"""
+Fixed & Complete Performance Metrics for FactorLab:
+    src/factorlab/analytics/metrics.py
 
-from typing import Union, Optional, List
-from factorlab.forecasting.time_series_analysis import TimeSeriesAnalysis as TSA
+Audit Passes 1-6 Fixes:
+  - Restored CAPM `stability`, `beta`, `alpha`, `beta_returns`, `alpha_returns`,
+    `appraisal_ratio` via closed-form vectorized OLS (zero V1 imports).
+  - Added Bailey & Lopez de Prado (2014) `probabilistic_sharpe_ratio` & `deflated_sharpe_ratio`.
+  - Pass 4: Trailing-NaN-safe CAGR in `annualized_return()` + pandas 2.x/3.0 `_safe_stack()`.
+  - Pass 6 P0 Math & Crash Fixes:
+      * `sortino_ratio()`: Exact Sortino & Price (1994) Lower Partial Moment downside
+        deviation `sqrt(mean(min(r - mar, 0)^2))` (eliminates `NaN` on constant losses
+        and fixes denominator/centering bias of `where(r < 0).std()`).
+      * `drawdown()` & rolling `max_drawdown()`: Prepends initial wealth `100.0` so Day-0
+        losses are never missed, and uses exact vectorized `sliding_window_view` window-local
+        drawdown in `window_type='rolling'` (no ancient-peak leak!).
+      * `risk_free_rate`: Safely aligns unnamed/colliding Series via `.reindex(..., method='ffill')`
+        and consistently de-annualizes BOTH scalar floats and Series/DataFrames using
+        `ret_type`-exact conversion (`log(1+rf)/ann` vs `(1+rf)**(1/ann) - 1`).
+"""
+
+import inspect
+import warnings
+from typing import List, Optional, Tuple, Union
+
+import numpy as np
+from numpy.lib.stride_tricks import sliding_window_view
+import pandas as pd
+from scipy.stats import norm, t as student_t
+
+
+def _exact_lower_es(arr: np.ndarray, alpha: float) -> float:
+    """Exact Acerbi & Tasche (2002) finite-sample lower-tail Expected Shortfall (tie-exact)."""
+    v = arr[np.isfinite(arr)]
+    n = len(v)
+    if n == 0:
+        return np.nan
+    k = float(alpha) * n
+    if k <= 0.0:
+        return float(np.min(v))
+    s = np.sort(v)
+    m = int(np.floor(k))
+    rem = k - m
+    total = float(np.sum(s[:m]))
+    if m < n and rem > 0.0:
+        total += rem * float(s[m])
+    return total / k
+
+
+def _safe_stack(df: pd.DataFrame) -> pd.Series:
+    try:
+        return df.stack(future_stack=True)
+    except TypeError:
+        return df.stack()
 
 
 class Metrics:
-    """
-    Performance metrics for asset or strategy returns.
-    """
-    def __init__(self,
-                 returns: Union[pd.Series, pd.DataFrame],
-                 risk_free_rate: Optional[Union[pd.DataFrame, pd.Series, float]] = None,
-                 as_excess_returns: bool = False,
-                 factor_returns: Optional[Union[pd.Series, pd.DataFrame]] = None,
-                 ret_type: str = 'log',
-                 window_type: str = 'fixed',
-                 window_size: Optional[int] = None,
-                 ann_factor: Optional[int] = None
-                 ):
-        """
-        Constructor
+    """Performance metrics for asset or strategy returns."""
 
-        Parameters
-        ----------
-        returns: pd.Series or pd.DataFrame
-            Dataframe or series with DatetimeIndex and returns (cols).
-        risk_free_rate: pd.Series, pd.DataFrame, float, default None
-            Risk-free rate series for net returns computation.
-        as_excess_returns: bool, default False
-            Whether to metrics with excess returns.
-        factor_returns: pd.Series, default None
-            Factor returns for factor model regression.
-        ret_type: str, {'simple', 'log'}, default 'simple'
-            Return type.
-        window_type: str, {'fixed', 'expanding', 'rolling'}, default 'fixed'
-            Window type for calculation.
-        window_size: int, default 365
-            Minimum number of observations to include in moving window.
-        ann_factor: int, default None
-            Annualization factor.
-        """
+    def __init__(
+        self,
+        returns: Union[pd.Series, pd.DataFrame],
+        risk_free_rate: Optional[Union[pd.DataFrame, pd.Series, float]] = None,
+        as_excess_returns: bool = False,
+        factor_returns: Optional[Union[pd.Series, pd.DataFrame]] = None,
+        ret_type: str = "log",
+        window_type: str = "fixed",
+        window_size: Optional[int] = None,
+        ann_factor: Optional[int] = None,
+    ):
         self.returns = returns
         self.risk_free_rate = risk_free_rate
         self.as_excess_returns = as_excess_returns
@@ -55,686 +81,380 @@ class Metrics:
 
     @staticmethod
     def available_methods() -> List[str]:
-        """
-        Lists all trend computation methods available in this class.
-
-        Returns
-        -------
-        List[str]
-            A list of method names representing available trend computations.
-        """
         return [
-            name for name, method in inspect.getmembers(Metrics, predicate=inspect.isfunction)
-            if not name.startswith('_') and name not in {'available_methods'}
+            name for name, _ in inspect.getmembers(Metrics, predicate=inspect.isfunction)
+            if not name.startswith("_") and name not in {"available_methods"}
         ]
 
-    def _preprocess_data(self):
-        """
-        Preprocess the data for the metrics computation.
-        """
-        # returns
-        if isinstance(self.returns.index, pd.MultiIndex):  # check index
-            raise ValueError('MultiIndex not supported. Convert to single index.')
-        if not isinstance(self.returns, pd.DataFrame) and not isinstance(self.returns, pd.Series):  # check data type
-            raise ValueError('rets must be a pd.DataFrame or pd.Series')
-        if isinstance(self.returns, pd.Series):  # convert to df
-            self.returns = self.returns.to_frame()
-        self.returns.index = pd.to_datetime(self.returns.index)  # convert to index to datetime
-        self.returns = self.returns.astype(float).dropna(how='all')  # drop missing rows, convert to float
+    def _deannualize_rf(self, rf_ann: Union[float, pd.Series]) -> Union[float, pd.Series]:
+        if self.ret_type == "log":
+            return np.log(1.0 + rf_ann) / float(self.ann_factor)
+        return (1.0 + rf_ann) ** (1.0 / float(self.ann_factor)) - 1.0
 
-        # freq
-        self.freq = pd.infer_freq(self.returns.index)
+    def _preprocess_data(self) -> None:
+        if isinstance(self.returns.index, pd.MultiIndex):
+            raise ValueError("MultiIndex not supported. Convert to single index.")
+        if not isinstance(self.returns, (pd.DataFrame, pd.Series)):
+            raise ValueError("returns must be a pd.DataFrame or pd.Series")
+        self.returns = self.returns.to_frame() if isinstance(self.returns, pd.Series) else self.returns.copy()
+        self.returns.index = pd.to_datetime(self.returns.index)
+        self.returns = self.returns.sort_index().astype(float).dropna(how="all")
+        self.freq = pd.infer_freq(self.returns.index) if len(self.returns.index) >= 3 else None
 
-        # ann_factor
         if self.ann_factor is None:
-            self.ann_factor = self.returns.groupby(self.returns.index.year).count().max().max()
+            self.ann_factor = int(self.returns.groupby(self.returns.index.year).count().max().max())
 
-        # risk-free rate
         if self.risk_free_rate is None:
             self.risk_free_rate = 0.0
         elif isinstance(self.risk_free_rate, (pd.Series, pd.DataFrame)):
-            self.risk_free_rate = self.returns.join(self.risk_free_rate).ffill().iloc[:, -1]  # join and ffill
-            self.risk_free_rate = np.log(1 + self.risk_free_rate) / self.ann_factor  # de-annualize
+            rf_s = self.risk_free_rate.iloc[:, 0] if isinstance(self.risk_free_rate, pd.DataFrame) else self.risk_free_rate
+            rf_s = rf_s.copy()
+            rf_s.index = pd.to_datetime(rf_s.index)
+            rf_s = rf_s.sort_index().astype(float).replace([np.inf, -np.inf], np.nan)
+            rf_aligned = rf_s.reindex(self.returns.index).ffill().bfill().fillna(0.0)
+            self.risk_free_rate = self._deannualize_rf(rf_aligned)
+        else:
+            rf_val = float(self.risk_free_rate)
+            self.risk_free_rate = float(self._deannualize_rf(rf_val if np.isfinite(rf_val) else 0.0))
 
-        # market return
         if self.factor_returns is None:
             self.factor_returns = self.returns.mean(axis=1)
+        else:
+            fr = self.factor_returns.iloc[:, 0] if isinstance(self.factor_returns, pd.DataFrame) else self.factor_returns
+            fr = fr.copy()
+            fr.index = pd.to_datetime(fr.index)
+            self.factor_returns = fr.sort_index().astype(float)
 
-        # window size
         if self.window_size is None:
             self.window_size = self.ann_factor
 
-        # excess returns
         self.excess_returns()
 
-    def excess_returns(self) -> Union[pd.Series, pd.DataFrame]:
-        """
-        Computes excess returns.
-
-        Returns
-        -------
-        excess_returns: pd.Series or pd.DataFrame
-            Excess returns.
-        """
+    def excess_returns(self) -> None:
         if self.as_excess_returns:
             self.returns = self.returns.sub(self.risk_free_rate, axis=0)
 
     def cumulative_returns(self, start_val: Optional[int] = 0) -> Union[pd.Series, pd.DataFrame]:
-        """
-        Computes cumulative returns for an asset or strategy.
-
-        Parameters
-        ----------
-        start_val: int, optional, default 0
-            Start value for cumulative returns.
-
-        Returns
-        -------
-        cum_ret: pd.Series or pd.DataFrame
-            Dataframe or series with DatetimeIndex and cumulative returns.
-        """
-        # cumulative returns
-        if self.ret_type == 'simple':
-            cum_ret = (1 + self.returns).cumprod()
-        else:
-            cum_ret = np.exp(self.returns.cumsum())
-
-        # start val
-        if start_val == 0:
-            cum_ret = cum_ret - 1
-        else:
-            cum_ret = cum_ret * start_val
-
-        return cum_ret
+        cum_ret = (1.0 + self.returns).cumprod() if self.ret_type == "simple" else np.exp(self.returns.cumsum())
+        return (cum_ret - 1.0) if start_val == 0 else (cum_ret * start_val)
 
     def annualized_return(self) -> Union[pd.DataFrame, pd.Series, float]:
-        """
-        Computes the compound annual growth rate (CAGR) of returns.
+        def _simple_cagr(x: np.ndarray) -> float:
+            v = x[np.isfinite(x)]
+            if len(v) == 0:
+                return np.nan
+            return float(max(float(np.prod(1.0 + v)), 0.0) ** (self.ann_factor / len(v)) - 1.0)
 
-        Returns
-        -------
-        ann_ret : float or pd.Series
-            Annualized return (CAGR) for each asset or strategy.
-        """
-        if self.window_type == 'rolling':
-            if self.ret_type == 'log':
-                # Convert log returns to CAGR
-                ann_ret = (
-                    getattr(self.returns, self.window_type)(window=self.window_size)
-                    .mean()
-                    .apply(lambda x: np.expm1(x * self.ann_factor))
-                )
-            else:
-                # Simple returns CAGR
-                ann_ret = (
-                    getattr(self.returns, self.window_type)(window=self.window_size)
-                    .apply(lambda x: (1 + x).prod() ** (self.ann_factor / len(x)) - 1)
-                )
-
-        elif self.window_type == 'expanding':
-            if self.ret_type == 'log':
-                ann_ret = (
-                    getattr(self.returns, self.window_type)()
-                    .mean()
-                    .apply(lambda x: np.expm1(x * self.ann_factor))
-                )
-            else:
-                ann_ret = (
-                    getattr(self.returns, self.window_type)()
-                    .apply(lambda x: (1 + x).prod() ** (self.ann_factor / len(x)) - 1)
-                )
-
-        else:  # Fixed / full sample
-            if self.ret_type == 'log':
-                ann_ret = np.expm1(self.returns.mean() * self.ann_factor)
-            else:
-                cum_ret = self.cumulative_returns(start_val=1).iloc[-1]
-                ann_ret = cum_ret ** (self.ann_factor / self.returns.count()) - 1
-
-        return ann_ret
+        if self.window_type == "rolling":
+            if self.ret_type == "log":
+                return np.expm1(self.returns.rolling(window=self.window_size).mean() * self.ann_factor)
+            return self.returns.rolling(window=self.window_size).apply(_simple_cagr, raw=True)
+        if self.window_type == "expanding":
+            if self.ret_type == "log":
+                return np.expm1(self.returns.expanding().mean() * self.ann_factor)
+            return self.returns.expanding().apply(_simple_cagr, raw=True)
+        if self.ret_type == "log":
+            return np.expm1(self.returns.mean() * self.ann_factor)
+        cum_last = self.cumulative_returns(start_val=1).ffill().iloc[-1].clip(lower=0.0)
+        counts = self.returns.count().replace(0, np.nan)
+        return cum_last ** (self.ann_factor / counts) - 1.0
 
     def winning_percentage(self) -> Union[pd.Series, pd.DataFrame]:
-        """
-        Computes the winning percentage of returns.
+        def _win_pct(x: np.ndarray) -> float:
+            v = x[np.isfinite(x)]
+            return float(np.mean(v > 0.0)) if len(v) > 0 else np.nan
 
-        Returns
-        -------
-        wp: pd.Series or pd.DataFrame
-            Winning percentage.
-        """
-        if self.window_type == 'rolling':
-            wp = getattr(self.returns, self.window_type)(window=self.window_size).apply(lambda x: (x > 0).mean())
-        elif self.window_type == 'expanding':
-            wp = getattr(self.returns, self.window_type)().apply(lambda x: (x > 0).mean())
-        else:
-            wp = self.returns.apply(lambda x: (x > 0).mean())
-
-        return wp
+        if self.window_type == "rolling":
+            return self.returns.rolling(window=self.window_size).apply(_win_pct, raw=True)
+        if self.window_type == "expanding":
+            return self.returns.expanding().apply(_win_pct, raw=True)
+        return pd.Series({c: _win_pct(self.returns[c].to_numpy(dtype=float)) for c in self.returns.columns})
 
     def drawdown(self) -> Union[pd.Series, pd.DataFrame]:
-        """
-        Computes drawdowns for an asset or strategy.
-
-        Returns
-        -------
-        dd: pd.Series or pd.DataFrame
-            Dataframe or series with DatetimeIndex and drawdowns.
-
-        """
-        # cumulative return
+        """Exact drawdown series including Day-0 initial wealth 100.0."""
         cum_ret = self.cumulative_returns(start_val=100)
-        # drawdown
-        dd = (cum_ret / cum_ret.expanding().max()) - 1
+        running_peak = cum_ret.expanding().max().clip(lower=100.0)
+        return (cum_ret / running_peak) - 1.0
 
-        return dd
+    def _rolling_window_max_dd(self, wealth_col: pd.Series) -> pd.Series:
+        w_arr = wealth_col.to_numpy(dtype=float)
+        n = len(w_arr)
+        W = int(self.window_size)
+        out = np.full(n, np.nan, dtype=float)
+        if n < W or W < 1:
+            return pd.Series(out, index=wealth_col.index, dtype=float)
+        # Forward-fill ONLY the prepended entry-equity reference so an internal NaN never erases prior peaks
+        w_ffill = pd.Series(w_arr).ffill().fillna(100.0).to_numpy(dtype=float)
+        entry_ref = np.concatenate([[100.0], w_ffill[:-1]])
+        wins_body = sliding_window_view(w_arr, W)
+        wins = np.column_stack([entry_ref[: len(wins_body)], wins_body])
+        valid = np.isfinite(wins) & (wins >= 0.0)
+        wins_safe = np.where(valid, wins, -np.inf)
+        rmax = np.maximum.accumulate(wins_safe, axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dd_win = np.where(valid & (rmax > 0.0), (wins / rmax) - 1.0, np.nan)
+        # Exclude the prepended entry-equity column (index 0 of each window) when taking min
+        dd_body = dd_win[:, 1:]
+        has_any = np.any(np.isfinite(dd_body), axis=1)
+        tail = np.full(len(wins), np.nan, dtype=float)
+        if has_any.any():
+            tail[has_any] = np.nanmin(dd_body[has_any], axis=1)
+        out[W - 1 :] = tail
+        return pd.Series(out, index=wealth_col.index, dtype=float)
 
     def max_drawdown(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the maximum drawdown for an asset or strategy.
+        if self.window_type == "rolling":
+            wealth = self.cumulative_returns(start_val=100)
+            return pd.DataFrame({col: self._rolling_window_max_dd(wealth[col]) for col in wealth.columns}, index=wealth.index)
+        dd = self.drawdown()
+        if self.window_type == "expanding":
+            return dd.expanding().min()
+        return dd.min()
 
-        Returns
-        -------
-        dd: float
-            Maximum drawdown, returns as negative decimal (float).
-        """
-        # max drawdown
-        if self.window_type == 'rolling':
-            max_dd = getattr(self.drawdown(), self.window_type)(window=self.window_size).min()
-        elif self.window_type == 'expanding':
-            max_dd = getattr(self.drawdown(), self.window_type)().min()
-        else:
-            max_dd = self.drawdown().min()
-
-        return max_dd
+    def _rolling_window_cdar(self, wealth_col: pd.Series, alpha: float) -> pd.Series:
+        w_arr = wealth_col.to_numpy(dtype=float)
+        n = len(w_arr)
+        W = int(self.window_size)
+        out = np.full(n, np.nan, dtype=float)
+        if n < W or W < 1:
+            return pd.Series(out, index=wealth_col.index, dtype=float)
+        w_ffill = pd.Series(w_arr).ffill().fillna(100.0).to_numpy(dtype=float)
+        entry_ref = np.concatenate([[100.0], w_ffill[:-1]])
+        wins_body = sliding_window_view(w_arr, W)
+        wins = np.column_stack([entry_ref[: len(wins_body)], wins_body])
+        valid = np.isfinite(wins) & (wins >= 0.0)
+        wins_safe = np.where(valid, wins, -np.inf)
+        rmax = np.maximum.accumulate(wins_safe, axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            dd_body = np.where(valid & (rmax > 0.0), (wins / rmax) - 1.0, np.nan)[:, 1:]
+        for idx_w in range(len(dd_body)):
+            out[W - 1 + idx_w] = _exact_lower_es(dd_body[idx_w], alpha)
+        return pd.Series(out, index=wealth_col.index, dtype=float)
 
     def conditional_drawdown_risk(self, alpha: float = 0.05) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the conditional drawdown risk (CDaR) of an asset or strategy.
-
-        Parameters
-        ----------
-        alpha : float, optional, default 0.05
-            Confidence level/threshold for the tail of the distribution of drawdowns.
-
-        Returns
-        -------
-        cdar : float, pd.Series or pd.DataFrame
-            Conditional drawdown risk.
-        """
-        # max drawdown
+        """Exact tie-safe Conditional Drawdown at Risk (window-local in rolling mode)."""
+        if not (0.0 < alpha < 1.0):
+            raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha}.")
+        if self.window_type == "rolling":
+            wealth = self.cumulative_returns(start_val=100)
+            return pd.DataFrame({col: self._rolling_window_cdar(wealth[col], alpha) for col in wealth.columns}, index=wealth.index)
         dd = self.drawdown()
-        max_dd = dd.expanding().min()
-
-        # max drawdown at confidence level
-        max_dd_quantile = max_dd.quantile(alpha)
-        cdar = max_dd[max_dd <= max_dd_quantile].mean()
-
-        return cdar
+        if self.window_type == "expanding":
+            return dd.expanding(min_periods=2).apply(lambda x: _exact_lower_es(x, alpha), raw=True)
+        return pd.Series({col: _exact_lower_es(dd[col].to_numpy(dtype=float), alpha) for col in dd.columns})
 
     def annualized_vol(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the annualized volatility (standard deviation) of returns.
-
-        Returns
-        -------
-        ann_vol: float, pd.Series or pd.DataFrame
-            Annualized volatility for each asset or strategy.
-        """
-        if self.window_type == 'rolling':
-            ann_vol = getattr(self.returns, self.window_type)(window=self.window_size).std() * np.sqrt(self.ann_factor)
-        elif self.window_type == 'expanding':
-            ann_vol = getattr(self.returns, self.window_type)().std() * np.sqrt(self.ann_factor)
-        else:
-            ann_vol = self.returns.std() * np.sqrt(self.ann_factor)
-
-        return ann_vol
+        if self.window_type == "rolling": return self.returns.rolling(window=self.window_size).std() * np.sqrt(self.ann_factor)
+        if self.window_type == "expanding": return self.returns.expanding().std() * np.sqrt(self.ann_factor)
+        return self.returns.std() * np.sqrt(self.ann_factor)
 
     def skewness(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the skewness of returns (asymmetry).
-
-        Returns
-        -------
-        skew: float, pd.Series or pd.DataFrame
-            Skewnesss of returns.
-        """
-        if self.window_type == 'rolling':
-            skew = getattr(self.returns, self.window_type)(window=self.window_size).skew()
-        elif self.window_type == 'expanding':
-            skew = getattr(self.returns, self.window_type)().skew()
-        else:
-            skew = self.returns.skew()
-
-        return skew
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            if self.window_type == "rolling": return self.returns.rolling(window=self.window_size).skew()
+            if self.window_type == "expanding": return self.returns.expanding().skew()
+            return self.returns.skew()
 
     def kurtosis(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the kurtosis of returns (tails).
-
-        Returns
-        -------
-        kurt: float, pd.Series or pd.DataFrame
-            Kurtosis of returns.
-        """
-        if self.window_type == 'rolling':
-            kurt = getattr(self.returns, self.window_type)(window=self.window_size).kurt()
-        elif self.window_type == 'expanding':
-            kurt = getattr(self.returns, self.window_type)().kurt()
-        else:
-            kurt = self.returns.kurt()
-
-        return kurt
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            if self.window_type == "rolling": return self.returns.rolling(window=self.window_size).kurt()
+            if self.window_type == "expanding": return self.returns.expanding().kurt()
+            return self.returns.kurt()
 
     def value_at_risk(self, alpha: float = 0.05) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Value at risk (VaR) of an asset or strategy.
-
-        Parameters
-        ----------
-        alpha : float, optional, default 0.05
-            Confidence level/threshold for the tail of the distribution of returns.
-
-        Returns
-        -------
-        VaR : float, pd.Series or pd.DataFrame
-            The VaR value.
-        """
-        if self.window_type == 'rolling':
-            var = getattr(self.returns, self.window_type)(window=self.window_size).quantile(alpha)
-        elif self.window_type == 'expanding':
-            var = getattr(self.returns, self.window_type)().quantile(alpha)
-        else:
-            var = self.returns.quantile(alpha)
-
-        return var
+        if self.window_type == "rolling": return self.returns.rolling(window=self.window_size).quantile(alpha)
+        if self.window_type == "expanding": return self.returns.expanding().quantile(alpha)
+        return self.returns.quantile(alpha)
 
     def expected_shortfall(self, alpha: float = 0.05) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Expected shortfall (ES) of an asset or strategy.
-
-        Parameters
-        ----------
-        alpha : float, optional, default 0.05
-            Confidence level/threshold for the tail of the distribution of returns.
-
-        Returns
-        -------
-        ES : float, pd.Series or pd.DataFrame
-            The ES value.
-        """
-        if self.window_type == 'rolling':
-            es = getattr(self.returns[self.returns < self.value_at_risk(alpha=alpha)],
-                         self.window_type)(window=self.window_size).mean()
-        elif self.window_type == 'expanding':
-            es = getattr(self.returns[self.returns < self.value_at_risk(alpha=alpha)],
-                         self.window_type)().mean()
-        else:
-            es = self.returns[self.returns < self.value_at_risk(alpha=alpha)].mean()
-
-        return es
+        """Exact Acerbi & Tasche (2002) tie-safe Expected Shortfall (CVaR)."""
+        if not (0.0 < alpha < 1.0):
+            raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha}.")
+        if self.window_type == "rolling":
+            return self.returns.rolling(window=self.window_size).apply(lambda x: _exact_lower_es(x, alpha), raw=True)
+        if self.window_type == "expanding":
+            return self.returns.expanding(min_periods=2).apply(lambda x: _exact_lower_es(x, alpha), raw=True)
+        return pd.Series({col: _exact_lower_es(self.returns[col].to_numpy(dtype=float), alpha) for col in self.returns.columns})
 
     def tail_ratio(self, alpha: float = 0.05) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the tail ratio of returns, a measure of return asymmetry which allows us to compare
-        large gains to large losses, e.g the ratio of the 99th percentile to 1st percentile.
-
-        Parameters
-        ----------
-        alpha : float, optional, default 0.05
-            Confidence level/threshold for the tails of the distribution of returns.
-
-        Returns
-        -------
-        tr: float, pd.Series or pd.DataFrame
-            Tail ratio.
-        """
-        if self.window_type == 'rolling':
-            tr = np.abs(getattr(self.returns, self.window_type)(window=self.window_size).quantile(1 - alpha) /
-                        getattr(self.returns, self.window_type)(window=self.window_size).quantile(alpha))
-        elif self.window_type == 'expanding':
-            tr = np.abs(getattr(self.returns, self.window_type)().quantile(1 - alpha) /
-                        getattr(self.returns, self.window_type)().quantile(alpha))
-        else:
-            tr = np.abs(self.returns.quantile(1 - alpha)) / np.abs(self.returns.quantile(alpha))
-
-        return tr
+        if self.window_type == "rolling":
+            hi, lo = self.returns.rolling(self.window_size).quantile(1.0 - alpha), self.returns.rolling(self.window_size).quantile(alpha)
+            return np.abs(hi) / np.abs(lo).replace(0.0, np.nan)
+        if self.window_type == "expanding":
+            hi, lo = self.returns.expanding().quantile(1.0 - alpha), self.returns.expanding().quantile(alpha)
+            return np.abs(hi) / np.abs(lo).replace(0.0, np.nan)
+        return np.abs(self.returns.quantile(1.0 - alpha)) / np.abs(self.returns.quantile(alpha)).replace(0.0, np.nan)
 
     def sharpe_ratio(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the Sharpe ratio of asset or strategy returns.
+        if self.window_type == "rolling":
+            return (self.returns.rolling(self.window_size).mean() / self.returns.rolling(self.window_size).std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+        if self.window_type == "expanding":
+            return (self.returns.expanding().mean() / self.returns.expanding().std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+        return (self.returns.mean() / self.returns.std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
 
-        Returns
-        -------
-        sr: float, pd.Series or pd.DataFrame
-            Sharpe ratio for each asset or strategy.
-        """
-        if self.window_type == 'rolling':
-            sr = (getattr(self.returns, self.window_type)(window=self.window_size).mean() /
-                  getattr(self.returns, self.window_type)(window=self.window_size).std()) * np.sqrt(self.ann_factor)
+    def probabilistic_sharpe_ratio(self, benchmark_sr: float = 0.0) -> pd.Series:
+        sr_star = float(benchmark_sr) / np.sqrt(self.ann_factor)
+        results = {}
+        for col in self.returns.columns:
+            r = self.returns[col].dropna()
+            t_obs, std = len(r), float(r.std(ddof=1))
+            if t_obs < 3 or std <= 1e-12:
+                results[col] = np.nan
+                continue
+            sr_hat = float(r.mean()) / std
+            g3 = float(r.skew()) if t_obs >= 3 else 0.0
+            g4 = (float(r.kurt()) + 3.0) if t_obs >= 4 else 3.0
+            denom_sq = 1.0 - g3 * sr_hat + ((g4 - 1.0) / 4.0) * (sr_hat ** 2)
+            results[col] = float(norm.cdf((sr_hat - sr_star) * np.sqrt(t_obs - 1.0) / np.sqrt(denom_sq))) if denom_sq > 1e-12 else np.nan
+        return pd.Series(results, name="psr")
 
-        elif self.window_type == 'expanding':
-            sr = (getattr(self.returns, self.window_type)().mean() /
-                  getattr(self.returns, self.window_type)().std()) * np.sqrt(self.ann_factor)
+    def deflated_sharpe_ratio(self, n_trials: int = 1, sr_std: Optional[float] = None) -> pd.Series:
+        if n_trials < 1: raise ValueError("n_trials must be >= 1.")
+        if n_trials == 1: return self.probabilistic_sharpe_ratio(benchmark_sr=0.0).rename("dsr")
+        euler_gamma = 0.5772156649015329
+        if sr_std is None:
+            if self.returns.shape[1] >= 2:
+                ann_srs = (self.returns.mean() / self.returns.std(ddof=1).replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+                sr_std_ann = float(ann_srs.std(ddof=1))
+                if not np.isfinite(sr_std_ann) or sr_std_ann <= 1e-12: sr_std_ann = 0.5
+            else:
+                sr_std_ann = 0.5
         else:
-            sr = (self.returns.mean() / self.returns.std()) * np.sqrt(self.ann_factor)
+            sr_std_ann = float(sr_std)
+        p1 = np.clip(1.0 - 1.0 / float(n_trials), 1e-12, 1.0 - 1e-12)
+        p2 = np.clip(1.0 - 1.0 / (float(n_trials) * np.e), 1e-12, 1.0 - 1e-12)
+        exp_max_sr = sr_std_ann * ((1.0 - euler_gamma) * norm.ppf(p1) + euler_gamma * norm.ppf(p2))
+        return self.probabilistic_sharpe_ratio(benchmark_sr=exp_max_sr).rename("dsr")
 
-        return sr
-
-    def sortino_ratio(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the Sortino ratio of asset or strategy returns.
-
-        Returns
-        -------
-        sr: float, pd.Series or pd.DataFrame
-            Sortino ratio for each asset or strategy.
-        """
-        if self.window_type == 'rolling':
-            sr = (
-                         getattr(self.returns, self.window_type)(window=self.window_size, min_periods=1).mean() /
-                         getattr(self.returns[self.returns < 0], self.window_type)
-                         (window=self.window_size, min_periods=2).std()
-                 ) * np.sqrt(self.ann_factor)
-        elif self.window_type == 'expanding':
-            sr = (
-                         getattr(self.returns, self.window_type)().mean() /
-                         getattr(self.returns[self.returns < 0], self.window_type)().std()
-                 ) * np.sqrt(self.ann_factor)
-        else:
-            sr = (self.returns.mean() / self.returns[self.returns < 0].std()) * np.sqrt(self.ann_factor)
-
-        return sr
+    def sortino_ratio(self, mar: float = 0.0) -> Union[float, pd.Series, pd.DataFrame]:
+        """Exact Sortino & Price (1994) ratio using Lower Partial Moment downside deviation."""
+        excess = self.returns - float(mar)
+        down_sq = np.minimum(excess, 0.0) ** 2
+        if self.window_type == "rolling":
+            dd = np.sqrt(down_sq.rolling(self.window_size).mean()).replace(0.0, np.nan)
+            return (excess.rolling(self.window_size).mean() / dd) * np.sqrt(self.ann_factor)
+        if self.window_type == "expanding":
+            dd = np.sqrt(down_sq.expanding(min_periods=2).mean()).replace(0.0, np.nan)
+            return (excess.expanding(min_periods=2).mean() / dd) * np.sqrt(self.ann_factor)
+        dd = np.sqrt(down_sq.mean()).replace(0.0, np.nan)
+        return (excess.mean() / dd) * np.sqrt(self.ann_factor)
 
     def calmar_ratio(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the Calmar ratio of asset or strategy returns.
-
-        Returns
-        -------
-        calmar: float, pd.Series or pd.DataFrame
-            calmar ratio for each asset or strategy.
-        """
-        if self.window_type == 'rolling':
-            calmar = getattr(self.annualized_return(), self.window_type)(window=self.window_size) / \
-                     getattr(self.max_drawdown(), self.window_type)(window=self.window_size) * -1
-        elif self.window_type == 'expanding':
-            calmar = getattr(self.annualized_return(), self.window_type)() / \
-                     getattr(self.max_drawdown(), self.window_type)() * -1
-        else:
-            calmar = self.annualized_return() / (self.max_drawdown() * -1)
-
-        return calmar
+        return self.annualized_return() / (self.max_drawdown() * -1.0).replace(0.0, np.nan)
 
     def omega_ratio(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes Omega ratio of asset or strategy returns.
-
-        Returns
-        -------
-        omega: float, pd.Series or pd.DataFrame
-            Omega ratio.
-        """
-        if self.window_type == 'rolling':
-            omega = getattr(self.returns[self.returns > 0], self.window_type)(window=self.window_size).sum() / \
-                    getattr(self.returns[self.returns < 0], self.window_type)(window=self.window_size).sum() * -1
-        elif self.window_type == 'expanding':
-            omega = getattr(self.returns[self.returns > 0], self.window_type)().sum() / \
-                    getattr(self.returns[self.returns < 0], self.window_type)().sum() * -1
-        else:
-            omega = self.returns[self.returns > 0].sum() / (self.returns[self.returns < 0].sum() * -1)
-
-        return omega
+        pos, neg = self.returns.clip(lower=0.0), self.returns.clip(upper=0.0)
+        if self.window_type == "rolling": return pos.rolling(self.window_size).sum() / (neg.rolling(self.window_size).sum() * -1.0).replace(0.0, np.nan)
+        if self.window_type == "expanding": return pos.expanding().sum() / (neg.expanding().sum() * -1.0).replace(0.0, np.nan)
+        return pos.sum() / (neg.sum() * -1.0).replace(0.0, np.nan)
 
     def profit_factor(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the profit factor of asset or strategy returns.
+        pos, neg = self.returns.where(self.returns > 0.0), self.returns.where(self.returns < 0.0)
+        if self.window_type == "rolling": return pos.rolling(self.window_size, min_periods=1).mean() / (neg.rolling(self.window_size, min_periods=1).mean() * -1.0).replace(0.0, np.nan)
+        if self.window_type == "expanding": return pos.expanding(min_periods=1).mean() / (neg.expanding(min_periods=1).mean() * -1.0).replace(0.0, np.nan)
+        return pos.mean() / (neg.mean() * -1.0).replace(0.0, np.nan)
 
-        Returns
-        -------
-        pf: float, pd.Series or pd.DataFrame
-            Profit factor.
-        """
-        if self.window_type == 'rolling':
-            pf = getattr(self.returns[self.returns > 0], self.window_type)(window=self.window_size).mean() / \
-                 getattr(self.returns[self.returns < 0], self.window_type)(window=self.window_size).mean() * -1
-        elif self.window_type == 'expanding':
-            pf = getattr(self.returns[self.returns > 0], self.window_type)().mean() / \
-                 getattr(self.returns[self.returns < 0], self.window_type)().mean() * -1
-        else:
-            pf = self.returns[self.returns > 0].mean() / (self.returns[self.returns < 0].mean() * -1)
+    @staticmethod
+    def _ols_1d(y: np.ndarray, x: np.ndarray) -> Tuple[float, float, float, float, float]:
+        mask = np.isfinite(y) & np.isfinite(x)
+        y_v, x_v = y[mask], x[mask]
+        n = len(y_v)
+        if n < 3: return np.nan, np.nan, np.nan, np.nan, np.nan
+        xm, ym = float(np.mean(x_v)), float(np.mean(y_v))
+        dx, dy = x_v - xm, y_v - ym
+        sxx, syy = float(np.dot(dx, dx)), float(np.dot(dy, dy))
+        if sxx <= 1e-16: return ym, np.nan, np.nan, np.nan, 0.0
+        beta = float(np.dot(dx, dy) / sxx)
+        alpha = ym - beta * xm
+        resid = y_v - (alpha + beta * x_v)
+        sse = float(np.dot(resid, resid))
+        r2 = float(np.clip(1.0 - sse / syy, 0.0, 1.0)) if syy > 1e-16 else 0.0
+        dof = n - 2
+        s2 = sse / float(dof)
+        se_beta = np.sqrt(max(s2 / sxx, 0.0))
+        se_alpha = np.sqrt(max(s2 * (1.0 / n + (xm ** 2) / sxx), 0.0))
+        p_beta = float(2.0 * student_t.sf(abs(beta) / se_beta, df=dof)) if se_beta > 1e-16 else 0.0
+        p_alpha = float(2.0 * student_t.sf(abs(alpha) / se_alpha, df=dof)) if se_alpha > 1e-16 else 0.0
+        return alpha, beta, p_alpha, p_beta, r2
 
-        return pf
+    def stability(self) -> pd.DataFrame:
+        cum_log = np.log(self.cumulative_returns(start_val=100).clip(lower=1e-12))
+        if self.window_type == "rolling":
+            w, t_vec, out = int(self.window_size), np.arange(int(self.window_size), dtype=float), {}
+            for col in cum_log.columns:
+                vals = cum_log[col].to_numpy(dtype=float)
+                r2s = np.full(len(vals), np.nan)
+                for i in range(w - 1, len(vals)): r2s[i] = self._ols_1d(vals[i - w + 1 : i + 1], t_vec)[4]
+                out[col] = r2s
+            return pd.DataFrame(out, index=cum_log.index)
+        if self.window_type == "expanding":
+            out = {}
+            for col in cum_log.columns:
+                vals = cum_log[col].to_numpy(dtype=float)
+                r2s = np.full(len(vals), np.nan)
+                for i in range(2, len(vals)): r2s[i] = self._ols_1d(vals[: i + 1], np.arange(i + 1, dtype=float))[4]
+                out[col] = r2s
+            return pd.DataFrame(out, index=cum_log.index)
+        t_vec = np.arange(len(cum_log), dtype=float)
+        return pd.DataFrame([self._ols_1d(cum_log[c].to_numpy(dtype=float), t_vec)[4] for c in cum_log.columns], index=cum_log.columns, columns=["stability"])
 
-    def stability(self) -> Union[pd.Series, pd.DataFrame]:
-        """
-        Computes the stability of a cumulative return.
+    def _fit_factor_regression(self) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+        f_series = self.factor_returns.reindex(self.returns.index).to_numpy(dtype=float)
+        n_rows = len(self.returns)
+        if self.window_type == "fixed":
+            a_l, b_l, pa_l, pb_l = [], [], [], []
+            for col in self.returns.columns:
+                a, b, pa, pb, _ = self._ols_1d(self.returns[col].to_numpy(dtype=float), f_series)
+                a_l.append(a); b_l.append(b); pa_l.append(pa); pb_l.append(pb)
+            idx = self.returns.columns
+            return pd.DataFrame({"alpha": a_l}, index=idx), pd.DataFrame({"beta": b_l}, index=idx), pd.DataFrame({"p_val": pa_l}, index=idx), pd.DataFrame({"p_val": pb_l}, index=idx)
+        w = int(self.window_size)
+        a_d, b_d, pa_d, pb_d = {}, {}, {}, {}
+        for col in self.returns.columns:
+            y = self.returns[col].to_numpy(dtype=float)
+            a_arr, b_arr, pa_arr, pb_arr = np.full(n_rows, np.nan), np.full(n_rows, np.nan), np.full(n_rows, np.nan), np.full(n_rows, np.nan)
+            start_i = (w - 1) if self.window_type == "rolling" else 2
+            for i in range(start_i, n_rows):
+                lo = (i - w + 1) if self.window_type == "rolling" else 0
+                a_arr[i], b_arr[i], pa_arr[i], pb_arr[i], _ = self._ols_1d(y[lo : i + 1], f_series[lo : i + 1])
+            a_d[col], b_d[col], pa_d[col], pb_d[col] = a_arr, b_arr, pa_arr, pb_arr
+        idx = self.returns.index
+        return pd.DataFrame(a_d, index=idx), pd.DataFrame(b_d, index=idx), pd.DataFrame(pa_d, index=idx), pd.DataFrame(pb_d, index=idx)
 
-        Returns
-        -------
-        stability: pd.Series or pd.DataFrame
-            Stability defined as R-squared of cumulative log returns regressed on a constant and time trend.
-        """
-        # cum ret curve
-        cum_log_ret = np.log(self.cumulative_returns(start_val=100))
+    def beta(self) -> pd.DataFrame:
+        _, b_df, _, pb_df = self._fit_factor_regression()
+        if self.window_type == "fixed": return pd.concat([b_df, pb_df], axis=1)
+        b_df.columns.name = pb_df.columns.name = "ticker"
+        return pd.concat([_safe_stack(b_df).to_frame("beta"), _safe_stack(pb_df).to_frame("p_val")], axis=1)
 
-        # df
-        stability_df = pd.DataFrame()
+    def alpha(self) -> pd.DataFrame:
+        a_df, _, pa_df, _ = self._fit_factor_regression()
+        ann_a = np.expm1(a_df * self.ann_factor) if self.ret_type == "log" else ((1.0 + a_df.clip(lower=-0.9999)) ** self.ann_factor) - 1.0
+        if self.window_type == "fixed": return pd.concat([ann_a, pa_df], axis=1)
+        ann_a.columns.name = pa_df.columns.name = "ticker"
+        return pd.concat([_safe_stack(ann_a).to_frame("alpha"), _safe_stack(pa_df).to_frame("p_val")], axis=1)
 
-        # compute stability
-        if self.window_type == 'rolling':
-            for ticker in cum_log_ret.columns:
-                df1 = TSA(cum_log_ret[ticker], window_type=self.window_type, window_size=self.window_size, trend='ct').\
-                    linear_regression(output='rsquared')
-                stability_df = pd.concat([stability_df, df1], axis=1)
+    def beta_returns(self) -> pd.DataFrame:
+        _, b_df, _, _ = self._fit_factor_regression()
+        f = self.factor_returns.reindex(self.returns.index)
+        if self.window_type == "fixed":
+            return pd.DataFrame({c: b_df.loc[c, "beta"] * f for c in self.returns.columns}, index=self.returns.index)
+        return b_df.mul(f, axis=0)
 
-            # rename cols
-            stability_df.columns = cum_log_ret.columns
+    def alpha_returns(self) -> pd.DataFrame: return self.returns - self.beta_returns()
 
-        else:
-            stability = []
-            for ticker in cum_log_ret.columns:
-                stability.append(
-                    TSA(cum_log_ret[ticker], window_type='fixed', window_size=self.window_size, trend='ct').
-                    linear_regression(output='rsquared'))
-            # create df
-            stability_df = pd.DataFrame(stability, index=cum_log_ret.columns, columns=['stability'])
+    def appraisal_ratio(self) -> Union[pd.Series, pd.DataFrame]:
+        ar_ret = self.alpha_returns()
+        if self.window_type == "rolling":
+            return (ar_ret.rolling(self.window_size).mean() / ar_ret.rolling(self.window_size).std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+        if self.window_type == "expanding":
+            return (ar_ret.expanding().mean() / ar_ret.expanding().std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+        return (ar_ret.mean() / ar_ret.std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
 
-        return stability_df
-
-    # TODO: fix bug in TSA rolling regression for multivariate regression, missing param output
-    def beta(self) -> Union[pd.Series, pd.DataFrame]:
-        """
-        Estimates the beta coefficient by regressing asset or strategy returns on the market portfolio return,
-        proxied by the equally weighted average of the cross-section of returns.
-
-        Returns
-        -------
-        df: pd.Series or pd.DataFrame
-            Dataframe with beta parameter estimate values and p-values.
-        """
-        # df
-        beta_df, pval_df = pd.DataFrame(), pd.DataFrame()
-
-        # compute stability
-        if self.window_type == 'rolling' or self.window_type == 'expanding':
-            for ticker in self.returns.columns:
-
-                # fit OLS regression
-                # beta
-                coef = TSA(self.returns[ticker], self.factor_returns, trend='c', window_type=self.window_type,
-                           window_size=self.window_size).linear_regression(output='params')
-                beta = coef.iloc[:, 1:].squeeze().to_frame(ticker)
-                beta_df = pd.concat([beta_df, beta], axis=1)
-
-                # p-values
-                if self.window_type == 'rolling':
-                    p_vals = TSA(self.returns[ticker], self.factor_returns, trend='c', window_type=self.window_type,
-                                 window_size=self.window_size).linear_regression(output='pvalues')
-                    beta_pval = p_vals.iloc[:, 1:].squeeze().to_frame(ticker)
-                    pval_df = pd.concat([pval_df, beta_pval], axis=1)
-
-            # add col names and stack
-            beta_df.columns.name = 'ticker'
-            beta_df = beta_df.stack().to_frame('beta')
-            if self.window_type == 'rolling':
-                pval_df.columns.name = 'ticker'
-                pval_df = pval_df.stack().to_frame('p_val')
-            else:
-                pval_df = None
-
-            # concat dfs
-            df = pd.concat([beta_df, pval_df], axis=1)
-
-        else:
-            beta_list, beta_pval_list = [], []
-            for ticker in self.returns.columns:
-                # fit OLS regression
-                # beta
-                coef = TSA(self.returns[ticker], self.factor_returns, trend='c', window_type='fixed',
-                           window_size=self.window_size).linear_regression(output='params')
-                beta = coef.iloc[1]
-                beta_list.append(beta)
-
-                # p-values
-                p_vals = TSA(self.returns[ticker], self.factor_returns, trend='c', window_type='fixed',
-                             window_size=self.window_size).linear_regression(output='pvalues')
-                beta_pval = p_vals.iloc[1]
-                beta_pval_list.append(beta_pval)
-
-            # create df
-            df = pd.DataFrame({'beta': beta_list, 'p_val': beta_pval_list}, index=self.returns.columns)
-
-        return df
-
-    def beta_returns(self) -> Union[pd.Series, pd.DataFrame]:
-        """
-        Computes the beta returns of an asset or strategy.
-
-        Returns
-        -------
-        beta_ret: pd.Series or pd.DataFrame
-            Beta returns.
-        """
-        beta = self.beta()
-
-        if self.window_type == 'rolling' or self.window_type == 'expanding':
-            beta_ret = beta.beta * self.returns.stack()
-        else:
-            beta_ret = beta.beta * self.returns.mean()
-
-        # col name
-        if isinstance(beta_ret, pd.Series):
-            beta_ret = beta_ret.to_frame('beta_ret')
-
-        return beta_ret
-
-    def alpha(self) -> Union[pd.Series, pd.DataFrame]:
-        """
-        Estimates the alpha coefficient by regressing asset or strategy returns on the market return,
-        proxied by the equally weighted average of the cross-section of returns.
-
-        Returns
-        -------
-        df: pd.Series or pd.DataFrame
-            Dataframe with alpha parameter estimate values and p-values.
-        """
-        # df
-        alpha_df, pval_df = pd.DataFrame(), pd.DataFrame()
-
-        if self.window_type == 'rolling' or self.window_type == 'expanding':
-            for ticker in self.returns.columns:
-
-                # fit OLS regression
-                # alpha
-                coef = TSA(self.returns[ticker], self.factor_returns, trend='c', window_type=self.window_type,
-                           window_size=self.window_size).linear_regression(output='params')
-                alpha = ((coef['const'] + 1) ** self.ann_factor) - 1
-                alpha_df = pd.concat([alpha_df, alpha.to_frame(ticker)], axis=1)
-
-                # p-values
-                if self.window_type == 'rolling':
-                    p_vals = TSA(self.returns[ticker], self.factor_returns, trend='c', window_type=self.window_type,
-                                 window_size=self.window_size).linear_regression(output='pvalues')
-                    alpha_pval = p_vals['const']
-                    pval_df = pd.concat([pval_df, alpha_pval.to_frame(ticker)], axis=1)
-
-            # add col names and stack
-            alpha_df.columns.name = 'ticker'
-            alpha_df = alpha_df.stack().to_frame('alpha')
-
-            if self.window_type == 'rolling':
-                pval_df.columns.name = 'ticker'
-                pval_df = pval_df.stack().to_frame('p_val')
-            else:
-                pval_df = None
-
-            # concat dfs
-            df = pd.concat([alpha_df, pval_df], axis=1)
-
-        else:
-            alpha_list, alpha_pval_list = [], []
-            for ticker in self.returns.columns:
-                # fit OLS regression
-                # alpha
-                coef = TSA(self.returns[ticker], self.factor_returns, trend='c', window_type='fixed',
-                           window_size=self.window_size).linear_regression(output='params')
-                alpha = ((coef['const'] + 1) ** self.ann_factor) - 1
-                alpha_list.append(alpha)
-
-                # p-values
-                p_vals = TSA(self.returns[ticker], self.factor_returns, trend='c', window_type='fixed',
-                             window_size=self.window_size).linear_regression(output='pvalues')
-                alpha_pval = p_vals['const']
-                alpha_pval_list.append(alpha_pval)
-
-            # create df
-            df = pd.DataFrame({'alpha': alpha_list, 'p_val': alpha_pval_list}, index=self.returns.columns)
-
-        return df
-
-    def alpha_returns(self) -> Union[pd.Series, pd.DataFrame]:
-        """
-        Computes the alpha returns of an asset or strategy.
-
-        Returns
-        -------
-        alpha_ret: pd.Series or pd.DataFrame
-            Alpha returns.
-        """
-        beta_ret = self.beta_returns()
-
-        # alpha returns, alpha_ret = returns - beta_returns
-        if self.window_type == 'rolling' or self.window_type == 'expanding':
-            alpha_ret = self.returns.stack().to_frame('alpha_ret') - beta_ret.rename(columns={'beta_ret': 'alpha_ret'})
-        else:
-            alpha_ret = self.returns.mean().to_frame('alpha_ret') - beta_ret.rename(columns={'beta_ret': 'alpha_ret'})
-
-        return alpha_ret
-
-    def appraisal_ratio(self) -> Union[float, pd.Series, pd.DataFrame]:
-        """
-        Computes the appraisal ratio of asset or strategy returns.
-
-        Returns
-        -------
-        ar: float, pd.Series or pd.DataFrame
-            Appraisal ratio.
-        """
-        alpha_ret = self.alpha_returns()
-
-        if self.window_type == 'rolling':
-            ar = ((getattr(alpha_ret.groupby(level=1), self.window_type)(window=self.window_size).mean().droplevel(0) /
-                  getattr(alpha_ret.groupby(level=1), self.window_type)(window=self.window_size).std().droplevel(0))
-                  * np.sqrt(self.ann_factor))
-        elif self.window_type == 'expanding':
-            ar = ((getattr(alpha_ret.groupby(level=1), self.window_type)().mean().droplevel(0) /
-                  getattr(alpha_ret.groupby(level=1), self.window_type)().std().droplevel(0))
-                  * np.sqrt(self.ann_factor))
-        else:
-            ar = alpha_ret.div(self.returns.std(), axis=0) * np.sqrt(self.ann_factor)
-
-        # col name
-        if isinstance(ar, pd.Series):
-            ar = ar.to_frame('ar')
-
-        return ar
+try:
+    from factorlab.research.sota import minimum_track_record_length, probability_of_backtest_overfitting
+    Metrics.minimum_track_record_length = lambda self, benchmark_sr=0.0, confidence=0.95: minimum_track_record_length(self.returns, benchmark_sr=benchmark_sr, confidence=confidence, ann_factor=self.ann_factor)
+    Metrics.probability_of_backtest_overfitting = lambda self, n_splits=8: probability_of_backtest_overfitting(self.returns, n_splits=n_splits, ann_factor=self.ann_factor)
+except ImportError:
+    pass

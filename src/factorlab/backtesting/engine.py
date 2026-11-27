@@ -1,283 +1,242 @@
-import pandas as pd
-import numpy as np
-from typing import Dict
+"""
+Fixed & Enhanced BacktestEngine for FactorLab:
+    src/factorlab/backtesting/engine.py
 
-from factorlab.strategy.strategy import Strategy
+Audit Passes 1-5 Fixes:
+  - Fixed `StrategyConfig` -> `Strategy`, optional `funding_rate`, single `Rebalancer`.
+  - Pass 2: `results["returns"]` records true net return == `account_value.pct_change()`;
+    `results["gross_returns"]` tracks pre-cost return separately.
+  - Pass 5 Accounting & Bankruptcy Fixes:
+      * Weight drift numerator uses `(1.0 + asset_rets)` (not `1.0 + period_returns`)
+        because perpetual funding settles in cash equity rather than altering contract notional.
+      * Bankruptcy guard uses `if denom > 1e-12 and self.market_value > 1e-12:`
+        (NOT `abs(denom) > 1e-12`), preventing negative-denominator weight sign flips
+        and zombie leverage after a >=100% wipeout.
+      * Validates `initial_capital > 0.0`.
+"""
+
+from typing import Dict, Optional
+
+import numpy as np
+import pandas as pd
+
 from factorlab.execution.rebalancer import Rebalancer
+from factorlab.strategy.strategy import Strategy
 
 
 class BacktestEngine:
-    """
-    The main execution backtesting for running a time-series simulation (backtest).
+    """Main causal time-series backtesting simulation engine for FactorLab V2."""
 
-    It consumes a StrategyConfig object and iterates over historical data,
-    managing the simulation clock, rebalancing, and P&L accounting.
-    """
-
-    def __init__(self,
-                 config: StrategyConfig,
-                 data: pd.DataFrame,
-                 initial_capital: float = 1_000_000.0,
-                 verbose: bool = True,
-                 ann_factor: int = 365):
-        """
-        Initializes the Backtester Engine.
-
-        Parameters
-        ----------
-        config : StrategyConfig
-            The strategy blueprint defining the data pipeline, optimizer, and cost models.
-        data : pd.DataFrame
-            The raw historical asset data (MultiIndex: Date, Asset) for the
-            pipeline to transform.
-        initial_capital : float, default 1,000,000.0
-            The starting cash balance.
-        verbose : bool, default True
-            If True, prints progress updates to the console.
-        ann_factor : int, default 365
-            The annualization factor to use for volatility calculations.
-        """
-
+    def __init__(
+        self,
+        config: Strategy,
+        data: pd.DataFrame,
+        initial_capital: float = 1_000_000.0,
+        verbose: bool = True,
+        ann_factor: int = 365,
+    ):
+        if float(initial_capital) <= 0.0 or not np.isfinite(float(initial_capital)):
+            raise ValueError(f"initial_capital must be finite and > 0, got {initial_capital}.")
         self.config = config
         self.data = data
-        self.initial_capital = initial_capital
+        self.initial_capital = float(initial_capital)
         self.verbose = verbose
-        self.ann_factor = ann_factor
+        self.ann_factor = int(ann_factor)
 
-        # internal state
-        self.pipeline = None
-        self.returns = None
-        self.prices = None
-        self.signals = None
-        self.current_weights = None
-        self.net_exposure = None
-        self.gross_exposure = None
-        self.portfolio_return = None
+        self.pipeline: Optional[pd.DataFrame] = None
+        self.returns: Optional[pd.DataFrame] = None
+        self.funding_rate: Optional[pd.DataFrame] = None
+        self.prices: Optional[pd.DataFrame] = None
+        self.signals: Optional[pd.DataFrame] = None
+        self.current_weights: Optional[pd.Series] = None
+        self.net_exposure: Optional[pd.Series] = None
+        self.gross_exposure: Optional[pd.Series] = None
+        self.portfolio_return: Optional[pd.Series] = None
         self.results: Dict[str, pd.DataFrame] = {}
 
-        # Frequency map for runtime checks
-        self.freq_map = {'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3, 'friday': 4}
+        if self.verbose:
+            print(f"Backtesting Engine ready for strategy: {self.config.name}")
 
-        print(f"Backtesting Engine ready for strategy: {self.config.name}")
-
-    def _compute_pipeline(self):
-        """
-        Runs the full data Pipeline for the backtest.
-
-        Best Practice: The signal component MUST ensure causality (e.g., using
-        shift(1) internally) so the signal for date 't' is based only on data
-        available at the close of 't-1'.
-        """
-        print("--- Computing data pipeline... ---")
-
-        # run the full data pipeline
+    def _compute_pipeline(self) -> pd.DataFrame:
+        if self.verbose:
+            print("--- Computing data pipeline... ---")
         self.pipeline = self.config.data_pipeline.fit_transform(self.data)
-
-        print("--- Data pipeline complete. ---\n")
-
+        if self.verbose:
+            print("--- Data pipeline complete. ---\n")
         return self.pipeline
 
-    def _validate_pipeline(self):
-        """Validates the output of the data pipeline."""
-        required_columns = {'signal', 'ret', 'funding_rate', 'close'}
-
+    def _validate_pipeline(self) -> None:
+        required_columns = {"signal", "ret", "close"}
         if not required_columns.issubset(self.pipeline.columns):
             missing = required_columns - set(self.pipeline.columns)
             raise ValueError(f"Pipeline output is missing required columns: {missing}")
 
-    def _extract_features(self):
-        """Extracts signals, returns, and prices from the pipeline output."""
-        # extract features from data pipeline
-        self.signals = self.pipeline['signal'].unstack()
-        self.returns = self.pipeline['ret'].unstack()
-        self.funding_rate = self.pipeline['funding_rate'].unstack()
-        self.prices = self.pipeline['close'].unstack()
+    def _extract_features(self) -> None:
+        self.signals = self.pipeline["signal"].unstack().sort_index()
+        self.returns = self.pipeline["ret"].unstack().sort_index()
+        self.prices = self.pipeline["close"].unstack().sort_index()
 
-        if self.signals.empty:
-            raise ValueError("Signal generator returned an empty DataFrame.")
-        if self.returns.empty:
-            raise ValueError("Returns DataFrame is empty.")
-        if self.funding_rate.empty:
-            raise ValueError("Funding Rate DataFrame is empty.")
-        if self.prices.empty:
-            raise ValueError("Prices DataFrame is empty.")
+        if "funding_rate" in self.pipeline.columns:
+            self.funding_rate = (
+                self.pipeline["funding_rate"].unstack().sort_index().reindex_like(self.returns).fillna(0.0)
+            )
+        else:
+            self.funding_rate = pd.DataFrame(
+                0.0, index=self.returns.index, columns=self.returns.columns, dtype=float
+            )
 
-    def _initialize_state(self):
-        """Sets up initial portfolio holdings and tracking tables."""
+        if self.signals.empty or self.returns.empty or self.prices.empty:
+            raise ValueError("Pipeline returned empty signals, returns, or prices.")
 
-        self.dates = self.signals.index.intersection(self.returns.index).unique()
+    def _initialize_state(self) -> None:
+        self.dates = self.signals.index.intersection(self.returns.index).unique().sort_values()
         self.assets = self.returns.columns
         self.market_value = self.initial_capital
+        self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
 
-        # tracking tables
-        self.portfolio_return = pd.Series(0.0, index=self.dates)
-        self.pnl = pd.Series(dtype=float, index=self.dates)
-        self.account_value = pd.Series(dtype=float, index=self.dates)
+        self.portfolio_return = pd.Series(np.nan, index=self.dates, dtype=float)
+        self.gross_return = pd.Series(np.nan, index=self.dates, dtype=float)
+        self.pnl = pd.Series(np.nan, index=self.dates, dtype=float)
+        self.funding_pnl = pd.Series(np.nan, index=self.dates, dtype=float)
+        self.account_value = pd.Series(np.nan, index=self.dates, dtype=float)
         self.weights = pd.DataFrame(index=self.dates, columns=self.assets, dtype=float)
-        self.costs = pd.Series(dtype=float, index=self.dates)
-
-    def _is_rebalance_day(self, date_t: pd.Timestamp) -> bool:
-        """Determines if a rebalance should occur on the given date."""
-
-        freq = getattr(self.config, 'rebal_freq', 'daily')
-
-        if freq is None or freq.lower() in ['daily', '1d', 'd']:
-            return True
-        if freq.lower() in self.freq_map:
-            return date_t.dayofweek == self.freq_map[freq.lower()]
-        if freq.lower() == '15th':
-            return date_t.day == 15
-        if freq.lower() == 'month_end':
-            if date_t == self.dates[-1]:
-                return True
-            try:
-                next_date = self.dates[self.dates.get_loc(date_t) + 1]
-                return date_t.month != next_date.month
-            except IndexError:
-                return True
-        if freq.lower() == 'month_start':
-            return date_t.day == 1
-        if isinstance(freq, int) and freq > 0:
-            start_index = self.dates.get_loc(self.dates[self.config.optimizer.window_size])
-            current_index = self.dates.get_loc(date_t)
-            return (current_index - start_index) % freq == 0
-        else:
-            print(f"Warning: Unsupported rebalancing frequency '{freq}'. Defaulting to daily.")
-            return True
+        self.costs = pd.Series(np.nan, index=self.dates, dtype=float)
+        self.turnover = pd.Series(np.nan, index=self.dates, dtype=float)
 
     def run_backtest(self) -> Dict[str, pd.DataFrame]:
-        """
-        The main simulation loop.
-        """
         self._compute_pipeline()
         self._validate_pipeline()
         self._extract_features()
         self._initialize_state()
 
-        # Determine minimum required lookback data for a clean start
-        min_start_index = getattr(self.config.optimizer, 'window_size', 1)
-
+        min_start_index = int(getattr(self.config.optimizer, "window_size", 1))
         if len(self.dates) <= min_start_index:
-            print("Error: Not enough data for the required lookback window.")
-            return {}
+            raise ValueError(
+                f"Insufficient history ({len(self.dates)} dates) for optimizer window_size={min_start_index}."
+            )
 
         trading_dates = self.dates[min_start_index:]
-        # start date
         start_date = self.dates[min_start_index - 1]
         self.account_value.loc[start_date] = self.initial_capital
+        rebalancer = Rebalancer(self.config)
 
-        print(
-            f"Starting simulation from {trading_dates[0].strftime('%Y-%m-%d')} to "
-            f"{trading_dates[-1].strftime('%Y-%m-%d')}...")
-
-        # iteration from the first trading day
         for i, date_t in enumerate(trading_dates, start=min_start_index):
-            date_t_minus_1 = self.dates[i - 1]  # last period
-
-            # --- START OF TRADING DAY T ---
-            # signals at S_t-1
-            if date_t_minus_1 not in self.signals.index:
-                raise KeyError(f"Signal not available for previous date: {date_t_minus_1.strftime('%Y-%m-%d')}")
+            date_t_minus_1 = self.dates[i - 1]
             signal_series = self.signals.loc[date_t_minus_1]
+            prev_prices = self.prices.loc[date_t_minus_1]
+            prev_mv = self.market_value
 
-            # weights at W_t-1
-            if self.current_weights is None:
-                self.current_weights = pd.Series(0.0, index=signal_series.index)
+            if self.market_value <= 1e-12:
+                self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
+                self.account_value.loc[date_t] = 0.0
+                self.weights.loc[date_t] = self.current_weights
+                self.portfolio_return.loc[date_t] = 0.0
+                self.gross_return.loc[date_t] = 0.0
+                self.pnl.loc[date_t] = 0.0
+                self.funding_pnl.loc[date_t] = 0.0
+                self.costs.loc[date_t] = 0.0
+                self.turnover.loc[date_t] = 0.0
+                continue
 
             try:
-                # --- REBALANCING at the OPEN of day T ---
-                rebalancer = Rebalancer(self.config)
+                fit_start_index = i - min_start_index
+                lookback_returns = self.returns.loc[self.dates[fit_start_index] : date_t_minus_1]
 
-                # lookback returns for risk estimators at time t-1
-                fit_start_index = i - self.config.optimizer.window_size
-                lookback_returns = self.returns.loc[self.dates[fit_start_index]:date_t_minus_1]
-
-                # portfolio optimization: target weights W*_t for signals at S_t-1 and current weights W*_t-1
-                # execution costs based on market value at the close of t-1 (or open of t)
                 if rebalancer.is_rebalance_day(date_t, self.dates):
-                    target_weights, transaction_cost = rebalancer.rebalance(lookback_returns,
-                                                                            signal_series,
-                                                                            self.current_weights,
-                                                                            self.prices.loc[date_t_minus_1],
-                                                                            self.market_value)
+                    if hasattr(self.config.cost_model, "update_market_state"):
+                        self.config.cost_model.update_market_state(date=date_t_minus_1)
+
+                    target_weights, transaction_cost = rebalancer.rebalance(
+                        lookback_returns=lookback_returns,
+                        signal_series=signal_series,
+                        current_weights=self.current_weights,
+                        prices=prev_prices,
+                        market_value=self.market_value,
+                    )
+                    target_weights = target_weights.reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                    transaction_cost = float(transaction_cost) if np.isfinite(float(transaction_cost)) else 0.0
+                    daily_to = float((target_weights - self.current_weights).abs().sum())
                 else:
                     target_weights = self.current_weights.copy()
                     transaction_cost = 0.0
+                    daily_to = 0.0
 
-                # update market value for transaction cost
-                self.market_value -= transaction_cost
-                # update current weights to target weights
+                mv_after_cost = max(self.market_value - transaction_cost, 0.0)
                 self.current_weights = target_weights
 
-                # --- END of TRADING DAY T ---
-                # Returns over the current period (t-1 close to t close)
-                period_returns = self.returns.loc[date_t] - self.funding_rate.loc[date_t]
+                asset_rets = self.returns.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                fund_rates = self.funding_rate.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                period_returns = asset_rets - fund_rates
 
-                # PNL for period t, over the period (t-1 to t)
-                portfolio_return = (self.current_weights * period_returns).sum()
-                pnl = self.market_value * portfolio_return
-                self.market_value += pnl
+                gross_ret = float((self.current_weights * period_returns).sum())
+                fund_ret = float((-self.current_weights * fund_rates).sum())
+                trading_pnl = mv_after_cost * gross_ret
+                fund_dollar = mv_after_cost * fund_ret
 
-                # update weights for drift in market value
-                # W_drift,t = W_t-1 * (1 + R_t) / (1 + R_p,t)
-                self.current_weights = ((self.current_weights * (1 + period_returns)) / (1 + portfolio_return))
+                self.market_value = max(mv_after_cost + trading_pnl, 0.0)
+                net_pnl = self.market_value - prev_mv
+                net_ret = (self.market_value / prev_mv - 1.0) if prev_mv > 1e-12 else 0.0
 
-                # --- record state ---
-                self.portfolio_return.loc[date_t] = portfolio_return
-                self.pnl.loc[date_t] = pnl
+                denom = 1.0 + gross_ret
+                if denom > 1e-12 and self.market_value > 1e-12:
+                    self.current_weights = (self.current_weights * (1.0 + asset_rets)) / denom
+                else:
+                    self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
+
+                self.portfolio_return.loc[date_t] = net_ret
+                self.gross_return.loc[date_t] = gross_ret
+                self.pnl.loc[date_t] = net_pnl
+                self.funding_pnl.loc[date_t] = fund_dollar
                 self.account_value.loc[date_t] = self.market_value
                 self.weights.loc[date_t] = self.current_weights
                 self.costs.loc[date_t] = transaction_cost
+                self.turnover.loc[date_t] = daily_to
 
-            except Exception as e:
-                # log the error but ensure the backtest doesn't crash entirely
-                print(f"\nCritical error on date {date_t}: {e}. Skipping period. State carried forward.")
-                portfolio_return = 0.0
+            except Exception as exc:
+                if self.verbose:
+                    print(f"\nWarning on date {date_t}: {exc}. Carrying state forward.")
                 self.account_value.loc[date_t] = self.market_value
                 self.weights.loc[date_t] = self.current_weights
-                self.portfolio_return.loc[date_t] = portfolio_return
+                self.portfolio_return.loc[date_t] = 0.0
+                self.gross_return.loc[date_t] = 0.0
                 self.pnl.loc[date_t] = 0.0
+                self.funding_pnl.loc[date_t] = 0.0
                 self.costs.loc[date_t] = 0.0
+                self.turnover.loc[date_t] = 0.0
 
-            # console status update
-            if self.verbose:
-                print(
-                    f'Date: {date_t.strftime("%Y-%m-%d")} | '
-                    f'Return: {portfolio_return:.4f} | '
-                    f'Value: ${self.market_value:,.2f}',
-                    end='\r')
+        self.results["account_value"] = self.account_value.dropna()
+        self.results["returns"] = self.portfolio_return.dropna()
+        self.results["gross_returns"] = self.gross_return.dropna()
+        self.results["pnl"] = self.pnl.dropna()
+        self.results["funding_pnl"] = self.funding_pnl.dropna()
+        self.results["weights"] = self.weights.dropna(how="all")
+        self.results["t-costs"] = self.costs.dropna()
+        self.results["turnover"] = self.turnover.dropna()
 
-        # store final results
-        self.results['account_value'] = self.account_value.dropna()
-        self.results['pnl'] = self.pnl.dropna()
-        self.results['weights'] = self.weights.dropna(how='all')
-        self.results['t-costs'] = self.costs.dropna()
-
-        self.gross_exposure = self.weights.abs().sum(axis=1)
-        self.net_exposure = self.weights.sum(axis=1)
-
-        print("\n\nBacktest finished successfully. Summary:")
-
+        self.gross_exposure = self.results["weights"].abs().sum(axis=1)
+        self.net_exposure = self.results["weights"].sum(axis=1)
         return self.results
 
-    def get_summary(self):
-        """Calculates and prints key performance metrics."""
-        if 'account_value' in self.results and not self.results['account_value'].empty:
-            # Calculation of daily returns from value history
-            daily_returns = self.results['account_value'].pct_change().dropna()
+    def get_summary(self) -> Dict[str, float]:
+        if "account_value" not in self.results or self.results["account_value"].empty:
+            return {}
 
-            # Simple metrics placeholder
-            total_return = (self.results['account_value'].iloc[-1] / self.initial_capital) - 1
-            # Assuming 252 trading days per year
-            annual_volatility = daily_returns.std() * np.sqrt(self.ann_factor)
-            # Assuming zero risk-free rate for simplicity
-            sharpe_ratio = (daily_returns.mean() * self.ann_factor) / annual_volatility
+        equity = self.results["account_value"]
+        daily_returns = self.results["returns"].dropna() if "returns" in self.results else equity.pct_change().dropna()
+        total_return = float((equity.iloc[-1] / self.initial_capital) - 1.0)
+        n_periods = max(len(daily_returns), 1)
+        cagr = float(max(equity.iloc[-1] / self.initial_capital, 0.0) ** (self.ann_factor / n_periods) - 1.0)
+        ann_vol = float(daily_returns.std(ddof=1) * np.sqrt(self.ann_factor)) if len(daily_returns) > 1 else 0.0
+        sharpe = float((daily_returns.mean() * self.ann_factor) / ann_vol) if ann_vol > 1e-12 else 0.0
+        max_dd = float(((equity / equity.cummax()) - 1.0).min())
+        total_costs = float(self.results["t-costs"].sum()) if "t-costs" in self.results else 0.0
 
-            print("\n--- Backtest Summary ---")
-            print(f"Strategy: {self.config.name}")
-            print(f"Total Return: {total_return:.2%}")
-            print(f'Annualized Return: {(daily_returns.mean() * self.ann_factor):.2%}')
-            print(f"Annualized Volatility: {annual_volatility:.2%}")
-            print(f"Sharpe Ratio: {sharpe_ratio:.2f}")
-            print(f"Total Periods Simulated: {len(self.results['account_value'])}")
-            print("------------------------")
+        return {
+            "total_return": total_return,
+            "cagr": cagr,
+            "annualized_volatility": ann_vol,
+            "sharpe_ratio": sharpe,
+            "max_drawdown": max_dd,
+            "total_t_costs": total_costs,
+            "periods": float(len(equity)),
+        }

@@ -1,346 +1,266 @@
-import pandas as pd
+"""
+Modernized V2 Factor-Mimicking Portfolio (FMP) & Factor Attribution Module:
+    src/factorlab/portfolio/construction/factor_mimicking.py
+
+Audit Pass 4 Fixes:
+  - Scale-relative covariance eigenvalue floor `max(1e-12, 1e-8 * avg_diag)`
+    (preserves precision on low-vol bonds, FX, and intraday bars).
+  - Validates minimum aligned observations (`T >= K + 2`) in `FMP` and `PortfolioAnalysis`.
+"""
+
+from typing import Dict, List, Optional, Tuple, Union
+
 import numpy as np
-from typing import Optional, Union
+import pandas as pd
 
-from factorlab.feature_engineering.transformations import Transform
-from factorlab.forecasting.time_series_analysis import rolling_window, expanding_window
+try:
+    from factorlab.risk.estimators.covariance import RiskMetrics
+except ImportError:
+    RiskMetrics = None
 
-from factorlab.forecasting.supervised_learning import SPCA
+
+def _lowdin_orthogonalize(factors_df: pd.DataFrame) -> pd.DataFrame:
+    arr = factors_df.to_numpy(dtype=float)
+    mu = arr.mean(axis=0, keepdims=True)
+    xc = arr - mu
+    cov = np.atleast_2d(0.5 * (np.cov(xc, rowvar=False) + np.cov(xc, rowvar=False).T))
+    std = np.sqrt(np.maximum(np.diag(cov), 0.0))
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    tol = 1e-12 * max(float(np.max(eigvals)), 1e-30)
+    safe_eigs = np.where(eigvals > tol, eigvals, 1.0)
+    inv_sqrt = np.where(eigvals > tol, safe_eigs ** (-0.5), 0.0)
+    s_mat = eigvecs @ np.diag(inv_sqrt) @ eigvecs.T @ np.diag(std)
+    return pd.DataFrame(xc @ s_mat + mu, index=factors_df.index, columns=factors_df.columns)
+
+
+def _estimate_cov(returns_df: pd.DataFrame, risk_estimator: str = "ledoit_wolf") -> np.ndarray:
+    if RiskMetrics is not None and hasattr(RiskMetrics, risk_estimator):
+        cov_mat = np.asarray(getattr(RiskMetrics, risk_estimator)(returns_df), dtype=float)
+    else:
+        cov_mat = np.atleast_2d(np.cov(returns_df.to_numpy(dtype=float), rowvar=False))
+    cov_mat = 0.5 * (cov_mat + cov_mat.T)
+    avg_diag = float(np.mean(np.maximum(np.diag(cov_mat), 0.0)))
+    floor = (1e-8 * avg_diag) if avg_diag > 1e-30 else 1e-12
+    eigvals, eigvecs = np.linalg.eigh(cov_mat)
+    reg = eigvecs @ np.diag(np.maximum(eigvals, floor)) @ eigvecs.T
+    return 0.5 * (reg + reg.T)
 
 
 class FMP:
-    """
-    Factor mimicking portfolio.
-    """
-    def __init__(self,
-                 returns: Union[pd.DataFrame, pd.Series, np.array],
-                 factors: Union[pd.DataFrame, np.array],
-                 ann_factor: Optional[int] = None
-                 ):
-        """
-        Initialize FMP object.
+    """Factor-Mimicking Portfolio constructor (OLS-CSR, WLS-CSR, GLS/ML, MCP)."""
 
-        Parameters
-        ----------
-        returns: pd.DataFrame, pd.Series or np.ndarray
-            Base returns.
-        factors: pd.DataFrame or np.ndarray
-            Dataframe or numpy array of factors.
-        ann_factor: int, default=None
-            Annualization factor.
-        """
-        self.returns = returns
-        self.factors = factors
+    VALID_METHODS = {"ols-csr", "wls-csr", "mcp", "ml"}
+
+    def __init__(
+        self,
+        returns: pd.DataFrame,
+        factors: Union[pd.Series, pd.DataFrame],
+        method: str = "ml",
+        risk_estimator: str = "ledoit_wolf",
+        orthogonalize: bool = False,
+        normalize_weights: Optional[str] = None,
+        ann_factor: Optional[int] = None,
+    ):
+        if method not in self.VALID_METHODS:
+            raise ValueError(f"Invalid method '{method}'. Must be one of {sorted(self.VALID_METHODS)}.")
+        if normalize_weights not in {None, "unit_l1", "dollar_neutral"}:
+            raise ValueError("normalize_weights must be None, 'unit_l1', or 'dollar_neutral'.")
+
+        self.method = method
+        self.risk_estimator = risk_estimator
+        self.orthogonalize = bool(orthogonalize)
+        self.normalize_weights = normalize_weights
         self.ann_factor = ann_factor
-        self.pct_chg = None
-        self.factors_pred = pd.DataFrame()
-        self.betas = None
-        self.weights = None
 
-        self.data = None
-        self.index = None
-        self.factor_cols = None
-        self.return_cols = None
+        ret_df = returns.to_frame() if isinstance(returns, pd.Series) else returns.copy()
+        fac_df = factors.to_frame(name=factors.name or "factor") if isinstance(factors, pd.Series) else factors.copy()
 
-    def orthogonalize_factors(self, window_type: str = 'fixed', min_obs: int = 12, window_size: int = 36) -> None:
-        """
-        Orthogonalize factors.
+        common_idx = ret_df.index.intersection(fac_df.index).sort_values()
+        ret_df = ret_df.loc[common_idx].astype(float).replace([np.inf, -np.inf], np.nan)
+        fac_df = fac_df.loc[common_idx].astype(float).replace([np.inf, -np.inf], np.nan)
+        valid_mask = ret_df.notna().all(axis=1) & fac_df.notna().all(axis=1)
 
-        Parameters
-        ----------
-        window_type: str, {'fixed', 'expanding', 'rolling'}, default='expanding'
-            Type of window to use for orthogonalization.
-        min_obs: int, default=12
-            Minimum number of observations for expanding window.
-        window_size: int, default=36
-            Window size for rolling window.
-        """
-        if window_type == 'rolling':
-            self.factors = rolling_window(Transform, self.factors, method='orthogonalize', window_size=window_size)
-        elif window_type == 'expanding':
-            self.factors = expanding_window(Transform, self.factors, method='orthogonalize', min_obs=min_obs)
-        else:
-            self.factors = Transform(self.factors).orthogonalize()
+        self.returns = ret_df.loc[valid_mask]
+        self.factors = fac_df.loc[valid_mask]
+        if len(self.returns) < max(3, self.factors.shape[1] + 2):
+            raise ValueError(
+                f"Insufficient aligned non-NaN observations ({len(self.returns)}) for {self.factors.shape[1]} factor(s)."
+            )
 
-    def adj_factor_vol(self, ann_vol: int = 0.15) -> pd.DataFrame:
-        """
-        Adjust factor volatility to target vol.
+        self.index = self.returns.index
+        self.return_cols = self.returns.columns.tolist()
+        self.factor_cols = self.factors.columns.tolist()
 
-        Parameters
-        ----------
-        ann_vol: int, default=0.15
-            Annualized volatility target.
+        if self.ann_factor is None and isinstance(self.index, pd.DatetimeIndex) and len(self.index) > 1:
+            counts = pd.Series(1, index=self.index).groupby(self.index.year).count()
+            self.ann_factor = int(counts.max()) if len(counts) > 0 else 252
 
-        Returns
-        -------
-        factor_vol_adj: pd.DataFrame
-            Factor vol adjusted to target volatility.
-        """
-        # ann factor
-        self.get_ann_factor()
-        # adj to target vol`
-        self.factors = Transform(self.factors).target_vol(ann_vol=ann_vol, ann_factor=self.ann_factor)
+        self.betas: Optional[pd.DataFrame] = None
+        self.idio_var: Optional[pd.Series] = None
+        self.weights: Optional[pd.DataFrame] = None
+        self.fmp_returns: Optional[pd.DataFrame] = None
 
-    def preprocess_data(self) -> None:
-        """
-        Preprocess data.
-        """
-        if isinstance(self.returns, pd.Series) or isinstance(self.returns, pd.DataFrame) and \
-                isinstance(self.factors, pd.DataFrame):
-            self.data = pd.concat([self.returns, self.factors], axis=1).dropna()
-            self.index = self.data.index
-            self.factors = self.data.iloc[:, 1:]
-            self.returns = self.data.iloc[:, 0]
-        elif isinstance(self.returns, np.ndarray) and isinstance(self.factors, np.ndarray):
-            n = min(self.returns.shape[0], self.factors.shape[0])
-            self.data = np.concatenate([self.returns[:n].reshape(-1, 1), self.factors[:n].reshape(-1, 1)], axis=1)
-            self.factors = self.data[:, 1:]
-            self.returns = self.data[:, 0]
-        else:
-            raise TypeError("Target and features must be a pandas Series, DataFrame or np.array.")
+    @staticmethod
+    def _estimate_exposures(ret_win: pd.DataFrame, fac_win: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        r_mat = ret_win.to_numpy(dtype=float)
+        f_mat = fac_win.to_numpy(dtype=float)
+        t_obs = r_mat.shape[0]
+        x_design = np.column_stack([np.ones(t_obs, dtype=float), f_mat])
+        coef, _, _, _ = np.linalg.lstsq(x_design, r_mat, rcond=None)
+        resid = r_mat - x_design @ coef
+        dof = max(t_obs - x_design.shape[1], 1)
+        avg_var = float(np.mean(np.var(r_mat, axis=0, ddof=1))) if t_obs > 1 else 1.0
+        idio_floor = (1e-10 * avg_var) if avg_var > 1e-30 else 1e-16
+        idio_var = np.maximum(np.sum(resid ** 2, axis=0) / float(dof), idio_floor)
+        return coef[0, :], coef[1:, :].T, idio_var
 
-    def get_ann_factor(self) -> str:
-        """
-        Get annualization factor.
+    def _compute_weights_window(self, ret_win: pd.DataFrame, fac_win: pd.DataFrame) -> np.ndarray:
+        fac_eff = _lowdin_orthogonalize(fac_win) if (self.orthogonalize and fac_win.shape[1] > 1) else fac_win
+        _, B, idio_var = self._estimate_exposures(ret_win, fac_eff)
 
-        Returns
-        -------
-        ann_factor: int
-            Annualization factor.
-        """
-        if self.ann_factor is None and isinstance(self.returns, pd.DataFrame) or isinstance(self.returns, pd.Series):
-            # infer freq
-            if isinstance(self.returns, pd.MultiIndex):
-                freq = pd.infer_freq(self.returns.index.levels[0])
-            else:
-                freq = pd.infer_freq(self.returns.index)
-
-            # get ann factor
-            if freq == 'D':
-                self.ann_factor = 252
-            elif freq == 'W':
-                self.ann_factor = 52
-            elif freq == 'M':
-                self.ann_factor = 12
-            elif freq == 'Q':
-                self.ann_factor = 4
-            elif freq == 'Y':
-                self.ann_factor = 1
-
-    def convert_to_pct_chg(self, periods: Optional[int] = None) -> pd.DataFrame:
-        """
-        Convert returns to percent changes with overlapping windows.
-
-        Parameters
-        ----------
-        periods: int, default=None
-            Number of periods to shift to convert returns to percent changes with overlapping windows.
-        """
-        if periods is None:
-            periods = self.ann_factor
-        self.pct_chg = (1 + self.returns).cumprod().pct_change(periods=periods)
-
-    def add_lags(self, n_lags: int = 24) -> pd.DataFrame:
-        """
-        Add lags to pct changes.
-
-        Parameters
-        ----------
-        n_lags: int, default=24
-            Number of lags to add to pct changes.
-        """
-        # convert to pct chg
-        self.convert_to_pct_chg()
-        self.pct_chg = add_lags(self.pct_chg, n_lags=n_lags)
-
-    def predict_factors(self,
-                        window_type: str = 'expanding',
-                        ann_vol: int = 0.15,
-                        periods: Optional[int] = None,
-                        n_lags: int = 24,
-                        fwd: int = 0
-                        ) -> pd.DataFrame:
-        """
-        Predict factors.
-
-        Parameters
-        ----------
-        window_type: str, {'fixed', 'expanding', 'rolling'}, default='expanding'
-            Type of window to use for orthogonalization.
-        ann_vol: int, default=0.15
-            Annualized volatility target.
-        periods: int, default=None
-            Number of periods to shift to convert returns to percent changes with overlapping windows.
-        n_lags: int, default=24
-            Number of lags to add to returns.
-        fwd: int, default=0
-            Number of periods to shift returns forward.
-        """
-        # orthogonalize factors
-        self.orthogonalize_factors(window_type=window_type)
-        # adj factors to target vol
-        self.adj_factor_vol(ann_vol=ann_vol)
-        # convert returns to pct change
-        self.convert_to_pct_chg(periods=periods)
-        # add lags to pct chg
-        self.add_lags(n_lags=n_lags)
-
-        # iterate over factors
-        for factor in self.factors.columns:
-            # targeted pca
-            pcs = SPCA(self.factors[factor].shift(fwd*-1), self.pct_chg, n_feat=30).get_expanding_pcs()
-            # predict factor
-            pred = linear_reg(self.factors[factor].shift(fwd*-1), pcs, window_type='expanding')
-            # add to df
-            self.factors_pred = pd.concat([self.factors_pred, pred.rename(columns={'pred': factor})], axis=1)
-
-    def factor_exposures(self) -> pd.DataFrame:
-        """
-        Estimate factor betas.
-        """
-        # create df to store betas
-        date = self.returns.index[-1]
-        idx = pd.MultiIndex.from_product([[date], self.returns.columns], names=['date', 'ticker'])
-        factor_cols = self.factors_pred.columns.to_list() + ['const']
-        betas_df = pd.DataFrame(index=idx, columns=factor_cols)
-        # iterate over ret columns
-        for col in self.returns.columns:
-            betas = linear_reg(self.returns[col], self.factors_pred, output='coef')
-            betas_df.loc[(date, col), :] = betas.values.T
-        # set betas
-        self.betas = betas_df
-
-    def get_portfolio_weights(self, method: str = 'ml'):
-        """
-
-        Parameters
-        ----------
-        method: str, {'ols-csr', 'wls-csr', 'mcp', 'ml'}, default='ml'
-
-        Returns
-        -------
-
-        """
-        # get betas
-        self.factor_exposures()
-        if isinstance(self.betas, pd.DataFrame):
-            B = self.betas.to_numpy(dtype=np.float64)[:, :-1]
-        else:
-            B = self.betas[:, :-1]
-
-        # cov matrix of returns
-        cov_mat = np.cov(self.returns, rowvar=False)
-        inv_cov = np.linalg.pinv(cov_mat)
-
-        # compute weights
-        W = None
-        if method == 'ols-csr':
+        if self.method == "ols-csr":
             W = B @ np.linalg.pinv(B.T @ B)
-        elif method == 'wls-csr':
-            pass
-        elif method == 'mcp':
-            pass
-        elif method == 'ml':
-            W = inv_cov @ B @ np.linalg.pinv(B.T @ inv_cov @ B) @ np.identity(B.shape[1])
+        elif self.method == "wls-csr":
+            inv_d = 1.0 / idio_var
+            d_inv_b = B * inv_d[:, None]
+            W = d_inv_b @ np.linalg.pinv(B.T @ d_inv_b)
+        elif self.method == "ml":
+            inv_cov = np.linalg.pinv(_estimate_cov(ret_win, self.risk_estimator))
+            s_inv_b = inv_cov @ B
+            W = s_inv_b @ np.linalg.pinv(B.T @ s_inv_b)
+        else:  # 'mcp'
+            inv_cov = np.linalg.pinv(_estimate_cov(ret_win, self.risk_estimator))
+            rc = ret_win.to_numpy(dtype=float) - ret_win.to_numpy(dtype=float).mean(axis=0, keepdims=True)
+            fc = fac_eff.to_numpy(dtype=float) - fac_eff.to_numpy(dtype=float).mean(axis=0, keepdims=True)
+            cov_rf = (rc.T @ fc) / float(max(len(ret_win) - 1, 1))
+            W = inv_cov @ cov_rf
 
-        self.weights = W
+        if self.normalize_weights == "dollar_neutral":
+            W = W - W.mean(axis=0, keepdims=True)
+            norms = np.sum(np.abs(W), axis=0, keepdims=True)
+            safe_n = np.where(norms > 1e-12, norms, 1.0)
+            W = np.where(norms > 1e-12, W / safe_n, 0.0)
+        elif self.normalize_weights == "unit_l1":
+            norms = np.sum(np.abs(W), axis=0, keepdims=True)
+            safe_n = np.where(norms > 1e-12, norms, 1.0)
+            W = np.where(norms > 1e-12, W / safe_n, 0.0)
 
-    def get_fmp(self):
-        """
-        Compute FMP of factors.
-        """
-        # get weights
-        self.get_portfolio_weights()
-        # compute FMPs
-        rets = self.weights.T @ self.returns.T
-        rets = rets.T
+        return W
 
-        return pd.DataFrame(rets, index=self.index, columns=self.factors.columns)
+    def fit(self) -> "FMP":
+        fac_eff = _lowdin_orthogonalize(self.factors) if (self.orthogonalize and self.factors.shape[1] > 1) else self.factors
+        _, B, idio_var = self._estimate_exposures(self.returns, fac_eff)
+        self.betas = pd.DataFrame(B, index=self.return_cols, columns=self.factor_cols)
+        self.idio_var = pd.Series(idio_var, index=self.return_cols, name="idio_var")
+        self.weights = pd.DataFrame(self._compute_weights_window(self.returns, self.factors), index=self.return_cols, columns=self.factor_cols)
+        return self
+
+    def get_portfolio_weights(self, method: Optional[str] = None) -> pd.DataFrame:
+        if method is not None:
+            if method not in self.VALID_METHODS:
+                raise ValueError(f"Invalid method '{method}'.")
+            self.method = method
+        self.fit()
+        return self.weights
+
+    def get_fmp(self, window_type: str = "fixed", window_size: int = 60, rebal_step: int = 1) -> pd.DataFrame:
+        if window_type not in {"fixed", "rolling", "expanding"}:
+            raise ValueError("window_type must be 'fixed', 'rolling', or 'expanding'.")
+        if window_type == "fixed":
+            W = self.get_portfolio_weights().to_numpy(dtype=float)
+            self.fmp_returns = pd.DataFrame(self.returns.to_numpy(dtype=float) @ W, index=self.index, columns=self.factor_cols)
+            return self.fmp_returns
+
+        t_obs = len(self.returns)
+        min_w = max(3, len(self.factor_cols) + 2)
+        if window_size < min_w:
+            raise ValueError(f"window_size ({window_size}) must be >= {min_w} for {len(self.factor_cols)} factor(s).")
+        if t_obs <= window_size:
+            raise ValueError(f"Insufficient observations ({t_obs}) for window_size={window_size}.")
+
+        r_np = self.returns.to_numpy(dtype=float)
+        out = np.full((t_obs, len(self.factor_cols)), np.nan, dtype=float)
+        curr_w = None
+        for t in range(window_size, t_obs):
+            if curr_w is None or ((t - window_size) % max(rebal_step, 1) == 0):
+                start = (t - window_size) if window_type == "rolling" else 0
+                curr_w = self._compute_weights_window(self.returns.iloc[start:t], self.factors.iloc[start:t])
+            out[t, :] = r_np[t, :] @ curr_w
+
+        self.weights = pd.DataFrame(curr_w, index=self.return_cols, columns=self.factor_cols)
+        self.fmp_returns = pd.DataFrame(out, index=self.index, columns=self.factor_cols).dropna(how="all")
+        return self.fmp_returns
 
 
 class PortfolioAnalysis:
-    """
-    Factor models for the analytics for alpha or risk factors.
-    """
-    def __init__(self,
-                 returns: Union[pd.DataFrame, pd.Series, np.array],
-                 factors: Union[pd.DataFrame, np.array],
-                 ann_factor: Optional[int] = None
-                 ):
-        """
-        Initialize FactorModel object.
+    """Exact Multi-Factor Additive Return & Euler Variance Attribution Engine."""
 
-        Parameters
-        ----------
-        factors: pd.DataFrame or np.array
-            Dataframe or numpy array of factors.
-        """
-        self.returns = returns
-        self.factors = factors
-        self.ann_factor = ann_factor
+    def __init__(self, returns: Union[pd.Series, pd.DataFrame], factors: Union[pd.Series, pd.DataFrame], ann_factor: int = 252):
+        ret_df = returns.to_frame(name=returns.name or "portfolio") if isinstance(returns, pd.Series) else returns.copy()
+        fac_df = factors.to_frame(name=factors.name or "factor") if isinstance(factors, pd.Series) else factors.copy()
 
-    def get_correl_matrix(self) -> pd.DataFrame:
-        """
-        Compute correlation matrix of factors.
+        common = ret_df.index.intersection(fac_df.index).sort_values()
+        combined = pd.concat([ret_df.loc[common], fac_df.loc[common]], axis=1).astype(float).replace([np.inf, -np.inf], np.nan).dropna()
+        if len(combined) < max(3, fac_df.shape[1] + 2):
+            raise ValueError(f"Insufficient aligned rows ({len(combined)}) for {fac_df.shape[1]} factor(s).")
 
-        Returns
-        -------
-        corr_matrix: pd.DataFrame
-            Correlation matrix of factors.
-        """
-        return pd.DataFrame(self.factors).corr()
+        self.returns = combined.iloc[:, : ret_df.shape[1]].astype(float)
+        self.factors = combined.iloc[:, ret_df.shape[1] :].astype(float)
+        self.ann_factor = int(ann_factor)
+        self._fit_ols()
 
-    def get_cov_matrix(self) -> pd.DataFrame:
-        """
-        Compute covariance matrix of factors.
+    def _fit_ols(self) -> None:
+        r_mat = self.returns.to_numpy(dtype=float)
+        f_mat = self.factors.to_numpy(dtype=float)
+        x = np.column_stack([np.ones(len(r_mat)), f_mat])
+        coef, _, _, _ = np.linalg.lstsq(x, r_mat, rcond=None)
+        resid = r_mat - x @ coef
+        ss_res = np.sum(resid ** 2, axis=0)
+        ss_tot = np.sum((r_mat - r_mat.mean(axis=0, keepdims=True)) ** 2, axis=0)
+        safe_tot = np.where(ss_tot > 1e-16, ss_tot, 1.0)
+        r2 = np.where(ss_tot > 1e-16, 1.0 - ss_res / safe_tot, 0.0)
 
-        Returns
-        -------
-        cov_matrix: pd.DataFrame
-            Covariance matrix of factors.
-        """
-        return pd.DataFrame(self.factors).cov()
+        self._alphas = pd.Series(coef[0, :], index=self.returns.columns, name="alpha")
+        self._betas = pd.DataFrame(coef[1:, :].T, index=self.returns.columns, columns=self.factors.columns)
+        self._resids = pd.DataFrame(resid, index=self.returns.index, columns=self.returns.columns)
+        self._r2 = pd.Series(r2, index=self.returns.columns, name="r_squared")
 
-    def return_attribution(self) -> pd.DataFrame:
-        """
-        Compute return attribution.
-
-        Returns
-        -------
-        return_attribution: pd.DataFrame
-            Dataframe of return attribution.
-        """
-        pass
-
-    def risk_attribution(self) -> pd.DataFrame:
-        """
-        Compute risk attribution.
-
-        Returns
-        -------
-        risk_attribution: pd.DataFrame
-            Dataframe of risk attribution.
-        """
-        pass
+    def get_correl_matrix(self) -> pd.DataFrame: return self.factors.corr()
+    def get_cov_matrix(self) -> pd.DataFrame: return self.factors.cov()
 
     def beta_returns(self) -> pd.DataFrame:
-        """
-        Compute beta returns.
-
-        Returns
-        -------
-        beta_returns: pd.DataFrame
-            Dataframe of beta returns.
-        """
-        pass
+        return pd.DataFrame(self.factors.to_numpy(dtype=float) @ self._betas.to_numpy(dtype=float).T, index=self.returns.index, columns=self.returns.columns)
 
     def alpha_returns(self) -> pd.DataFrame:
-        """
-        Compute alpha returns.
+        return self._resids.add(self._alphas, axis=1)
 
-        Returns
-        -------
-        residuals: pd.DataFrame
-            Dataframe of residuals.
-        """
-        pass
+    def return_attribution(self, annualized: bool = True) -> pd.DataFrame:
+        mult = float(self.ann_factor) if annualized else 1.0
+        fac_means = self.factors.mean()
+        rows = {}
+        for col in self.returns.columns:
+            row = {f: float(self._betas.loc[col, f] * fac_means[f] * mult) for f in self.factors.columns}
+            row["alpha"] = float(self._alphas[col] * mult)
+            row["total_explained"] = sum(row[f] for f in self.factors.columns)
+            row["total_return"] = float(self.returns[col].mean() * mult)
+            row["r_squared"] = float(self._r2[col])
+            rows[col] = row
+        return pd.DataFrame(rows).T
+
+    def risk_attribution(self) -> pd.DataFrame:
+        cov_f = self.factors.cov().to_numpy(dtype=float)
+        rows = {}
+        for col in self.returns.columns:
+            b = self._betas.loc[col].to_numpy(dtype=float)
+            marg_var = b * (cov_f @ b)
+            idio_var = float(self._resids[col].var(ddof=1))
+            tot_var = float(np.sum(marg_var) + idio_var)
+            if tot_var > 1e-30:
+                row = {f: float(marg_var[i] / tot_var) for i, f in enumerate(self.factors.columns)}
+                row["idiosyncratic"] = float(idio_var / tot_var)
+            else:
+                row = {f: 0.0 for f in self.factors.columns}
+                row["idiosyncratic"] = 0.0
+            row["ann_vol"] = float(np.sqrt(max(tot_var, 0.0) * self.ann_factor))
+            rows[col] = row
+        return pd.DataFrame(rows).T

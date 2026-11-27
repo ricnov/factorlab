@@ -1,111 +1,47 @@
+"""Auto-installed by apply_factorlab_upgrades.py from core_features_signals_fixed.py."""
+
+from typing import List, Tuple, Union
+
 import pandas as pd
-from typing import List, Tuple, Union, Optional
-from factorlab.core.base_transform import BaseTransform  # Assuming BaseTransform path
+
+from factorlab.core.base_transform import BaseTransform
 
 
 class Pipeline:
-    """
-    Sequentially applies a list of transformers to the input data.
+    """Single-pass fit_transform Pipeline with optional verbosity control."""
 
-    This class adopts the Scikit-learn API (fit/transform) for chaining
-    transformations, ensuring proper data flow and preventing look-ahead bias.
-    The output of one step becomes the input of the next step.
-
-    Parameters
-    ----------
-    steps : List[Tuple[str, BaseTransform]]
-        List of (name, transformer) tuples that are applied sequentially.
-        All transformers must inherit from BaseTransform and implement
-        fit() and transform().
-    """
-
-    def __init__(self, steps: List[Tuple[str, BaseTransform]]):
-        self.steps = steps
-        if not self.steps:
+    def __init__(self, steps: List[Tuple[str, BaseTransform]], verbose: bool = False):
+        if not steps:
             raise ValueError("Pipeline must contain at least one step.")
+        for name, transformer in steps:
+            if not hasattr(transformer, "fit") or not hasattr(transformer, "transform"):
+                raise TypeError(f"Step '{name}' is not a valid transformer (missing fit/transform).")
+        self.steps = steps
+        self.verbose = verbose
 
-        # Ensure all steps are BaseTransform instances
-        for name, transformer in self.steps:
-            if not hasattr(transformer, 'fit') or not hasattr(transformer, 'transform'):
-                raise TypeError(f"Step '{name}' is not a valid transformer (missing fit/transform methods).")
-
-    def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Pipeline':
-        """
-        Fit all steps in the pipeline sequentially.
-
-        Data is transformed and passed to the next component during the fitting process.
-
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input training data.
-        y : Optional[Union[pd.Series, pd.DataFrame]], optional
-            Optional target data.
-
-        Returns
-        -------
-        self : Pipeline
-            The fitted pipeline instance.
-        """
+    def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> "Pipeline":
         Xt = X.copy(deep=True)
-
-        # Iterate through all steps
+        n = len(self.steps)
         for i, (name, transformer) in enumerate(self.steps):
-            print(f"Pipeline: Fitting step {i + 1}/{len(self.steps)}: {name} ({transformer.__class__.__name__})")
-
-            # 1. Fit the current transformer on the (previously transformed) data Xt
+            if self.verbose:
+                print(f"Pipeline: Fitting step {i + 1}/{n}: {name} ({transformer.__class__.__name__})")
             transformer.fit(Xt, y)
-
-            # 2. Immediately transform the data for the NEXT component's fit step
-            # This is crucial for chaining learning (e.g., fitting a Scaler on transformed returns).
-            if i < len(self.steps):
+            if i < n - 1:
                 Xt = transformer.transform(Xt)
-
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Apply transformation to the data by running all steps sequentially.
-
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data to transform.
-
-        Returns
-        -------
-        pd.DataFrame
-            The final transformed data.
-        """
         Xt = X.copy(deep=True)
-
-        # Apply transform for all steps
-        for name, transformer in self.steps:
+        for _, transformer in self.steps:
             Xt = transformer.transform(Xt)
-
         return Xt
 
-    def fit_transform(self, X: Union[pd.Series, pd.DataFrame],
-                      y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> pd.DataFrame:
-        """
-        Fit all steps and then transform the input data X.
+    def fit_transform(self, X: Union[pd.Series, pd.DataFrame], y=None) -> pd.DataFrame:
+        Xt = X.copy(deep=True)
+        n = len(self.steps)
+        for i, (name, transformer) in enumerate(self.steps):
+            if self.verbose:
+                print(f"Pipeline: Fit-transform step {i + 1}/{n}: {name} ({transformer.__class__.__name__})")
+            Xt = transformer.fit(Xt, y).transform(Xt)
+        return Xt
 
-        This is a convenience method that combines fit() and transform(X).
-
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data to fit and transform.
-        y : Optional[Union[pd.Series, pd.DataFrame]], optional
-            Optional target data passed to fit().
-
-        Returns
-        -------
-        pd.DataFrame
-            The final transformed data.
-        """
-        # Fit the pipeline first
-        self.fit(X, y)
-
-        # Then transform the original data X using the newly fitted pipeline
-        return self.transform(X)

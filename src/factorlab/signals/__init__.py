@@ -1,6 +1,6 @@
-from factorlab.signals.continuous import ScoreSignal, QuantileSignal, RankSignal
-from factorlab.signals.discrete import DiscreteZScoreSignal, DiscreteQuantileSignal, DiscreteRankSignal
+from factorlab.signals.continuous import BuyHoldSignal, RawSignal, ScoreSignal, QuantileSignal, RankSignal
+from factorlab.signals.discrete import Sign, DiscreteZScoreSignal, DiscreteQuantileSignal, DiscreteRankSignal
+from factorlab.signals.dual import DualSignal
+from factorlab.signals.generator import SignalGenerator
 
-
-__all__ = ["ScoreSignal", "QuantileSignal", "RankSignal",
-           "DiscreteZScoreSignal", "DiscreteQuantileSignal", "DiscreteRankSignal"]
+__all__ = ['BuyHoldSignal', 'RawSignal', 'ScoreSignal', 'QuantileSignal', 'RankSignal', 'Sign', 'DiscreteZScoreSignal', 'DiscreteQuantileSignal', 'DiscreteRankSignal', 'DualSignal', 'SignalGenerator']
