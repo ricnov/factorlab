@@ -35,14 +35,13 @@ class AlphaMomentum(TrendFactor):
         """
         Computes the alpha momentum signal.
         """
-        # fit linear regression
+        tsa_win = 'expanding' if self.window_type == 'expanding' else 'rolling'
         alpha = TSA(df[self.return_col],
                     df[self.factor_cols],
                     trend='c',
-                    window_type='rolling',
+                    window_type=tsa_win,
                     window_size=self.window_size).linear_regression(output='params')
 
-        # alpha
         trend_df = alpha[['const']].copy()
         trend_df.rename(columns={'const': 'trend'}, inplace=True)
 

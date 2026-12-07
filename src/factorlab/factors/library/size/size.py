@@ -26,6 +26,10 @@ class Size(Factor):
 
     def __init__(self,
                  size_col: str,
+                 log: bool = True,
+                 smooth: bool = False,
+                 window_type: str = 'rolling',
+                 window_size: int = 30,
                  sign_flip: bool = True,
                  **kwargs):
         super().__init__(name='Size',
@@ -34,6 +38,10 @@ class Size(Factor):
                          tags=['size', 'market_cap'])
 
         self.size_col = size_col
+        self.log = log
+        self.smooth = smooth
+        self.window_type = window_type
+        self.window_size = window_size
         self.sign_flip = sign_flip
         self.kwargs = kwargs
 
@@ -51,60 +59,40 @@ class Size(Factor):
         return "_".join(name_parts)
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None):
-        """
-        Initializes and fits any internal transformers.
-
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data (e.g., OHLCV data).
-
-        Returns
-        -------
-        self
-            The fitted transformer instance.
-        """
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the skew factor.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
 
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Applies the size factor computation pipeline (Log, Smoothing, Inversion).
+        import numpy as np
+        from factorlab.core.utils.utils import grouped, maybe_droplevel
 
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data containing the size column.
+        s = X[self.size_col].astype("float64").copy()
+        if self.log:
+            s = np.log(s.where(s > 0.0, np.nan))
 
-        Returns
-        -------
-        pd.DataFrame
-            A DataFrame containing the computed size factor.
-        """
-        df = X[[self.size_col]].copy()
+        if self.smooth:
+            s_sorted = s.sort_index()
+            g = grouped(s_sorted)
+            if self.window_type == 'ewm':
+                s_smooth = g.ewm(span=self.window_size).mean()
+            elif self.window_type == 'expanding':
+                s_smooth = g.expanding().mean()
+            else:
+                s_smooth = g.rolling(self.window_size, min_periods=1).mean()
+            s = maybe_droplevel(s_smooth, level=0).reindex(X.index)
 
-        # sign flip so that smaller size = higher factor value
         if self.sign_flip:
-            df = -df
+            s = -s
 
-        # rename col
-        X[self._generate_name()] = df[[self.size_col]]
-
+        X[self._generate_name()] = s.astype("float64")
         return X

@@ -48,17 +48,22 @@ class RogersSatchell(VolFactor):
         ValueError
             If the input DataFrame is missing the required columns for computation.
         """
-        # Calculate the Rogers-Satchell volatility
-        rs = (np.log(df['high'] / df['close']) * np.log(df['high'] / df['open']) +
-              np.log(df['low'] / df['close']) * np.log(df['low'] / df['open']))
+        df_s = df[self.inputs].sort_index().astype(float).where(lambda x: x > 0.0, np.nan)
+        rs = (np.log(df_s['high'] / df_s['close']) * np.log(df_s['high'] / df_s['open']) +
+              np.log(df_s['low'] / df_s['close']) * np.log(df_s['low'] / df_s['open']))
 
         g = grouped(rs)
+        if self.window_type == 'rolling':
+            rs_var = g.rolling(self.window_size).mean()
+        elif self.window_type == 'ewm':
+            rs_var = g.ewm(span=self.window_size, min_periods=2).mean()
+        elif self.window_type == 'expanding':
+            rs_var = g.expanding(min_periods=2).mean()
+        else:
+            raise ValueError(f"Unsupported window_type '{self.window_type}'.")
 
-        vol_df = g.rolling(self.window_size).mean() ** 0.5
+        vol = np.sqrt(maybe_droplevel(rs_var).clip(lower=0.0))
 
-        # drop the grouping level if it exists
-        vol_df = maybe_droplevel(vol_df)
-
-        df[self.output_col] = vol_df
-
-        return df
+        out = df.copy()
+        out[self.output_col] = vol.reindex(df.index)
+        return out

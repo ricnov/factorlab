@@ -32,7 +32,7 @@ class CarryFactor(Factor, ABC):
         fwd_col: Optional[str] = None,
         annualize: bool = True,
         ann_factor: int = 365,
-        sign_flip: bool = True,
+        sign_flip: Optional[bool] = None,
         scale: bool = False,
         scaling_method: str = "std",
         scaling_window: int = 365,
@@ -46,12 +46,21 @@ class CarryFactor(Factor, ABC):
         if scale and not spot_col:
             raise ValueError("CarryFactor(scale=True) requires `spot_col` to estimate volatility.")
 
+        if sign_flip is None:
+            if rate_col is not None:
+                rc_low = str(rate_col).lower()
+                resolved_flip = any(tok in rc_low for tok in ("fund", "borrow", "cost", "fee"))
+            else:
+                resolved_flip = True
+        else:
+            resolved_flip = bool(sign_flip)
+
         self.spot_col = spot_col
         self.rate_col = rate_col
         self.fwd_col = fwd_col
         self.annualize = annualize
         self.ann_factor = ann_factor
-        self.sign_flip = sign_flip
+        self.sign_flip = resolved_flip
         self.scale = scale
         self.scaling_method = scaling_method
         self.scaling_window = scaling_window

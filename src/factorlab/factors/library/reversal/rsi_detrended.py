@@ -34,20 +34,22 @@ class RSIDetrended(ReversalFactor):
         """
         Computes the detrended RSI reversal factor.
         """
-        rsi_short = RSI(window_type=self.window_type,
+        rsi_win = self.window_type if self.window_type in ('rolling', 'ewm', 'expanding') else 'ewm'
+        rsi_short = RSI(input_col=self.input_col,
+                        window_type=rsi_win,
                         window_size=self.short_window,
-                        central_tendency=self.central_tendency,
-                        vwap=False).compute(df).iloc[:, -1]
-        rsi_long = RSI(window_type=self.window_type,
+                        central_tendency=self.central_tendency).compute(df).iloc[:, -1].rename('rsi_short')
+        rsi_long = RSI(input_col=self.input_col,
+                       window_type=rsi_win,
                        window_size=self.long_window,
-                       central_tendency=self.central_tendency,
-                       vwap=False).compute(df).iloc[:, -1]
+                       central_tendency=self.central_tendency).compute(df).iloc[:, -1].rename('rsi_long')
         rsi = pd.concat([rsi_short, rsi_long], axis=1)
 
-        resid = Residuals(target_col=rsi.columns[0],
-                          feature_col=rsi.columns[1],
+        ols_win = 'expanding' if self.window_type == 'expanding' else 'rolling'
+        resid = Residuals(target_col='rsi_short',
+                          feature_col='rsi_long',
                           model='linear',
-                          window_type='rolling',
+                          window_type=ols_win,
                           window_size=self.window_size).compute(rsi)
 
         return resid

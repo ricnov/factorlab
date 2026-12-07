@@ -170,8 +170,8 @@ class NotionalValue(BaseTransform):
         pd.DataFrame
             The input data with the new 'notional_value' column appended.
         """
-        # compute notional value
-        nv = df_input[self.price_col] * df_input[self.volume_col]
+        # compute notional value sorted chronologically
+        nv = (df_input[self.price_col] * df_input[self.volume_col]).sort_index()
 
         # aggregate over rolling window
         g = grouped(nv)
@@ -184,7 +184,7 @@ class NotionalValue(BaseTransform):
 
         nv_agg = maybe_droplevel(nv_agg)
 
-        df_input[self.output_col] = nv_agg
+        df_input[self.output_col] = nv_agg.reindex(df_input.index)
 
         return df_input
 

@@ -30,12 +30,13 @@ class Beta(LowRiskFactor):
     def __init__(self,
                  return_col: str = 'ret',
                  factor_col: str = 'market',
+                 mkt_ret_col: str | None = None,
                  **kwargs):
         super().__init__(**kwargs)
         self.name = 'Beta'
         self.description = 'Beta factor calculated using factor returns.'
         self.return_col = return_col
-        self.factor_col = factor_col
+        self.factor_col = mkt_ret_col if mkt_ret_col is not None else factor_col
 
     @property
     def inputs(self) -> List[str]:
@@ -64,11 +65,12 @@ class Beta(LowRiskFactor):
         ValueError
             If the input DataFrame is missing the required columns for computation.
         """
-        # compute beta
+        ols_win_type = 'expanding' if self.window_type == 'expanding' else 'rolling'
         beta_df = Betas(target_col=self.return_col,
                         feature_col=self.factor_col,
+                        output_col='beta',
                         model='linear',
-                        window_type='rolling',
-                        window_size=self.window_size).compute(df)
+                        window_type=ols_win_type,
+                        window_size=self.window_size).compute(df[[self.return_col, self.factor_col]])
 
-        return beta_df
+        return beta_df[['beta']]

@@ -50,48 +50,87 @@ class SKLearnWrapper(BaseTransform):
 
     @property
     def inputs(self) -> List[str]:
-        # The fit operation requires both features and the target.
-        # The transform operation only requires features.
-        return self.feature_cols + [self.target_col]
+        # transform() only requires feature_cols (live unlabeled data may omit target_col);
+        # fit() explicitly validates target_col when y is not passed separately.
+        return list(self.feature_cols)
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'SKLearnWrapper':
         """Fits the underlying ML model using the provided training data."""
+        import numpy as np
+
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
 
-        X_train = df_input[self.feature_cols]
-        # Extract the target column for fitting
-        y_train = df_input[self.target_col]
+        if y is None:
+            if self.target_col not in df_input.columns:
+                raise ValueError(
+                    f"Transform '{self.name}' validation failed. "
+                    f"Input data is missing required target column: ['{self.target_col}']"
+                )
+            y_raw = df_input[self.target_col]
+        elif isinstance(y, pd.Series):
+            y_raw = y.reindex(df_input.index)
+        else:
+            y_raw = pd.Series(y, index=df_input.index)
+
+        X_feat = df_input[self.feature_cols]
+        feat_finite = np.isfinite(X_feat.to_numpy(dtype=float)).all(axis=1)
+        if pd.api.types.is_numeric_dtype(y_raw):
+            y_valid = np.isfinite(y_raw.to_numpy(dtype=float))
+        else:
+            y_valid = y_raw.notna().to_numpy()
+
+        valid_mask = feat_finite & y_valid
+        if not np.any(valid_mask):
+            raise ValueError(f"Transform '{self.name}' received 0 valid (finite) rows during fit().")
+
+        X_train = X_feat.loc[valid_mask]
+        y_train = y_raw.loc[valid_mask]
 
         # Fit the model
         self.model.fit(X_train, y_train)
         self._is_fitted = True
-        print(f"SKLearnWrapper: Successfully fitted {self.model.__class__.__name__}.")
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         """Applies the underlying ML model to generate a forecast score column."""
+        import numpy as np
+
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
         df = to_dataframe(X).copy(deep=True)
-        # We only need the features for transformation, but validate all inputs for safety
         self.validate_inputs(df)
 
         X_test = df[self.feature_cols]
+        valid_mask = np.isfinite(X_test.to_numpy(dtype=float)).all(axis=1)
+        scores = pd.Series(np.nan, index=df.index, dtype=float)
 
-        # Select the appropriate prediction method
-        if self.prediction_method == 'predict_proba' and hasattr(self.model, 'predict_proba'):
-            # Generally, the probability of the positive class is index 1
-            scores = self.model.predict_proba(X_test)[:, 1]
-        elif hasattr(self.model, self.prediction_method):
-            # For 'predict' or other custom methods
-            scores = getattr(self.model, self.prediction_method)(X_test)
-        else:
-            raise AttributeError(
-                f"Model {self.model.__class__.__name__} does not have method '{self.prediction_method}'")
+        if np.any(valid_mask):
+            X_valid = X_test.loc[valid_mask]
+            if self.prediction_method == 'predict_proba' and hasattr(self.model, 'predict_proba'):
+                probs = np.asarray(self.model.predict_proba(X_valid), dtype=float)
+                classes = list(getattr(self.model, 'classes_', []))
+                if any(c == -1 for c in classes):
+                    p_pos = probs[:, next(i for i, c in enumerate(classes) if c == 1)] if any(c == 1 for c in classes) else 0.0
+                    p_neg = probs[:, next(i for i, c in enumerate(classes) if c == -1)]
+                    pred_vals = p_pos - p_neg
+                elif probs.shape[1] >= 2:
+                    pred_vals = probs[:, 1] if probs.shape[1] == 2 else probs[:, -1]
+                else:
+                    pred_vals = probs[:, 0]
+                scores.loc[valid_mask] = pred_vals
+            elif hasattr(self.model, self.prediction_method):
+                pred_vals = getattr(self.model, self.prediction_method)(X_valid)
+                try:
+                    scores.loc[valid_mask] = np.asarray(pred_vals, dtype=float)
+                except (ValueError, TypeError):
+                    scores = pd.Series(np.nan, index=df.index, dtype=object)
+                    scores.loc[valid_mask] = pred_vals
+            else:
+                raise AttributeError(
+                    f"Model {self.model.__class__.__name__} does not have method '{self.prediction_method}'"
+                )
 
-        # Add the resulting score column to the DataFrame
         df[self.output_col] = scores
-
         return df

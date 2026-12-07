@@ -56,13 +56,17 @@ class PortfolioOptimizerBase(BaseTransform):
             )
 
         if isinstance(cov_raw, pd.DataFrame):
-            cov_aligned = cov_raw.loc[target_weights.index, target_weights.index].to_numpy(dtype=float)
+            cov_aligned = cov_raw.reindex(
+                index=target_weights.index, columns=target_weights.index, fill_value=0.0
+            ).to_numpy(dtype=float)
         else:
             assets = self.estimators.get("assets")
             if assets is not None:
-                cov_aligned = pd.DataFrame(cov_raw, index=assets, columns=assets).loc[
-                    target_weights.index, target_weights.index
-                ].to_numpy(dtype=float)
+                cov_aligned = (
+                    pd.DataFrame(cov_raw, index=assets, columns=assets)
+                    .reindex(index=target_weights.index, columns=target_weights.index, fill_value=0.0)
+                    .to_numpy(dtype=float)
+                )
             else:
                 cov_aligned = np.asarray(cov_raw, dtype=float)
 
@@ -77,7 +81,98 @@ class PortfolioOptimizerBase(BaseTransform):
         self._is_fitted = True
         return self
 
-    def transform(self, signals: pd.Series, current_weights: pd.Series) -> pd.Series:
+    @staticmethod
+    def _project_capped_simplex(w: np.ndarray, target_sum: float, lb: float, ub: float) -> np.ndarray:
+        """Exact Euclidean projection onto {x : sum(x) == target_sum, lb <= x_i <= ub} via bisection."""
+        n = len(w)
+        if n == 0:
+            return w
+        if lb * n >= target_sum - 1e-12:
+            return np.full(n, target_sum / n, dtype=float)
+        if ub * n <= target_sum + 1e-12:
+            return np.full(n, target_sum / n, dtype=float)
+        lo = lb - float(np.max(w))
+        hi = ub - float(np.min(w))
+        for _ in range(64):
+            mid = 0.5 * (lo + hi)
+            if float(np.sum(np.clip(w + mid, lb, ub))) < target_sum:
+                lo = mid
+            else:
+                hi = mid
+        return np.clip(w + 0.5 * (lo + hi), lb, ub)
+
+    def _enforce_box_bounds_if_needed(self, weights: pd.Series, target_budget: float) -> pd.Series:
+        if self.vol_target is not None or getattr(self, "dollar_neutral", False):
+            return weights
+        raw_lb = getattr(self, "min_weight", None)
+        raw_ub = getattr(self, "max_weight", None)
+        if raw_lb is None or raw_ub is None or len(weights) == 0:
+            return weights
+        w_np = weights.to_numpy(dtype=float)
+        # Apply capped-simplex projection on long-only bounded portfolios whose sum equals target_budget * leverage
+        if float(raw_lb) >= 0.0 and np.all(w_np >= -1e-12):
+            total_b = float(target_budget) * float(self.leverage)
+            if np.isclose(float(np.sum(w_np)), total_b, rtol=1e-4, atol=1e-5):
+                n = len(w_np)
+                lb = min(float(raw_lb) * float(self.leverage), total_b / n)
+                ub = max(float(raw_ub) * float(self.leverage), total_b / n)
+                if np.any(w_np < lb - 1e-9) or np.any(w_np > ub + 1e-9):
+                    proj = self._project_capped_simplex(np.maximum(w_np, 0.0), total_b, lb, ub)
+                    return pd.Series(proj, index=weights.index, dtype=float)
+        return weights
+
+    def _refresh_post_transform_diagnostics(self, final_weights: pd.Series) -> None:
+        w_np = final_weights.to_numpy(dtype=float)
+        cov_raw = self.estimators.get("cov_matrix", self.estimators.get("covariance_matrix"))
+        if cov_raw is not None and (hasattr(self, "risk_contributions_") or hasattr(self, "diversification_ratio_")):
+            if isinstance(cov_raw, pd.DataFrame):
+                cov_np = cov_raw.reindex(
+                    index=final_weights.index, columns=final_weights.index, fill_value=0.0
+                ).to_numpy(dtype=float)
+            else:
+                cov_np = np.asarray(cov_raw, dtype=float)
+            if cov_np.shape == (len(w_np), len(w_np)):
+                sw = cov_np @ w_np
+                p_var = float(w_np @ sw)
+                if hasattr(self, "risk_contributions_") and getattr(self, "risk_contributions_", None) is not None:
+                    if p_var > 1e-30:
+                        self.risk_contributions_ = pd.Series(
+                            (w_np * sw) / p_var, index=final_weights.index, dtype=float
+                        )
+                if hasattr(self, "diversification_ratio_") and getattr(self, "diversification_ratio_", None) is not None:
+                    p_vol = float(np.sqrt(max(p_var, 0.0)))
+                    if p_vol > 1e-15:
+                        sigma = np.sqrt(np.maximum(np.diag(cov_np), 0.0))
+                        self.diversification_ratio_ = float((w_np @ sigma) / p_vol)
+
+        ret_df = self.estimators.get("returns")
+        conf = getattr(self, "confidence_level", None)
+        if (
+            isinstance(ret_df, pd.DataFrame)
+            and conf is not None
+            and (getattr(self, "cvar_", None) is not None or getattr(self, "var_", None) is not None)
+        ):
+            ret_mat = ret_df.reindex(columns=final_weights.index, fill_value=0.0).to_numpy(dtype=float)
+            n_v = ret_mat.shape[0]
+            if n_v > 0:
+                losses = -(ret_mat @ w_np)
+                k_tail = (1.0 - float(conf)) * n_v
+                s_desc = np.sort(losses)[::-1]
+                m_int = int(np.floor(k_tail))
+                rem = k_tail - m_int
+                if getattr(self, "var_", None) is not None:
+                    self.var_ = float(s_desc[min(m_int, n_v - 1)])
+                if getattr(self, "cvar_", None) is not None:
+                    tot = float(np.sum(s_desc[:m_int])) + (
+                        rem * float(s_desc[m_int]) if (m_int < n_v and rem > 0.0) else 0.0
+                    )
+                    self.cvar_ = float(tot / max(k_tail, 1e-12))
+
+    def transform(
+        self,
+        signals: Optional[pd.Series] = None,
+        current_weights: Optional[pd.Series] = None,
+    ) -> pd.Series:
         if not self._is_fitted:
             raise RuntimeError(f"{self.name} must be fitted before transformation.")
 
@@ -86,18 +181,36 @@ class PortfolioOptimizerBase(BaseTransform):
 
         gross = float(target_weights.abs().sum())
         if gross <= 1e-12:
-            return pd.Series(0.0, index=target_weights.index, dtype=float)
+            zero_w = pd.Series(0.0, index=target_weights.index, dtype=float)
+            self._refresh_post_transform_diagnostics(zero_w)
+            return zero_w
 
         target_budget = float(getattr(self, "budget", 1.0))
+        # Preserve net-budget equality (sum(w) == budget) on GMV / constrained risk portfolios with short hedge legs
+        preserve_net_hedge = (
+            not getattr(self, "dollar_neutral", False)
+            and float(getattr(self, "min_weight", 0.0)) < 0.0
+            and bool((target_weights < -1e-12).any())
+            and np.isclose(float(target_weights.sum()), target_budget, atol=1e-5)
+        )
+
         if self.vol_target is not None:
             current_vol = self._compute_portfolio_volatility(target_weights)
             if current_vol > 1e-6:
-                return target_weights * (self.vol_target / current_vol)
-            if self.normalize_weights:
-                target_weights = (target_weights / gross) * target_budget
-            return target_weights * self.leverage if self.leverage != 1.0 else target_weights
-        if self.normalize_weights:
-            target_weights = (target_weights / gross) * target_budget
+                scale = (self.vol_target / current_vol) * self.leverage
+                final_weights = target_weights * scale
+                self._refresh_post_transform_diagnostics(final_weights)
+                return final_weights
+            norm_mult = (target_budget / gross) if (self.normalize_weights and not preserve_net_hedge) else 1.0
+            total_scale = norm_mult * self.leverage
+            final_weights = target_weights * total_scale if total_scale != 1.0 else target_weights
+            self._refresh_post_transform_diagnostics(final_weights)
+            return final_weights
 
-        return target_weights * self.leverage if self.leverage != 1.0 else target_weights
+        norm_mult = (target_budget / gross) if (self.normalize_weights and not preserve_net_hedge) else 1.0
+        total_scale = norm_mult * self.leverage
+        final_weights = target_weights * total_scale if total_scale != 1.0 else target_weights
+        final_weights = self._enforce_box_bounds_if_needed(final_weights, target_budget)
+        self._refresh_post_transform_diagnostics(final_weights)
+        return final_weights
 

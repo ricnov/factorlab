@@ -39,10 +39,16 @@ class SignalGenerator(BaseTransform):
         # Instantiate the specific signal transformer using Composition
         self._transformer = self._type_map[self.signal_type](**self.kwargs)
 
+    @property
+    def inputs(self):
+        return self._transformer.inputs
+
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'SignalGenerator':
         """Fit the delegated signal transformer."""
-        self.validate_inputs(X)
-        self._transformer.fit(X)
+        from factorlab.core.utils.utils import to_dataframe
+        df_input = to_dataframe(X)
+        self.validate_inputs(df_input)
+        self._transformer.fit(df_input)
         self._is_fitted = True
         return self
 

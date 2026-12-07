@@ -2,7 +2,8 @@ import pandas as pd
 import numpy as np
 from typing import Union, Optional
 
-from sklearn.preprocessing import power_transform
+from scipy.stats import boxcox, yeojohnson
+from sklearn.preprocessing import PowerTransformer, power_transform
 
 from factorlab.features.transforms.dispersion import (
     AverageTrueRange,
@@ -16,6 +17,23 @@ from factorlab.core.utils.utils import to_dataframe, grouped, maybe_droplevel
 from factorlab.core.base_transform import BaseTransform
 
 
+def _empirical_pct_norm(values: np.ndarray, sorted_ref: np.ndarray) -> np.ndarray:
+    """Causal percentile rank against fitted reference array (matches pandas average pct rank in-sample)."""
+    out = np.full(values.shape[0], np.nan, dtype="float64")
+    n = len(sorted_ref)
+    if n == 0:
+        return out
+    valid = np.isfinite(values)
+    if not np.any(valid):
+        return out
+    v = values[valid]
+    left = np.searchsorted(sorted_ref, v, side="left")
+    right = np.searchsorted(sorted_ref, v, side="right")
+    pct = np.where(right > left, (left + 1.0 + right) / (2.0 * n), np.clip((left + 0.5) / n, 1.0 / n, 1.0))
+    out[valid] = pct
+    return out
+
+
 class Normalization(BaseTransform):
     """
     A factory class for applying various normalization transforms.
@@ -25,22 +43,10 @@ class Normalization(BaseTransform):
     def __init__(self,
                  method: str = 'zscore',
                  **kwargs):
-        """
-        Constructor.
-
-        Parameters
-        ----------
-        method: str, {'zscore', 'min_max', 'percentile', 'robust_zscore',
-                      'mod_zscore', 'atr_scaler', 'power_transform'}, default 'zscore'
-            The normalization method to use.
-        **kwargs:
-            Additional keyword arguments to pass to the specific normalization class.
-        """
         super().__init__(name='Normalization', description='A factory for various normalization methods.')
         self.method = method
         self.kwargs = kwargs
 
-        # Map method names to their corresponding classes
         self._method_map = {
             'zscore': ZScore,
             'z-score': ZScore,
@@ -59,48 +65,25 @@ class Normalization(BaseTransform):
 
     @property
     def inputs(self) -> list[str]:
-        """Required input columns for this transform, delegated to the specific return transformer."""
         return self._transformer.inputs
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'Normalization':
-        """Fit the delegated return transformer. For stateless transforms, marks as fitted."""
         self._transformer.fit(X, y)
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """Apply the delegated return transformation."""
         if not self._is_fitted:
             raise RuntimeError("Returns transformer must be fitted before transform()")
         return self._transformer.transform(X)
 
     def compute(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """Backward-compatible compute method."""
         return super().compute(X)
 
 
 class Center(BaseTransform):
     """
-    Centers the data by subtracting a central tendency measure (mean, median or mode).
-
-    This transformation is useful for normalizing data to have a central tendency of zero.
-
-    Parameters
-    ----------
-    input_col : str, default 'close'
-        The column to be centered.
-    output_col : str, default 'center'
-        The name for the computed centered column.
-    method : str or callable, default 'mean'
-        Method to compute the center: 'mean', 'median', or a custom callable.
-    axis : str, {'ts', 'cs'}, default 'ts'
-        Axis to center across: 'ts' = time series, 'cs' = cross-section.
-    window_type : str, {'ewm', 'rolling', 'expanding', 'fixed'}, default 'expanding'
-        Type of window: 'ewm', 'rolling', 'expanding', or 'fixed'.
-    window_size : int, default 30
-        Number of periods in the rolling window (ignored for fixed).
-    min_periods : int, default 1
-        Minimum number of observations in window required to have a value.
+    Centers the data by subtracting a central tendency measure (mean, median, min, etc.).
     """
 
     def __init__(self,
@@ -120,76 +103,105 @@ class Center(BaseTransform):
         self.window_type = window_type
         self.window_size = window_size
         self.min_periods = min_periods
-        
+
+    @property
+    def inputs(self) -> list[str]:
+        return [self.input_col]
+
+    def _agg_series_or_group(self, obj):
+        if callable(self.method):
+            return obj.apply(self.method)
+        return getattr(obj, self.method)()
+
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Center':
-        """Stateless fit: validates input and marks the transform as fitted."""
+        """Fit transform: validates input and stores fixed-window center if applicable."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
+        if self.axis == 'ts' and self.window_type == 'fixed':
+            s = df_input[self.input_col]
+            if isinstance(df_input.index, pd.MultiIndex):
+                self._fitted_params['fixed_center'] = self._agg_series_or_group(s.groupby(level=1))
+            else:
+                self._fitted_params['fixed_center'] = float(self._agg_series_or_group(s))
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the signal transformation.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
 
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Computes the center for the input DataFrame or Series.
-        """
-        df = to_dataframe(X).copy()
-        
+        df = X
+        multiindex = isinstance(df.index, pd.MultiIndex)
+
         if self.axis == 'ts':
-            g = grouped(df)
+            if self.window_type == 'fixed':
+                if 'fixed_center' in self._fitted_params:
+                    fc = self._fitted_params['fixed_center']
+                    if multiindex and isinstance(fc, pd.Series):
+                        center_s = pd.Series(
+                            df.index.get_level_values(1).map(fc).values,
+                            index=df.index,
+                            dtype="float64",
+                        )
+                    else:
+                        center_s = float(fc)
+                elif multiindex:
+                    fc = self._agg_series_or_group(df.groupby(level=1)[self.input_col])
+                    center_s = pd.Series(
+                        df.index.get_level_values(1).map(fc).values,
+                        index=df.index,
+                        dtype="float64",
+                    )
+                else:
+                    center_s = float(self._agg_series_or_group(df[self.input_col]))
+
+                df[self.output_col] = (df[self.input_col] - center_s).astype("float64")
+                return df
+
+            df_sub = df[[self.input_col]].sort_index()
+            g = grouped(df_sub)
 
             if self.window_type == 'ewm':
-                center = g.ewm(span=self.window_size, min_periods=self.min_periods).mean()
-
+                if self.method == 'min':
+                    center = g.rolling(window=self.window_size, min_periods=self.min_periods).min()
+                else:
+                    center = g.ewm(span=self.window_size, min_periods=self.min_periods).mean()
             elif self.window_type == 'rolling':
-                center = getattr(g.rolling(window=self.window_size, min_periods=self.min_periods), self.method)()
-
+                w = g.rolling(window=self.window_size, min_periods=self.min_periods)
+                center = w.apply(self.method) if callable(self.method) else getattr(w, self.method)()
             elif self.window_type == 'expanding':
-                center = getattr(g.expanding(min_periods=self.min_periods), self.method)()
-
-            elif self.window_type == 'fixed':
-                center = getattr(g, self.method)()
-
+                w = g.expanding(min_periods=self.min_periods)
+                center = w.apply(self.method) if callable(self.method) else getattr(w, self.method)()
             else:
                 raise ValueError(f"Invalid window_type: {self.window_type}"
                                  f". Must be one of 'ewm', 'rolling', 'expanding', or 'fixed'.")
 
-            # Handle MultiIndex by dropping the first level if necessary
-            center = maybe_droplevel(center, level=0)
-            # Center the data by subtracting the computed center
-            centered = df - center
-            df[self.output_col] = centered[self.input_col]
+            center_s = maybe_droplevel(center[self.input_col], level=0).reindex(df.index)
+            df[self.output_col] = (df[self.input_col] - center_s).astype("float64")
             return df
 
         elif self.axis == 'cs':
-            # fixed window
-            if isinstance(df.index, pd.MultiIndex):
-                center = getattr(df.groupby(level=0), self.method)()
+            if multiindex:
+                if callable(self.method):
+                    center_s = df.groupby(level=0)[self.input_col].transform(self.method)
+                else:
+                    center_s = df.groupby(level=0)[self.input_col].transform(self.method)
             else:
-                center = getattr(df, self.method)(axis=1)
+                num_cols = df.select_dtypes(include=[np.number]).columns
+                if callable(self.method):
+                    center_s = df[num_cols].apply(self.method, axis=1)
+                else:
+                    center_s = getattr(df[num_cols], self.method)(axis=1)
 
-            # handle MultiIndex
-            center = maybe_droplevel(center, level=0)
-            # center
-            centered = df.sub(center, axis=0)
-            centered[self.output_col] = centered[self.input_col]
-            return centered
+            df[self.output_col] = (df[self.input_col] - center_s).astype("float64")
+            return df
 
         else:
             raise ValueError(f"Invalid axis: {self.axis}. Must be 'ts' or 'cs'.")
@@ -198,29 +210,6 @@ class Center(BaseTransform):
 class ZScore(BaseTransform):
     """
     Normalizes the data by computing the z-score.
-
-    This transformation is useful for standardizing data to have a mean of 0 and standard deviation of 1.
-
-    Parameters
-    ----------
-    input_col : str, default 'close'
-        The column to be normalized.
-    output_col : str, default 'zscore'
-        The name for the computed z-score column.
-    axis : str, {'ts', 'cs'}, default 'ts'
-        Axis to normalize across: 'ts' = time series, 'cs' = cross-section.
-    centering : bool, default True
-        Whether to center the data before normalization. If True, subtracts the mean.
-        If False, uses the raw values.
-    window_type : str, {'ewm', 'rolling', 'expanding', 'fixed'}, default 'expanding'
-        Type of window: 'ewm', 'rolling', 'expanding', or 'fixed'.
-    window_size : int, default 30
-        Number of periods in the rolling window (ignored for fixed).
-    min_periods : int, default 1
-        Minimum number of observations in window required to have a value.
-    winsorize : int, optional
-        If specified, applies winsorization to the data after computing z-scores.
-        This can help reduce the influence of outliers.
     """
 
     def __init__(self,
@@ -256,11 +245,14 @@ class ZScore(BaseTransform):
                                                  window_type=self.window_type,
                                                  window_size=self.window_size,
                                                  min_periods=self.min_periods)
-        
+
+    @property
+    def inputs(self) -> list[str]:
+        return [self.input_col]
+
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'ZScore':
-        """Stateless fit: validates input and marks the transform as fitted."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
         self.center_transformer.fit(df_input)
@@ -269,66 +261,35 @@ class ZScore(BaseTransform):
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the transformation.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
 
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Computes the zscore for the input DataFrame or Series.
-        """
         df = X
+        work = df[[self.input_col]].copy()
 
-        # Center the data if specified
         if self.centering:
-            df = self.center_transformer.transform(df)
+            work = self.center_transformer.transform(work)
         else:
-            df['center'] = df[self.input_col]
+            work['center'] = work[self.input_col].astype("float64")
 
-        # Compute standard deviation
-        df = self.std_transformer.transform(df)
+        work = self.std_transformer.transform(work)
+        z = (work['center'] / work['std'].replace(0, np.nan)).replace([np.inf, -np.inf], np.nan).astype("float64")
 
-        # Compute z-scores
-        df[self.output_col] = df['center'] / df['std'].replace(0, np.nan)
-
-        # Apply winsorization if specified
         if self.winsorize is not None:
-            df[self.output_col] = df[self.output_col].clip(lower=-self.winsorize, upper=self.winsorize)
+            z = z.clip(lower=-self.winsorize, upper=self.winsorize)
 
+        df[self.output_col] = z
         return df
 
 
 class RobustZScore(BaseTransform):
     """
     Computes a robust z-score using median and IQR (Interquartile Range).
-
-    This transformation is useful for standardizing data while being less sensitive to outliers.
-
-    Parameters
-    ----------
-    axis : str, {'ts', 'cs'}, default 'ts'
-        Axis to normalize across: 'ts' = time series, 'cs' = cross-section.
-    centering : bool, default True
-        Whether to center the data before normalization. If True, subtracts the median. If False, uses the raw values.
-    window_type : str, {'rolling', 'expanding', 'fixed'}, default 'expanding'
-        Type of window: 'rolling', 'expanding', or 'fixed'.
-    window_size : int, default 30
-        Number of periods in the rolling window (ignored for fixed).
-    min_periods : int, default 1
-        Minimum number of observations in window required to have a value.
-    winsorize : int, optional
-        If specified, applies winsorization to the data after computing robust z-scores.
-        This can help reduce the influence of outliers.
     """
 
     def __init__(self,
@@ -365,83 +326,51 @@ class RobustZScore(BaseTransform):
                                                   window_type=self.window_type,
                                                   window_size=self.window_size,
                                                   min_periods=self.min_periods)
-        
+
+    @property
+    def inputs(self) -> list[str]:
+        return [self.input_col]
+
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'RobustZScore':
-        """Stateless fit: validates input and marks the transform as fitted."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
-        self.center_transformer.fit(df_input)
-        self.iqr_transformer.fit(df_input)
+        self.center_transformer.fit(df_input[[self.input_col]])
+        self.iqr_transformer.fit(df_input[[self.input_col]])
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the transformation.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
-    
+
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Computes the robust zscore for the input DataFrame or Series.
-        """
         df = X
+        work = df[[self.input_col]].copy()
 
-        # Center the data if specified
         if self.centering:
-            df = self.center_transformer.transform(df)
+            work = self.center_transformer.transform(work)
         else:
-            df['center'] = df[self.input_col]
+            work['center'] = work[self.input_col].astype("float64")
 
-        # Compute standard deviation
-        df = self.iqr_transformer.transform(df)
+        work = self.iqr_transformer.transform(work)
+        rz = (work['center'] / work['iqr'].replace(0, np.nan)).replace([np.inf, -np.inf], np.nan).astype("float64")
 
-        # Compute z-scores
-        df[self.output_col] = df['center'] / df['iqr'].replace(0, np.nan)
-
-        # Apply winsorization if specified
         if self.winsorize is not None:
-            df[self.output_col] = df[self.output_col].clip(lower=-self.winsorize, upper=self.winsorize)
+            rz = rz.clip(lower=-self.winsorize, upper=self.winsorize)
 
+        df[self.output_col] = rz
         return df
 
 
 class ModZScore(BaseTransform):
     """
     Computes the modified z-score using median and MAD (Median Absolute Deviation).
-
-    This transformation is useful for standardizing data while being robust to outliers.
-
-    Parameters
-    ----------
-    input_col : str, default 'close'
-        The column to be normalized.
-    output_col : str, default 'zscore'
-        The name for the computed modified z-score column.
-    axis : str, {'ts', 'cs'}, default 'ts'
-        Axis to normalize across: 'ts' = time series, 'cs' = cross-section.
-    centering : bool, default True
-        Whether to center the data before normalization. If True, subtracts the median.
-    window_type : str, {'ewm', 'rolling', 'expanding', 'fixed'}, default 'expanding'
-        Type of window: 'ewm', 'rolling', 'expanding', or 'fixed'.
-    window_size : int, default 30
-        Number of periods in the rolling window (ignored for fixed).
-    min_periods : int, default 1
-        Minimum number of observations in window required to have a value.
-    winsorize : int, optional
-        If specified, applies winsorization to the data after computing modified z-scores.
-        This can help reduce the influence of outliers.
     """
 
     def __init__(self,
@@ -454,7 +383,7 @@ class ModZScore(BaseTransform):
                  min_periods: int = 1,
                  winsorize: Optional[int] = None):
         super().__init__(name="ModZScore",
-                         description="Computes the modified z-score using median and MAD.")
+                         description="Computes a modified z-score using median and MAD.")
 
         self.input_col = input_col
         self.output_col = output_col
@@ -471,82 +400,58 @@ class ModZScore(BaseTransform):
                                          window_type=self.window_type,
                                          window_size=self.window_size,
                                          min_periods=self.min_periods)
+
         self.mad_transformer = MedianAbsoluteDeviation(input_col=self.input_col,
                                                        output_col='mad',
                                                        axis=self.axis,
                                                        window_type=self.window_type,
                                                        window_size=self.window_size,
                                                        min_periods=self.min_periods)
-        
+
+    @property
+    def inputs(self) -> list[str]:
+        return [self.input_col]
+
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'ModZScore':
-        """Stateless fit: validates input and marks the transform as fitted."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
-        self.center_transformer.fit(df_input)
-        self.mad_transformer.fit(df_input)
+        self.center_transformer.fit(df_input[[self.input_col]])
+        self.mad_transformer.fit(df_input[[self.input_col]])
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the transformation.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
-    
+
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Computes the modified zscore for the input DataFrame or Series.
-        """
         df = X
+        work = df[[self.input_col]].copy()
 
-        # Center the data if specified
         if self.centering:
-            df = self.center_transformer.transform(df)
+            work = self.center_transformer.transform(work)
         else:
-            df['center'] = df[self.input_col]
+            work['center'] = work[self.input_col].astype("float64")
 
-        # Compute standard deviation
-        df = self.mad_transformer.transform(df)
+        work = self.mad_transformer.transform(work)
+        mz = (work['center'] / work['mad'].replace(0, np.nan)).replace([np.inf, -np.inf], np.nan).astype("float64")
 
-        # Compute z-scores
-        df[self.output_col] = df['center'] / df['mad'].replace(0, np.nan)
-
-        # Apply winsorization if specified
         if self.winsorize is not None:
-            df[self.output_col] = df[self.output_col].clip(lower=-self.winsorize, upper=self.winsorize)
+            mz = mz.clip(lower=-self.winsorize, upper=self.winsorize)
 
+        df[self.output_col] = mz
         return df
 
 
 class Percentile(BaseTransform):
     """
     Computes the specified percentile over a time series or cross-section.
-
-    Parameters
-    ----------
-    input_col : str, default 'close'
-        The column to compute percentiles on.
-    output_col : str, default 'percentile'
-        The name for the computed percentile column.
-    axis : str, {'ts', 'cs'}, default 'ts'
-        Whether to compute time series ('ts') or cross-sectional ('cs') percentiles.
-    window_type : str, {'rolling', 'expanding', 'fixed'}, default 'expanding'
-        Type of window: 'rolling', 'expanding', or 'fixed'.
-    window_size : int, default 30
-        Number of periods in the rolling.
-    min_periods : int, default 1
-        Minimum number of observations in window required to have a value.
     """
 
     def __init__(self,
@@ -565,94 +470,88 @@ class Percentile(BaseTransform):
         self.window_type = window_type
         self.window_size = window_size
         self.min_periods = min_periods
-        
+
+    @property
+    def inputs(self) -> list[str]:
+        return [self.input_col]
+
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Percentile':
-        """Stateless fit: validates input and marks the transform as fitted."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
+        if self.axis == 'ts' and self.window_type == 'fixed':
+            s = df_input[self.input_col].astype("float64")
+            if isinstance(df_input.index, pd.MultiIndex):
+                self._fitted_params['sorted_ref'] = {
+                    k: np.sort(g.dropna().to_numpy(dtype="float64"))
+                    for k, g in s.groupby(level=1)
+                }
+            else:
+                self._fitted_params['sorted_ref'] = np.sort(s.dropna().to_numpy(dtype="float64"))
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the transformation.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
-    
+
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Computes the percentile for the input DataFrame or Series.
-        """
         df = X
         multiindex = isinstance(df.index, pd.MultiIndex)
 
         if self.axis == 'ts':
-            g = grouped(df)
+            if self.window_type == 'fixed' and 'sorted_ref' in self._fitted_params:
+                ref = self._fitted_params['sorted_ref']
+                if multiindex and isinstance(ref, dict):
+                    parts = []
+                    for k, grp in df[[self.input_col]].groupby(level=1, sort=False):
+                        arr = grp[self.input_col].to_numpy(dtype="float64")
+                        ref_k = ref.get(k, np.empty(0, dtype="float64"))
+                        parts.append(pd.Series(_empirical_pct_norm(arr, ref_k), index=grp.index))
+                    res_s = pd.concat(parts).reindex(df.index) if parts else pd.Series(dtype="float64", index=df.index)
+                    df[self.output_col] = res_s.astype("float64")
+                    return df
+                elif not multiindex and isinstance(ref, np.ndarray):
+                    arr = df[self.input_col].to_numpy(dtype="float64")
+                    df[self.output_col] = _empirical_pct_norm(arr, ref)
+                    return df
+
+            df_sub = df[[self.input_col]].sort_index()
+            g = grouped(df_sub)
 
             if self.window_type == 'rolling':
                 res = g.rolling(window=self.window_size, min_periods=self.min_periods).rank(pct=True)
-
             elif self.window_type == 'expanding':
                 res = g.expanding(min_periods=self.min_periods).rank(pct=True)
-
             elif self.window_type == 'fixed':
                 res = g.rank(pct=True)
-
             else:
                 raise ValueError(f"Unsupported window type: {self.window_type}")
 
-            # Drop level if MultiIndex
             if self.window_type != 'fixed':
                 res = maybe_droplevel(res, level=0)
 
-            df[self.output_col] = res[self.input_col]
+            df[self.output_col] = res[self.input_col].reindex(df.index).astype("float64")
             return df
 
         elif self.axis == 'cs':
-
             if not multiindex:
                 raise ValueError("Cross-sectional percentile ('cs') requires a MultiIndex DataFrame.")
-            else:
-                percentile = df.groupby(level=0).rank(pct=True)
-
-            df[self.output_col] = percentile[self.input_col]
-
+            df[self.output_col] = df.groupby(level=0)[self.input_col].rank(pct=True).astype("float64")
             return df
+
+        else:
+            raise ValueError(f"Unsupported axis: {self.axis}")
 
 
 class MinMaxScaler(BaseTransform):
     """
     Scales the data to a specified range, typically [0, 1].
-
-    This transformation is useful for normalizing data to a common scale.
-
-    Parameters
-    ----------
-    input_col : str, default 'close'
-        The column to be scaled.
-    output_col : str, default 'range'
-        The name for the computed scaled column.
-    axis : str, {'ts', 'cs'}, default 'ts'
-        Axis to normalize across: 'ts' = time series, 'cs' = cross-section.
-    centering : bool, default True
-        Whether to center the data before scaling. If True, subtracts the minimum.
-    window_type : str, {'ewm', 'rolling', 'expanding', 'fixed'}, default 'expanding'
-        Type of window: 'ewm', 'rolling', 'expanding', or 'fixed'.
-    window_size : int, default 30
-        Number of periods in the rolling window (ignored for fixed).
-    min_periods : int, default 1
-        Minimum number of observations in window required to have a value.
     """
 
     def __init__(self,
@@ -686,69 +585,50 @@ class MinMaxScaler(BaseTransform):
                                         window_size=self.window_size,
                                         min_periods=self.min_periods)
 
+    @property
+    def inputs(self) -> list[str]:
+        return [self.input_col]
+
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'MinMaxScaler':
-        """Stateless fit: validates input and marks the transform as fitted."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
-        self.center_transformer.fit(df_input)
-        self.range_transformer.fit(df_input)
+        self.center_transformer.fit(df_input[[self.input_col]])
+        self.range_transformer.fit(df_input[[self.input_col]])
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the transformation.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
-    
+
     def _transform(self, X: Union[pd.DataFrame, pd.Series]) -> pd.DataFrame:
-        """
-        Computes the min-max scaled values for the input DataFrame or Series.
-        """
         df = X
+        work = df[[self.input_col]].copy()
 
-        # Center the data if specified
         if self.centering:
-            df = self.center_transformer.transform(df)
+            work = self.center_transformer.transform(work)
         else:
-            df['center'] = df[self.input_col]
+            work['center'] = work[self.input_col].astype("float64")
 
-        # Compute standard deviation
-        df = self.range_transformer.transform(df)
+        work = self.range_transformer.transform(work)
 
-        # Compute z-scores
-        df[self.output_col] = df['center'] / df['range'].replace(0, np.nan)
-        # clip values to the range [0, 1]
-        df[self.output_col] = df[self.output_col] .clip(lower=0, upper=1)
+        mm = (work['center'] / work['range'].replace(0, np.nan)).replace([np.inf, -np.inf], np.nan).astype("float64")
+        if self.centering:
+            mm = mm.clip(lower=0.0, upper=1.0)
 
+        df[self.output_col] = mm
         return df
 
 
 class ATRScaler(BaseTransform):
     """
     Scales the data using the Average True Range (ATR).
-
-    This transformation is useful for normalizing data based on volatility.
-
-    Parameters
-    ----------
-    window_type : str, {'ewm', 'rolling', 'expanding', 'fixed'}, default 'expanding'
-        Type of window: 'ewm', 'rolling', 'expanding', or 'fixed'.
-    window_size : int, default 30
-        Number of periods in the rolling window (ignored for fixed).
-    min_periods : int, default 1
-        Minimum number of observations in window required to have a value.
     """
 
     def __init__(self,
@@ -778,54 +658,45 @@ class ATRScaler(BaseTransform):
                                                 window_type=self.window_type,
                                                 window_size=self.window_size,
                                                 min_periods=self.min_periods)
-        
+
+    @property
+    def inputs(self) -> list[str]:
+        return list(dict.fromkeys([self.input_col] + self.atr_transformer.inputs))
+
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'ATRScaler':
-        """Stateless fit: validates input and marks the transform as fitted."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
-        self._diff_transformer.fit(df_input)
-        self.center_transformer.fit(df_input)
-        self.atr_transformer.fit(df_input)
+        work = df_input[self.inputs].copy(deep=True)
+        diff_df = self._diff_transformer.fit_transform(work)
+        self.center_transformer.fit(diff_df[['diff']])
+        self.atr_transformer.fit(work)
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the transformation.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
-    
+
     def _transform(self, X: Union[pd.DataFrame, pd.Series]) -> pd.DataFrame:
-        """
-        Computes the ATR scaled values for the input DataFrame or Series.
-        """
         df = X
+        work = df[self.inputs].copy()
 
-        # Compute the difference
-        df = self._diff_transformer.transform(df)
+        work = self._diff_transformer.transform(work)
 
-        # Center the data if specified
         if self.centering:
-            df = self.center_transformer.transform(df)
+            center_df = self.center_transformer.transform(work[['diff']].copy())
+            center_s = center_df['center']
         else:
-            df['center'] = df[self.input_col]
+            center_s = work['diff'].astype("float64")
 
-        # Compute ATR
-        df = self.atr_transformer.transform(df)
-
-        # Compute ATR scaled values
-        df[self.output_col] = df['center'] / df['atr'].replace(0, np.nan)
+        atr_df = self.atr_transformer.transform(df[self.atr_transformer.inputs].copy())
+        df[self.output_col] = (center_s / atr_df['atr'].replace(0, np.nan)).replace([np.inf, -np.inf], np.nan).astype("float64")
 
         return df
 
@@ -833,25 +704,6 @@ class ATRScaler(BaseTransform):
 class PowerTransform(BaseTransform):
     """
     Applies power transforms ('box-cox' or 'yeo-johnson') to time series or cross-sectional data.
-
-    Parameters
-    ----------
-    input_col : str, default 'zscore'
-        The column to be transformed.
-    output_col : str, default 'power_zscore'
-        The name for the computed transformed column.
-    method : str, {'box-cox', 'yeo-johnson'}, default 'box-cox'
-        Power transformation method.
-    axis : str, {'ts', 'cs'}, default 'ts'
-        Axis along which to apply the transformation.
-    window_type : str, {'rolling', 'expanding', 'fixed'}, default 'expanding'
-        Type of window applied to the transformation.
-    window_size : int, default 30
-        Size of the moving window.
-    min_periods : int, default 2
-        Minimum periods for rolling/expanding windows.
-    adjustment : float, default 1e-6
-        Adjustment for non-positive values (required for box-cox).
     """
 
     def __init__(self,
@@ -873,93 +725,219 @@ class PowerTransform(BaseTransform):
         self.window_size = window_size
         self.min_periods = min_periods
         self.adjustment = adjustment
-        
+
+    @property
+    def inputs(self) -> list[str]:
+        return [self.input_col]
+
+    def _fit_single_pt(self, arr: np.ndarray):
+        valid = np.isfinite(arr)
+        if valid.sum() < 2:
+            return None
+        v = arr[valid]
+        if np.nanstd(v) == 0.0:
+            return None
+        min_v = float(np.min(v))
+        if self.method == 'box-cox':
+            v_in = (v - min_v + self.adjustment).reshape(-1, 1)
+        else:
+            v_in = v.reshape(-1, 1)
+        pt = PowerTransformer(method=self.method, standardize=True)
+        pt.fit(v_in)
+        return (pt, min_v)
+
+    def _apply_fitted_pt(self, arr: np.ndarray, fitted_entry) -> np.ndarray:
+        out = np.full(arr.shape[0], np.nan, dtype="float64")
+        if fitted_entry is None:
+            return out
+        pt, min_v = fitted_entry
+        valid = np.isfinite(arr)
+        if not np.any(valid):
+            return out
+        v = arr[valid]
+        if self.method == 'box-cox':
+            v_in = np.maximum(v - min_v + self.adjustment, self.adjustment).reshape(-1, 1)
+        else:
+            v_in = v.reshape(-1, 1)
+        out[valid] = pt.transform(v_in).ravel()
+        return out
+
+    def _safe_window_pt(self, arr: np.ndarray) -> np.ndarray:
+        out = np.full(arr.shape[0], np.nan, dtype="float64")
+        valid = np.isfinite(arr)
+        if valid.sum() < 2:
+            return out
+        v = arr[valid]
+        if np.std(v) == 0.0:
+            out[valid] = 0.0
+            return out
+        try:
+            if self.method == 'box-cox':
+                yt, _ = boxcox(v - np.min(v) + self.adjustment)
+            elif self.method == 'yeo-johnson':
+                yt, _ = yeojohnson(v)
+            else:
+                yt = power_transform(v.reshape(-1, 1), method=self.method, standardize=True).ravel()
+                out[valid] = yt
+                return out
+            sd = float(np.std(yt))
+            out[valid] = (yt - float(np.mean(yt))) / sd if sd > 0.0 else 0.0
+        except Exception:
+            v_in = (v - np.min(v) + self.adjustment).reshape(-1, 1) if self.method == 'box-cox' else v.reshape(-1, 1)
+            out[valid] = power_transform(v_in, method=self.method, standardize=True).ravel()
+        return out
+
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'PowerTransform':
-        """Stateless fit: validates input and marks the transform as fitted."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
+        if self.axis == 'ts' and self.window_type == 'fixed':
+            s = df_input[self.input_col].sort_index()
+            if isinstance(df_input.index, pd.MultiIndex):
+                self._fitted_params['pt_map'] = {
+                    k: self._fit_single_pt(g.to_numpy(dtype="float64"))
+                    for k, g in s.groupby(level=1)
+                }
+            else:
+                self._fitted_params['pt_single'] = self._fit_single_pt(s.to_numpy(dtype="float64"))
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the transformation.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
-    
+
+    def _batch_clean_pt_last(self, windows: np.ndarray) -> np.ndarray:
+        """Vectorized exact Box-Cox / Yeo-Johnson MLE standardized last-element evaluation on clean non-constant (M, K) windows."""
+        m_win, k_len = windows.shape
+        if self.method == 'box-cox':
+            x_pos = windows - windows.min(axis=1, keepdims=True) + self.adjustment
+            log_x = np.log(x_pos)
+            log_coef = log_x.sum(axis=1)
+
+            def _eval(lmb: np.ndarray):
+                lc = lmb[:, None]
+                near0 = np.abs(lc) < 1e-7
+                y = np.where(near0, log_x, np.expm1(np.clip(lc * log_x, -600.0, 600.0)) / np.where(near0, 1.0, lc))
+                var = np.var(y, axis=1)
+                llf = (lmb - 1.0) * log_coef - (k_len / 2.0) * np.log(np.maximum(var, 1e-300))
+                return y, llf
+        else:
+            pos = windows >= 0.0
+            log_p = np.where(pos, np.log1p(np.maximum(windows, 0.0)), 0.0)
+            log_n = np.where(~pos, np.log1p(np.maximum(-windows, 0.0)), 0.0)
+            log_coef = log_p.sum(axis=1) - log_n.sum(axis=1)
+
+            def _eval(lmb: np.ndarray):
+                lc = lmb[:, None]
+                tm = 2.0 - lc
+                near0 = np.abs(lc) < 1e-7
+                near2 = np.abs(tm) < 1e-7
+                yp = np.where(near0, log_p, np.expm1(np.clip(lc * log_p, -600.0, 600.0)) / np.where(near0, 1.0, lc))
+                yn = -np.where(near2, log_n, np.expm1(np.clip(tm * log_n, -600.0, 600.0)) / np.where(near2, 1.0, tm))
+                y = np.where(pos, yp, yn)
+                var = np.var(y, axis=1)
+                llf = (lmb - 1.0) * log_coef - (k_len / 2.0) * np.log(np.maximum(var, 1e-300))
+                return y, llf
+
+        phi = (np.sqrt(5.0) - 1.0) / 2.0
+        a = np.full(m_win, -5.0, dtype="float64")
+        b = np.full(m_win, 5.0, dtype="float64")
+        c = b - phi * (b - a)
+        d = a + phi * (b - a)
+        _, fc = _eval(c)
+        _, fd = _eval(d)
+        for _ in range(46):
+            go_left = fc > fd
+            a_next = np.where(go_left, a, c)
+            b_next = np.where(go_left, d, b)
+            c_next = np.where(go_left, b_next - phi * (b_next - a_next), d)
+            d_next = np.where(go_left, c, a_next + phi * (b_next - a_next))
+            a, b, c, d = a_next, b_next, c_next, d_next
+            _, fc = _eval(c)
+            _, fd = _eval(d)
+
+        lmb_opt = 0.5 * (a + b)
+        y_opt, _ = _eval(lmb_opt)
+        mu = y_opt.mean(axis=1)
+        sd = y_opt.std(axis=1)
+        out = np.where(sd > 0.0, (y_opt[:, -1] - mu) / sd, 0.0)
+
+        # Fallback to SciPy on any boundary / non-finite optima
+        edge_idx = np.where((np.abs(lmb_opt) > 4.95) | (~np.isfinite(out)))[0]
+        for idx in edge_idx:
+            out[idx] = self._safe_window_pt(windows[idx])[-1]
+        return out
+
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Applies the power transformation to the input DataFrame or Series.
-        """
-        df = X[[self.input_col]]
+        df = X[[self.input_col]].sort_index()
         multiindex = isinstance(df.index, pd.MultiIndex)
 
         if self.axis == 'ts':
-            df_unstacked = df.unstack() if multiindex else df
-            df_transformed = pd.DataFrame(index=df_unstacked.index, columns=df_unstacked.columns)
-
-            for col in df_unstacked.columns:
-                series = df_unstacked[col]
-
+            def _transform_1d(s: pd.Series, ticker_key=None) -> pd.Series:
+                arr = s.to_numpy(dtype="float64")
+                n = len(arr)
                 if self.window_type == 'rolling':
-                    out = []
-                    for i in range(self.window_size, len(series) + 1):
-                        window = series.iloc[i - self.window_size:i]
-                        adjusted = (window - window.min() + self.adjustment).to_frame() \
-                            if self.method == 'box-cox' else window.to_frame()
-                        transformed = power_transform(adjusted, method=self.method, standardize=True).flatten()
-                        out.append(transformed[-1])
-                    df_transformed.loc[df_transformed.index[-len(out):], col] = out
-
+                    res = np.full(n, np.nan, dtype="float64")
+                    if n >= self.window_size and self.window_size >= 2 and self.method in {'box-cox', 'yeo-johnson'}:
+                        wins = np.lib.stride_tricks.sliding_window_view(arr, self.window_size)
+                        all_fin = np.all(np.isfinite(wins), axis=1)
+                        non_const = np.ptp(np.where(np.isfinite(wins), wins, 0.0), axis=1) > 0.0
+                        fast_mask = all_fin & non_const
+                        out_w = np.full(len(wins), np.nan, dtype="float64")
+                        if np.any(fast_mask):
+                            out_w[fast_mask] = self._batch_clean_pt_last(wins[fast_mask])
+                        slow_idx = np.where((~fast_mask) & np.isfinite(wins[:, -1]))[0]
+                        for idx in slow_idx:
+                            out_w[idx] = self._safe_window_pt(wins[idx])[-1]
+                        res[self.window_size - 1:] = out_w
+                    else:
+                        for i in range(self.window_size, n + 1):
+                            w = arr[i - self.window_size:i]
+                            if np.isfinite(w[-1]):
+                                res[i - 1] = self._safe_window_pt(w)[-1]
+                    return pd.Series(res, index=s.index, dtype="float64")
                 elif self.window_type == 'expanding':
-                    out = []
-                    for i in range(self.min_periods, len(series) + 1):
-                        window = series.iloc[:i]
-                        adjusted = (window - window.min() + self.adjustment).to_frame() \
-                            if self.method == 'box-cox' else window.to_frame()
-                        transformed = power_transform(adjusted, method=self.method, standardize=True).flatten()
-                        out.append(transformed[-1])
-                    df_transformed.loc[df_transformed.index[-len(out):], col] = out
-
+                    res = np.full(n, np.nan, dtype="float64")
+                    for i in range(self.min_periods, n + 1):
+                        w = arr[:i]
+                        if np.isfinite(w[-1]):
+                            res[i - 1] = self._safe_window_pt(w)[-1]
+                    return pd.Series(res, index=s.index, dtype="float64")
                 elif self.window_type == 'fixed':
-                    adjusted = (series - series.min() + self.adjustment).to_frame() \
-                        if self.method == 'box-cox' else series.to_frame()
-                    transformed = power_transform(adjusted, method=self.method, standardize=True).flatten()
-                    df_transformed[col] = transformed
-
+                    if ticker_key is not None and 'pt_map' in self._fitted_params:
+                        entry = self._fitted_params['pt_map'].get(ticker_key)
+                        return pd.Series(self._apply_fitted_pt(arr, entry), index=s.index, dtype="float64")
+                    if ticker_key is None and 'pt_single' in self._fitted_params:
+                        return pd.Series(self._apply_fitted_pt(arr, self._fitted_params['pt_single']), index=s.index, dtype="float64")
+                    return pd.Series(self._safe_window_pt(arr), index=s.index, dtype="float64")
                 else:
                     raise ValueError(f"Unsupported window_type: {self.window_type}")
 
-            df_out = df_transformed.stack(future_stack=True).sort_index() if multiindex else df_transformed
-            X[self.output_col] = df_out[self.input_col].astype(float)
+            if multiindex:
+                parts = [_transform_1d(grp[self.input_col], ticker_key=k) for k, grp in df.groupby(level=1, sort=False)]
+                res_s = pd.concat(parts).reindex(X.index) if parts else pd.Series(dtype="float64", index=X.index)
+            else:
+                res_s = _transform_1d(df[self.input_col]).reindex(X.index)
+
+            X[self.output_col] = res_s.astype("float64")
             return X
 
         elif self.axis == 'cs':
-
-            if multiindex:
-                if self.method == 'box-cox':
-                    df = df - df.groupby(level=0).min() + self.adjustment
-                df = df.groupby(level=0, group_keys=False).apply(
-                    lambda x: pd.DataFrame(
-                        power_transform(x, method=self.method, standardize=True, copy=True),
-                        index=x.index, columns=x.columns
-                    )
-                )
-            else:
+            if not multiindex:
                 raise ValueError("Cross-sectional power transformation ('cs') requires a MultiIndex DataFrame.")
 
-            X[self.output_col] = df[self.input_col].astype(float)
+            parts = []
+            for _, grp in df.groupby(level=0, sort=False):
+                arr = grp[self.input_col].to_numpy(dtype="float64")
+                parts.append(pd.Series(self._safe_window_pt(arr), index=grp.index, dtype="float64"))
+            res_s = pd.concat(parts).reindex(X.index) if parts else pd.Series(dtype="float64", index=X.index)
+            X[self.output_col] = res_s.astype("float64")
             return X
 
         else:

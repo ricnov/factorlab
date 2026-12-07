@@ -92,11 +92,19 @@ class WindowTransform(BaseTransform):
             raise ValueError("window_size must be provided.")
         if window_size < 1:
             raise ValueError("window_size must be >= 1.")
-        if window_size > len(X):
+
+        is_multi = isinstance(X.index, pd.MultiIndex)
+        if is_multi:
+            unique_dates = X.index.get_level_values(0).unique().sort_values()
+            n_obs = len(unique_dates)
+        else:
+            unique_dates = None
+            n_obs = len(X)
+
+        if window_size > n_obs:
             raise ValueError("window_size exceeds data length.")
 
         results = []
-        n_obs = len(X)
         start_idx = window_size
         self._prev_fitted_params = None
         if self._output_collector is not None:
@@ -106,18 +114,25 @@ class WindowTransform(BaseTransform):
         pbar = tqdm(total_steps, desc="Window Computation", disable=not self.show_progress)
 
         for i in pbar:
-            if is_rolling:
-                window = X.iloc[i - window_size: i]
+            fill_until = min(i + self.step, n_obs + 1)
+            if is_multi:
+                win_dates = unique_dates[i - window_size: i] if is_rolling else unique_dates[:i]
+                tgt_dates = unique_dates[i - 1: fill_until - 1]
+                lvl0 = X.index.get_level_values(0)
+                window = X.loc[lvl0.isin(win_dates)]
+                target_slice = X.loc[lvl0.isin(tgt_dates)]
             else:
-                window = X.iloc[:i]
+                if is_rolling:
+                    window = X.iloc[i - window_size: i]
+                else:
+                    window = X.iloc[:i]
+                target_slice = X.iloc[i - 1: fill_until - 1]
 
             self.base_transform.fit(window)
 
             if self._prev_fitted_params is not None:
                 self.base_transform.align(self._prev_fitted_params)
 
-            fill_until = min(i + self.step, n_obs + 1)
-            target_slice = X.iloc[i - 1: fill_until - 1]
             res = self.base_transform.transform(target_slice)
             results.append(res)
 

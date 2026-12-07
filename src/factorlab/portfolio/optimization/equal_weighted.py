@@ -20,70 +20,48 @@ class EqualWeighted(PortfolioOptimizerBase):
 
     def _compute_estimators(self, returns: pd.DataFrame) -> Dict[str, Any]:
         """
-        Gathers necessary information (asset names, date) for the weight calculation.
-
-        Returns
-        -------
-        Dict[str, Any]
-            A dictionary containing the asset columns and the last date.
+        Gathers necessary information (asset names, optional cov_matrix for vol_target) for weight calculation.
         """
-        # drop missing returns to get valid asset list
+        import numpy as np
+
         returns = returns.dropna(axis=1, how='all')
+        assets = returns.columns.tolist()
+        cov_matrix = None
 
-        # risk estimator function
-        try:
-            risk_func = getattr(RiskMetrics, self.risk_estimator)
-        except AttributeError:
-            raise ValueError(
-                f"RiskMetrics has no method named '{self.risk_estimator}'. "
-                "Check available estimators."
-            )
+        if self.vol_target is not None:
+            try:
+                risk_func = getattr(RiskMetrics, self.risk_estimator)
+            except AttributeError:
+                raise ValueError(
+                    f"RiskMetrics has no method named '{self.risk_estimator}'. "
+                    "Check available estimators."
+                )
+            cov_matrix = risk_func(returns, **self.risk_estimator_params)
+            if isinstance(cov_matrix, pd.DataFrame):
+                assets = cov_matrix.columns.tolist()
 
-        # Execute the chosen risk estimator function
-        cov_matrix = risk_func(returns, **self.risk_estimator_params)
-
-        # assets and date
         return {
-            'assets': returns.dropna(axis=1, how='all').columns.tolist(),
-            'cov_matrix': cov_matrix
+            'assets': assets,
+            'cov_matrix': cov_matrix,
         }
 
     def _compute_weights(self,
                          estimators: Dict[str, Any],
-                         signals: pd.Series,
-                         current_weights: pd.Series  # required by interface but unused here
+                         signals: pd.Series = None,
+                         current_weights: pd.Series = None
                          ) -> pd.Series:
         """
         Computes the directional target weights based on equal weighting.
-
-        Parameters
-        ----------
-        estimators : Dict[str, Any]
-            Dictionary containing estimators calculated from historical returns.
-        signals : pd.Series
-            The strategy's directional view for the period.
-        current_weights : pd.Series
-            The weights currently held.
-
-        Returns
-        -------
-        pd.Series
-            The target weights for the period.
         """
-        # estimators dict
-        assets = estimators['assets']
+        import numpy as np
 
+        assets = estimators['assets']
         if not assets:
             raise ValueError("Asset list not found in estimators.")
 
-        # number of assets
-        num_assets = len(assets)
-        ew = 1.0 / num_assets
+        ew = pd.Series(1.0 / len(assets), index=assets, dtype=float)
+        if signals is None:
+            return ew
 
-        # ew series
-        ew = pd.Series(ew, index=assets)
-
-        # target weights
-        target_weights = signals.multiply(ew, axis=0)
-
-        return target_weights.reindex(assets)
+        sig = signals.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        return sig * ew

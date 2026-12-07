@@ -165,9 +165,10 @@ class MinVolOptimizer(PortfolioOptimizerBase):
 
         if self.apply_signal and signals is not None:
             sig = signals.reindex(asset_names).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-            # Only clip solver dust for long-only GMV; preserve negative hedge signs when min_weight < 0
             base_w = mv_weights.clip(lower=0.0) if self.min_weight >= 0.0 else mv_weights
-            target = sig * base_w
+            # Negative directional signals must never multiply a negative GMV hedge leg into a positive long weight
+            tilted_vals = np.where(sig.to_numpy(dtype=float) < 0.0, sig.to_numpy(dtype=float) * np.abs(base_w.to_numpy(dtype=float)), sig.to_numpy(dtype=float) * base_w.to_numpy(dtype=float))
+            target = pd.Series(tilted_vals, index=asset_names, dtype=float)
             return target if target.abs().sum() > 0.0 else pd.Series(0.0, index=asset_names, dtype=float)
 
         return mv_weights

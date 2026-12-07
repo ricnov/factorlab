@@ -38,37 +38,30 @@ class Energy(TrendFactor):
         """
         Computes the energy signal.
         """
-        # price change
-        price_transform = LogReturn(lags=self.window_size, input_col=self.input_col)
-        speed = price_transform.compute(df)  # / np.sqrt(self.window_size)
-        speed = speed[['ret']]
+        # price change (speed c)
+        sub = df[[self.input_col]]
+        speed_s = LogReturn(lags=self.window_size, input_col=self.input_col, output_col='speed').compute(sub)['speed']
 
-        # ret
-        ret = LogReturn(lags=1, input_col=self.input_col).compute(df)
-        ret = ret[['ret']]
+        # 1-period log returns for mass estimation
+        ret = LogReturn(lags=1, input_col=self.input_col, output_col='ret').compute(sub)[['ret']]
 
-        # mass
-        if self.mass_method == 'std':  # volatility
-            mass = Dispersion(method='std', window_type=self.window_type, window_size=self.scaling_window).compute(ret)
-            mass = mass[['std']]
+        win_type = self.window_type if self.window_type in ('rolling', 'expanding', 'ewm') else 'rolling'
+        if self.mass_method == 'std':
+            mass_s = Dispersion(input_col='ret', method='std', window_type=win_type, window_size=self.scaling_window).compute(ret)['std'].abs()
         else:
-            # VaR
-            left_tail = Dispersion(method='quantile',
+            q_win = 'expanding' if win_type == 'expanding' else 'rolling'
+            left_tail = Dispersion(input_col='ret',
+                                   method='quantile',
                                    q=self.perc,
-                                   window_type=self.window_type,
-                                   window_size=self.scaling_window).compute(ret) * -1
-            left_tail = left_tail[['quantile']]
-            right_tail = Dispersion(method='quantile',
-                                    q=1 - self.perc,
-                                    window_type=self.window_type,
-                                    window_size=self.scaling_window).compute(ret)
-            right_tail = right_tail[['quantile']]
+                                   window_type=q_win,
+                                   window_size=self.scaling_window).compute(ret)['quantile'].abs()
+            right_tail = Dispersion(input_col='ret',
+                                    method='quantile',
+                                    q=1.0 - self.perc,
+                                    window_type=q_win,
+                                    window_size=self.scaling_window).compute(ret)['quantile'].abs()
+            mass_s = pd.Series(np.where(speed_s > 0, left_tail, right_tail), index=speed_s.index, dtype="float64")
 
-            mass = pd.DataFrame(np.where(speed > 0, left_tail, right_tail), speed.index, speed.columns)
-
-        # energy
-        trend_df = speed.multiply(mass.values, axis=0)
-        # rename column
-        trend_df.columns = ['trend']
-
-        return trend_df[['trend']]
+        # Directional kinetic energy: sign(c) * m * c^2 = m * c * |c|
+        energy_s = mass_s * speed_s * speed_s.abs()
+        return energy_s.to_frame('trend')

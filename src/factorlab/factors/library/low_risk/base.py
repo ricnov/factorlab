@@ -155,12 +155,12 @@ class LowRiskFactor(Factor, ABC):
 
         # compute trend
         lr_df = self._compute_low_risk(df)
+        lr_s = lr_df.iloc[:, -1] if isinstance(lr_df, pd.DataFrame) else lr_df
+        lr_s = lr_s.astype("float64")
 
-        # flip sign if needed
         if self.sign_flip:
-            lr_df = lr_df * -1
+            lr_s = lr_s * -1.0
 
-        # add to original df
-        X[self._generate_name()] = lr_df.iloc[:, -1]
+        X[self._generate_name()] = lr_s
 
         return X

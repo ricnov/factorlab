@@ -3,6 +3,7 @@ import pandas as pd
 import numpy as np
 
 from factorlab.targets.expected_returns import ReturnEstimators
+from tests.conftest import DATA_DIR, load_binance_spot_csv, load_us_real_rates_csv
 
 
 @pytest.fixture
@@ -10,10 +11,11 @@ def btc_spot_ret():
     """
     Fixture for BTC OHLCV prices.
     """
-    # read csv from datasets/data
-    df = pd.read_csv("../../datasets/data/binance_spot_prices.csv",
-                     index_col=['date', 'ticker'],
-                     parse_dates=['date'])
+    csv_path = DATA_DIR / "binance_spot_prices.csv"
+    if csv_path.exists():
+        df = pd.read_csv(csv_path, index_col=['date', 'ticker'], parse_dates=['date'])
+        return df.loc[:, 'BTC', :]['close'].pct_change()
+    df = load_binance_spot_csv(include_volume=False)
     return df.loc[:, 'BTC', :]['close'].pct_change()
 
 
@@ -22,10 +24,7 @@ def risk_free_rates():
     """
     Fixture for US real rates data.
     """
-    # read csv from datasets/data
-    return pd.read_csv("../../datasets/data/us_real_rates_10y_monthly.csv",
-                       index_col=['date'],
-                       parse_dates=['date']).loc[:, 'US_Rates_3M'] / 100
+    return load_us_real_rates_csv()
 
 
 class TestReturnEstimators:
@@ -176,11 +175,12 @@ class TestReturnEstimators:
         self.default_ret_est_instance.window_size = 10
         self.default_ret_est_instance.rolling_sortino()
 
-        # values
-        assert (self.default_ret_est_instance.exp_returns == (self.default_ret_est_instance.returns.rolling(
-            window=self.default_ret_est_instance.window_size).mean() / self.default_ret_est_instance.returns[
-            self.default_ret_est_instance.returns < 0].rolling(
-            window=self.default_ret_est_instance.window_size, min_periods=2).std()).iloc[-1]).all()
+        # values (true LPM2 Sortino: rolling mean / sqrt(rolling mean of min(r, 0)^2))
+        r = self.default_ret_est_instance.returns
+        w = self.default_ret_est_instance.window_size
+        downside_rms = np.sqrt((np.minimum(r, 0.0) ** 2).rolling(window=w).mean()).replace(0.0, np.nan)
+        expected = (r.rolling(window=w).mean() / downside_rms).iloc[-1]
+        assert np.allclose(self.default_ret_est_instance.exp_returns, expected, equal_nan=True)
 
         # dtypes
         assert isinstance(self.default_ret_est_instance.exp_returns.iloc[0],  np.float64)

@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from typing import Union
 
@@ -21,27 +22,15 @@ class Sign(BaseSignal):
         self.input_col = input_col
         self.output_col = output_col
 
-    def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Assigns a signal based on the sign of the score column.
-        """
-        df = X.copy()
-
-        # 3. Initialize signal column to 0 (Neutral)
-        df[self.output_col] = 0.0
-
-        # 4. Assign Long Signal (1)
-        df.loc[df[self.input_col] > 0, self.output_col] = 1.0
-
-        # 5. Assign Short Signal (-1)
-        df.loc[df[self.input_col] < 0, self.output_col] = -1.0
-
-        return df[self.output_col]
+    def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.Series:
+        s = X[self.input_col].astype("float64")
+        out = pd.Series(np.where(s.isna(), np.nan, np.sign(s)), index=X.index, name=self.output_col, dtype="float64")
+        return out
 
 
 class DiscreteZScoreSignal(BaseSignal):
     """
-    Generates a discrete signal (-1, 0, 1) based on cross-sectional Z-score thresholds.
+    Generates a discrete signal (-1, 0, 1) based on Z-score thresholds.
     """
 
     def __init__(self,
@@ -62,22 +51,13 @@ class DiscreteZScoreSignal(BaseSignal):
         if long_z_score <= short_z_score:
             raise ValueError("long_z_score must be greater than short_z_score.")
 
-    def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Calculates the cross-sectional Z-score for the score column at each time step and assigns a signal.
-        """
-        df = X.copy()
-
-        # 3. Initialize signal column to 0 (Neutral)
-        df[self.output_col] = 0.0
-
-        # 4. Assign Long Signal (1)
-        df.loc[df[self.input_col] >= self.long_z_score, self.output_col] = 1.0
-
-        # 5. Assign Short Signal (-1)
-        df.loc[df[self.input_col] <= self.short_z_score, self.output_col] = -1.0
-
-        return df[self.output_col]
+    def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.Series:
+        s = X[self.input_col].astype("float64")
+        sig = pd.Series(0.0, index=X.index, name=self.output_col, dtype="float64")
+        sig.loc[s >= self.long_z_score] = 1.0
+        sig.loc[s <= self.short_z_score] = -1.0
+        sig.loc[s.isna()] = np.nan
+        return sig
 
 
 class DiscreteQuantileSignal(BaseSignal):
@@ -98,91 +78,95 @@ class DiscreteQuantileSignal(BaseSignal):
         self.output_col = output_col
         self.axis = axis
 
-    def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Calculates quantile thresholds along the specified axis (CS or TS) and assigns a signal.
-        """
-        df = X.copy()
+    def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.Series:
+        s_sorted = X[self.input_col].sort_index().astype("float64")
 
-        if self.axis == 'cs' and isinstance(df.index, pd.MultiIndex):
-            top_quantile = df.groupby(level=0)[self.input_col].transform('max')
-            bottom_quantile = df.groupby(level=0)[self.input_col].transform('min')
-        elif isinstance(df.index, pd.MultiIndex):
-            top_quantile = df.groupby(level=1, group_keys=False)[self.input_col].apply(lambda s: s.expanding().max())
-            bottom_quantile = df.groupby(level=1, group_keys=False)[self.input_col].apply(lambda s: s.expanding().min())
+        if self.axis == 'cs':
+            if not isinstance(s_sorted.index, pd.MultiIndex):
+                raise ValueError("Cross-section axis requires a MultiIndex DataFrame.")
+            top_quantile = s_sorted.groupby(level=0).transform('max')
+            bottom_quantile = s_sorted.groupby(level=0).transform('min')
+        elif isinstance(s_sorted.index, pd.MultiIndex):
+            top_quantile = s_sorted.groupby(level=1, group_keys=False).apply(lambda g: g.expanding().max())
+            bottom_quantile = s_sorted.groupby(level=1, group_keys=False).apply(lambda g: g.expanding().min())
         else:
-            top_quantile = df[self.input_col].expanding().max()
-            bottom_quantile = df[self.input_col].expanding().min()
+            top_quantile = s_sorted.expanding().max()
+            bottom_quantile = s_sorted.expanding().min()
 
-        # signal col
-        df[self.output_col] = 0.0
+        sig = pd.Series(0.0, index=s_sorted.index, name=self.output_col, dtype="float64")
+        has_spread = top_quantile > bottom_quantile
+        sig.loc[has_spread & (s_sorted == top_quantile)] = 1.0
+        sig.loc[has_spread & (s_sorted == bottom_quantile)] = -1.0
+        sig.loc[s_sorted.isna()] = np.nan
 
-        # long signal
-        df.loc[df[self.input_col] == top_quantile, self.output_col] = 1.0
-
-        # short signal
-        df.loc[df[self.input_col] == bottom_quantile, self.output_col] = -1.0
-
-        return df[self.output_col]
+        return sig.reindex(X.index)
 
 
 class DiscreteRankSignal(BaseSignal):
     """
-    Generates a discrete signal (-1, 0, 1) based on cross-sectional or time-series quantile thresholds.
-
-    Parameters
-    ----------
-    input_col : str
-        The name of the input column containing the rank values.
-    n_assets : int
-        The number of top/bottom assets to assign long/short signals.
-    output_col : str
-        The name of the output column to store the generated signals.
-    axis : str, {'ts', 'cs'}
-        The axis along which to compute the ranks. If 'ts', computes across time series;
-        if 'cs', computes across cross-sections.
-
+    Generates a discrete signal (-1, 0, 1) selecting the top and bottom `n_assets` by rank.
     """
 
     def __init__(self,
                  input_col: str = 'rank',
                  n_assets: int = 10,
                  output_col: str = 'signal',
-                 axis: str = 'ts',
+                 axis: str = 'cs',
+                 window_size: int = 30,
                  **kwargs):
 
         super().__init__(input_col=input_col, output_col=output_col, axis=axis, **kwargs)
         self.name = "RankSignal"
         self.description = "Generates a discrete trading signal from rank thresholds."
         self.score_col = input_col
-        self.n_assets = n_assets
+        self.n_assets = int(n_assets)
         self.output_col = output_col
         self.axis = axis
+        self.window_size = int(window_size)
+        if self.n_assets < 1:
+            raise ValueError("n_assets must be >= 1.")
 
-    def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Calculates quantile thresholds along the specified axis (CS or TS) and assigns a signal.
-        """
-        if not self._is_fitted:
-            raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
-
+    def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.Series:
         df = to_dataframe(X).copy()
         self.validate_inputs(df)
+        s_sorted = df[self.input_col].sort_index().astype("float64")
 
-        if self.axis == 'ts':
-            raise NotImplementedError(f"Time-series axis not implemented for RankSignal. Use 'cs' axis instead or "
-                                      f"QuantileSignal or ZScoreSignal for time-series signals.")
+        if self.axis == 'cs':
+            if not isinstance(s_sorted.index, pd.MultiIndex):
+                raise ValueError("Cross-section axis ('cs') requires a MultiIndex DataFrame.")
+            cs_count = s_sorted.groupby(level=0).transform('count')
+            s_valid = s_sorted.where(cs_count >= 2 * self.n_assets)
+
+            rank_desc = s_valid.groupby(level=0).rank(ascending=False, method='max')
+            rank_asc = s_valid.groupby(level=0).rank(ascending=True, method='max')
+            cs_min = s_valid.groupby(level=0).transform('min')
+            cs_max = s_valid.groupby(level=0).transform('max')
+            has_spread = cs_max > cs_min
+
+            sig = pd.Series(0.0, index=s_sorted.index, name=self.output_col, dtype="float64")
+            is_long = has_spread & (rank_desc <= self.n_assets)
+            is_short = has_spread & (rank_asc <= self.n_assets)
+            sig.loc[is_long & ~is_short] = 1.0
+            sig.loc[is_short & ~is_long] = -1.0
+            sig.loc[s_valid.isna()] = np.nan
+            return sig.reindex(X.index)
         else:
-            # cs axis
-            # check cs count, drop if not enough assets
-            df = df[df.groupby(level=0).transform('count') > 2 * self.n_assets].dropna()
+            def _ts_rank_sig(g: pd.Series) -> pd.Series:
+                min_p = max(2, 2 * self.n_assets)
+                w_count = g.rolling(self.window_size, min_periods=min_p).count()
+                w_rank = g.rolling(self.window_size, min_periods=min_p).rank(method='average')
+                w_min = g.rolling(self.window_size, min_periods=min_p).min()
+                w_max = g.rolling(self.window_size, min_periods=min_p).max()
+                has_spread = w_max > w_min
+                out = pd.Series(0.0, index=g.index, dtype="float64")
+                out.loc[has_spread & (w_rank > (w_count - self.n_assets))] = 1.0
+                out.loc[has_spread & (w_rank <= self.n_assets)] = -1.0
+                out.loc[w_rank.isna() | g.isna()] = np.nan
+                return out
 
-            df['lower_thresh'] = df[self.input_col].groupby(level=0).transform('min') + self.n_assets
-            df['upper_thresh'] = df[self.input_col].groupby(level=0).transform('max') - self.n_assets
-
-            # signal col
-            df[self.output_col] = 0.0
-            df.loc[df[self.input_col] >= df['upper_thresh'], self.output_col] = 1.0
-            df.loc[df[self.input_col] <= df['lower_thresh'], self.output_col] = -1.0
-
-        return df.drop(columns=['lower_thresh', 'upper_thresh'])[self.output_col]
+            if isinstance(s_sorted.index, pd.MultiIndex):
+                parts = [_ts_rank_sig(grp) for _, grp in s_sorted.groupby(level=1, sort=False)]
+                sig = pd.concat(parts).reindex(X.index) if parts else pd.Series(dtype="float64", index=X.index)
+            else:
+                sig = _ts_rank_sig(s_sorted).reindex(X.index)
+            return sig.rename(self.output_col)

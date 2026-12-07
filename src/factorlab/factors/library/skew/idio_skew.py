@@ -29,7 +29,7 @@ class ISkew(SkewFactor):
     """
 
     def __init__(self,
-                 factor_cols: Union[str, List[str]],
+                 factor_cols: Union[str, List[str]] = 'market',
                  **kwargs):
         super().__init__(**kwargs)
         self.name = 'ISkew'
@@ -38,37 +38,15 @@ class ISkew(SkewFactor):
 
     @property
     def inputs(self) -> List[str]:
-        """
-        Required input columns.
-        Override in subclasses as needed.
-        """
         return [self.return_col] + self.factor_cols
 
     def _compute_skew(self, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Computes the skewness factor based on the initialized method.
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            The input DataFrame containing the required columns.
-
-        Returns
-        -------
-        pd.DataFrame
-            A new DataFrame with the computed skewness values in the specified output column.
-
-        Raises
-        ------
-        ValueError
-            If the input DataFrame is missing the required columns for computation.
-        """
-        # idiosyncratic returns
+        ols_win_type = 'expanding' if self.window_type == 'expanding' else 'rolling'
         idio_ret = IdiosyncraticReturns(return_col=self.return_col,
                                         factor_cols=self.factor_cols,
                                         model='linear',
                                         incl_alpha=True,
-                                        window_type='rolling',
+                                        window_type=ols_win_type,
                                         window_size=self.window_size).compute(df)
 
         skew_df = Skewness(input_col='idio_ret',

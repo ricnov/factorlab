@@ -48,25 +48,32 @@ class MaxMin(SkewFactor):
         pd.DataFrame
             A DataFrame with the computed extreme-return factor.
         """
-        # Group the DataFrame by asset identifier
-        g = grouped(df)
+        df_sub = df[[self.return_col]].sort_index()
+        g = grouped(df_sub)
+        min_p = min(int(self.n_top), self.window_size) if (self.n_top is not None and self.n_top > 1) else self.window_size
+        w = g.expanding(min_periods=min_p) if self.window_type == 'expanding' else g.rolling(self.window_size, min_periods=min_p)
 
-        # Compute the rolling maximum
         if self.n_top is not None and self.n_top > 1:
-            # Compute the average of the top n returns in the rolling window
-            max_ret = g.rolling(self.window_size).apply(lambda x: np.mean(np.sort(x)[-self.n_top:]), raw=False)
-            min_ret = g.rolling(self.window_size).apply(lambda x: np.mean(np.sort(x)[:self.n_top]), raw=False).abs()
+            n_top = int(self.n_top)
+
+            def _top_mean(x: np.ndarray) -> float:
+                fin = x[np.isfinite(x)]
+                if len(fin) < n_top:
+                    return np.nan
+                return float(np.mean(np.sort(fin)[-n_top:]))
+
+            def _bot_mean(x: np.ndarray) -> float:
+                fin = x[np.isfinite(x)]
+                if len(fin) < n_top:
+                    return np.nan
+                return float(np.mean(np.sort(fin)[:n_top]))
+
+            max_ret = w.apply(_top_mean, raw=True)
+            min_ret = w.apply(_bot_mean, raw=True).abs()
         else:
-            max_ret = g.rolling(self.window_size).max()
-            min_ret = g.rolling(self.window_size).min().abs()
+            max_ret = w.max()
+            min_ret = w.min().abs()
 
-        # Compute max - abs(min)
-        max_min_ret = max_ret - min_ret.abs()
-        # Drop the first level of the MultiIndex
-        max_min_ret = maybe_droplevel(max_min_ret, level=0)
-
-        # rename the column to 'skew'
-        max_min_ret['skew'] = max_min_ret[self.return_col]
-
-        return max_min_ret[['skew']]
+        max_min_ret = maybe_droplevel(max_ret - min_ret, level=0).reindex(df.index)
+        return max_min_ret[[self.return_col]].rename(columns={self.return_col: 'skew'})
 

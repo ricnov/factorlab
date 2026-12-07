@@ -139,10 +139,11 @@ class LiquidityFactor(Factor, ABC):
         """
         df = X.copy()
 
-        # compute trend
+        # compute liquidity
         liq_df = self._compute_liquidity(df)
 
-        # add to original df
-        X[self._generate_name()] = liq_df
+        # add to original df honoring subclass output_col when defined
+        out_col = getattr(self, "output_col", None) or self._generate_name()
+        X[out_col] = liq_df
 
         return X

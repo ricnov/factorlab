@@ -38,32 +38,36 @@ class RSI(TrendFactor):
         """
         Computes the RSI indicator.
         """
-        price_transform = LogReturn(lags=1, output_col='ret')
-        chg = price_transform.compute(df)
+        import numpy as np
 
-        # get up and down days
-        up = chg.where(chg > 0).fillna(0)
-        down = abs(chg.where(chg < 0).fillna(0))
+        price_transform = LogReturn(input_col=self.input_col, lags=1, output_col='_rsi_ret')
+        ret_s = price_transform.compute(df[[self.input_col]])['_rsi_ret']
 
-        # up over down
-        rs_up = WindowSmoother(input_cols='ret',
+        up = ret_s.clip(lower=0.0).to_frame('up')
+        down = (-ret_s.clip(upper=0.0)).to_frame('down')
+
+        rs_up = WindowSmoother(input_cols='up',
+                               output_cols='up_sm',
                                window_type=self.window_type,
                                window_size=self.window_size,
-                               central_tendency=self.central_tendency).compute(up)
-        rs_down = WindowSmoother(input_cols='ret',
+                               central_tendency=self.central_tendency).compute(up)['up_sm']
+        rs_down = WindowSmoother(input_cols='down',
+                                 output_cols='down_sm',
                                  window_type=self.window_type,
                                  window_size=self.window_size,
-                                 central_tendency=self.central_tendency).compute(down)
+                                 central_tendency=self.central_tendency).compute(down)['down_sm']
 
-        rs = rs_up.iloc[:, -1] / rs_down.iloc[:, -1]
+        both_na = rs_up.isna() | rs_down.isna()
+        both_zero = (~both_na) & (rs_up == 0.0) & (rs_down == 0.0)
+        down_zero = (~both_na) & (~both_zero) & (rs_down == 0.0)
 
-        # normalization to remove inf 0 div
-        rs = 100 - (100 / (1 + rs))
-        # signal
+        with np.errstate(divide='ignore', invalid='ignore'):
+            ratio = rs_up / rs_down.replace(0.0, np.nan)
+            rsi = 100.0 - (100.0 / (1.0 + ratio))
+
+        rsi = rsi.where(~down_zero, 100.0).where(~both_zero, 50.0).where(~both_na, np.nan)
+
         if self.signal:
-            rs = (rs - 50)/50
+            rsi = (rsi - 50.0) / 50.0
 
-        # rsi
-        trend_df = to_dataframe(rs, name='trend')
-
-        return trend_df[['trend']]
+        return to_dataframe(rsi, name='trend')[['trend']]

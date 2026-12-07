@@ -121,9 +121,10 @@ class PCAWrapper:
         pcs: np.ndarray
             Principal components with first PC sign corrected.
         """
-        # check sign of first PC
-        if np.dot(pcs[:, 0], np.mean(self.data_window, axis=1)) < 0:
-            pcs *= -1
+        # check sign of first PC (flip only PC1, preserving higher PCs)
+        if pcs.shape[1] > 0 and np.dot(pcs[:, 0], np.mean(self.data_window, axis=1)) < 0:
+            pcs = pcs.copy()
+            pcs[:, 0] *= -1
 
         return pcs
 
@@ -206,10 +207,11 @@ class PCAWrapper:
                 else:
                     out = np.vstack([out, self.pcs[-1]])
 
+        self.data_window = self.data.copy()
         self.pcs = out
 
         # add index and cols if available
-        if self.index is not None:
+        if self.index is not None and self.pcs is not None:
             self.pcs = pd.DataFrame(self.pcs, index=self.index[-self.pcs.shape[0]:])
 
         return self.pcs
@@ -250,10 +252,11 @@ class PCAWrapper:
             else:
                 out = np.vstack([out, self.expl_var_ratio])
 
+        self.data_window = self.data.copy()
         self.expl_var_ratio = out
 
         # add index and cols if available
-        if self.expl_var_ratio is not None:
+        if self.index is not None and self.expl_var_ratio is not None:
             self.expl_var_ratio = pd.DataFrame(self.expl_var_ratio, index=self.index[-self.expl_var_ratio.shape[0]:])
 
         return self.expl_var_ratio
@@ -302,10 +305,11 @@ class PCAWrapper:
                 else:
                     out = np.vstack([out, self.pcs[-1]])
 
+        self.data_window = self.data.copy()
         self.pcs = out
 
         # add index and cols if available
-        if self.index is not None:
+        if self.index is not None and self.pcs is not None:
             self.pcs = pd.DataFrame(self.pcs, index=self.index[-self.pcs.shape[0]:], columns=range(self.pcs.shape[1]))
 
         return self.pcs
@@ -346,10 +350,11 @@ class PCAWrapper:
             else:
                 out = np.vstack([out, self.expl_var_ratio])
 
+        self.data_window = self.data.copy()
         self.expl_var_ratio = out
 
         # add index and cols if available
-        if self.index is not None:
+        if self.index is not None and self.expl_var_ratio is not None:
             self.expl_var_ratio = pd.DataFrame(self.expl_var_ratio, index=self.index[-self.expl_var_ratio.shape[0]:])
 
         return self.expl_var_ratio
@@ -417,11 +422,8 @@ class R2PCA:
         # drop missing values
         clean_df = window_df.dropna(how='all').dropna(axis=1, how='any')
         # check if enough data
-        if clean_df.empty or clean_df.shape[1] < (self.n_components or 1):
+        if clean_df.empty or clean_df.shape[1] < 1:
             raise ValueError("Not enough data after cleaning missing values for PCA computation.")
-
-        # n components
-        self.n_components = min(clean_df.shape) if self.n_components is None else self.n_components
 
         return clean_df
 
@@ -463,6 +465,8 @@ class R2PCA:
         eigenvecs : np.ndarray
             Loadings matrix with PC1 sign corrected.
         """
+        if eigenvecs.shape[1] == 0:
+            return eigenvecs
         # compute PC1 time series
         pc1_loadings = eigenvecs[:, 0]
         pc1_ts = np.dot(window_data.values, pc1_loadings)
@@ -470,9 +474,10 @@ class R2PCA:
         # compute market proxy (cross-sectional mean at each time t)
         market_proxy = window_data.mean(axis=1).values
 
-        # Direct alignment check
-        if np.dot(pc1_ts, market_proxy) < 0:  # if dot product negative, flip sign
-            eigenvecs *= -1
+        # Direct alignment check (flip ONLY PC1, leaving PC2..PCk intact)
+        if np.dot(pc1_ts, market_proxy) < 0:
+            eigenvecs = eigenvecs.copy()
+            eigenvecs[:, 0] *= -1
 
         return eigenvecs
 
@@ -486,8 +491,9 @@ class R2PCA:
         # normalize data
         norm_df = self._normalize_data(clean_df)
 
-        # fit PCA
-        pca = PCA(n_components=self.n_components, svd_solver=self.svd_solver, **self.pca_kwargs)
+        # fit PCA without overwriting self.n_components
+        k_eff = min(norm_df.shape) if self.n_components is None else min(min(norm_df.shape), self.n_components)
+        pca = PCA(n_components=k_eff, svd_solver=self.svd_solver, **self.pca_kwargs)
         pca.fit(norm_df)
 
         # raw eigenvectors from fit
@@ -545,57 +551,66 @@ class R2PCA:
     def align_and_correct(self,
                           current_ev: np.ndarray,
                           clean_columns: pd.Index,
-                          ref_ev: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+                          ref_ev: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         Maps current eigenvectors to the full universe and corrects for ordering and
-        sign flips using fast NumPy-based mapping.
+        sign flips using Hungarian matching onto reference component slots.
 
         Parameters
         ----------
         current_ev: np.ndarray
-            Current eigenvectors (N_clean x K)
+            Current eigenvectors (N_clean x K_curr)
         clean_columns: pd.Index
             Columns corresponding to current eigenvectors.
         ref_ev: Optional[np.ndarray]
-            Reference eigenvectors for alignment (N_total x K)
+            Reference eigenvectors for alignment (N_total x K_ref)
 
         Returns
         -------
         aligned_ev: np.ndarray
-            Aligned and sign-corrected eigenvectors (N_total x K)
+            Aligned and sign-corrected eigenvectors (N_total x max(K_ref, K_curr)) with NaN on unmatched slots
+        col_map: np.ndarray
+            Index of current eigenvector assigned to each reference slot (-1 if unmatched)
+        similarities: np.ndarray
+            Cosine/dot similarity for each reference slot (NaN if unmatched)
         """
-        # create mapping indices
         clean_indices = [self.ticker_to_idx[col] for col in clean_columns]
-
-        # map to full universe: (N_total x K) matrix using NumPy indexing
         n_total = self.df.shape[1]
         n_comps = current_ev.shape[1]
-        full_ev_np = np.zeros((n_total, n_comps))
+        full_ev_np = np.zeros((n_total, n_comps), dtype=float)
         full_ev_np[clean_indices, :] = current_ev
 
         if ref_ev is None:
-            # If no reference, similarity is 1.0 (perfect match with self)
-            return full_ev_np, np.arange(n_comps), np.ones(n_comps)
+            return full_ev_np, np.arange(n_comps, dtype=int), np.ones(n_comps, dtype=float)
 
-        # project current vectors onto reference vectors to find the best match
-        corr_matrix = np.dot(full_ev_np.T, ref_ev)
+        k_ref = ref_ev.shape[1]
+        k_out = max(k_ref, n_comps)
+        ref_clean = np.nan_to_num(ref_ev, nan=0.0)
+        if k_ref < k_out:
+            ref_pad = np.zeros((n_total, k_out), dtype=float)
+            ref_pad[:, :k_ref] = ref_clean
+        else:
+            ref_pad = ref_clean
+
+        # Rows = reference slots (k_out), Cols = current components (n_comps)
+        corr_matrix = np.dot(ref_pad.T, full_ev_np)
         cost_matrix = -np.abs(corr_matrix)
         row_ind, col_ind = linear_sum_assignment(cost_matrix)
 
-        # Extract the absolute correlation for the best matches
-        similarities = np.abs(corr_matrix[row_ind, col_ind])
+        reordered_ev = np.full((n_total, k_out), np.nan, dtype=float)
+        col_map = np.full(k_out, -1, dtype=int)
+        similarities = np.full(k_out, np.nan, dtype=float)
 
-        # reorder current eigenvectors to match reference
-        reordered_ev = full_ev_np[:, col_ind]
+        for r, c in zip(row_ind, col_ind):
+            vec = full_ev_np[:, c].copy()
+            ref_vec = ref_pad[:, r]
+            if np.linalg.norm(ref_vec) > 1e-12 and np.dot(vec, ref_vec) < 0:
+                vec *= -1.0
+            reordered_ev[:, r] = vec
+            col_map[r] = int(c)
+            similarities[r] = float(np.abs(corr_matrix[r, c]))
 
-        # sign consistency
-        # vectorized dot product for each column pair to check for sign flips
-        for j in range(reordered_ev.shape[1]):
-            # use dot product of the column against the corresponding reference column
-            if np.dot(reordered_ev[:, j], ref_ev[:, j]) < 0:
-                reordered_ev[:, j] *= -1
-
-        return reordered_ev, col_ind, similarities
+        return reordered_ev, col_map, similarities
 
     def get_rolling_results(self, window_size: int, step: int = 1, show_progress: bool = True) -> None:
         """
@@ -609,59 +624,59 @@ class R2PCA:
             Step size for filling results. For example, step=5 will compute PCA every 5 days and
             forward-fill results for the intermediate days.
         """
-        # check window size
         if window_size > len(self.df):
             raise ValueError("Window size exceeds data length.")
 
-        # pre-compute window and asset counts, target components, and dates for indexing
         n_windows = len(self.df) - window_size + 1
         n_assets = self.df.shape[1]
         target_k = self.n_components if self.n_components is not None else n_assets
         dates = self.df.index[window_size - 1:]
 
-        # Pre-allocate arrays for results to ensure consistent shapes and efficient memory usage
         all_pcs = np.full((n_windows, target_k), np.nan)
         all_ev_ratios = np.full((n_windows, target_k), np.nan)
         all_similarities = np.full((n_windows, target_k), np.nan)
         all_eigenvecs = np.full((n_windows * n_assets, target_k), np.nan)
 
-        # reference eigenvectors
         ref_ev = None
         universe_cols = self.df.columns
 
-        # Progress bar with step
         loop_iterator = tqdm(range(0, n_windows, step),
                              desc=f"Rolling PCA (Step={step})",
                              disable=not show_progress)
 
-        # Main loop through windows with step
         for i in loop_iterator:
-            # window data and normalization
             window_raw = self.df.iloc[i: i + window_size]
             clean_df = self._get_clean_window_data(window_raw)
             norm_df = self._normalize_data(clean_df)
 
-            # pre-compute stats for intermediate day standardization
             window_mean = clean_df.mean()
             window_std = clean_df.std().replace(0, 1)
 
-            # Fit PCA
             k_eff = min(min(norm_df.shape), target_k)
             pca = PCA(n_components=k_eff, svd_solver=self.svd_solver, **self.pca_kwargs)
             pca.fit(norm_df)
 
-            # Sign correction and alignment
             current_raw_ev = pca.components_.T
             current_raw_ev = self.correct_pc1_sign(current_raw_ev, norm_df)
             corrected_ev, col_map, sims = self.align_and_correct(current_raw_ev, norm_df.columns, ref_ev)
-            ref_ev = corrected_ev.copy()
 
-            # Indexing setup
+            if ref_ev is None:
+                ref_ev = corrected_ev.copy()
+            else:
+                k_out = corrected_ev.shape[1]
+                new_ref = np.zeros((n_assets, k_out), dtype=float)
+                new_ref[:, :ref_ev.shape[1]] = ref_ev
+                matched_slots = col_map >= 0
+                new_ref[:, matched_slots] = corrected_ev[:, matched_slots]
+                ref_ev = new_ref
+
             clean_indices = universe_cols.get_indexer(norm_df.columns)
             n_comp_found = corrected_ev.shape[1]
             aligned_ev_clean = corrected_ev[clean_indices, :n_comp_found]
+            matched_slots = col_map >= 0
+            mapped_ratios = np.full(n_comp_found, np.nan, dtype=float)
+            mapped_ratios[matched_slots] = pca.explained_variance_ratio_[col_map[matched_slots]]
 
-            # sub-loop for step filling
             fill_until = min(i + step, n_windows)
             for j in range(i, fill_until):
                 if j == i:
@@ -671,19 +686,16 @@ class R2PCA:
                     raw_row = self.df.iloc[day_idx][norm_df.columns]
                     norm_row_values = ((raw_row - window_mean) / window_std).values
 
-                # project to get PCs
-                proj_pc = np.dot(norm_row_values, aligned_ev_clean)
+                proj_pc = np.full(n_comp_found, np.nan, dtype=float)
+                if np.any(matched_slots):
+                    proj_pc[matched_slots] = np.dot(norm_row_values, aligned_ev_clean[:, matched_slots])
 
-                # storage with dynamic broadcasting
-                all_pcs[j, :proj_pc.shape[0]] = proj_pc
-                mapped_ratios = pca.explained_variance_ratio_[col_map]
-                all_ev_ratios[j, :mapped_ratios.shape[0]] = mapped_ratios
+                all_pcs[j, :n_comp_found] = proj_pc
+                all_ev_ratios[j, :n_comp_found] = mapped_ratios
                 all_similarities[j, :sims.shape[0]] = sims
-                # Store eigenvectors for the current window (same for all days in the step)
                 start_idx = j * n_assets
                 all_eigenvecs[start_idx: start_idx + n_assets, :n_comp_found] = corrected_ev
 
-        # format outputs
         pc_cols = [f"PC{k + 1}" for k in range(target_k)]
         self.pcs = pd.DataFrame(all_pcs, index=dates, columns=pc_cols)
         self.expl_var_ratio = pd.DataFrame(all_ev_ratios, index=dates, columns=pc_cols)
@@ -706,85 +718,78 @@ class R2PCA:
             Step size for filling results. For example, step=5 will compute PCA every 5 days and
             forward-fill results for the intermediate days.
         """
-        # check min_periods
         if min_obs > len(self.df):
             raise ValueError("min_periods exceeds data length.")
 
-        # pre-compute window and asset counts, target components, and dates for indexing
         n_windows = len(self.df) - min_obs + 1
         n_assets = self.df.shape[1]
         target_k = self.n_components if self.n_components is not None else n_assets
         dates = self.df.index[min_obs - 1:]
 
-        # Pre-allocate arrays
         all_pcs = np.full((n_windows, target_k), np.nan)
         all_ev_ratios = np.full((n_windows, target_k), np.nan)
         all_similarities = np.full((n_windows, target_k), np.nan)
         all_eigenvecs = np.full((n_windows * n_assets, target_k), np.nan)
 
-        # reference eigenvectors
         ref_ev = None
         universe_cols = self.df.columns
 
-        # Progress bar with step
         loop_iterator = tqdm(range(0, n_windows, step),
                              desc=f"Expanding PCA (Step={step})",
                              disable=not show_progress)
 
-        # Main loop through windows with step
         for i in loop_iterator:
-            # --- EXPANDING WINDOW CHANGE ---
-            # Fixed start at 0, expanding end at i + min_periods
             window_raw = self.df.iloc[: i + min_obs]
             clean_df = self._get_clean_window_data(window_raw)
             norm_df = self._normalize_data(clean_df)
 
-            # pre-compute stats for intermediate day standardization
             window_mean = clean_df.mean()
             window_std = clean_df.std().replace(0, 1)
 
-            # Fit PCA
             k_eff = min(min(norm_df.shape), target_k)
             pca = PCA(n_components=k_eff, svd_solver=self.svd_solver, **self.pca_kwargs)
             pca.fit(norm_df)
 
-            # Sign correction and alignment
             current_raw_ev = pca.components_.T
             current_raw_ev = self.correct_pc1_sign(current_raw_ev, norm_df)
             corrected_ev, col_map, sims = self.align_and_correct(current_raw_ev, norm_df.columns, ref_ev)
-            ref_ev = corrected_ev.copy()
 
-            # Indexing setup
+            if ref_ev is None:
+                ref_ev = corrected_ev.copy()
+            else:
+                k_out = corrected_ev.shape[1]
+                new_ref = np.zeros((n_assets, k_out), dtype=float)
+                new_ref[:, :ref_ev.shape[1]] = ref_ev
+                matched_slots = col_map >= 0
+                new_ref[:, matched_slots] = corrected_ev[:, matched_slots]
+                ref_ev = new_ref
+
             clean_indices = universe_cols.get_indexer(norm_df.columns)
             n_comp_found = corrected_ev.shape[1]
             aligned_ev_clean = corrected_ev[clean_indices, :n_comp_found]
+            matched_slots = col_map >= 0
+            mapped_ratios = np.full(n_comp_found, np.nan, dtype=float)
+            mapped_ratios[matched_slots] = pca.explained_variance_ratio_[col_map[matched_slots]]
 
-            # sub-loop for step filling
             fill_until = min(i + step, n_windows)
             for j in range(i, fill_until):
                 if j == i:
                     norm_row_values = norm_df.iloc[-1].values
                 else:
-                    # --- EXPANDING WINDOW CHANGE ---
-                    # The current day is always at index min_periods - 1 + j
                     day_idx = min_obs - 1 + j
                     raw_row = self.df.iloc[day_idx][norm_df.columns]
                     norm_row_values = ((raw_row - window_mean) / window_std).values
 
-                # project to get PCs
-                proj_pc = np.dot(norm_row_values, aligned_ev_clean)
+                proj_pc = np.full(n_comp_found, np.nan, dtype=float)
+                if np.any(matched_slots):
+                    proj_pc[matched_slots] = np.dot(norm_row_values, aligned_ev_clean[:, matched_slots])
 
-                # storage with dynamic broadcasting
-                all_pcs[j, :proj_pc.shape[0]] = proj_pc
-                mapped_ratios = pca.explained_variance_ratio_[col_map]
-                all_ev_ratios[j, :mapped_ratios.shape[0]] = mapped_ratios
+                all_pcs[j, :n_comp_found] = proj_pc
+                all_ev_ratios[j, :n_comp_found] = mapped_ratios
                 all_similarities[j, :sims.shape[0]] = sims
-
-                # Store eigenvectors
                 start_idx = j * n_assets
                 all_eigenvecs[start_idx: start_idx + n_assets, :n_comp_found] = corrected_ev
 
-        # format outputs
         pc_cols = [f"PC{k + 1}" for k in range(target_k)]
         self.pcs = pd.DataFrame(all_pcs, index=dates, columns=pc_cols)
         self.expl_var_ratio = pd.DataFrame(all_ev_ratios, index=dates, columns=pc_cols)
@@ -912,7 +917,8 @@ class PPCA:
                  min_obs: int = 10,
                  min_feat: int = 5,
                  n_components: Optional[int] = None,
-                 thresh: float = 1E-4
+                 thresh: float = 1E-4,
+                 random_state: Optional[int] = None
                  ):
         """
         Initialize PPCA object.
@@ -929,6 +935,8 @@ class PPCA:
             Number of principal components.
         thresh: float, default 1E-4
             Threshold for convergence.
+        random_state: int, optional
+            Optional seed for reproducible EM initialization.
         """
         self.n_cols = None
         self.n_rows = None
@@ -936,11 +944,14 @@ class PPCA:
         self.tot_missing_vals = None
         self.missing_vals = None
         self.index = None
+        self._centered_init = None
+        self._imputed_centered = None
         self.raw_data = data
         self.min_obs = min_obs
         self.min_feat = min_feat
+        self.random_state = random_state
         self.data = self.preprocess_data()
-        self.n_components = min(self.data.shape) if n_components is None else n_components
+        self.n_components = min(self.data.shape) if n_components is None else min(min(self.data.shape), n_components)
         self.thresh = thresh
         self.data_window = self.data.copy()
         self.eigenvecs = None
@@ -955,97 +966,106 @@ class PPCA:
         Returns
         -------
         data: np.array
-            Expected complete data
+            Centered initial data with missing values imputed to 0.
         """
-        # convert to np.array
         if isinstance(self.raw_data, pd.DataFrame):
-            self.data = self.raw_data.to_numpy(dtype=np.float64)
-            self.index = self.raw_data.dropna(thresh=self.min_obs, axis=1).dropna(thresh=self.min_feat).index
+            arr = self.raw_data.to_numpy(dtype=np.float64).copy()
+            raw_idx = self.raw_data.index
         elif isinstance(self.raw_data, np.ndarray):
-            self.data = self.raw_data
-            self.index = None
+            arr = self.raw_data.astype(np.float64, copy=True)
+            raw_idx = None
         else:
-            raise ValueError(f"Data must be pd.DataFrame or np.array.")
+            raise ValueError("Data must be pd.DataFrame or np.array.")
 
-        # remove cols with less than min obs
-        valid_cols = np.sum(~np.isnan(self.data), axis=0) >= self.min_obs
-        self.data = self.data[:, valid_cols]
-        # remove rows with less than min features
-        valid_rows = np.sum(~np.isnan(self.data), axis=1) >= self.min_feat
-        self.data = self.data[valid_rows]
+        arr[~np.isfinite(arr)] = np.nan
 
-        # compute missing vals
-        self.missing_vals = np.isnan(self.data)
-        self.tot_missing_vals = np.sum(self.missing_vals)
-        # impute mean val for missing vals in features
-        self.feature_means = np.nanmean(self.data, axis=0)
+        valid_cols = np.sum(~np.isnan(arr), axis=0) >= self.min_obs
+        arr = arr[:, valid_cols]
+        valid_rows = np.sum(~np.isnan(arr), axis=1) >= self.min_feat
+        arr = arr[valid_rows]
+        self.index = raw_idx[valid_rows] if raw_idx is not None else None
 
-        # set n_rows, n_cols
-        self.n_rows, self.n_cols = self.data.shape
+        if arr.size == 0 or arr.shape[0] == 0 or arr.shape[1] == 0:
+            raise ValueError("No observations/features remain after min_obs and min_feat filtering.")
 
-        # reconstructed data
-        self.data = self.data - np.tile(self.feature_means, (self.n_rows, 1))
+        self.missing_vals = np.isnan(arr)
+        self.tot_missing_vals = int(np.sum(self.missing_vals))
+        self.feature_means = np.nanmean(arr, axis=0)
+        self.n_rows, self.n_cols = arr.shape
+
+        centered = arr - self.feature_means
         if self.tot_missing_vals > 0:
-            self.data[self.missing_vals] = 0
+            centered[self.missing_vals] = 0.0
 
+        self._centered_init = centered.copy()
+        self._imputed_centered = centered.copy()
+        self.data = centered.copy()
         return self.data
 
-    def em_algo(self) -> np.array:
+    def em_algo(self, max_iter: int = 500) -> np.array:
         """
         EM algorithm.
 
         Returns
         -------
         C: np.array
-            Data matrix.
+            Factor loading subspace matrix (n_cols x n_components).
         """
-        # initialize
-        C = np.random.normal(loc=0.0, scale=1.0, size=(self.n_cols, self.n_components))
+        work = self._centered_init.copy()
+        rng = np.random.default_rng(self.random_state)
+        C = rng.normal(loc=0.0, scale=1.0, size=(self.n_cols, self.n_components))
         CtC = C.T @ C
-        X = self.data @ C @ np.linalg.inv(CtC)
+        X = work @ C @ np.linalg.pinv(CtC)
         recon_data = X @ C.T
-        recon_data[self.missing_vals] = 0
-        ss = np.sum((recon_data - self.data) ** 2) / (self.n_rows * self.n_cols - self.tot_missing_vals)
+        if self.tot_missing_vals > 0:
+            recon_data[self.missing_vals] = 0.0
+        denom_obs = max(1, self.n_rows * self.n_cols - self.tot_missing_vals)
+        ss = max(float(np.sum((recon_data - work) ** 2) / denom_obs), 1e-15)
 
-        # EM Iterations
         count = 1
         old = np.inf
-        threshold = self.thresh  # min relative change in obj. fcn to continue
-        while count:
-            Sx = np.linalg.inv(np.identity(self.n_components) + CtC / ss)  # E-step, covariances
-            ss_old = ss
+        threshold = self.thresh
+        eye_k = np.identity(self.n_components)
+
+        while count and count <= max_iter:
+            Sx = np.linalg.pinv(eye_k + CtC / ss)
+            ss_old = max(float(ss), 1e-15)
             if self.tot_missing_vals > 0:
                 proj = X @ C.T
-                self.data[self.missing_vals] = proj[self.missing_vals]
-            # E-step: expected values
-            X = self.data @ C @ Sx / ss
-            # M-step: update parameters
-            SumXtX = X.T @ X
-            C = self.data.T @ X @ (SumXtX + self.n_rows * Sx).T @ \
-                np.linalg.inv(((SumXtX + self.n_rows * Sx) @ (SumXtX + self.n_rows * Sx).T))
-            CtC = C.T @ C
-            ss = (np.sum((X @ C.T - self.data) ** 2) + self.n_rows * np.sum(CtC * Sx) + self.tot_missing_vals
-                  * ss_old) / (self.n_rows * self.n_cols)
+                work[self.missing_vals] = proj[self.missing_vals]
 
-            # transform Sx det into np longdouble to deal with high dimensionality
-            Sx_det = np.min(Sx).astype(np.longdouble) ** np.shape(Sx)[0] * np.linalg.det(Sx / np.min(Sx))
-            objective = (
-                    self.n_rows * self.n_cols
-                    + self.n_rows * (
-                            self.n_cols * np.log(ss, where=ss > 0)
-                            + np.trace(Sx) - np.log(Sx_det, where=Sx_det > 0)
-                    )
-                    + np.trace(SumXtX) - self.tot_missing_vals
-                    * np.log(ss_old, where=ss_old > 0)
+            X = (work @ C @ Sx) / ss_old
+            SumXtX = X.T @ X
+            M = SumXtX + self.n_rows * Sx
+            C = (work.T @ X) @ np.linalg.pinv(M)
+            CtC = C.T @ C
+            ss = max(
+                float(
+                    (np.sum((X @ C.T - work) ** 2) + self.n_rows * np.sum(CtC * Sx) + self.tot_missing_vals * ss_old)
+                    / (self.n_rows * self.n_cols)
+                ),
+                1e-15,
             )
-            rel_ch = np.abs(1 - objective / old)
+
+            sign_sx, logdet_sx = np.linalg.slogdet(Sx)
+            if sign_sx <= 0 or not np.isfinite(logdet_sx):
+                eigs_sx = np.clip(np.linalg.eigvalsh(0.5 * (Sx + Sx.T)), 1e-18, None)
+                logdet_sx = float(np.sum(np.log(eigs_sx)))
+
+            objective = (
+                self.n_rows * self.n_cols
+                + self.n_rows * (self.n_cols * np.log(ss) + np.trace(Sx) - logdet_sx)
+                + np.trace(SumXtX)
+                - self.tot_missing_vals * np.log(ss_old)
+            )
+            rel_ch = np.abs(1.0 - objective / old) if np.isfinite(old) and abs(old) > 1e-15 else np.inf
             old = objective
 
-            # check convergence
             count += 1
             if rel_ch < threshold and count > 5:
                 count = 0
 
+        self._imputed_centered = work
         return C
 
     def decompose(self) -> np.array:
@@ -1055,21 +1075,25 @@ class PPCA:
         Returns
         -------
         C: np.array
-            Decomposed data matrix.
+            Orthonormalized subspace matrix.
         """
-        # initialize EM algo
+        if getattr(self, "_C_subspace", None) is not None and self.eigenvecs is not None and self.eigenvals is not None:
+            return self._C_subspace
+
         C = self.em_algo()
-        # cov matrix
         C = orth(C)
-        cov_matrix = np.cov((self.data @ C).T)
-        # eigen decomp
-        eigenvals, eigenvecs = np.linalg.eig(cov_matrix)
-        # sort
+        if C.shape[1] == 0:
+            C = np.eye(self.n_cols, self.n_components)
+        proj = self._imputed_centered @ C
+        cov_matrix = np.atleast_2d(np.cov(proj, rowvar=False))
+        eigenvals, eigenvecs = np.linalg.eigh(0.5 * (cov_matrix + cov_matrix.T))
+        eigenvals = np.clip(eigenvals.real, 0.0, None)
         idx = np.argsort(eigenvals)[::-1]
-        self.eigenvecs = eigenvecs[:, idx]
+        self.eigenvecs = eigenvecs[:, idx].real
         self.eigenvals = eigenvals[idx]
-        # add data mean to expected complete data
-        self.data = self.data + np.tile(self.feature_means, (self.n_rows, 1))
+        # Reconstructed expected complete data in original feature units (idempotent across calls)
+        self.data = self._imputed_centered + self.feature_means
+        self._C_subspace = C
 
         return C
 
@@ -1082,18 +1106,15 @@ class PPCA:
         eig: np.array
             Eigenvectors.
         """
-        # decompose
         C = self.decompose()
-        # flip sign
         C = np.dot(C, self.eigenvecs)
 
-        # normalize the eigenvectors
-        norm_eig = C.T / np.linalg.norm(C.T, axis=1, keepdims=True)
-        # identify indices to flip based on the largest absolute values
+        norms = np.linalg.norm(C.T, axis=1, keepdims=True)
+        norms = np.where(norms > 1e-15, norms, 1.0)
+        norm_eig = C.T / norms
         flip_indices = np.argmax(np.abs(norm_eig), axis=1)
-        # sign
         sign = np.sign(C.T[np.arange(len(norm_eig)), flip_indices].reshape(-1, 1))
-        # flip the sign of the corresponding eigenvectors
+        sign = np.where(sign == 0.0, 1.0, sign)
         eig = (C.T * sign).T
 
         return eig
@@ -1107,13 +1128,11 @@ class PPCA:
         pcs: np.array or pd.DataFrame
             Principal components.
         """
-        # get eig
         eig = self.get_eigenvectors()
-        # transform pcs
-        pcs = np.dot(self.data, eig)
+        # Project centered expected complete data (not uncentered self.data!)
+        pcs = np.dot(self._imputed_centered, eig)
         pcs = pcs[:, :self.n_components]
 
-        # add index and cols if available
         if self.index is not None:
             pcs = pd.DataFrame(pcs, index=self.index[-pcs.shape[0]:], columns=range(pcs.shape[1]))
 
@@ -1128,9 +1147,8 @@ class PPCA:
         var_exp: np.array
             Explained variance ratio.
         """
-        # decompose
         self.decompose()
-        # compute expl var
-        self.expl_var_ratio = self.eigenvals / np.sum(self.eigenvals)
+        tot_var = float(np.sum(self.eigenvals))
+        self.expl_var_ratio = (self.eigenvals / tot_var) if tot_var > 1e-15 else np.zeros_like(self.eigenvals)
 
         return self.expl_var_ratio[: self.n_components]

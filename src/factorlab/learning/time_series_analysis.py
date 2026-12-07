@@ -35,7 +35,14 @@ def rolling_window(
     for i in range(n_rows - w_sz + 1):
         window_slice = work.iloc[i : i + w_sz] if is_pandas else work[i : i + w_sz]
         if inspect.isfunction(callable_obj) or (callable(callable_obj) and not inspect.isclass(callable_obj)):
-            res = callable_obj(window_slice, *args, **kwargs)
+            call_args = (method, *args) if method is not None else args
+            try:
+                sig_fn = inspect.signature(callable_obj).parameters
+                fn_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_fn.values())
+                fn_kw = dict(kwargs) if fn_has_varkw else {k: v for k, v in kwargs.items() if k in sig_fn}
+            except (TypeError, ValueError):
+                fn_kw = dict(kwargs)
+            res = callable_obj(window_slice, *call_args, **fn_kw)
         elif inspect.isclass(callable_obj) and method is not None:
             sig_init = inspect.signature(callable_obj.__init__).parameters
             init_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_init.values())
@@ -79,92 +86,78 @@ def rolling_window(
     return list_rows
 
 
-def expanding_window(callable_obj: Callable, data: Union[pd.DataFrame, np.ndarray], min_obs: int, *args,
-                     method: Optional[str] = None, **kwargs) -> Any:
-    """
-    Computes expanding window function.
+def expanding_window(
+    callable_obj: Callable,
+    data: Union[pd.DataFrame, pd.Series, np.ndarray],
+    min_obs: int,
+    method: Optional[str] = None,
+    *args,
+    **kwargs,
+) -> Any:
+    """Applies a callable or (class, method) over chronological expanding windows of `data`."""
+    is_pandas = isinstance(data, (pd.DataFrame, pd.Series))
+    work = data.sort_index() if is_pandas else np.asarray(data)
+    n_rows = work.shape[0]
+    m_obs = int(min_obs)
+    if n_rows < 1 or m_obs > n_rows or m_obs < 1:
+        raise ValueError(f"min_obs must be in [1, {n_rows}], got {min_obs}.")
 
-    Parameters
-    ----------
-    callable_obj: Callable
-        Function or class to be implemented as rolling window.
-    data: DataFrame or np.ndarray
-        DataFrame or array with data.
-    min_obs: int
-        Minimum number of observations in the expanding window.
-    method: str, default None
-        Method to be applied to callable_obj.
-    *args: Optional arguments, for function.
-    **kwargs: Optional keyword arguments, for function.
+    df_rows, arr_rows, list_rows = [], [], []
+    tuple_acc: Optional[List[list]] = None
+    out_kind: Optional[str] = None
 
-    Returns
-    -------
-    out: np.array
-        Output from function applied to rolling window.
-
-    """
-    # check min obs
-    if min_obs > data.shape[0]:
-        raise ValueError(f"Minimum observations {min_obs} is greater than length of data {data.shape[0]}.")
-    if min_obs < 1:
-        raise ValueError(f"Minimum observations {min_obs} must be greater than 0.")
-
-    # output
-    out = None
-
-    # loop through rows of df
-    for row in range(min_obs, data.shape[0] + 1):
-
-        # get results from callable
-        if inspect.isfunction(callable_obj):
-            res = callable_obj(data[:row], *args, **kwargs)
+    for row in range(m_obs, n_rows + 1):
+        window_slice = work.iloc[:row] if is_pandas else work[:row]
+        if inspect.isfunction(callable_obj) or (callable(callable_obj) and not inspect.isclass(callable_obj)):
+            call_args = (method, *args) if method is not None else args
+            try:
+                sig_fn = inspect.signature(callable_obj).parameters
+                fn_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_fn.values())
+                fn_kw = dict(kwargs) if fn_has_varkw else {k: v for k, v in kwargs.items() if k in sig_fn}
+            except (TypeError, ValueError):
+                fn_kw = dict(kwargs)
+            res = callable_obj(window_slice, *call_args, **fn_kw)
         elif inspect.isclass(callable_obj) and method is not None:
-            # extract relevant kwargs for the class and method
-            class_kwargs = {k: v for k, v in kwargs.items() if hasattr(callable_obj, k)}
-            method_kwargs = {k: v for k, v in kwargs.items() if hasattr(callable_obj(data[:row],
-                                                                                     **class_kwargs), method)}
-            res = getattr(callable_obj(data[:row], **class_kwargs), method)(**method_kwargs)
+            sig_init = inspect.signature(callable_obj.__init__).parameters
+            init_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_init.values())
+            init_kw = dict(kwargs) if init_has_varkw else {k: v for k, v in kwargs.items() if k in sig_init}
+            inst = callable_obj(window_slice, **init_kw)
+            meth = getattr(inst, method)
+            sig_meth = inspect.signature(meth).parameters
+            meth_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_meth.values())
+            meth_kw = dict(kwargs) if meth_has_varkw else {k: v for k, v in kwargs.items() if k in sig_meth}
+            res = meth(*args, **meth_kw)
         else:
-            raise TypeError(f"Object {callable_obj} is not a function or class. If class, method must be specified.")
+            raise TypeError("callable_obj must be a callable or (class + method).")
 
-        # pd.dataframe
         if isinstance(res, pd.DataFrame):
-            if row == min_obs:
-                out = pd.DataFrame(res.iloc[-1]).T
-            else:
-                out = pd.concat([out, pd.DataFrame(res.iloc[-1]).T])
+            out_kind = "df"
+            if len(res) > 0:
+                df_rows.append(res.iloc[[-1]])
+        elif isinstance(res, pd.Series):
+            out_kind = "series"
+            idx_label = window_slice.index[-1] if is_pandas else row - 1
+            df_rows.append(pd.DataFrame([res.to_numpy()], index=[idx_label], columns=res.index))
+        elif isinstance(res, np.ndarray):
+            out_kind = "ndarray"
+            arr_rows.append(res.reshape(1, -1) if res.ndim <= 1 else res[-1:])
+        elif isinstance(res, tuple):
+            out_kind = "tuple"
+            if tuple_acc is None:
+                tuple_acc = [[] for _ in range(len(res))]
+            for slot, item in enumerate(res):
+                tuple_acc[slot].append(item)
+        else:
+            out_kind = "list"
+            list_rows.append(res)
 
-        # pd.series
-        if isinstance(res, pd.Series):
-            if row == min_obs:
-                out = pd.DataFrame(res, columns=[data[:row].index[-1]]).T
-            else:
-                out = pd.concat([out, pd.DataFrame(res, columns=[data[:row].index[-1]]).T])
-
-        # np array
-        if isinstance(res, np.ndarray):
-            if row == min_obs:
-                if len(res.shape) == 1:
-                    out = res.reshape(1, -1)
-                else:
-                    out = res[-1]
-            else:
-                # add output to array
-                if len(res.shape) == 1:  # reshape to 2d arr
-                    res = res.reshape(1, -1)
-                out = np.vstack([out, res[-1]])
-
-        # list
-        if isinstance(res, list):
-            pass
-            # TODO: add condition to check if first output
-
-        # tuple
-        if isinstance(res, tuple):
-            pass
-            # TODO: add condition to check if first output is tuple
-
-    return out
+    if out_kind in {"df", "series"}:
+        return pd.concat(df_rows, axis=0) if df_rows else pd.DataFrame()
+    if out_kind == "ndarray":
+        return np.vstack(arr_rows) if arr_rows else np.empty((0, 0), dtype=float)
+    if out_kind == "tuple" and tuple_acc is not None:
+        return tuple(tuple_acc)
+    return list_rows
 
 
 def add_lags(data: Union[pd.DataFrame, pd.Series], n_lags: int) -> pd.DataFrame:
@@ -251,6 +244,8 @@ class TimeSeriesAnalysis:
         window_size: int, default 365
             Size of rolling or expanding window (number of observations).
         """
+        self._raw_target = target.copy() if hasattr(target, 'copy') else target
+        self._raw_features = features.copy() if (features is not None and hasattr(features, 'copy')) else features
         self.target = target
         self.features = features
         self.log = log
@@ -260,6 +255,9 @@ class TimeSeriesAnalysis:
         self.window_type = window_type
         self.window_size = window_size
         self.data = None
+        self._clean_data = None
+        self._clean_target = None
+        self._clean_features = None
         self.index = None
         self.freq = None
         self.model = {}
@@ -275,24 +273,32 @@ class TimeSeriesAnalysis:
         data: pd.DataFrame
             DataFrame with preprocessed time series data.
         """
-        # check data type
-        if isinstance(self.features, pd.Series):
-            self.features = self.features.to_frame()
+        tgt = self._raw_target.copy() if hasattr(self._raw_target, 'copy') else self._raw_target
+        feats = self._raw_features.copy() if (self._raw_features is not None and hasattr(self._raw_features, 'copy')) else self._raw_features
 
-        # # log
-        # if self.log:
-        #     self.target = Transform(self.target).log()
-        #     if self.features is not None:
-        #         self.features = Transform(self.features).log()
-        #
-        # # diff
-        # if self.diff:
-        #     self.target = Transform(self.target).diff().dropna()
-        #     if self.features is not None:
-        #         self.features = Transform(self.features).diff().dropna()
+        if isinstance(tgt, pd.DataFrame):
+            tgt = tgt.iloc[:, 0]
+        tgt = tgt.sort_index()
+        if isinstance(feats, pd.Series):
+            feats = feats.to_frame()
+        if feats is not None:
+            feats = feats.sort_index()
+
+        # log transform (causal, non-positive values -> NaN)
+        if self.log:
+            tgt = np.log(tgt.astype(float).where(tgt.astype(float) > 0.0))
+            if feats is not None:
+                f_num = feats.astype(float)
+                feats = np.log(f_num.where(f_num > 0.0))
+
+        # first difference (per ticker on MultiIndex)
+        if self.diff:
+            tgt = tgt.groupby(level=1).diff() if isinstance(tgt.index, pd.MultiIndex) else tgt.diff()
+            if feats is not None:
+                feats = feats.groupby(level=1).diff() if isinstance(feats.index, pd.MultiIndex) else feats.diff()
 
         # concat features and target
-        self.data = pd.concat([self.target, self.features], axis=1).dropna()
+        self.data = pd.concat([tgt, feats], axis=1).dropna()
         self.target = self.data.iloc[:, 0]
         self.features = self.data.iloc[:, 1:]
 
@@ -301,16 +307,40 @@ class TimeSeriesAnalysis:
         if isinstance(self.index, pd.MultiIndex):
             if not isinstance(self.index.levels[0], pd.DatetimeIndex):
                 self.index = self.index.set_levels(pd.to_datetime(self.index.levels[0]), level=0)
+                self.data.index = self.index
+                self.target.index = self.index
+                self.features.index = self.index
         else:
-            self.index = pd.to_datetime(self.index)
+            if not isinstance(self.index, pd.DatetimeIndex):
+                self.index = pd.to_datetime(self.index)
+                self.data.index = self.index
+                self.target.index = self.index
+                self.features.index = self.index
 
         # freq
-        if isinstance(self.index, pd.MultiIndex):
-            self.freq = pd.infer_freq(self.index.get_level_values(0).unique())
-        else:
-            self.freq = pd.infer_freq(self.index)
+        try:
+            if isinstance(self.index, pd.MultiIndex):
+                lvl0_u = self.index.get_level_values(0).unique().sort_values()
+                self.freq = pd.infer_freq(lvl0_u) if len(lvl0_u) >= 3 else None
+            else:
+                self.freq = pd.infer_freq(self.index) if len(self.index) >= 3 else None
+        except ValueError:
+            self.freq = None
+
+        self._clean_data = self.data.copy()
+        self._clean_target = self.target.copy()
+        self._clean_features = self.features.copy()
 
         return self.data
+
+    def _reset_working_state(self) -> None:
+        """Restore clean preprocessed data and clear model/results before estimation."""
+        self.data = self._clean_data.copy()
+        self.target = self._clean_target.copy()
+        self.features = self._clean_features.copy()
+        self.index = self.data.index
+        self.model = {}
+        self.results = None
 
     def _create_lags(self) -> pd.DataFrame:
         """
@@ -321,12 +351,16 @@ class TimeSeriesAnalysis:
         new_df: pd.DataFrame
             DataFrame with the time series data and lags of those data added.
         """
-        if self.n_lags is not None:
-            self.features = add_lags(self.features, self.n_lags)
+        if self.n_lags is not None and self.n_lags > 0:
             target = add_lags(self.target, self.n_lags)
-            self.data = pd.concat([target, self.features], axis=1).dropna()
+            if self.features is not None and self.features.shape[1] > 0:
+                features = add_lags(self.features, self.n_lags)
+                self.data = pd.concat([target, features], axis=1).dropna()
+            else:
+                self.data = target.dropna()
             self.target = self.data.iloc[:, 0]
             self.features = self.data.iloc[:, 1:]
+            self.index = self.data.index
 
             return self.data
 
@@ -343,22 +377,24 @@ class TimeSeriesAnalysis:
             if self.trend not in ['n', 'c', 't', 'ct', 'ctt']:
                 raise ValueError(f"Trend {self.trend} is not a valid trend. Select from ['n', 'c', 't', 'ct', 'ctt'].")
 
+            has_feats = self.features is not None and self.features.shape[1] > 0
             if isinstance(self.target.index, pd.MultiIndex):
-                if self.features is None:
+                if not has_feats:
                     self.features = self.target.to_frame().groupby(level=1, group_keys=False).\
                         apply(add_trend, trend=self.trend, prepend=True).iloc[:, :-1]
                 else:
                     self.features = self.features.groupby(level=1, group_keys=False).\
                         apply(add_trend, trend=self.trend, prepend=True)
             else:
-                if self.features is None:
-                    self.features = add_trend(self.target, trend=self.trend, prepend=True).iloc[:, :-1]
+                if not has_feats:
+                    self.features = add_trend(self.target.to_frame(), trend=self.trend, prepend=True).iloc[:, :-1]
                 else:
                     self.features = add_trend(self.features, trend=self.trend, prepend=True)
 
             self.data = pd.concat([self.target, self.features], axis=1).dropna()
             self.target = self.data.iloc[:, 0]
             self.features = self.data.iloc[:, 1:]
+            self.index = self.data.index
 
             return self.data
 
@@ -511,6 +547,8 @@ class TimeSeriesAnalysis:
         results: Any
             Output from linear regression estimation.
         """
+        self._reset_working_state()
+
         # lags
         self._create_lags()
 
@@ -574,6 +612,8 @@ class TimeSeriesAnalysis:
         results: Any
             Output from linear regression estimation.
         """
+        self._reset_working_state()
+
         # lags
         self._create_lags()
 
@@ -643,7 +683,6 @@ class TimeSeriesAnalysis:
 
         return self.results
 
-    # TODO: fix bug in TSA rolling regression for multivariate regression, missing param output
     def rolling_ols(self,
                     output: str = 'predict',
                     cov_type: Optional[str] = 'nonrobust',
@@ -675,6 +714,8 @@ class TimeSeriesAnalysis:
             Output from linear regression estimation.
 
         """
+        self._reset_working_state()
+
         # lags
         self._create_lags()
 
@@ -711,7 +752,7 @@ class TimeSeriesAnalysis:
             elif output in ['predict', 'resid']:
                 for ticker in self.model.keys():
                     coef = self.get_model_output(self.model[ticker], output='params')
-                    df = coef.mul(self.features.loc[:, ticker, :], axis=0).sum(axis=1).to_frame(name='y_hat')
+                    df = coef.mul(self.features.loc[:, ticker, :], axis=0).sum(axis=1, min_count=1).to_frame(name='y_hat')
                     if output == 'resid':
                         df = self.target.loc[:, ticker, :].sub(df.y_hat, axis=0).to_frame(name='resid')
                     # add ticker to index
@@ -733,7 +774,7 @@ class TimeSeriesAnalysis:
 
             elif output in ['predict', 'resid']:
                 coef = self.get_model_output(self.model, output='params')
-                self.results = coef.mul(self.features, axis=0).sum(axis=1).to_frame(name='y_hat')
+                self.results = coef.mul(self.features, axis=0).sum(axis=1, min_count=1).to_frame(name='y_hat')
                 if output == 'resid':
                     self.results = self.target.sub(self.results.y_hat, axis=0).to_frame(name='resid')
 

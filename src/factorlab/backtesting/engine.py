@@ -57,10 +57,91 @@ class BacktestEngine:
         if self.verbose:
             print(f"Backtesting Engine ready for strategy: {self.config.name}")
 
+    @staticmethod
+    def _has_stateful_pipeline_steps(pipe) -> bool:
+        """Returns True if `pipe` contains fixed-window TS transforms or ML/PCA estimators requiring causal warmup fit."""
+        steps = []
+        if hasattr(pipe, "steps") and isinstance(pipe.steps, list):
+            steps = [t for _, t in pipe.steps]
+        else:
+            steps = [pipe]
+
+        for step in steps:
+            cls_name = step.__class__.__name__
+            if cls_name in {"SKLearnWrapper", "R2PCA"}:
+                return True
+            if getattr(step, "window_type", None) == "fixed" and getattr(step, "axis", "ts") == "ts":
+                return True
+        return False
+
+    @staticmethod
+    def _split_execution_and_funding_models(cost_model):
+        """Separates execution (trade) cost models from per-bar FundingCostModel holding models."""
+        from factorlab.portfolio.cost_models.funding import FundingCostModel
+        from factorlab.portfolio.cost_models.market_impact import CompositeCostModel
+
+        exec_models = []
+        fund_models = []
+
+        def _collect(m):
+            if m is None:
+                return
+            if isinstance(m, FundingCostModel):
+                fund_models.append(m)
+            elif isinstance(m, CompositeCostModel):
+                for sub in m.models:
+                    _collect(sub)
+            elif isinstance(m, (list, tuple)):
+                for sub in m:
+                    _collect(sub)
+            else:
+                exec_models.append(m)
+
+        _collect(cost_model)
+        return exec_models, fund_models
+
+    def _compute_causal_expanding_pipeline(self, pipe) -> pd.DataFrame:
+        """Causal expanding-prefix pipeline evaluation when optimizer window_size < 2 or warmup fit fails."""
+        is_mi = isinstance(self.data.index, pd.MultiIndex)
+        lvl0 = self.data.index.get_level_values(0) if is_mi else self.data.index
+        all_dates = lvl0.unique().sort_values()
+        causal_slices = []
+        for idx_d, dt in enumerate(all_dates):
+            prefix_mask = lvl0 <= dt
+            curr_mask_local = lvl0[prefix_mask] == dt
+            prefix_df = self.data.loc[prefix_mask]
+            try:
+                pipe.fit(prefix_df)
+                out_prefix = pipe.transform(prefix_df)
+                causal_slices.append(out_prefix.loc[curr_mask_local])
+            except ValueError:
+                curr_raw = self.data.loc[lvl0 == dt].copy()
+                curr_raw["signal"] = np.nan
+                causal_slices.append(curr_raw)
+        return pd.concat(causal_slices, axis=0).reindex(self.data.index)
+
     def _compute_pipeline(self) -> pd.DataFrame:
         if self.verbose:
             print("--- Computing data pipeline... ---")
-        self.pipeline = self.config.data_pipeline.fit_transform(self.data)
+        pipe = self.config.data_pipeline
+        if hasattr(pipe, "fit") and hasattr(pipe, "transform"):
+            opt_win = int(getattr(self.config.optimizer, "window_size", 1))
+            is_mi = isinstance(self.data.index, pd.MultiIndex)
+            lvl0 = self.data.index.get_level_values(0) if is_mi else self.data.index
+            all_dates = lvl0.unique().sort_values()
+            if len(all_dates) > opt_win >= 2:
+                warmup_df = self.data.loc[lvl0.isin(all_dates[:opt_win])]
+                try:
+                    pipe.fit(warmup_df)
+                    self.pipeline = pipe.transform(self.data)
+                except ValueError:
+                    self.pipeline = self._compute_causal_expanding_pipeline(pipe)
+            elif len(all_dates) >= 2:
+                self.pipeline = self._compute_causal_expanding_pipeline(pipe)
+            else:
+                self.pipeline = pipe.fit_transform(self.data)
+        else:
+            self.pipeline = pipe.fit_transform(self.data)
         if self.verbose:
             print("--- Data pipeline complete. ---\n")
         return self.pipeline
@@ -75,8 +156,9 @@ class BacktestEngine:
         self.signals = self.pipeline["signal"].unstack().sort_index()
         self.returns = self.pipeline["ret"].unstack().sort_index()
         self.prices = self.pipeline["close"].unstack().sort_index()
+        self._has_pipeline_funding = "funding_rate" in self.pipeline.columns
 
-        if "funding_rate" in self.pipeline.columns:
+        if self._has_pipeline_funding:
             self.funding_rate = (
                 self.pipeline["funding_rate"].unstack().sort_index().reindex_like(self.returns).fillna(0.0)
             )
@@ -100,6 +182,7 @@ class BacktestEngine:
         self.funding_pnl = pd.Series(np.nan, index=self.dates, dtype=float)
         self.account_value = pd.Series(np.nan, index=self.dates, dtype=float)
         self.weights = pd.DataFrame(index=self.dates, columns=self.assets, dtype=float)
+        self.target_weights_df = pd.DataFrame(index=self.dates, columns=self.assets, dtype=float)
         self.costs = pd.Series(np.nan, index=self.dates, dtype=float)
         self.turnover = pd.Series(np.nan, index=self.dates, dtype=float)
 
@@ -119,6 +202,7 @@ class BacktestEngine:
         start_date = self.dates[min_start_index - 1]
         self.account_value.loc[start_date] = self.initial_capital
         rebalancer = Rebalancer(self.config)
+        exec_models, fund_models = self._split_execution_and_funding_models(self.config.cost_model)
 
         for i, date_t in enumerate(trading_dates, start=min_start_index):
             date_t_minus_1 = self.dates[i - 1]
@@ -130,6 +214,7 @@ class BacktestEngine:
                 self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
                 self.account_value.loc[date_t] = 0.0
                 self.weights.loc[date_t] = self.current_weights
+                self.target_weights_df.loc[date_t] = self.current_weights
                 self.portfolio_return.loc[date_t] = 0.0
                 self.gross_return.loc[date_t] = 0.0
                 self.pnl.loc[date_t] = 0.0
@@ -138,71 +223,105 @@ class BacktestEngine:
                 self.turnover.loc[date_t] = 0.0
                 continue
 
+            # Step 1: Rebalance decision (if optimizer/rebalance fails, carry held weights forward so market P&L still accrues!)
+            target_weights = self.current_weights.copy()
+            execution_cost = 0.0
+            daily_to = 0.0
             try:
                 fit_start_index = i - min_start_index
                 lookback_returns = self.returns.loc[self.dates[fit_start_index] : date_t_minus_1]
 
                 if rebalancer.is_rebalance_day(date_t, self.dates):
-                    if hasattr(self.config.cost_model, "update_market_state"):
-                        self.config.cost_model.update_market_state(date=date_t_minus_1)
+                    for em in exec_models:
+                        if hasattr(em, "update_market_state"):
+                            em.update_market_state(date=date_t_minus_1)
 
-                    target_weights, transaction_cost = rebalancer.rebalance(
-                        lookback_returns=lookback_returns,
-                        signal_series=signal_series,
-                        current_weights=self.current_weights,
-                        prices=prev_prices,
-                        market_value=self.market_value,
+                    prev_rets = self.returns.loc[date_t_minus_1]
+                    tradable_mask = (
+                        prev_prices.notna()
+                        & signal_series.notna()
+                        & (prev_rets.notna() if prev_rets.notna().any() else True)
                     )
-                    target_weights = target_weights.reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-                    transaction_cost = float(transaction_cost) if np.isfinite(float(transaction_cost)) else 0.0
+                    tradable_cols = self.assets[tradable_mask]
+
+                    if len(tradable_cols) == 0:
+                        target_weights = pd.Series(0.0, index=self.assets, dtype=float)
+                    else:
+                        active_lookback = lookback_returns[tradable_cols]
+                        active_signals = signal_series.reindex(tradable_cols)
+                        active_curr_w = self.current_weights.reindex(tradable_cols).fillna(0.0)
+                        self.config.optimizer.fit(active_lookback)
+                        raw_tw = self.config.optimizer.transform(active_signals, active_curr_w)
+                        target_weights = (
+                            raw_tw.reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                        )
+                    raw_exec_cost = sum(
+                        float(
+                            m.compute_cost(
+                                current_weights=self.current_weights,
+                                target_weights=target_weights,
+                                prices=prev_prices,
+                                portfolio_value=self.market_value,
+                            )
+                        )
+                        for m in exec_models
+                    )
+                    execution_cost = float(raw_exec_cost) if np.isfinite(float(raw_exec_cost)) else 0.0
                     daily_to = float((target_weights - self.current_weights).abs().sum())
-                else:
-                    target_weights = self.current_weights.copy()
-                    transaction_cost = 0.0
-                    daily_to = 0.0
-
-                mv_after_cost = max(self.market_value - transaction_cost, 0.0)
-                self.current_weights = target_weights
-
-                asset_rets = self.returns.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-                fund_rates = self.funding_rate.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-                period_returns = asset_rets - fund_rates
-
-                gross_ret = float((self.current_weights * period_returns).sum())
-                fund_ret = float((-self.current_weights * fund_rates).sum())
-                trading_pnl = mv_after_cost * gross_ret
-                fund_dollar = mv_after_cost * fund_ret
-
-                self.market_value = max(mv_after_cost + trading_pnl, 0.0)
-                net_pnl = self.market_value - prev_mv
-                net_ret = (self.market_value / prev_mv - 1.0) if prev_mv > 1e-12 else 0.0
-
-                denom = 1.0 + gross_ret
-                if denom > 1e-12 and self.market_value > 1e-12:
-                    self.current_weights = (self.current_weights * (1.0 + asset_rets)) / denom
-                else:
-                    self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
-
-                self.portfolio_return.loc[date_t] = net_ret
-                self.gross_return.loc[date_t] = gross_ret
-                self.pnl.loc[date_t] = net_pnl
-                self.funding_pnl.loc[date_t] = fund_dollar
-                self.account_value.loc[date_t] = self.market_value
-                self.weights.loc[date_t] = self.current_weights
-                self.costs.loc[date_t] = transaction_cost
-                self.turnover.loc[date_t] = daily_to
-
             except Exception as exc:
                 if self.verbose:
-                    print(f"\nWarning on date {date_t}: {exc}. Carrying state forward.")
-                self.account_value.loc[date_t] = self.market_value
-                self.weights.loc[date_t] = self.current_weights
-                self.portfolio_return.loc[date_t] = 0.0
-                self.gross_return.loc[date_t] = 0.0
-                self.pnl.loc[date_t] = 0.0
-                self.funding_pnl.loc[date_t] = 0.0
-                self.costs.loc[date_t] = 0.0
-                self.turnover.loc[date_t] = 0.0
+                    print(f"\nWarning on date {date_t} during rebalance: {exc}. Carrying held weights forward.")
+                target_weights = self.current_weights.copy()
+                execution_cost = 0.0
+                daily_to = 0.0
+
+            # Step 2: Deduct pure execution costs and accrue market + per-bar funding P&L
+            mv_after_cost = max(self.market_value - execution_cost, 0.0)
+            self.current_weights = target_weights
+            self.target_weights_df.loc[date_t] = target_weights
+
+            asset_rets = (
+                self.returns.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            )
+            fund_rates = (
+                self.funding_rate.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            )
+
+            price_ret = float((self.current_weights * asset_rets).sum())
+            col_fund_ret = float((-self.current_weights * fund_rates).sum())
+            model_fund_cost = 0.0
+            if fund_models and not self._has_pipeline_funding and mv_after_cost > 1e-12:
+                for fm in fund_models:
+                    if hasattr(fm, "update_market_state"):
+                        fm.update_market_state(date=date_t)
+                    c_fm = float(fm.compute_cost(self.current_weights, self.current_weights, prev_prices, mv_after_cost))
+                    if np.isfinite(c_fm):
+                        model_fund_cost += c_fm
+            model_fund_ret = (-model_fund_cost / mv_after_cost) if mv_after_cost > 1e-12 else 0.0
+
+            fund_ret = col_fund_ret + model_fund_ret
+            gross_ret = price_ret + fund_ret
+            trading_pnl = mv_after_cost * gross_ret
+            fund_dollar = mv_after_cost * fund_ret
+
+            self.market_value = max(mv_after_cost + trading_pnl, 0.0)
+            net_pnl = self.market_value - prev_mv
+            net_ret = (self.market_value / prev_mv - 1.0) if prev_mv > 1e-12 else 0.0
+
+            denom = 1.0 + gross_ret
+            if denom > 1e-12 and self.market_value > 1e-12:
+                self.current_weights = (self.current_weights * (1.0 + asset_rets)) / denom
+            else:
+                self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
+
+            self.portfolio_return.loc[date_t] = net_ret
+            self.gross_return.loc[date_t] = gross_ret
+            self.pnl.loc[date_t] = net_pnl
+            self.funding_pnl.loc[date_t] = fund_dollar
+            self.account_value.loc[date_t] = self.market_value
+            self.weights.loc[date_t] = self.current_weights
+            self.costs.loc[date_t] = execution_cost
+            self.turnover.loc[date_t] = daily_to
 
         self.results["account_value"] = self.account_value.dropna()
         self.results["returns"] = self.portfolio_return.dropna()
@@ -210,6 +329,7 @@ class BacktestEngine:
         self.results["pnl"] = self.pnl.dropna()
         self.results["funding_pnl"] = self.funding_pnl.dropna()
         self.results["weights"] = self.weights.dropna(how="all")
+        self.results["target_weights"] = self.target_weights_df.dropna(how="all")
         self.results["t-costs"] = self.costs.dropna()
         self.results["turnover"] = self.turnover.dropna()
 

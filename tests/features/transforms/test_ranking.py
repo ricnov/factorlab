@@ -3,28 +3,15 @@ import pandas as pd
 import numpy as np
 
 from factorlab.features.transforms.ranking import Rank
+from tests.conftest import load_binance_spot_csv
+
 
 @pytest.fixture
 def binance_spot():
     """
     Fixture for crypto OHLCV prices.
     """
-    # read csv from datasets/data
-    df = pd.read_csv("../../datasets/data/binance_spot_prices.csv",
-                     index_col=['date', 'ticker'],
-                     parse_dates=['date']).loc[:, : 'close']
-
-    # drop tickers with nobs < ts_obs
-    obs = df.groupby(level=1).count().min(axis=1)
-    drop_tickers_list = obs[obs < 365].index.to_list()
-    df = df.drop(drop_tickers_list, level=1, axis=0)
-
-    # drop tickers with nobs < cs_obs
-    obs = df.groupby(level=0).count().min(axis=1)
-    idx_start = obs[obs > 3].index[0]
-    df = df.unstack()[df.unstack().index > idx_start].stack()
-
-    return df
+    return load_binance_spot_csv(include_volume=False)
 
 
 @pytest.fixture

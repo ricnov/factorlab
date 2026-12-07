@@ -49,15 +49,11 @@ class NotionalValue(LiquidityFactor):
         pd.Series
             A Series with the computed notional value in the specified output column.
         """
-        df[self.output_col] = df[self.price_col] * df[self.volume_col].replace(0, np.nan)
+        nv = (df[self.price_col] * df[self.volume_col].clip(lower=0.0)).sort_index()
 
-        # moving window
         if self.smooth:
-            g = grouped(df)
+            g = grouped(nv.to_frame(self.output_col))
             window_op = self._get_ts_window_op(g)
-            # apply mean
-            df = window_op.mean()
-            # drop multiindex level if present
-            df = maybe_droplevel(df, level=0)
+            nv = maybe_droplevel(window_op.mean()[self.output_col], level=0)
 
-        return df[self.output_col]
+        return nv.reindex(df.index).rename(self.output_col)

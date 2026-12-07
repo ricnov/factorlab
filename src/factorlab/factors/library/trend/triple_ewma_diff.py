@@ -40,51 +40,40 @@ class TripleEWMADifference(TrendFactor):
 
     def _compute_trend(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Computes the RSI indicator.
+        Computes the Baz et al. (2015) multi-scale EWMA crossover trend indicator.
         """
-        if not isinstance(df.index, pd.MultiIndex):
-            raise ValueError("Input DataFrame must have a MultiIndex with levels ['date', 'asset_id'].")
+        is_multi = isinstance(df.index, pd.MultiIndex)
 
         def span_to_halflife(span):
-            alpha = 2 / (span + 1)
-            return np.ceil(np.log(0.5) / np.log(1 - alpha))
+            alpha = 2.0 / (span + 1.0)
+            return float(np.ceil(np.log(0.5) / np.log(1.0 - alpha)))
 
-        # half-life lists for short and long windows
-        hl_s = [span_to_halflife(self.window_size), span_to_halflife(self.window_size) * 2,
-                span_to_halflife(self.window_size) * 4]
-        hl_l = [hl_s[0] * 3, hl_s[1] * 3, hl_s[2] * 3]
+        base_hl = max(1.0, span_to_halflife(self.window_size))
+        hl_s = [base_hl, base_hl * 2.0, base_hl * 4.0]
+        hl_l = [h * 3.0 for h in hl_s]
 
-        # create emtpy df
-        factor_df = pd.DataFrame()
-        df_unstacked = df[self.input_col].unstack()
+        s_sorted = df[self.input_col].sort_index().astype("float64")
+        price_wide = s_sorted.unstack() if is_multi else s_sorted.to_frame(self.input_col)
 
-        # compute ewma diff for short, medium and long windows
-        for i in range(len(hl_s)):
-            factor_df[f"x_k{i}"] = (df_unstacked.ewm(halflife=hl_s[i]).mean() -
-                                    df_unstacked.ewm(halflife=hl_l[i]).mean()).stack(future_stack=True)
+        price_std = price_wide.rolling(63, min_periods=10).std().replace(0.0, np.nan)
+        signals = []
+        for hs, hl in zip(hl_s, hl_l):
+            x_k = price_wide.ewm(halflife=hs).mean() - price_wide.ewm(halflife=hl).mean()
+            y_k = x_k / price_std
+            y_std = y_k.rolling(252, min_periods=20).std().replace(0.0, np.nan)
+            z_k = y_k / y_std
+            if self.signal:
+                sig_k = (z_k * np.exp(-(z_k ** 2) / 4.0)) / 0.89
+            else:
+                sig_k = z_k
+            signals.append(sig_k)
 
-        # scale by std of price
-        for i in range(len(hl_s)):
-            factor_df[f"y_k{i}"] = (factor_df[f"x_k{i}"].unstack() /
-                                    df_unstacked.rolling(90).std()).stack(future_stack=True)
+        ewma_wide = sum(signals) / float(len(signals))
+        ewma_wide = ewma_wide.replace([np.inf, -np.inf], np.nan).ffill()
 
-        # scale by normalized y_k diff
-        for i in range(len(hl_s)):
-            factor_df[f"z_k{i}"] = (factor_df[f"x_k{i}"].unstack() /
-                                    factor_df[f"x_k{i}"].unstack().rolling(365).std()).stack(future_stack=True)
+        if is_multi:
+            ewma_diff = ewma_wide.stack(future_stack=True).reindex(df.index)
+        else:
+            ewma_diff = ewma_wide.iloc[:, 0].reindex(df.index)
 
-        # convert to signal
-        if self.signal:
-            for i in range(len(hl_s)):
-                factor_df[f"signal_k{i}"] = (factor_df[f"z_k{i}"] * np.exp((-1 * factor_df[f"z_k{i}"] ** 2) / 4)) / 0.89
-
-        # mean of short, medium and long window signals
-        ewma_diff = factor_df.iloc[:, -3:].mean(axis=1)
-        # replace inf
-        ewma_diff.replace([np.inf, -np.inf], np.nan, inplace=True)
-
-        # ffill NaNs
-        trend_df = ewma_diff.groupby(level=1).ffill()
-        trend_df = trend_df.to_frame('trend')
-
-        return trend_df[['trend']]
+        return ewma_diff.to_frame('trend')

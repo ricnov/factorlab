@@ -54,12 +54,21 @@ def _lw2022_spectrum(
         raise ValueError("returns must be a non-empty pd.DataFrame.")
     df = returns.astype(float).replace([np.inf, -np.inf], np.nan).dropna(how="all").dropna(how="all", axis=1)
     if df.isna().any().any():
+        min_keep = max(2, df.shape[0] // 2)
         row_clean = df.dropna(how="any")
-        if row_clean.shape[0] >= 2:
+        if row_clean.shape[0] >= min_keep:
             df = row_clean
         else:
-            col_clean = df.dropna(axis=1, how="any")
-            df = col_clean if (col_clean.shape[0] >= 2 and col_clean.shape[1] >= 1) else df.fillna(df.mean()).dropna(axis=1, how="any")
+            col_counts = df.notna().sum(axis=0)
+            dense_cols = col_counts[col_counts >= min_keep].index
+            dense_clean = df[dense_cols].dropna(how="any") if len(dense_cols) >= 1 else pd.DataFrame()
+            if dense_clean.shape[0] >= min_keep:
+                df = dense_clean
+            elif row_clean.shape[0] >= 2:
+                df = row_clean
+            else:
+                col_clean = df.dropna(axis=1, how="any")
+                df = col_clean if (col_clean.shape[0] >= 2 and col_clean.shape[1] >= 1) else df.fillna(df.mean()).dropna(axis=1, how="any")
     if df.shape[0] < 2 or df.shape[1] < 1:
         raise ValueError("Insufficient valid observations for Ledoit-Wolf 2022 shrinkage.")
 
@@ -261,7 +270,9 @@ class CryptoC4FactorSuite:
     def _cs_zscore(s: pd.Series, clip: float = 3.0) -> pd.Series:
         def _z(x: pd.Series) -> pd.Series:
             sd = x.std(ddof=1)
-            return ((x - x.mean()) / sd).clip(-clip, clip) if (np.isfinite(sd) and sd > 1e-12) else pd.Series(0.0, index=x.index)
+            if np.isfinite(sd) and sd > 1e-12:
+                return ((x - x.mean()) / sd).clip(-clip, clip)
+            return pd.Series(np.where(x.isna(), np.nan, 0.0), index=x.index)
         return s.groupby(level=0, group_keys=False).apply(_z)
 
     @classmethod
@@ -285,5 +296,5 @@ class CryptoC4FactorSuite:
             date_med = date_disp.expanding(min_periods=15).median()
             date_scale = (date_disp / date_med.replace(0.0, np.nan)).clip(0.25, 1.5).fillna(1.0)
             regime_scale = df.index.get_level_values(0).map(date_scale).to_numpy(dtype=float)
-            df["ccarry_adaptive"] = cls._cs_zscore(smooth_f) * regime_scale
+            df["ccarry_adaptive"] = cls._cs_zscore(-smooth_f) * regime_scale
         return df.reindex(panel.index)

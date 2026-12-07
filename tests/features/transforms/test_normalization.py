@@ -12,6 +12,7 @@ from factorlab.features.transforms.normalization import (
     ATRScaler,
     PowerTransform
 )
+from tests.conftest import load_binance_spot_csv
 
 
 @pytest.fixture
@@ -19,22 +20,7 @@ def binance_spot():
     """
     Fixture for crypto OHLCV prices.
     """
-    # read csv from datasets/data
-    df = pd.read_csv("../../datasets/data/binance_spot_prices.csv",
-                     index_col=['date', 'ticker'],
-                     parse_dates=['date']).loc[:, : 'close']
-
-    # drop tickers with nobs < ts_obs
-    obs = df.groupby(level=1).count().min(axis=1)
-    drop_tickers_list = obs[obs < 365].index.to_list()
-    df = df.drop(drop_tickers_list, level=1, axis=0)
-
-    # drop tickers with nobs < cs_obs
-    obs = df.groupby(level=0).count().min(axis=1)
-    idx_start = obs[obs > 3].index[0]
-    df = df.unstack()[df.unstack().index > idx_start].stack()
-
-    return df
+    return load_binance_spot_csv(include_volume=False)
 
 
 @pytest.fixture
@@ -147,7 +133,7 @@ def test_zscore(axis, centering, window_type, binance_spot_returns, btc_spot_ret
                     window_type=window_type).fit(binance_spot_returns).transform(binance_spot_returns)
 
     assert actual.shape[0] == binance_spot_returns.shape[0]  # shape
-    assert actual.shape[1] == binance_spot_returns.shape[1] + 3
+    assert actual.shape[1] == binance_spot_returns.shape[1] + 1
     # values
     if axis == 'ts' and window_type == 'fixed':
         assert np.allclose(actual.zscore.groupby(level=1).std(), 1.0)
@@ -162,7 +148,7 @@ def test_zscore(axis, centering, window_type, binance_spot_returns, btc_spot_ret
                             centering=centering,
                             window_type=window_type).fit(btc_spot_returns).transform(btc_spot_returns)
         assert actual_btc.shape[0] == btc_spot_returns.shape[0]
-        assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 3
+        assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 1
         # values
         if axis == 'ts' and window_type == 'fixed':
             assert np.allclose(actual_btc.std().zscore, 1.0)
@@ -193,7 +179,7 @@ def test_robust_zscore(axis, centering, window_type, binance_spot_returns, btc_s
                           window_type=window_type).fit(binance_spot_returns).transform(binance_spot_returns)
 
     assert actual.shape[0] == binance_spot_returns.shape[0]  # shape
-    assert actual.shape[1] == binance_spot_returns.shape[1] + 3
+    assert actual.shape[1] == binance_spot_returns.shape[1] + 1
     assert isinstance(actual, pd.DataFrame)  # dtypes
     assert all(actual.dtypes == np.float64)
     assert all(actual.index == binance_spot_returns.index)  # index
@@ -204,7 +190,7 @@ def test_robust_zscore(axis, centering, window_type, binance_spot_returns, btc_s
                                   centering=centering,
                                   window_type=window_type).fit(btc_spot_returns).transform(btc_spot_returns)
         assert actual_btc.shape[0] == btc_spot_returns.shape[0]
-        assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 3
+        assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 1
         # values
         if axis == 'ts':
             assert np.allclose(actual.loc[pd.IndexSlice[:, 'BTC'], :], actual_btc, equal_nan=True)
@@ -232,7 +218,7 @@ def test_modzscore(axis, centering, window_type, binance_spot_returns, btc_spot_
                        window_type=window_type).fit(binance_spot_returns).transform(binance_spot_returns)
 
     assert actual.shape[0] == binance_spot_returns.shape[0]  # shape
-    assert actual.shape[1] == binance_spot_returns.shape[1] + 3
+    assert actual.shape[1] == binance_spot_returns.shape[1] + 1
     assert isinstance(actual, pd.DataFrame)  # dtypes
     assert all(actual.dtypes == np.float64)
     assert all(actual.index == binance_spot_returns.index)  # index
@@ -243,7 +229,7 @@ def test_modzscore(axis, centering, window_type, binance_spot_returns, btc_spot_
                                centering=centering,
                                window_type=window_type).fit(btc_spot_returns).transform(btc_spot_returns)
         assert actual_btc.shape[0] == btc_spot_returns.shape[0]
-        assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 3
+        assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 1
         # values
         if axis == 'ts':
             assert np.allclose(actual.loc[pd.IndexSlice[:, 'BTC'], :], actual_btc, equal_nan=True)
@@ -311,8 +297,8 @@ def test_minmax_scaler(axis, centering, window_type, binance_spot_returns, btc_s
                                   window_type=window_type).fit(btc_spot_returns).compute(btc_spot_returns)
         assert actual.shape[0] == binance_spot_returns.shape[0]  # shape
         assert actual_btc.shape[0] == btc_spot_returns.shape[0]
-        assert actual.shape[1] == binance_spot_returns.shape[1] + 3
-        assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 3
+        assert actual.shape[1] == binance_spot_returns.shape[1] + 1
+        assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 1
         assert np.allclose(actual.loc[:, 'BTC', :], actual_btc, equal_nan=True)  # values
         assert ((actual['min_max_scaled'].dropna() <= 1.0) & (actual['min_max_scaled'].dropna() >= 0.0)).all().all()
         assert ((actual_btc['min_max_scaled'].dropna() <= 1.0) &
@@ -326,7 +312,7 @@ def test_minmax_scaler(axis, centering, window_type, binance_spot_returns, btc_s
 
     else:
         assert actual.shape[0] == binance_spot_returns.shape[0]  # shape
-        assert actual.shape[1] == binance_spot_returns.shape[1] + 3
+        assert actual.shape[1] == binance_spot_returns.shape[1] + 1
         assert ((actual['min_max_scaled'].dropna() <= 1.0) & (actual['min_max_scaled'].dropna() >= 0.0)).all().all()
         assert isinstance(actual, pd.DataFrame)  # dtypes
         assert all(actual.dtypes == np.float64)
@@ -352,8 +338,8 @@ def test_atrscaler(centering, window_type, binance_spot_returns, btc_spot_return
 
     assert actual.shape[0] == binance_spot_returns.shape[0]  # shape
     assert actual_btc.shape[0] == btc_spot_returns.shape[0]
-    assert actual.shape[1] == binance_spot_returns.shape[1] + 4
-    assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 4
+    assert actual.shape[1] == binance_spot_returns.shape[1] + 1
+    assert actual_btc.shape[1] == btc_spot_returns.shape[1] + 1
     assert np.allclose(actual.loc[:, 'BTC', :], actual_btc, equal_nan=True)  # values
     assert isinstance(actual, pd.DataFrame)  # dtypes
     assert isinstance(actual_btc, pd.DataFrame)

@@ -35,7 +35,16 @@ class SpreadCostModel(CostModelBase):
             raise ValueError("Require 0.0 <= min_spread <= max_spread.")
 
         super().__init__(name="SpreadCostModel")
-        self.spreads = spreads.sort_index() if isinstance(spreads, pd.DataFrame) else spreads
+        if isinstance(spreads, pd.DataFrame):
+            self.spreads = (
+                spreads.iloc[:, 0].sort_index().unstack(level=1).sort_index()
+                if isinstance(spreads.index, pd.MultiIndex)
+                else spreads.sort_index()
+            )
+        elif isinstance(spreads, pd.Series) and isinstance(spreads.index, pd.MultiIndex):
+            self.spreads = spreads.sort_index().unstack(level=1).sort_index()
+        else:
+            self.spreads = spreads
         self.default_spread = float(default_spread)
         self.half_spread_factor = float(half_spread_factor)
         self.commission_rate = float(commission_rate)
@@ -56,7 +65,7 @@ class SpreadCostModel(CostModelBase):
                 self._current_spreads = row.iloc[-1] if isinstance(row, pd.DataFrame) else row
             else:
                 prior = self.spreads.loc[:date]
-                self._current_spreads = prior.iloc[-1] if not prior.empty else None
+                self._current_spreads = prior.iloc[-1] if not prior.empty else pd.Series(dtype=float)
 
     def _resolve_spreads(
         self,

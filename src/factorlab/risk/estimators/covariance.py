@@ -46,7 +46,7 @@ class RiskMetrics:
             raise ValueError(
                 "Input DataFrame index must be a single index (T rows x N columns), not a MultiIndex."
             )
-        validated = returns.astype("float64", copy=True).replace([np.inf, -np.inf], np.nan)
+        validated = returns.astype("float64").copy().replace([np.inf, -np.inf], np.nan)
         validated = validated.dropna(how="all").dropna(how="all", axis=1)
         if validated.shape[0] < 2:
             raise ValueError("Insufficient data (rows < 2) for moment estimation.")
@@ -56,11 +56,21 @@ class RiskMetrics:
 
     @staticmethod
     def _clean_complete_panel(returns: pd.DataFrame) -> pd.DataFrame:
-        """Returns a NaN-free panel by dropping NaN rows first, then sparse columns if needed."""
+        """Returns a NaN-free panel while preventing newly-listed sparse columns from collapsing history."""
         df = RiskMetrics._validate_returns(returns)
         if not df.isna().any().any():
             return df
+        min_keep = max(2, df.shape[0] // 2)
         row_clean = df.dropna(how="any")
+        if row_clean.shape[0] >= min_keep:
+            return row_clean
+        # Prune ultra-sparse columns (e.g., 2-day IPOs in a 100-day window) before dropping rows
+        col_counts = df.notna().sum(axis=0)
+        dense_cols = col_counts[col_counts >= min_keep].index
+        if len(dense_cols) >= 1:
+            dense_row_clean = df[dense_cols].dropna(how="any")
+            if dense_row_clean.shape[0] >= min_keep:
+                return dense_row_clean
         if row_clean.shape[0] >= 2:
             return row_clean
         # If scattered NaNs leave < 2 complete rows, drop columns with NaNs first
@@ -74,21 +84,45 @@ class RiskMetrics:
         return filled
 
     @staticmethod
+    def _ensure_psd(mat: np.ndarray) -> np.ndarray:
+        """Symmetrizes a pairwise covariance matrix, zero-fills disjoint NaN pairs, and clips negative eigenvalues."""
+        sym = 0.5 * (mat + mat.T)
+        if np.isnan(sym).any():
+            diag = np.diag(sym).copy()
+            diag = np.where(np.isfinite(diag), np.maximum(diag, 0.0), 0.0)
+            sym = np.where(np.isfinite(sym), sym, 0.0)
+            np.fill_diagonal(sym, diag)
+        avg_diag = float(np.mean(np.maximum(np.diag(sym), 0.0)))
+        eigvals = np.linalg.eigvalsh(sym)
+        if eigvals.min() < -1e-15 * max(avg_diag, 1e-30):
+            evals, evecs = np.linalg.eigh(sym)
+            sym = evecs @ np.diag(np.maximum(evals, 0.0)) @ evecs.T
+            sym = 0.5 * (sym + sym.T)
+        return sym
+
+    @staticmethod
     def covariance(returns: pd.DataFrame) -> pd.DataFrame:
         returns = RiskMetrics._validate_returns(returns)
-        return returns.cov()
+        cov_df = returns.cov()
+        if returns.isna().any().any():
+            psd = RiskMetrics._ensure_psd(cov_df.to_numpy(dtype=float))
+            return pd.DataFrame(psd, index=cov_df.index, columns=cov_df.columns)
+        return cov_df
 
     @staticmethod
     def semi_covariance(returns: pd.DataFrame, return_thresh: float = 0.0, ddof: int = 0) -> pd.DataFrame:
-        """Exact pairwise-valid downside semi-covariance (handles partial NaNs cleanly)."""
+        """Exact pairwise-valid downside semi-covariance (handles partial NaNs cleanly and guarantees PSD)."""
         returns = RiskMetrics._validate_returns(returns)
         arr = returns.to_numpy(dtype=float)
         valid = np.isfinite(arr)
         downside = np.where(valid, np.minimum(arr - return_thresh, 0.0), 0.0)
         v_f = valid.astype(float)
-        pair_counts = np.maximum((v_f.T @ v_f) - float(ddof), 1.0)
+        overlap = v_f.T @ v_f
+        pair_counts = np.maximum(overlap - float(ddof), 1.0)
         semi_cov = (downside.T @ downside) / pair_counts
-        semi_cov = np.where((v_f.T @ v_f) > 0.0, semi_cov, np.nan)
+        semi_cov = np.where(overlap > 0.0, semi_cov, 0.0)
+        if not valid.all():
+            semi_cov = RiskMetrics._ensure_psd(semi_cov)
         return pd.DataFrame(semi_cov, index=returns.columns, columns=returns.columns)
 
     @staticmethod

@@ -5,10 +5,17 @@ from scipy.stats import chi2_contingency, spearmanr, kendalltau, contingency
 from sklearn.feature_selection import mutual_info_classif
 from sklearn.linear_model import LassoLarsIC, Lasso, Ridge, ElasticNet, Lars
 from sklearn.ensemble import RandomForestRegressor
-from xgboost import XGBRegressor
 
-from factorlab.feature_engineering.transformations import Transform
-from factorlab.forecasting.time_series_analysis import TimeSeriesAnalysis as TSA
+try:
+    from xgboost import XGBRegressor
+    _HAS_XGBOOST = True
+except ImportError:
+    XGBRegressor = None
+    _HAS_XGBOOST = False
+
+from factorlab.features.transforms.discretization import Quantize
+from factorlab.features.transforms.normalization import ZScore
+from factorlab.learning.time_series_analysis import TimeSeriesAnalysis as TSA, add_lags
 
 
 class FeatureSelection:
@@ -16,8 +23,8 @@ class FeatureSelection:
     Filter and wrapper methods for feature selection.
     """
     def __init__(self,
-                 target: pd.Series,
-                 features: pd.DataFrame,
+                 target: Union[pd.Series, pd.DataFrame],
+                 features: Union[pd.Series, pd.DataFrame],
                  n_feat: Optional[int] = None,
                  n_lookahead: Optional[int] = None,
                  n_lags: Optional[int] = None,
@@ -59,8 +66,8 @@ class FeatureSelection:
         window_size: int, default 90
             Minimal number of observations to include in moving window (rolling or expanding).
         """
-        self.target = target
-        self.features = features
+        self.target = target.to_frame() if isinstance(target, pd.Series) else target.copy()
+        self.features = features.to_frame() if isinstance(features, pd.Series) else features.copy()
         self.n_feat = n_feat
         self.n_lookahead = n_lookahead
         self.n_lags = n_lags
@@ -80,6 +87,8 @@ class FeatureSelection:
         self.ranked_features_list = None
         self.selected_features = None
         self.feature_importance = None
+        self._is_normalized = False
+        self._is_quantized = False
         self.check_n_feat()
         self.preprocess_data()
         self.normalize_data()
@@ -93,9 +102,10 @@ class FeatureSelection:
         -------
         None
         """
+        n_base_cols = self.features.shape[1] + (int(self.n_lags) if (self.n_lags is not None and self.n_lags > 0) else 0)
         if self.n_feat is None:
-            self.n_feat = self.features.shape[1]
-        elif self.n_feat > self.features.shape[1]:
+            self.n_feat = n_base_cols
+        elif self.n_feat > n_base_cols:
             raise ValueError("Number of features to select must be less than or equal to the number of features.")
 
     def preprocess_data(self) -> Union[pd.DataFrame, np.array]:
@@ -107,30 +117,31 @@ class FeatureSelection:
         data: pd.DataFrame or np.array
             Data matrix.
         """
-        # features
-        if isinstance(self.features, pd.Series):
-            self.features = self.features.to_frame()
-
-        # target
-        if isinstance(self.target, pd.Series):
-            self.target = self.target.to_frame()
+        self.features = self.features.sort_index()
+        self.target = self.target.sort_index()
+        if self.target.columns[0] is None:
+            self.target.columns = ['target']
 
         # add target lags
-        if self.n_lags is not None:
-            tsa = TSA(self.target, self.features, n_lags=self.n_lags)
-            self.lagged_target = tsa.features.iloc[:, :self.n_lags]
+        if self.n_lags is not None and self.n_lags > 0:
+            t_lagged = add_lags(self.target.iloc[:, [0]], self.n_lags)
+            self.lagged_target = t_lagged.iloc[:, 1:]
 
-        # target look ahead
-        if self.n_lookahead is not None:
+        # target look ahead (group by level=1 on MultiIndex rather than hardcoded 'ticker')
+        if self.n_lookahead is not None and self.n_lookahead > 0:
             if isinstance(self.target.index, pd.MultiIndex):
-                self.target = self.target.groupby('ticker').shift(-self.n_lookahead)
+                self.target = self.target.groupby(level=1).shift(-self.n_lookahead)
             else:
                 self.target = self.target.shift(-self.n_lookahead)
             self.target.columns = [f"{self.target.columns[0]}_F{self.n_lookahead}"]
 
         # concat features, lags and target
-        self.data = pd.concat([self.features, self.lagged_target, self.target], join='inner', axis=1).dropna()
-        self.target = self.data.iloc[:, -1].to_frame()
+        parts = [self.features]
+        if self.lagged_target is not None:
+            parts.append(self.lagged_target)
+        parts.append(self.target.iloc[:, [0]])
+        self.data = pd.concat(parts, join='inner', axis=1).dropna()
+        self.target = self.data.iloc[:, [-1]]
         self.features = self.data.iloc[:, :-1]
 
         # index
@@ -138,79 +149,101 @@ class FeatureSelection:
         if isinstance(self.index, pd.MultiIndex):
             if not isinstance(self.index.levels[0], pd.DatetimeIndex):
                 self.index = self.index.set_levels(pd.to_datetime(self.index.levels[0]), level=0)
+                self.data.index = self.index
+                self.target.index = self.index
+                self.features.index = self.index
         else:
-            self.index = pd.to_datetime(self.index)
+            if not isinstance(self.index, pd.DatetimeIndex):
+                self.index = pd.to_datetime(self.index)
+                self.data.index = self.index
+                self.target.index = self.index
+                self.features.index = self.index
 
         # freq
-        if isinstance(self.index, pd.MultiIndex):
-            self.freq = pd.infer_freq(self.index.get_level_values(0).unique())
-        else:
-            self.freq = pd.infer_freq(self.index)
+        try:
+            if isinstance(self.index, pd.MultiIndex):
+                lvl0_u = self.index.get_level_values(0).unique().sort_values()
+                self.freq = pd.infer_freq(lvl0_u) if len(lvl0_u) >= 3 else None
+            else:
+                self.freq = pd.infer_freq(self.index) if len(self.index) >= 3 else None
+        except ValueError:
+            self.freq = None
+
+        return self.data
 
     def normalize_data(self) -> pd.DataFrame:
         """
-        Normalize factors and/or targets.
+        Normalize factors and/or targets using FactorLab V2 ZScore.
         """
-        if self.normalize:
-            # time series
-            if self.strategy == 'ts':
-                self.features = Transform(self.features).normalize(window_type=self.window_type, axis='ts',
-                                                                 window_size=self.window_size)
-                self.target = Transform(self.target).normalize(window_type=self.window_type, axis='ts',
-                                                         window_size=self.window_size)
-            # cross-sectional
-            elif self.strategy == 'cs':
-                self.features = Transform(self.features).normalize(axis='cs')
-                self.target = Transform(self.target).normalize(axis='cs')
+        if self.normalize and not self._is_normalized:
+            wt = self.window_type if self.strategy == 'ts' else 'fixed'
+            norm_f = pd.DataFrame(index=self.features.index)
+            for col in self.features.columns:
+                zs = ZScore(input_col=col, output_col=col, axis=self.strategy, window_type=wt, window_size=self.window_size)
+                norm_f[col] = zs.fit_transform(self.features[[col]])[col]
+
+            t_col = self.target.columns[0]
+            zs_t = ZScore(input_col=t_col, output_col=t_col, axis=self.strategy, window_type=wt, window_size=self.window_size)
+            norm_t = zs_t.fit_transform(self.target[[t_col]])[[t_col]]
+
+            combined = pd.concat([norm_f, norm_t], axis=1).dropna()
+            self.features = combined.iloc[:, :-1]
+            self.target = combined.iloc[:, [-1]]
+            self.data = combined
+            self.index = combined.index
+            self._is_normalized = True
+        return self.data
+
+    def _get_quantized_pair(self):
+        """Return quantized (features, target) without mutating continuous attributes when quantize=False."""
+        if self._is_quantized:
+            return self.features, self.target
+        if getattr(self, '_quant_features', None) is None or getattr(self, '_quant_target', None) is None:
+            wt = self.window_type if self.strategy == 'ts' else 'fixed'
+            quant_f = pd.DataFrame(index=self.features.index)
+            for col in self.features.columns:
+                qt = Quantize(input_col=col, output_col=col, bins=self.feature_bins, axis=self.strategy,
+                              window_type=wt, window_size=self.window_size)
+                quant_f[col] = qt.fit_transform(self.features[[col]])[col]
+
+            t_col = self.target.columns[0]
+            qt_t = Quantize(input_col=t_col, output_col=t_col, bins=self.target_bins, axis=self.strategy,
+                            window_type=wt, window_size=self.window_size)
+            quant_t = qt_t.fit_transform(self.target[[t_col]])[[t_col]]
+
+            combined = pd.concat([quant_f, quant_t], axis=1).dropna()
+            self._quant_features = combined.iloc[:, :-1]
+            self._quant_target = combined.iloc[:, [-1]]
+        return self._quant_features, self._quant_target
 
     def quantize_data(self) -> pd.DataFrame:
         """
-        Quantize factors and/or targets.
+        Quantize factors and/or targets using FactorLab V2 Quantize.
         """
-        if self.quantize:
-            # time series
-            if self.strategy == 'ts':
-                self.features = Transform(self.features).quantize(bins=self.feature_bins, axis='ts',
-                                                                  window_type=self.window_type,
-                                                                  window_size=self.window_size)
-                self.target = Transform(self.target).quantize(bins=self.target_bins, axis='ts',
-                                                              window_type=self.window_type,
-                                                              window_size=self.window_size)
-            # cross-sectional
-            elif self.strategy == 'cs':
-                self.features = Transform(self.features).quantize(bins=self.feature_bins, axis='cs')
-                self.target = Transform(self.target).quantize(bins=self.target_bins, axis='cs')
+        if self.quantize and not self._is_quantized:
+            qf, qt = self._get_quantized_pair()
+            combined = pd.concat([qf, qt], axis=1)
+            self.features = qf
+            self.target = qt
+            self.data = combined
+            self.index = combined.index
+            self._is_quantized = True
+        return self.data
 
     def spearman_rank(self) -> pd.DataFrame:
         """
         Computes the Spearman Rank correlation coefficient with associated p-values.
-
-        The Spearman Rank correlation is a non-parametric measure of rank correlation (statistical dependence between
-        the rankings of two variables). It assesses how well the relationship between two variables can be described
-        using a monotonic function. The Spearman Rank correlation is robust to outliers and does not assume a linear
-        relationship between the variables. Like other correlation coefficients, this one varies between -1 and +1
-        with 0 implying no correlation. Correlations of -1 or +1 imply an exact monotonic relationship.
-
-        See scipy.stats.spearmanr for more details:
-        https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.spearmanr.html
-
-        Returns
-        -------
-        spearman_df: pd.DataFrame
-            DataFrame with factors (rows), Spearman Rank correlation and p-values (cols).
         """
-        # create empty df for correlation measures
         self.ranked_features = pd.DataFrame(index=self.features.columns)
+        y_s = self.target.iloc[:, 0]
 
-        # loop through factors, compute spearman rank corr
         for feat in self.features.columns:
-            self.ranked_features.loc[feat, 'spearman_rank'] = spearmanr(self.features[feat], self.target)[0]
-            self.ranked_features.loc[feat, 'p-val'] = spearmanr(self.features[feat], self.target)[1]
+            res = spearmanr(self.features[feat], y_s, nan_policy='omit')
+            self.ranked_features.loc[feat, 'spearman_rank'] = float(res[0])
+            self.ranked_features.loc[feat, 'p-val'] = float(res[1])
 
-        # sort features
         self.ranked_features = self.ranked_features.sort_values(by='spearman_rank', ascending=False).round(decimals=2)
-        self.ranked_features_list = self.ranked_features.columns.tolist()
-        # feature importance
+        self.ranked_features_list = self.ranked_features.index.tolist()
         self.feature_importance = self.ranked_features.iloc[: self.n_feat]
 
         return self.feature_importance
@@ -218,30 +251,17 @@ class FeatureSelection:
     def kendall_tau(self) -> pd.DataFrame:
         """
         Computes the Kendall Tau correlation with associated p-values.
-
-        Kendall’s tau is a measure of the correspondence between two rankings.
-        Values close to 1 indicate strong agreement, and values close to -1 indicate strong disagreement.
-
-        See scipy.stats.kendalltau for more details:
-        https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.kendalltau.html
-
-        Returns
-        -------
-        kendall_df: pd.DataFrame
-            DataFrame with factors (rows), Kendall Tau correlation and p-values (cols).
         """
-        # create empty df for correlation measures
         self.ranked_features = pd.DataFrame(index=self.features.columns)
+        y_s = self.target.iloc[:, 0]
 
-        # loop through factors, compute spearman rank corr
         for feat in self.features.columns:
-            self.ranked_features.loc[feat, 'kendall_tau'] = kendalltau(self.features[feat], self.target)[0]
-            self.ranked_features.loc[feat, 'p-val'] = kendalltau(self.features[feat], self.target)[1]
+            res = kendalltau(self.features[feat], y_s, nan_policy='omit')
+            self.ranked_features.loc[feat, 'kendall_tau'] = float(res[0])
+            self.ranked_features.loc[feat, 'p-val'] = float(res[1])
 
-        # sort features
         self.ranked_features = self.ranked_features.sort_values(by='kendall_tau', ascending=False).round(decimals=2)
-        self.ranked_features_list = self.ranked_features.columns.tolist()
-        # feature importance
+        self.ranked_features_list = self.ranked_features.index.tolist()
         self.feature_importance = self.ranked_features.iloc[: self.n_feat]
 
         return self.feature_importance
@@ -249,36 +269,17 @@ class FeatureSelection:
     def cramer_v(self) -> pd.DataFrame:
         """
         Computes the Cramer's V correlation.
-
-        Cramer's V is a measure of association between two nominal variables.
-        It is based on the chi-square statistic and is used to determine the strength of association between two
-        nominal variables. The value of Cramer's V ranges from 0 to 1, where 0 means no association and 1 is full
-        association.
-
-        See scipy.stats.contingency.association for more details:
-        https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.contingency.association.html
-
-        Returns
-        -------
-        cramer_df: pd.DataFrame
-            DataFrame with factors (rows), Cramer's V correlation (cols).
         """
-        # quantize
-        self.quantize = True
-        self.quantize_data()
+        q_feat, q_targ = self._get_quantized_pair()
 
-        # create empty df for correlation measures
-        self.ranked_features = pd.DataFrame(index=self.features.columns)
+        self.ranked_features = pd.DataFrame(index=q_feat.columns)
 
-        # loop through factors, compute spearman rank corr
-        for feat in self.features.columns:
-            cont_table = pd.crosstab(self.features[feat], self.target.iloc[:, 0])
-            self.ranked_features.loc[feat, 'cramer_v'] = contingency.association(cont_table, method='cramer')
+        for feat in q_feat.columns:
+            cont_table = pd.crosstab(q_feat[feat], q_targ.iloc[:, 0])
+            self.ranked_features.loc[feat, 'cramer_v'] = float(contingency.association(cont_table, method='cramer'))
 
-        # sort features
         self.ranked_features = self.ranked_features.sort_values(by='cramer_v', ascending=False).round(decimals=2)
-        self.ranked_features_list = self.ranked_features.columns.tolist()
-        # feature importance
+        self.ranked_features_list = self.ranked_features.index.tolist()
         self.feature_importance = self.ranked_features.iloc[: self.n_feat]
 
         return self.feature_importance
@@ -286,34 +287,17 @@ class FeatureSelection:
     def tschuprow(self) -> pd.DataFrame:
         """
         Computes the Tschuprow's T correlation.
-
-        Tschuprow's T correlation is a measure of association between two ordinal variables.
-        It is closely related to Cramer's V, coinciding with it for square contingency tables.
-
-        See scipy.stats.contingency.association for more details:
-        https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.contingency.association.html
-
-        Returns
-        -------
-        tschuprow_df: pd.DataFrame
-            DataFrame with factors (rows), Tschuprow's T correlation (cols).
         """
-        # quantize
-        self.quantize = True
-        self.quantize_data()
+        q_feat, q_targ = self._get_quantized_pair()
 
-        # create empty df for correlation measures
-        self.ranked_features = pd.DataFrame(index=self.features.columns)
+        self.ranked_features = pd.DataFrame(index=q_feat.columns)
 
-        # loop through factors, compute spearman rank corr
-        for feat in self.features.columns:
-            cont_table = pd.crosstab(self.features[feat], self.target.iloc[:, 0])
-            self.ranked_features.loc[feat, 'tschuprow'] = contingency.association(cont_table, method='tschuprow')
+        for feat in q_feat.columns:
+            cont_table = pd.crosstab(q_feat[feat], q_targ.iloc[:, 0])
+            self.ranked_features.loc[feat, 'tschuprow'] = float(contingency.association(cont_table, method='tschuprow'))
 
-        # sort features
         self.ranked_features = self.ranked_features.sort_values(by='tschuprow', ascending=False).round(decimals=2)
-        self.ranked_features_list = self.ranked_features.columns.tolist()
-        # feature importance
+        self.ranked_features_list = self.ranked_features.index.tolist()
         self.feature_importance = self.ranked_features.iloc[: self.n_feat]
 
         return self.feature_importance
@@ -321,37 +305,17 @@ class FeatureSelection:
     def pearson_cc(self) -> pd.DataFrame:
         """
         Computes the Pearson's Contingency Coefficient.
-
-        Pearson's contingency coefficient is a measure of association between two categorical variables.
-        It measures the strength of association between two nominal or ordinal variables.
-        The value of Pearson's contingency coefficient ranges from 0 to 1, where 0 means no association
-        and 1 is full association.
-
-        See scipy.stats.contingency.association for more details:
-        https://docs.scipy.org/doc/scipy/reference/generated/scipy.stats.contingency.association.html
-
-        Returns
-        -------
-        pearson_df: pd.DataFrame
-            DataFrame with factors (rows), Pearson's correlation coefficient (cols).
         """
-        # quantize
-        self.quantize = True
-        self.quantize_data()
+        q_feat, q_targ = self._get_quantized_pair()
 
-        # create empty df for correlation measures
-        self.ranked_features = pd.DataFrame(index=self.features.columns)
+        self.ranked_features = pd.DataFrame(index=q_feat.columns)
 
-        # loop through factors, compute spearman rank corr
-        for feat in self.features.columns:
-            # contingency table
-            cont_table = pd.crosstab(self.features[feat], self.target.iloc[:, 0])
-            self.ranked_features.loc[feat, 'pearson_cc'] = contingency.association(cont_table, method='pearson')
+        for feat in q_feat.columns:
+            cont_table = pd.crosstab(q_feat[feat], q_targ.iloc[:, 0])
+            self.ranked_features.loc[feat, 'pearson_cc'] = float(contingency.association(cont_table, method='pearson'))
 
-        # sort features
         self.ranked_features = self.ranked_features.sort_values(by='pearson_cc', ascending=False).round(decimals=2)
-        self.ranked_features_list = self.ranked_features.columns.tolist()
-        # feature importance
+        self.ranked_features_list = self.ranked_features.index.tolist()
         self.feature_importance = self.ranked_features.iloc[: self.n_feat]
 
         return self.feature_importance
@@ -359,32 +323,17 @@ class FeatureSelection:
     def chi2(self) -> pd.DataFrame:
         """
         Computes the Chi-squared correlation between factors and forward returns.
-
-        The Chi-squared correlation is a measure of association between two categorical variables, giving a value
-        between 0 and +1. It is based on the chi-square statistic and is used to determine the strength of association
-
-        Returns
-        -------
-        chi2_df: pd.DataFrame
-            DataFrame with factors (rows), Chi-squared correlation (cols).
         """
-        # quantize
-        self.quantize = True
-        self.quantize_data()
+        q_feat, q_targ = self._get_quantized_pair()
 
-        # create empty df for correlation measures
-        self.ranked_features = pd.DataFrame(index=self.features.columns)
+        self.ranked_features = pd.DataFrame(index=q_feat.columns)
 
-        # loop through factors, compute spearman rank corr
-        for feat in self.features.columns:
-            # contingency table
-            cont_table = pd.crosstab(self.features[feat], self.target.iloc[:, 0])
-            self.ranked_features.loc[feat, 'chi2'] = chi2_contingency(cont_table)[0]
+        for feat in q_feat.columns:
+            cont_table = pd.crosstab(q_feat[feat], q_targ.iloc[:, 0])
+            self.ranked_features.loc[feat, 'chi2'] = float(chi2_contingency(cont_table)[0])
 
-        # sort features
         self.ranked_features = self.ranked_features.sort_values(by='chi2', ascending=False).round(decimals=2)
-        self.ranked_features_list = self.ranked_features.columns.tolist()
-        # feature importance
+        self.ranked_features_list = self.ranked_features.index.tolist()
         self.feature_importance = self.ranked_features.iloc[: self.n_feat]
 
         return self.feature_importance
@@ -392,28 +341,18 @@ class FeatureSelection:
     def mutual_info(self) -> pd.DataFrame:
         """
         Computes the Mutual Information correlation between factors and forward returns.
-
-        Returns
-        -------
-        mutual_info_df: pd.DataFrame
-            DataFrame with factors (rows), Mutual Information correlation (cols).
         """
-        # quantize
-        self.quantize = True
-        self.quantize_data()
+        q_feat, q_targ = self._get_quantized_pair()
 
-        # create empty df for correlation measures
-        self.ranked_features = pd.DataFrame(index=self.features.columns)
+        self.ranked_features = pd.DataFrame(index=q_feat.columns)
+        y_int = q_targ.iloc[:, 0].round().astype(int)
 
-        # loop through factors, compute spearman rank corr
-        for feat in self.features.columns:
-            self.ranked_features.loc[feat, 'mutual_info'] = mutual_info_classif(self.features[[feat]],
-                                                                                self.target.iloc[:, 0])
+        for feat in q_feat.columns:
+            mi_val = mutual_info_classif(q_feat[[feat]], y_int, random_state=42)[0]
+            self.ranked_features.loc[feat, 'mutual_info'] = float(mi_val)
 
-        # sort features
         self.ranked_features = self.ranked_features.sort_values(by='mutual_info', ascending=False).round(decimals=2)
-        self.ranked_features_list = self.ranked_features.columns.tolist()
-        # feature importance
+        self.ranked_features_list = self.ranked_features.index.tolist()
         self.feature_importance = self.ranked_features.iloc[: self.n_feat]
 
         return self.feature_importance
@@ -423,91 +362,51 @@ class FeatureSelection:
                ) -> pd.DataFrame:
         """
         Computes measures of correlation and dependence for factor/target pairs.
-
-        The spearman rank correlation, aka information coefficient (IC), is often used to assess the predictive power
-        of a factor. It measures the degree of correlation between factor quantiles and forward returns.
-        The higher (lower) the IC, the stronger the relationship between higher (lower) factor values and
-        higher (lower) returns. Unlike measures of linear correlation (e.g. Pearson), the spearman rank correlation
-        captures the monotonicity and non-linearity of the relationship between factor quantiles and forward returns.
-
-        We also compare the Spearman Rank correlation to other statistical measures of association, e.g. Cramer's V,
-        Chi-square, etc. Correlation measures in what way two variables are related, whereas association measures how
-        related the variables are.
-
-        Parameters
-        ----------
-        method: str, {'spearman_r', 'kendall_tau', 'cramer_v', 'tschuprow', 'pearson_cc', 'chi2', 'mutual_info'}
-            Metric to compute.
-
-        Returns
-        -------
-        metrics_df: pd.DataFrame
-            Dataframe with factors (rows) and stats (cols), ranked by metric.
         """
-        # check method
         if method not in ['spearman_rank', 'kendall_tau', 'cramer_v', 'tschuprow', 'pearson_cc', 'chi2', 'mutual_info']:
             raise ValueError("Method must be one of 'spearman_rank', 'kendall_tau', 'cramer_v', 'tschuprow', "
                              "'pearson_cc', 'chi2', 'mutual_info'.")
 
-        # filter
         self.feature_importance = getattr(self, method)()
 
         return self.feature_importance
 
-    # TODO: add threshold parameter to ic method
     def ic(self, feature: str) -> pd.DataFrame:
         """
         Computes the Information Coefficient (IC) for factor and forward returns over a moving window.
-
-        Parameters
-        ----------
-        feature: str
-            Name of feature (column) for which compute IC.
-
-        Returns
-        -------
-        ic : pd.DataFrame
-            Information coefficient between factor and forward returns over time.
         """
-        # create df
-        df = pd.concat([self.features[feature], self.target], join='inner', axis=1).dropna()
+        df = pd.concat([self.features[feature], self.target], join='inner', axis=1).dropna().sort_index()
 
-        # check if df is empty
         if df.empty:
             raise ValueError("Dataframe is empty. Check if feature and target are aligned.")
         if self.strategy == 'cs' and not isinstance(df.index, pd.MultiIndex):
             raise ValueError("Cross-sectional strategy requires MultiIndex dataframe.")
 
-        # compute spearman rank corr
-        def spearman_r(data):
-            stat = data.apply(lambda x: spearmanr(data.iloc[:, 0], data.iloc[:, 1], nan_policy='omit')[0])
-            return stat
-
-        # cs strategy
         if self.strategy == 'cs':
-            ic_df = df.groupby('date').apply(spearman_r).rolling(self.window_size).mean().iloc[:, :-1]
-
-        # ts strategy
+            cs_ic = df.groupby(level=0).apply(
+                lambda g: float(spearmanr(g.iloc[:, 0], g.iloc[:, 1], nan_policy='omit')[0]) if len(g) >= 2 else np.nan
+            )
+            ic_df = cs_ic.rolling(self.window_size).mean().to_frame(name=feature)
+            ic_df.index.name = 'date'
         else:
-            # create dates list to iterate over
             if isinstance(df.index, pd.MultiIndex):
-                dates = df.index.droplevel(1).unique().to_list()
+                dates = df.index.get_level_values(0).unique().sort_values().to_list()
+                lvl0 = df.index.get_level_values(0)
             else:
-                dates = df.index.unique().to_list()
-            # empty np array
-            corr_arr = np.full((len(dates), 2), np.nan)
+                dates = df.index.unique().sort_values().to_list()
+                lvl0 = None
+            corr_arr = np.full(len(dates), np.nan, dtype=float)
 
-            # loop through rows of df
             for i in range(len(dates) - self.window_size + 1):
-                # get corr
-                corr = spearmanr(df.loc[dates[i]: dates[i + self.window_size - 1], df.iloc[:, 0].name],
-                                 df.loc[dates[i]: dates[i + self.window_size - 1], df.iloc[:, 1].name],
-                                 nan_policy='omit')
-                # add corr arr
-                corr_arr[i + self.window_size - 1, 0] = corr[0]
+                if lvl0 is not None:
+                    mask = (lvl0 >= dates[i]) & (lvl0 <= dates[i + self.window_size - 1])
+                    sub = df.loc[mask]
+                else:
+                    sub = df.loc[dates[i]: dates[i + self.window_size - 1]]
+                corr = spearmanr(sub.iloc[:, 0], sub.iloc[:, 1], nan_policy='omit')
+                corr_arr[i + self.window_size - 1] = float(corr[0])
 
-            # create ic df
-            ic_df = pd.DataFrame(corr_arr, index=dates).iloc[:, 0].to_frame(self.features[feature].name)
+            ic_df = pd.DataFrame({feature: corr_arr}, index=dates)
             ic_df.index.name = 'date'
 
         return ic_df
@@ -515,40 +414,26 @@ class FeatureSelection:
     def get_feature_importance(self, model: Any, attr: str) -> Union[np.array, pd.DataFrame]:
         """
         Get selected features from a model.
-
-        Parameters
-        ----------
-        model: Any
-            Model to get selected features from.
-        attr: str
-            Attribute of the model to get selected features from.
-
-        Returns
-        -------
-        selected_features: np.ndarray or pd.DataFrame
-            Selected features from the model.
         """
-        # coefficients or feature importance
         if not hasattr(model, attr):
             raise AttributeError(f"Model must have attribute {attr}.")
         if not isinstance(getattr(model, attr), np.ndarray):
             raise TypeError(f"Attribute {attr} must be a numpy array.")
-        coef = getattr(model, attr)
+        coef = np.asarray(getattr(model, attr), dtype=float).ravel()
 
-        # feature importance
-        sorted_coef_idxs = np.argsort(np.abs(coef), axis=None)[::-1]
+        sorted_coef_idxs = np.argsort(np.abs(coef))[::-1]
         sorted_coefs = coef[sorted_coef_idxs]
-        self.feature_importance = sorted_coefs[sorted_coefs != 0]
+        nz_coefs = sorted_coefs[sorted_coefs != 0]
 
-        # ranked features
         self.ranked_features = self.features.iloc[:, sorted_coef_idxs].copy()
         self.ranked_features_list = self.ranked_features.columns.tolist()
+        self.selected_features = self.ranked_features.iloc[:, : min(len(nz_coefs), self.n_feat)].copy()
 
-        # feature importance
-        self.feature_importance = pd.DataFrame(self.feature_importance.astype(float),
-                                               index=self.ranked_features_list[: len(self.feature_importance)],
-                                               columns=['feature_importance'])
-        self.feature_importance = self.feature_importance.iloc[: self.n_feat]
+        self.feature_importance = pd.DataFrame(
+            nz_coefs.astype(float),
+            index=self.ranked_features_list[: len(nz_coefs)],
+            columns=['feature_importance'],
+        ).iloc[: self.n_feat]
 
         return self.feature_importance
 
@@ -749,6 +634,8 @@ class FeatureSelection:
             Selected features from the XGBoost regression.
         """
         # fit xgboost model
+        if not _HAS_XGBOOST:
+            raise ImportError("xgboost is not installed.")
         xgb = XGBRegressor(n_estimators=n_estimators, max_depth=max_depth, **kwargs)
         xgb.fit(self.features, self.target.iloc[:, 0])
 

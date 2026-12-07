@@ -28,11 +28,8 @@ class Divergence(TrendFactor):
         """
         Computes the divergence signal.
         """
-        # price change
-        price_transform = Difference(lags=1)
-        trend_df = price_transform.compute(df)
-        trend_df = np.sign(trend_df)
-
-        trend_df['trend'] = trend_df['diff']
+        price_transform = Difference(input_col=self.input_col, output_col='diff', lags=1)
+        diff_s = price_transform.compute(df[[self.input_col]])['diff']
+        trend_df = np.sign(diff_s).to_frame('trend')
 
         return trend_df[['trend']]

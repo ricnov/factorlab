@@ -251,8 +251,18 @@ class Power(BaseTransform):
         """
         Private method containing the core power calculation logic and accumulation.
         """
-        # 1. Compute the power on the selected columns
-        power_df = np.power(df_input[self.input_cols], self.exponent)
+        # 1. Mask domain-invalid values before np.power (negative bases for fractional exponents, zero for negative exponents)
+        df_slice = df_input[self.input_cols]
+        is_int_exp = isinstance(self.exponent, (int, np.integer)) or (
+            isinstance(self.exponent, float) and float(self.exponent).is_integer()
+        )
+        if not is_int_exp:
+            df_slice = df_slice.mask(df_slice < 0)
+        if self.exponent < 0:
+            df_slice = df_slice.mask(df_slice == 0)
+
+        with np.errstate(divide='ignore', invalid='ignore'):
+            power_df = np.power(df_slice, self.exponent)
         power_df = power_df.replace([np.inf, -np.inf], np.nan)
 
         # 2. Define the new column names

@@ -85,13 +85,14 @@ class ScoreSignal(BaseSignal):
                  input_col: str = 'zscore',
                  mapping: str = 'norm',
                  aggression: float = 2.0,
+                 method: str = None,
                  **kwargs):
         super().__init__(input_col=input_col, **kwargs)
 
         self.name = "ScoreToSignal"
         self.description = "Maps scores to bounded signals in the range [-1, 1] using mathematical transforms."
         self.input_col = input_col
-        self.mapping = mapping
+        self.mapping = method if method is not None else mapping
         self.aggression = aggression
 
         if aggression <= 0:
@@ -104,7 +105,9 @@ class ScoreSignal(BaseSignal):
     _transformation_map: Dict[str, callable] = {
         # distribution free
         'ecdf': lambda df: 2 * df - 1,
+        'percentile': lambda df: 2 * df - 1,
         'min_max': lambda df: 2 * df - 1,
+        'min-max': lambda df: 2 * df - 1,
         'rank_tanh': lambda df, k: np.tanh(k * (df - 0.5)),
 
         # distribution based
@@ -118,22 +121,14 @@ class ScoreSignal(BaseSignal):
         """Apply the scores to signals transformation."""
         df = X[[self.input_col]].copy()
 
-        # Extract min and max values directly from the series for validation
-        # This avoids using describe() and solves the FutureWarning
         val_min = df[self.input_col].min()
         val_max = df[self.input_col].max()
 
         transform = self._transformation_map[self.mapping]
 
-        # check input range for certain methods
-        if self.mapping in ['ecdf', 'min_max', 'rank_tanh']:  # requires [0, 1] input
-            if val_max > 1 or val_min < 0:
+        if self.mapping in ['ecdf', 'percentile', 'min_max', 'min-max', 'rank_tanh']:
+            if val_max > 1.0 + 1e-12 or val_min < -1e-12:
                 raise ValueError(f"Input scores for method '{self.mapping}' must be in the range [0, 1]. "
-                                 f"Found range: [{val_min}, {val_max}]")
-
-        if self.mapping in ['norm', 'logistic', 'adj_norm', 'tanh']:  # requires unbounded input
-            if False and val_max <= 1 and val_min >= -1:
-                raise ValueError(f"Input scores for method '{self.mapping}' should be unbounded. "
                                  f"Found range: [{val_min}, {val_max}]")
 
         if self.mapping in ['rank_tanh', 'tanh']:
@@ -147,17 +142,6 @@ class ScoreSignal(BaseSignal):
 class QuantileSignal(BaseSignal):
     """
     Converts quantile ranks to signals in the range [-1, 1].
-
-    Parameters
-    ----------
-    input_col : str, default 'quantile'
-        Name of the input column containing quantile ranks.
-    bins : int, optional
-        Number of quantile bins to use. If None, defaults to the median number of unique values in the DataFrame.
-    axis : str, {'ts', 'cs'}, default 'ts'
-        Axis along which to compute the quantiles. If 'ts', computes across time series;
-        if 'cs', computes across cross-sections.
-
     """
 
     def __init__(self,
@@ -171,43 +155,80 @@ class QuantileSignal(BaseSignal):
         self.input_col = input_col
         self.bins = bins
 
+    def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'QuantileSignal':
+        from factorlab.core.utils.utils import to_dataframe
+
+        df_input = to_dataframe(X)
+        self.validate_inputs(df_input)
+        self._fitted_params = {}
+        if self.axis == 'ts':
+            s = df_input[self.input_col].astype('float64')
+            if isinstance(df_input.index, pd.MultiIndex):
+                self._fitted_params = {
+                    'is_mi': True,
+                    'min': s.groupby(level=1).min(),
+                    'max': s.groupby(level=1).max(),
+                }
+            else:
+                self._fitted_params = {
+                    'is_mi': False,
+                    'min': float(s.min()),
+                    'max': float(s.max()),
+                }
+        self._is_fitted = True
+        return self
+
     def _time_series_scale(self, df: pd.DataFrame) -> pd.DataFrame:
-        """Applies Min-Max scaling (0 to 1) by group (ts)."""
-        g = grouped(df)
-        min_val = g.min()
-        range_val = g.max() - g.min()
+        """Applies Min-Max scaling (0 to 1) by group (ts) using fitted bounds when available."""
+        s = df[self.input_col].astype('float64')
+        fp = getattr(self, '_fitted_params', None)
+        if fp:
+            if isinstance(df.index, pd.MultiIndex) and fp.get('is_mi'):
+                lvl1 = df.index.get_level_values(1)
+                min_val = pd.Series(lvl1.map(fp['min']).to_numpy(dtype=float), index=df.index)
+                max_val = pd.Series(lvl1.map(fp['max']).to_numpy(dtype=float), index=df.index)
+            else:
+                min_val = fp['min']
+                max_val = fp['max']
+        elif isinstance(df.index, pd.MultiIndex):
+            min_val = s.groupby(level=1).transform('min')
+            max_val = s.groupby(level=1).transform('max')
+        else:
+            min_val = s.min()
+            max_val = s.max()
+        range_val = (max_val - min_val)
+        if isinstance(range_val, pd.Series):
+            range_val = range_val.replace(0.0, np.nan)
+        elif range_val == 0:
+            range_val = np.nan
 
-        signals = df.sub(min_val).div(range_val)
-        signals.replace([np.inf, -np.inf], np.nan, inplace=True)
-
-        return signals
+        signals = ((s - min_val) / range_val).replace([np.inf, -np.inf], np.nan)
+        return signals.to_frame(self.input_col)
 
     def _cross_sectional_scale(self, df: pd.DataFrame) -> pd.DataFrame:
         """Handles cross-sectional scaling, considering MultiIndex structure and bin validation."""
         if not isinstance(df.index, pd.MultiIndex):
             raise ValueError("Cross-section axis requires a MultiIndex DataFrame.")
 
-        # number of bins
-        if self.bins is None:
-            self.bins = df.nunique().median()
+        s = df[self.input_col]
+        bins_eff = self.bins if self.bins is not None else float(s.groupby(level=0).nunique().median())
 
-        # min number of observations in the cross-section
-        df = df[(df.groupby(level=0).count() >= self.bins)].dropna()
-        if df.empty:
+        cs_count = s.groupby(level=0).transform('count')
+        if (cs_count >= bins_eff).sum() == 0:
             raise ValueError("Number of bins is larger than the number of observations in the cross-section.")
 
-        cs_min = df.groupby(level=0).min()
-        cs_range = df.groupby(level=0).max() - df.groupby(level=0).min()
-        signals = (df - cs_min).div(cs_range)
-        signals.replace([np.inf, -np.inf], np.nan, inplace=True)
+        s_valid = s.where(cs_count >= bins_eff)
+        cs_min = s_valid.groupby(level=0).transform('min')
+        cs_max = s_valid.groupby(level=0).transform('max')
+        cs_range = (cs_max - cs_min).replace(0.0, np.nan)
+        signals = ((s_valid - cs_min) / cs_range).replace([np.inf, -np.inf], np.nan)
 
-        return signals
+        return signals.to_frame(self.input_col)
 
     def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         """Apply the quantiles to signals transformation."""
         df = X[[self.input_col]].copy()
 
-        # scale
         if self.axis == 'ts':
             signals = self._time_series_scale(df)
         elif self.axis == 'cs':
@@ -215,18 +236,12 @@ class QuantileSignal(BaseSignal):
         else:
             raise ValueError(f"Unsupported axis: {self.axis}. Must be 'ts' or 'cs'.")
 
-        # rescale
-        return (signals * 2) - 1
+        return ((signals * 2) - 1).clip(-1.0, 1.0)
 
 
 class RankSignal(BaseSignal):
     """
     Converts ranks to signals in the range [-1, 1].
-
-    Parameters
-    ----------
-    input_col : str, default 'rank'
-        Name of the input column containing ranks.
     """
 
     def __init__(self,
@@ -238,24 +253,64 @@ class RankSignal(BaseSignal):
         self.description = "Converts ranks to signals in the range [-1, 1]."
         self.input_col = input_col
 
+    def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'RankSignal':
+        from factorlab.core.utils.utils import to_dataframe
+
+        df_input = to_dataframe(X)
+        self.validate_inputs(df_input)
+        self._fitted_params = {}
+        if self.axis == 'ts':
+            s = df_input[self.input_col].astype('float64')
+            if isinstance(df_input.index, pd.MultiIndex):
+                self._fitted_params = {
+                    'is_mi': True,
+                    'min': s.groupby(level=1).min(),
+                    'max': s.groupby(level=1).max(),
+                }
+            else:
+                self._fitted_params = {
+                    'is_mi': False,
+                    'min': float(s.min()),
+                    'max': float(s.max()),
+                }
+        self._is_fitted = True
+        return self
+
     def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         """Apply the ranks to signals transformation."""
-        df = X.copy()[[self.input_col]]
+        s = X[self.input_col].astype('float64').copy()
 
-        # axis time series
         if self.axis == 'ts':
-            g = grouped(df)
-            ts_min = g.min()
-            ts_range = g.max() - g.min()
-            signals = ((df - ts_min) / ts_range)
-
-        # axis cross-section
-        else:
-            if isinstance(df.index, pd.MultiIndex):
-                cs_min = df.groupby(level=0).min()
-                cs_range = df.groupby(level=0).max() - df.groupby(level=0).min()
-                signals = (df - cs_min) / cs_range
+            fp = getattr(self, '_fitted_params', None)
+            if fp:
+                if isinstance(s.index, pd.MultiIndex) and fp.get('is_mi'):
+                    lvl1 = s.index.get_level_values(1)
+                    ts_min = pd.Series(lvl1.map(fp['min']).to_numpy(dtype=float), index=s.index)
+                    ts_max = pd.Series(lvl1.map(fp['max']).to_numpy(dtype=float), index=s.index)
+                else:
+                    ts_min = fp['min']
+                    ts_max = fp['max']
+            elif isinstance(s.index, pd.MultiIndex):
+                ts_min = s.groupby(level=1).transform('min')
+                ts_max = s.groupby(level=1).transform('max')
+            else:
+                ts_min = s.min()
+                ts_max = s.max()
+            ts_range = ts_max - ts_min
+            if isinstance(ts_range, pd.Series):
+                ts_range = ts_range.replace(0.0, np.nan)
+            elif ts_range == 0:
+                ts_range = np.nan
+            signals = (s - ts_min) / ts_range
+        elif self.axis == 'cs':
+            if isinstance(s.index, pd.MultiIndex):
+                cs_min = s.groupby(level=0).transform('min')
+                cs_max = s.groupby(level=0).transform('max')
+                cs_range = (cs_max - cs_min).replace(0.0, np.nan)
+                signals = (s - cs_min) / cs_range
             else:
                 raise ValueError("Cross-section axis requires a MultiIndex DataFrame.")
+        else:
+            raise ValueError(f"Unsupported axis: {self.axis}. Must be 'ts' or 'cs'.")
 
-        return (signals * 2) - 1
+        return ((signals * 2) - 1).clip(-1.0, 1.0).replace([np.inf, -np.inf], np.nan).to_frame(self.input_col)

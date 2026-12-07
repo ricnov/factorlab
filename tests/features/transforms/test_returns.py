@@ -11,6 +11,7 @@ from factorlab.features.transforms.returns import (
     CumulativeReturn,
     TotalReturn
 )
+from tests.conftest import load_binance_spot_csv
 
 
 # --- FIXTURES (Reused from test_price.py for context) ---
@@ -20,20 +21,7 @@ def binance_spot():
     """
     Fixture for crypto OHLCV prices (MultiIndex).
     """
-    # read csv from datasets/data
-    df = pd.read_csv("../../datasets/data/binance_spot_prices.csv",
-                     index_col=['date', 'ticker'],
-                     parse_dates=['date'])
-
-    # drop tickers with nobs < ts_obs
-    obs = df.groupby(level=1).count().min(axis=1)
-    drop_tickers_list = obs[obs < 365].index.to_list()
-    df = df.drop(drop_tickers_list, level=1, axis=0)
-
-    # drop tickers with nobs < cs_obs
-    obs = df.groupby(level=0).count().min(axis=1)
-    idx_start = obs[obs > 3].index[0]
-    df = df.unstack()[df.unstack().index > idx_start].stack()
+    df = load_binance_spot_csv(include_volume=True)
 
     # Add dummy funding rate and dividend for TotalReturn testing
     # Funding rate is slightly dynamic

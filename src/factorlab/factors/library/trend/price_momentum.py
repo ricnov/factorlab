@@ -25,11 +25,7 @@ class PriceMomentum(TrendFactor):
         """
         Computes the price momentum signal.
         """
-        # price change
         price_transform = LogReturn(lags=self.window_size, input_col=self.input_col)
-        trend_df = price_transform.compute(df) / np.sqrt(self.window_size)
-
-        # rename column
-        trend_df['trend'] = trend_df['ret']
-
-        return trend_df[['trend']]
+        ret_df = price_transform.compute(df[[self.input_col]])
+        trend_s = ret_df['ret'] / np.sqrt(self.window_size)
+        return trend_s.to_frame('trend')

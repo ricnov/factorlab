@@ -15,57 +15,106 @@ class Rebalancer:
     def __init__(self, config):
         """
         Initializes the Rebalancer with the strategy configuration.
-
-        Parameters
-        ----------
-        config : StrategyConfig
-            The strategy blueprint containing the optimizer and cost model instances.
         """
         self.config = config
-        self.freq_map = {'monday': 0, 'tuesday': 1, 'wednesday': 2, 'thursday': 3, 'friday': 4}
+        self.freq_map = {
+            'monday': 0,
+            'tuesday': 1,
+            'wednesday': 2,
+            'thursday': 3,
+            'friday': 4,
+            'saturday': 5,
+            'sunday': 6,
+        }
 
     def is_rebalance_day(self, date_t: pd.Timestamp, dates: pd.Index) -> bool:
         """Determines if a rebalance should occur on the given date based on config."""
-
-        # Retrieve the rebalance frequency from the configuration
         freq = getattr(self.config, 'rebal_freq', 'daily')
 
-        if isinstance(freq, int) and freq > 0:
-            # Check for N-day frequency
-            start_index = dates.get_loc(dates[self.config.optimizer.window_size])
-            current_index = dates.get_loc(date_t)
-            return (current_index - start_index) % freq == 0
-        elif isinstance(freq, str):
-            if freq.lower() in self.freq_map:
-                return date_t.dayofweek == self.freq_map[freq.lower()]
-            if freq.lower() == '15th':
-                return date_t.day == 15
-            if freq.lower() == 'month_start':
-                return date_t.day == 1
-            if freq.lower() == 'month_end':
-                # Check if current date is the last trading day of the month
-                if date_t == dates[-1]:
-                    return True
-                try:
-                    next_date = dates[dates.get_loc(date_t) + 1]
-                    return date_t.month != next_date.month
-                except IndexError:
-                    # If it's the very last day of the whole backtest, rebalance
-                    return True
-            if freq.lower() == 'quarter_end':
-                # Check if current date is the last trading day of the quarter
-                if date_t == dates[-1]:
-                    return True
-                try:
-                    next_date = dates[dates.get_loc(date_t) + 1]
-                    return (date_t.month in [3, 6, 9, 12]) and (date_t.month != next_date.month)
-                except IndexError:
-                    return True
-            if freq is None or freq.lower() in ['daily', '1d', 'd']:
-                return True
-        else:
-            print(f"Warning: Unsupported rebalancing frequency '{freq}'. Defaulting to daily.")
+        if freq is None:
             return True
+
+        opt_win = int(getattr(self.config.optimizer, 'window_size', 1))
+        start_pos = min(max(opt_win, 0), len(dates) - 1)
+        current_index = dates.get_loc(date_t)
+        if isinstance(current_index, slice):
+            current_index = current_index.start
+
+        if isinstance(freq, (int, float)) and not isinstance(freq, bool):
+            freq_int = int(freq)
+            if freq_int <= 0 or freq_int != freq:
+                raise ValueError(f"Numeric rebal_freq must be a positive integer, got {freq!r}.")
+            return (current_index - start_pos) % freq_int == 0
+
+        if isinstance(freq, str):
+            f = freq.strip().lower()
+            if f in {'daily', '1d', 'd'}:
+                return True
+
+            if f in {'weekly', '1w', 'w'}:
+                if current_index <= start_pos:
+                    return True
+                prev_date = dates[current_index - 1]
+                return prev_date.isocalendar()[:2] != date_t.isocalendar()[:2]
+
+            if f in self.freq_map:
+                target_dow = self.freq_map[f]
+                if date_t.day_of_week == target_dow:
+                    return True
+                # Holiday fallback: if a market holiday skipped target_dow between prev_date and date_t
+                if current_index > 0:
+                    prev_date = dates[current_index - 1]
+                    gap_days = (date_t.normalize() - prev_date.normalize()).days
+                    if 1 < gap_days <= 7:
+                        for offset in range(1, gap_days):
+                            if (prev_date + pd.Timedelta(days=offset)).day_of_week == target_dow:
+                                return True
+                return False
+
+            if f == '15th':
+                if date_t.day < 15:
+                    return False
+                if current_index == 0:
+                    return True
+                prev_date = dates[current_index - 1]
+                return prev_date.month != date_t.month or prev_date.day < 15
+
+            if f in {'month_start', 'ms'}:
+                if current_index == 0:
+                    return date_t.day <= 7
+                prev_date = dates[current_index - 1]
+                return prev_date.month != date_t.month
+
+            if f in {'month_end', 'monthly', 'm', 'me', '1m'}:
+                if current_index >= len(dates) - 1:
+                    has_weekends = any(pd.Timestamp(d).day_of_week >= 5 for d in dates[-min(len(dates), 14):])
+                    next_date = date_t + (pd.Timedelta(days=1) if has_weekends else pd.tseries.offsets.BDay(1))
+                else:
+                    next_date = dates[current_index + 1]
+                return date_t.month != next_date.month
+
+            if f in {'quarter_end', 'quarterly', 'q', 'qe', '1q'}:
+                if current_index >= len(dates) - 1:
+                    has_weekends = any(pd.Timestamp(d).day_of_week >= 5 for d in dates[-min(len(dates), 14):])
+                    next_date = date_t + (pd.Timedelta(days=1) if has_weekends else pd.tseries.offsets.BDay(1))
+                else:
+                    next_date = dates[current_index + 1]
+                return (date_t.month in (3, 6, 9, 12)) and (date_t.month != next_date.month)
+
+            raise ValueError(f"Unsupported rebalancing frequency: {freq!r}.")
+
+        raise ValueError(f"Unsupported rebalancing frequency type: {freq!r}.")
+
+    @staticmethod
+    def _iter_cost_models(cost_model):
+        if cost_model is None:
+            return []
+        if isinstance(cost_model, (list, tuple)):
+            out = []
+            for sub in cost_model:
+                out.extend(Rebalancer._iter_cost_models(sub))
+            return out
+        return [cost_model]
 
     def rebalance(self,
                   lookback_returns: pd.DataFrame,
@@ -75,40 +124,32 @@ class Rebalancer:
                   market_value: float) -> tuple[pd.Series, float]:
         """
         Performs the full rebalancing step: optimization and cost calculation.
-
-        Parameters
-        ----------
-        lookback_returns : pd.DataFrame
-            The returns data needed for the optimizer fit.
-        signal_series : pd.Series
-            The signals available at the time of the decision.
-        current_weights : pd.Series
-            The weights held just before rebalancing (W_t-1).
-        prices : pd.Series
-            The prices used to calculate the cost (P_t-1 close or t-1 open).
-        market_value : float
-            The current total market value of the portfolio.
-
-        Returns
-        -------
-        tuple[pd.Series, float]
-            (target_weights, transaction_cost)
         """
+        import numpy as np
 
         # 1. Fit the Optimizer (Risk Estimation)
         self.config.optimizer.fit(lookback_returns)
 
-        # 2. Compute Target Weights (Optimization)
-        # W*_t uses S_t-1 and previous weights W_t-1
-        target_weights = self.config.optimizer.transform(signal_series, current_weights)
+        # 2. Compute Target Weights across the full universe (including exiting held assets -> 0.0)
+        raw_tw = self.config.optimizer.transform(signal_series, current_weights)
+        all_assets = lookback_returns.columns.union(current_weights.index, sort=False)
+        target_weights = raw_tw.reindex(all_assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        curr_aligned = current_weights.reindex(all_assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        px_aligned = prices.reindex(all_assets) if isinstance(prices, pd.Series) else prices
 
-        # 3. Compute Transaction Costs
-        # Cost is calculated based on the difference between current_weights and target_weights
-        transaction_cost = self.config.cost_model.compute_cost(
-            current_weights=current_weights,
-            target_weights=target_weights,
-            prices=prices,
-            portfolio_value=market_value
+        # 3. Compute Transaction Costs across single, list, or None cost_model configurations
+        transaction_cost = float(
+            sum(
+                float(
+                    m.compute_cost(
+                        current_weights=curr_aligned,
+                        target_weights=target_weights,
+                        prices=px_aligned,
+                        portfolio_value=market_value,
+                    )
+                )
+                for m in self._iter_cost_models(getattr(self.config, 'cost_model', None))
+            )
         )
 
         return target_weights, transaction_cost

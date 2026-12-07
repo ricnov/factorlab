@@ -176,6 +176,39 @@ class HERC(PortfolioOptimizerBase):
             return self._compute_series_risk(np.empty(0), var_override=port_var)
         return self._compute_series_risk(returns_mat[:, indices] @ intra_w)
 
+    @staticmethod
+    def _tree_consistent_labels(link: np.ndarray, k_opt: int, raw_labels: np.ndarray) -> np.ndarray:
+        """Guarantees disjoint subtree clusters even when centroid/median linkage has height inversions."""
+        root: ClusterNode = to_tree(link)
+
+        def _has_straddle(node: ClusterNode) -> bool:
+            if node.is_leaf():
+                return False
+            lc = {int(raw_labels[i]) for i in node.get_left().pre_order()}
+            rc = {int(raw_labels[i]) for i in node.get_right().pre_order()}
+            if lc != rc and bool(lc & rc):
+                return True
+            return _has_straddle(node.get_left()) or _has_straddle(node.get_right())
+
+        if not _has_straddle(root):
+            return raw_labels
+
+        # Top-down topological partition into k_opt disjoint subtrees by latest merge order (node.id)
+        subtrees: List[ClusterNode] = [root]
+        while len(subtrees) < k_opt:
+            splittable = [idx for idx, nd in enumerate(subtrees) if not nd.is_leaf()]
+            if not splittable:
+                break
+            best_pos = max(splittable, key=lambda idx: subtrees[idx].id)
+            chosen = subtrees.pop(best_pos)
+            subtrees.extend([chosen.get_left(), chosen.get_right()])
+
+        clean_labels = np.zeros(len(raw_labels), dtype=int)
+        for cid, nd in enumerate(subtrees, start=1):
+            for leaf_idx in nd.pre_order():
+                clean_labels[leaf_idx] = cid
+        return clean_labels
+
     def _compute_estimators(self, returns: pd.DataFrame) -> Dict[str, Any]:
         clean_ret = RiskMetrics._clean_complete_panel(returns).sort_index()
         assets = clean_ret.columns.tolist()
@@ -203,7 +236,9 @@ class HERC(PortfolioOptimizerBase):
             obs_pair_dist = squareform(obs_cond)
             link = linkage(obs_cond, method=self.linkage_method)
             k_opt = self._select_n_clusters(feat_mat, obs_pair_dist, link)
-            labels = fcluster(link, t=k_opt, criterion="maxclust")
+            raw_labels = fcluster(link, t=k_opt, criterion="maxclust")
+            labels = self._tree_consistent_labels(link, k_opt, raw_labels)
+            k_opt = int(len(np.unique(labels)))
 
         self.optimal_n_clusters_ = k_opt
         return {"assets": assets, "returns": clean_ret, "cov_matrix": cov_df, "corr_matrix": corr_df, "linkage": link, "cluster_labels": labels, "n_clusters": k_opt}

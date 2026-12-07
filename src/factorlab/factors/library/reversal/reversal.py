@@ -79,14 +79,20 @@ class Reversal(Factor):
         rev_class = self._METHOD_MAP[self.method]
         self._factor: Factor = rev_class(**self.kwargs)
 
+    @property
+    def inputs(self):
+        return self._factor.inputs
+
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Reversal':
         """
         Fits the underlying factor (e.g., calculates log parameters, smoother parameters).
 
         Delegates the call to the internal factor instance.
         """
-        self.validate_inputs(X)
-        self._factor.fit(X)
+        from factorlab.core.utils.utils import to_dataframe
+        df_input = to_dataframe(X)
+        self.validate_inputs(df_input)
+        self._factor.fit(df_input)
         self._is_fitted = True
         return self
 

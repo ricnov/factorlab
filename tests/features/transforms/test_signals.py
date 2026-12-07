@@ -6,11 +6,13 @@ from factorlab.features.transforms.discretization import Quantize
 from factorlab.features.transforms.ranking import Rank
 from factorlab.features.transforms.normalization import Percentile, ZScore, MinMaxScaler
 
-from factorlab.transformations.signals import (
-    ScoresToSignals,
-    QuantilesToSignals,
-    RanksToSignals
+from pathlib import Path
+from factorlab.signals.continuous import (
+    ScoreSignal as ScoresToSignals,
+    QuantileSignal as QuantilesToSignals,
+    RankSignal as RanksToSignals,
 )
+from tests.conftest import load_binance_spot_csv
 
 
 @pytest.fixture
@@ -18,22 +20,7 @@ def binance_spot():
     """
     Fixture for crypto OHLCV prices.
     """
-    # read csv from datasets/data
-    df = pd.read_csv("../../datasets/data/binance_spot_prices.csv",
-                     index_col=['date', 'ticker'],
-                     parse_dates=['date']).loc[:, : 'close']
-
-    # drop tickers with nobs < ts_obs
-    obs = df.groupby(level=1).count().min(axis=1)
-    drop_tickers_list = obs[obs < 365].index.to_list()
-    df = df.drop(drop_tickers_list, level=1, axis=0)
-
-    # drop tickers with nobs < cs_obs
-    obs = df.groupby(level=0).count().min(axis=1)
-    idx_start = obs[obs > 3].index[0]
-    df = df.unstack()[df.unstack().index > idx_start].stack()
-
-    return df
+    return load_binance_spot_csv(include_volume=False)
 
 
 @pytest.fixture
@@ -113,8 +100,8 @@ def test_quantiles_to_signals(binance_spot_returns, btc_spot_returns, axis, bins
     """
     Test QuantileToSignal transformation.
     """
-    quantiles = Quantize(input_col='ret', axis=axis, window_type='fixed').compute(binance_spot_returns)
-    actual = QuantilesToSignals(input_col='quantile').compute(quantiles)
+    quantiles = Quantize(input_col='ret', axis=axis, bins=bins, window_type='fixed').compute(binance_spot_returns)
+    actual = QuantilesToSignals(input_col='quantile', bins=bins, axis=axis).compute(quantiles)
 
     assert actual.shape[0] == quantiles.shape[0]  # shape
     assert actual.shape[1] == quantiles.shape[1] + 1
@@ -125,8 +112,8 @@ def test_quantiles_to_signals(binance_spot_returns, btc_spot_returns, axis, bins
 
     if axis == 'ts':
 
-        quantiles_btc = Quantize(input_col='ret', axis=axis, window_type='fixed').compute(btc_spot_returns)
-        actual_btc = QuantilesToSignals(input_col='quantile').compute(quantiles_btc)
+        quantiles_btc = Quantize(input_col='ret', axis=axis, bins=bins, window_type='fixed').compute(btc_spot_returns)
+        actual_btc = QuantilesToSignals(input_col='quantile', bins=bins, axis=axis).compute(quantiles_btc)
 
         assert actual_btc.shape[0] == quantiles_btc.shape[0]
         assert actual_btc.shape[1] == quantiles_btc.shape[1] + 1
@@ -142,7 +129,7 @@ def test_ranks_to_signals(binance_spot_returns, btc_spot_returns, axis):
     Test RankToSignal transformation.
     """
     rank = Rank(input_col='ret', axis=axis, window_type='fixed').compute(binance_spot_returns)
-    actual = RanksToSignals(input_col='rank').compute(rank)
+    actual = RanksToSignals(input_col='rank', axis=axis).compute(rank)
 
     assert actual.shape[0] == rank.shape[0]  # shape
     assert actual.shape[1] == rank.shape[1] + 1
@@ -153,7 +140,7 @@ def test_ranks_to_signals(binance_spot_returns, btc_spot_returns, axis):
 
     if axis == 'ts':
         rank_btc = Rank(input_col='ret', axis=axis, window_type='fixed').compute(btc_spot_returns)
-        actual_btc = RanksToSignals(input_col='rank').compute(rank_btc)
+        actual_btc = RanksToSignals(input_col='rank', axis=axis).compute(rank_btc)
 
         assert actual_btc.shape[0] == rank_btc.shape[0]
         assert actual_btc.shape[1] == rank_btc.shape[1] + 1

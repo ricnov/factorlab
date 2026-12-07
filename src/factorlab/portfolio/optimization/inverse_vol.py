@@ -46,52 +46,40 @@ class InverseVolatility(PortfolioOptimizerBase):
 
         # Execute the chosen risk estimator function
         cov_matrix = risk_func(returns, **self.risk_estimator_params)
+        assets = cov_matrix.columns.tolist() if isinstance(cov_matrix, pd.DataFrame) else returns.columns.tolist()
 
         return {
-            'assets': returns.columns.tolist(),
+            'assets': assets,
             'cov_matrix': cov_matrix
         }
 
     def _compute_weights(self,
                          estimators: Dict[str, Any],
-                         signals: pd.Series,
-                         current_weights: pd.Series  # required by interface but unused here
+                         signals: pd.Series = None,
+                         current_weights: pd.Series = None
                          ) -> pd.Series:
         """
         Computes the directional target weights based on the signal and
         inverse volatility risk parity.
-
-        W_t = S_t * W_IV, where W_IV is the normalized inverse volatility weight.
-
-        Parameters
-        ----------
-        estimators : Dict[str, Any]
-            Contains the calculated risk Series.
-        signals : pd.Series (S_t)
-            The strategy's directional view for the period.
-        current_weights : pd.Series (W*_t-1)
-            The weights currently held.
-
-        Returns
-        -------
-        pd.Series
-            The target weights for the period.
         """
-        # estimators dict
         assets = estimators['assets']
         cov_matrix = estimators['cov_matrix']
+        if isinstance(cov_matrix, pd.DataFrame):
+            diag = np.diag(cov_matrix.reindex(index=assets, columns=assets).to_numpy(dtype=float))
+        else:
+            diag = np.diag(np.asarray(cov_matrix, dtype=float))
 
-        # inverse vol
-        sqrt_diag = np.sqrt(np.diag(cov_matrix))
-        sqrt_diag = np.where(sqrt_diag == 0, np.nan, sqrt_diag)  # avoid division by zero
-        ivp = 1. / sqrt_diag
-        # normalize
-        ivp /= np.nansum(ivp)
+        sqrt_diag = np.sqrt(np.maximum(diag, 0.0))
+        sqrt_diag = np.where(sqrt_diag <= 1e-15, np.nan, sqrt_diag)
+        ivp = 1.0 / sqrt_diag
+        tot_ivp = float(np.nansum(ivp))
+        if not np.isfinite(tot_ivp) or tot_ivp <= 1e-15:
+            ivp_s = pd.Series(1.0 / len(assets), index=assets, dtype=float)
+        else:
+            ivp_s = pd.Series(np.nan_to_num(ivp / tot_ivp, nan=0.0), index=assets, dtype=float)
 
-        # weight series
-        ivp = pd.Series(ivp, index=assets)
+        if signals is None:
+            return ivp_s
 
-        # target weights
-        target_weights = signals.multiply(ivp, axis=0)
-
-        return target_weights.reindex(assets)
+        sig = signals.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        return sig * ivp_s

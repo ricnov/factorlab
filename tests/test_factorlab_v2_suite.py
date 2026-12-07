@@ -673,5 +673,9 @@ def run_all_tests():
 
 
 
+def test_factorlab_v2_all_suites():
+    run_all_tests()
+
+
 if __name__ == "__main__":
     run_all_tests()

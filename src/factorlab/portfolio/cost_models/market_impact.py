@@ -80,13 +80,13 @@ class SquareRootImpactModel(CostModelBase):
             self._current_vol = volatilities
         elif date is not None and isinstance(self.volatilities, pd.DataFrame):
             prior = self.volatilities.loc[:date]
-            self._current_vol = prior.iloc[-1] if not prior.empty else None
+            self._current_vol = prior.iloc[-1] if not prior.empty else pd.Series(dtype=float)
 
         if adv is not None:
             self._current_adv = adv
         elif date is not None and isinstance(self.adv, pd.DataFrame):
             prior = self.adv.loc[:date]
-            self._current_adv = prior.iloc[-1] if not prior.empty else None
+            self._current_adv = prior.iloc[-1] if not prior.empty else pd.Series(dtype=float)
 
     @staticmethod
     def _resolve_vector(

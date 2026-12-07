@@ -27,27 +27,20 @@ class SNR(TrendFactor):
 
     def _compute_trend(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Computes the divergence signal.
+        Computes the signal-to-noise ratio.
         """
-        # chg
+        df_sub = df[[self.input_col]].sort_index()
         chg = Difference(input_col=self.input_col,
                          output_col='diff',
-                         lags=self.window_size).compute(df)[['diff']]
+                         lags=self.window_size).compute(df_sub)[['diff']]
 
-        # abs roll_chg
-        if isinstance(df.index, pd.MultiIndex):
-            abs_roll_chg = df.groupby(level=1).diff().abs().groupby(level=1).rolling(self.window_size).sum()
+        if isinstance(df_sub.index, pd.MultiIndex):
+            abs_roll_chg = df_sub.groupby(level=1).diff().abs().groupby(level=1).rolling(self.window_size).sum()
         else:
-            abs_roll_chg = np.abs(df.diff()).rolling(self.window_size).sum()
+            abs_roll_chg = np.abs(df_sub.diff()).rolling(self.window_size).sum()
 
-        # ensure df are correct index
         abs_roll_chg = maybe_droplevel(abs_roll_chg)[[self.input_col]]
         abs_roll_chg.columns = ['diff']
 
-        # compute snr
-        trend_df = chg / abs_roll_chg
-
-        # rename column
-        trend_df['trend'] = trend_df['diff']
-
-        return trend_df[['trend']]
+        trend_s = (chg['diff'] / abs_roll_chg['diff'].replace(0.0, np.nan)).reindex(df.index)
+        return trend_s.to_frame('trend')

@@ -244,6 +244,29 @@ class NCO(PortfolioOptimizerBase):
         self.optimal_n_clusters_ = int(len(np.unique(labels)))
         return {"assets": assets, "cov_matrix": cov_df, "corr_matrix": corr_df, "cluster_labels": labels, "n_clusters": self.optimal_n_clusters_}
 
+    def _project_portfolio_box(self, weights: pd.Series) -> pd.Series:
+        """Projects combined NCO weights onto {w : sum(w) == 1, min_weight <= w <= max_weight} when feasible."""
+        n = len(weights)
+        lb, ub = self.min_weight, self.max_weight
+        if (weights >= lb - 1e-9).all() and (weights <= ub + 1e-9).all():
+            return weights
+        if lb * n > 1.0 + 1e-10 or ub * n < 1.0 - 1e-10:
+            warn(f"NCO: Portfolio bounds [{lb}, {ub}] infeasible for n={n}; skipping portfolio-level clipping.")
+            return weights
+
+        w = weights.copy().astype(float)
+        for _ in range(100):
+            clipped = w.clip(lower=lb, upper=ub)
+            diff = 1.0 - float(clipped.sum())
+            if abs(diff) < 1e-12:
+                return clipped
+            eligible = (clipped < ub - 1e-12) if diff > 0.0 else (clipped > lb + 1e-12)
+            if not eligible.any():
+                return clipped
+            w = clipped
+            w.loc[eligible] = w.loc[eligible] + diff / float(eligible.sum())
+        return w.clip(lower=lb, upper=ub)
+
     def _compute_weights(self, estimators: Dict[str, Any], signals: Optional[pd.Series], current_weights: Optional[pd.Series]) -> pd.Series:
         assets: List[str] = estimators["assets"]
         cov_mat: np.ndarray = estimators["cov_matrix"].to_numpy(dtype=float)
@@ -267,7 +290,7 @@ class NCO(PortfolioOptimizerBase):
             w_inter = self._solve_subproblem(
                 w_intra.T @ cov_mat @ w_intra, (w_intra.T @ mu_vec) if mu_vec is not None else None, is_outer=True
             )
-            nco_w = pd.Series(w_intra @ w_inter, index=assets, dtype=float)
+            nco_w = self._project_portfolio_box(pd.Series(w_intra @ w_inter, index=assets, dtype=float))
 
         if self.objective == "min_var" and self.apply_signal and signals is not None:
             sig = signals.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)

@@ -22,12 +22,8 @@ class EWMA(TrendFactor):
         """
         Computes the EWMA signal.
         """
-        # price change
-        price_transform = LogReturn(lags=1)
-        trend_df = price_transform.compute(df)
-
-        # rename column
-        trend_df['trend'] = trend_df['ret']
+        price_transform = LogReturn(input_col=self.input_col, output_col='trend', lags=1)
+        trend_df = price_transform.compute(df[[self.input_col]])
 
         return trend_df[['trend']]
 

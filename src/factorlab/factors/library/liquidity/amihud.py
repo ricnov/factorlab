@@ -53,19 +53,15 @@ class Amihud(LiquidityFactor):
         pd.Series
             A Series with the computed Amihud illiquidity values in the specified output column.
         """
-        df['notional_value'] = df[self.price_col] * df[self.volume_col].replace(0, np.nan)
-        df[self.output_col] = np.abs(df[self.return_col]) / df['notional_value']
+        nv = df[self.price_col] * df[self.volume_col].replace(0, np.nan)
+        amihud = (np.abs(df[self.return_col]) / nv.replace(0, np.nan)).sort_index()
 
-        # moving window
         if self.smooth:
-            g = grouped(df)
+            g = grouped(amihud.to_frame(self.output_col))
             window_op = self._get_ts_window_op(g)
-            # apply mean
-            df = window_op.mean()
-            # drop multiindex level if present
-            df = maybe_droplevel(df, level=0)
+            amihud = maybe_droplevel(window_op.mean()[self.output_col], level=0)
 
         if self.scale:
-            df[self.output_col] *= 1e6  # Scale to basis points per million dollars
+            amihud = amihud * 1e6
 
-        return df[self.output_col]
+        return amihud.reindex(df.index).rename(self.output_col)

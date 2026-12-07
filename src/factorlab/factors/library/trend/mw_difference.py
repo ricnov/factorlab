@@ -49,27 +49,22 @@ class MWDifference(TrendFactor):
         """
         Computes the moving window difference trend factor.
         """
-        # short rolling window param
-        if self.short_window_size is None:
-            self.short_window_size = int(np.ceil(np.sqrt(self.window_size)))  # sqrt of long-term window
+        long_w = self.long_window_size if self.long_window_size is not None else self.window_size
+        short_w = self.short_window_size if self.short_window_size is not None else int(np.ceil(np.sqrt(long_w)))
 
-        # smoothing
         short_window_transform = WindowSmoother(input_cols=self.input_col,
                                                 window_type=self.window_type,
-                                                window_size=self.short_window_size,
+                                                window_size=short_w,
                                                 central_tendency=self.central_tendency)
 
-        # long rolling window param
         long_window_transform = WindowSmoother(input_cols=self.input_col,
                                                window_type=self.window_type,
-                                               window_size=self.window_size,
+                                               window_size=long_w,
                                                central_tendency=self.central_tendency,
                                                lags=self.lags)
 
-        # diff
-        trend_df = short_window_transform.compute(df).iloc[:, -1] - long_window_transform.compute(df).iloc[:, -1]
-
-        # to DataFrame
-        trend_df = to_dataframe(trend_df, name='trend')
+        sub = df[[self.input_col]]
+        trend_s = short_window_transform.compute(sub).iloc[:, -1] - long_window_transform.compute(sub).iloc[:, -1]
+        trend_df = to_dataframe(trend_s, name='trend')
 
         return trend_df[['trend']]

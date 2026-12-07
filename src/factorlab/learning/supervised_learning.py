@@ -57,17 +57,31 @@ except ImportError:
 
 
 def add_lags(data: Union[pd.Series, pd.DataFrame], n_lags: int = 1) -> pd.DataFrame:
-    if _repo_add_lags is not None:
-        return _repo_add_lags(data, n_lags=n_lags)
     df = data.to_frame(name=data.name or "target") if isinstance(data, pd.Series) else data.copy()
     if n_lags <= 0:
         return df
+    if _repo_add_lags is not None:
+        return _repo_add_lags(data, n_lags=n_lags)
     frames = [df]
     for lag in range(1, n_lags + 1):
         shifted = df.groupby(level=1).shift(lag) if isinstance(df.index, pd.MultiIndex) else df.shift(lag)
         shifted.columns = [f"{col}_L{lag}" for col in df.columns]
         frames.append(shifted)
     return pd.concat(frames, axis=1)
+
+
+def _shift_forward_target(target_s: pd.Series, lookahead: int) -> pd.Series:
+    """Shift target forward by `lookahead` panel dates without leaking across missing ticker-date gaps."""
+    if lookahead <= 0:
+        return target_s.copy()
+    if isinstance(target_s.index, pd.MultiIndex):
+        wide_t = target_s.unstack(level=1).sort_index()
+        wide_shifted = wide_t.shift(-lookahead)
+        row_codes = wide_shifted.index.get_indexer(target_s.index.get_level_values(0))
+        col_codes = wide_shifted.columns.get_indexer(target_s.index.get_level_values(1))
+        vals = wide_shifted.to_numpy()[row_codes, col_codes]
+        return pd.Series(vals, index=target_s.index, name=target_s.name)
+    return target_s.shift(-lookahead)
 
 
 class SupervisedLearning(ABC):
@@ -145,7 +159,8 @@ class Regression(SupervisedLearning):
                 self.lagged_features_ = pd.DataFrame(index=target_s.index)
                 feat_df = self.target_lags.dropna().copy()
             self.features = feat_df
-            fwd_target = (target_s.shift(-self.target_lookahead) if self.target_lookahead > 0 else target_s.copy()).rename(f"{t_name}_F{self.target_lookahead}")
+            shifted_t = _shift_forward_target(target_s, self.target_lookahead)
+            fwd_target = shifted_t.rename(f"{t_name}_F{self.target_lookahead}")
             combined = pd.concat([fwd_target, feat_df], axis=1).dropna().copy()
             self.data = combined
             self.target_fcst = combined.iloc[:, 0]
@@ -176,11 +191,19 @@ class Regression(SupervisedLearning):
         """Fits estimator with strict multi-horizon causal OOS purging when oos=True."""
         if self.oos:
             purge = max(1, self.target_lookahead)
-            n_avail = len(self.predictors)
-            if n_avail <= purge:
-                raise ValueError(f"Insufficient training samples ({n_avail}) for oos purge={purge}.")
-            x_fit = self.predictors.iloc[:-purge] if isinstance(self.predictors, pd.DataFrame) else self.predictors[:-purge]
-            y_fit = self.target_fcst.iloc[:-purge] if isinstance(self.target_fcst, pd.Series) else self.target_fcst[:-purge]
+            if isinstance(self.predictors, pd.DataFrame) and isinstance(self.predictors.index, pd.MultiIndex):
+                dates = self.predictors.index.get_level_values(0).unique().sort_values()
+                if len(dates) <= purge:
+                    raise ValueError(f"Insufficient training dates ({len(dates)}) for oos purge={purge}.")
+                keep_mask = self.predictors.index.get_level_values(0).isin(dates[:-purge])
+                x_fit = self.predictors.loc[keep_mask]
+                y_fit = self.target_fcst.loc[keep_mask]
+            else:
+                n_avail = len(self.predictors)
+                if n_avail <= purge:
+                    raise ValueError(f"Insufficient training samples ({n_avail}) for oos purge={purge}.")
+                x_fit = self.predictors.iloc[:-purge] if isinstance(self.predictors, pd.DataFrame) else self.predictors[:-purge]
+                y_fit = self.target_fcst.iloc[:-purge] if isinstance(self.target_fcst, pd.Series) else self.target_fcst[:-purge]
         else:
             x_fit, y_fit = self.predictors, self.target_fcst
         self.model = self._build_estimator().fit(x_fit, y_fit)
@@ -255,45 +278,141 @@ class Regression(SupervisedLearning):
         return self.score
 
     def expanding_predict(self, min_obs: int) -> pd.DataFrame:
-        if min_obs > self.data.shape[0] or min_obs < max(2, self.target_lookahead + 1):
-            raise ValueError(f"min_obs must be in [{max(2, self.target_lookahead + 1)}, {self.data.shape[0]}].")
-        saved = (self.predictors, self.target_fcst, self.features_window)
+        eff_h = max(1, self.target_lookahead)
+        is_mi = isinstance(self.data, pd.DataFrame) and isinstance(self.data.index, pd.MultiIndex)
+        if is_mi:
+            feat_dates = self.features.index.get_level_values(0).unique().sort_values()
+            n_avail = len(feat_dates) - eff_h
+            if min_obs > n_avail or min_obs < 2:
+                raise ValueError(f"min_obs must be in [2, {n_avail}].")
+            saved = (self.predictors, self.target_fcst, self.features_window, self.oos)
+            frames = []
+            data_lvl0 = self.data.index.get_level_values(0)
+            feat_lvl0 = self.features.index.get_level_values(0)
+            pred_cols = self.predictors.columns
+            try:
+                self.oos = False
+                for idx_t in range(min_obs - 1 + eff_h, len(feat_dates)):
+                    train_dates = feat_dates[: idx_t - eff_h + 1]
+                    pred_date = feat_dates[idx_t]
+                    train_sub = self.data.loc[data_lvl0.isin(train_dates)]
+                    self.predictors = train_sub.iloc[:, 1:]
+                    self.target_fcst = train_sub.iloc[:, 0]
+                    self.features_window = self.features.loc[feat_lvl0 == pred_date, pred_cols]
+                    frames.append(self.predict())
+            finally:
+                self.predictors, self.target_fcst, self.features_window, self.oos = saved
+            self.yhat = pd.concat(frames, axis=0)
+            return self.yhat
+
+        if isinstance(self.data, pd.DataFrame) and isinstance(self.features, pd.DataFrame):
+            feat_dates = self.features.index
+            n_avail = len(feat_dates) - eff_h
+            if min_obs > n_avail or min_obs < 2:
+                raise ValueError(f"min_obs must be in [2, {n_avail}].")
+            saved = (self.predictors, self.target_fcst, self.features_window, self.oos)
+            preds, idxs = [], []
+            pred_cols = self.predictors.columns
+            try:
+                self.oos = False
+                for idx_t in range(min_obs - 1 + eff_h, len(feat_dates)):
+                    train_dates = feat_dates[: idx_t - eff_h + 1]
+                    train_sub = self.data.loc[self.data.index.isin(train_dates)]
+                    self.predictors = train_sub.iloc[:, 1:]
+                    self.target_fcst = train_sub.iloc[:, 0]
+                    self.features_window = self.features.iloc[idx_t : idx_t + 1][pred_cols]
+                    y_step = self.predict()
+                    preds.append(float(y_step.iloc[-1, 0]))
+                    idxs.append(y_step.index[-1])
+            finally:
+                self.predictors, self.target_fcst, self.features_window, self.oos = saved
+            self.yhat = pd.DataFrame(preds, index=idxs, columns=[self.yhat_name or "yhat"])
+            return self.yhat
+
+        min_req = max(2, eff_h + 1)
+        if min_obs > self.data.shape[0] or min_obs < min_req:
+            raise ValueError(f"min_obs must be in [{min_req}, {self.data.shape[0]}].")
+        saved = (self.predictors, self.target_fcst, self.features_window, self.oos)
         preds, idxs = [], []
         try:
+            self.oos = True
             for row in range(min_obs, self.data.shape[0] + 1):
-                if isinstance(self.data, pd.DataFrame):
-                    self.predictors = self.data.iloc[:row, 1:]
-                    self.target_fcst = self.data.iloc[:row, 0]
-                    self.features_window = self.data.iloc[row - 1 : row, 1:]
-                else:
-                    self.predictors, self.target_fcst, self.features_window = self.data[:row, 1:], self.data[:row, 0], self.data[row - 1 : row, 1:]
+                self.predictors, self.target_fcst, self.features_window = self.data[:row, 1:], self.data[:row, 0], self.data[row - 1 : row, 1:]
                 y_step = self.predict()
-                preds.append(float(y_step.iloc[-1, 0]) if isinstance(y_step, pd.DataFrame) else float(y_step[-1]))
-                idxs.append(y_step.index[-1] if isinstance(y_step, pd.DataFrame) else row - 1)
+                preds.append(float(y_step[-1]))
+                idxs.append(row - 1)
         finally:
-            self.predictors, self.target_fcst, self.features_window = saved
+            self.predictors, self.target_fcst, self.features_window, self.oos = saved
         self.yhat = pd.DataFrame(preds, index=idxs, columns=[self.yhat_name or "yhat"])
         return self.yhat
 
     def rolling_predict(self, window_size: int) -> pd.DataFrame:
-        if window_size > self.data.shape[0] or window_size < max(2, self.target_lookahead + 1):
-            raise ValueError(f"window_size must be in [{max(2, self.target_lookahead + 1)}, {self.data.shape[0]}].")
-        saved = (self.predictors, self.target_fcst, self.features_window)
+        eff_h = max(1, self.target_lookahead)
+        is_mi = isinstance(self.data, pd.DataFrame) and isinstance(self.data.index, pd.MultiIndex)
+        if is_mi:
+            feat_dates = self.features.index.get_level_values(0).unique().sort_values()
+            n_avail = len(feat_dates) - eff_h
+            if window_size > n_avail or window_size < 2:
+                raise ValueError(f"window_size must be in [2, {n_avail}].")
+            saved = (self.predictors, self.target_fcst, self.features_window, self.oos)
+            frames = []
+            data_lvl0 = self.data.index.get_level_values(0)
+            feat_lvl0 = self.features.index.get_level_values(0)
+            pred_cols = self.predictors.columns
+            try:
+                self.oos = False
+                for idx_t in range(window_size - 1 + eff_h, len(feat_dates)):
+                    train_dates = feat_dates[idx_t - eff_h - window_size + 1 : idx_t - eff_h + 1]
+                    pred_date = feat_dates[idx_t]
+                    train_sub = self.data.loc[data_lvl0.isin(train_dates)]
+                    self.predictors = train_sub.iloc[:, 1:]
+                    self.target_fcst = train_sub.iloc[:, 0]
+                    self.features_window = self.features.loc[feat_lvl0 == pred_date, pred_cols]
+                    frames.append(self.predict())
+            finally:
+                self.predictors, self.target_fcst, self.features_window, self.oos = saved
+            self.yhat = pd.concat(frames, axis=0)
+            return self.yhat
+
+        if isinstance(self.data, pd.DataFrame) and isinstance(self.features, pd.DataFrame):
+            feat_dates = self.features.index
+            n_avail = len(feat_dates) - eff_h
+            if window_size > n_avail or window_size < 2:
+                raise ValueError(f"window_size must be in [2, {n_avail}].")
+            saved = (self.predictors, self.target_fcst, self.features_window, self.oos)
+            preds, idxs = [], []
+            pred_cols = self.predictors.columns
+            try:
+                self.oos = False
+                for idx_t in range(window_size - 1 + eff_h, len(feat_dates)):
+                    train_dates = feat_dates[idx_t - eff_h - window_size + 1 : idx_t - eff_h + 1]
+                    train_sub = self.data.loc[self.data.index.isin(train_dates)]
+                    self.predictors = train_sub.iloc[:, 1:]
+                    self.target_fcst = train_sub.iloc[:, 0]
+                    self.features_window = self.features.iloc[idx_t : idx_t + 1][pred_cols]
+                    y_step = self.predict()
+                    preds.append(float(y_step.iloc[-1, 0]))
+                    idxs.append(y_step.index[-1])
+            finally:
+                self.predictors, self.target_fcst, self.features_window, self.oos = saved
+            self.yhat = pd.DataFrame(preds, index=idxs, columns=[self.yhat_name or "yhat"])
+            return self.yhat
+
+        min_req = max(2, eff_h + 1)
+        if window_size > self.data.shape[0] or window_size < min_req:
+            raise ValueError(f"window_size must be in [{min_req}, {self.data.shape[0]}].")
+        saved = (self.predictors, self.target_fcst, self.features_window, self.oos)
         preds, idxs = [], []
         try:
+            self.oos = True
             for row in range(self.data.shape[0] - window_size + 1):
                 end = row + window_size
-                if isinstance(self.data, pd.DataFrame):
-                    self.predictors = self.data.iloc[row:end, 1:]
-                    self.target_fcst = self.data.iloc[row:end, 0]
-                    self.features_window = self.data.iloc[end - 1 : end, 1:]
-                else:
-                    self.predictors, self.target_fcst, self.features_window = self.data[row:end, 1:], self.data[row:end, 0], self.data[end - 1 : end, 1:]
+                self.predictors, self.target_fcst, self.features_window = self.data[row:end, 1:], self.data[row:end, 0], self.data[end - 1 : end, 1:]
                 y_step = self.predict()
-                preds.append(float(y_step.iloc[-1, 0]) if isinstance(y_step, pd.DataFrame) else float(y_step[-1]))
-                idxs.append(y_step.index[-1] if isinstance(y_step, pd.DataFrame) else end - 1)
+                preds.append(float(y_step[-1]))
+                idxs.append(end - 1)
         finally:
-            self.predictors, self.target_fcst, self.features_window = saved
+            self.predictors, self.target_fcst, self.features_window, self.oos = saved
         self.yhat = pd.DataFrame(preds, index=idxs, columns=[self.yhat_name or "yhat"])
         return self.yhat
 
@@ -325,7 +444,11 @@ class SPCA:
         x = self.selected_features.astype(float)
         if self.oos:
             purge = max(1, int(self.h_lookahead))
-            x_fit = x.iloc[:-purge] if len(x) > purge + 1 else x
+            if isinstance(x.index, pd.MultiIndex):
+                dates = x.index.get_level_values(0).unique().sort_values()
+                x_fit = x.loc[x.index.get_level_values(0).isin(dates[:-purge])] if len(dates) > purge + 1 else x
+            else:
+                x_fit = x.iloc[:-purge] if len(x) > purge + 1 else x
         else:
             x_fit = x
         mu_f = x_fit.mean()
@@ -369,7 +492,8 @@ class Classification(SupervisedLearning):
             target_s = target_s.sort_index()
             raw_f_sorted = self.raw_features.sort_index()
             feat_df = add_lags(raw_f_sorted, n_lags=self.n_lags) if self.n_lags > 0 else raw_f_sorted.copy()
-            y_shifted = (target_s.shift(-self.target_lookahead) if self.target_lookahead > 0 else target_s.copy()).rename(target_s.name or "label")
+            shifted_y = _shift_forward_target(target_s, self.target_lookahead)
+            y_shifted = shifted_y.rename(target_s.name or "label")
             combined = pd.concat([y_shifted, feat_df], axis=1).dropna().copy()
             self.data, self.target_cls, self.predictors, self.features_window = combined, combined.iloc[:, 0], combined.iloc[:, 1:], feat_df.dropna().copy()
             return self.data
@@ -393,8 +517,18 @@ class Classification(SupervisedLearning):
     def fit(self):
         if self.oos:
             purge = max(1, self.target_lookahead)
-            x_fit = self.predictors.iloc[:-purge] if isinstance(self.predictors, pd.DataFrame) else self.predictors[:-purge]
-            y_fit = self.target_cls.iloc[:-purge] if isinstance(self.target_cls, pd.Series) else self.target_cls[:-purge]
+            if isinstance(self.predictors, pd.DataFrame) and isinstance(self.predictors.index, pd.MultiIndex):
+                dates = self.predictors.index.get_level_values(0).unique().sort_values()
+                if len(dates) <= purge:
+                    raise ValueError(f"Insufficient training dates ({len(dates)}) for oos purge={purge}.")
+                keep_mask = self.predictors.index.get_level_values(0).isin(dates[:-purge])
+                x_fit = self.predictors.loc[keep_mask]
+                y_fit = self.target_cls.loc[keep_mask]
+            else:
+                if len(self.predictors) <= purge:
+                    raise ValueError(f"Insufficient training samples ({len(self.predictors)}) for oos purge={purge}.")
+                x_fit = self.predictors.iloc[:-purge] if isinstance(self.predictors, pd.DataFrame) else self.predictors[:-purge]
+                y_fit = self.target_cls.iloc[:-purge] if isinstance(self.target_cls, pd.Series) else self.target_cls[:-purge]
         else:
             x_fit, y_fit = self.predictors, self.target_cls
         self.model = self._build_classifier().fit(x_fit, y_fit)

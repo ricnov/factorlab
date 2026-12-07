@@ -48,17 +48,22 @@ class Parkinson(VolFactor):
         ValueError
             If the input DataFrame is missing the required columns for computation.
         """
-        # Calculate the Parkinson's volatility
-        hl = np.log(df['high'] / df['low']) ** 2
-        const = 1 / (4 * np.log(2))
+        df_s = df[self.inputs].sort_index().astype(float).where(lambda x: x > 0.0, np.nan)
+        hl = np.log(df_s['high'] / df_s['low']) ** 2
+        const = 1.0 / (4.0 * np.log(2.0))
 
         g = grouped(hl)
+        if self.window_type == 'rolling':
+            mean_hl = g.rolling(self.window_size).mean()
+        elif self.window_type == 'ewm':
+            mean_hl = g.ewm(span=self.window_size, min_periods=2).mean()
+        elif self.window_type == 'expanding':
+            mean_hl = g.expanding(min_periods=2).mean()
+        else:
+            raise ValueError(f"Unsupported window_type '{self.window_type}'.")
 
-        vol_df = const * g.rolling(self.window_size).mean() ** 0.5
+        vol = np.sqrt((const * maybe_droplevel(mean_hl)).clip(lower=0.0))
 
-        # drop the grouping level if it exists
-        vol_df = maybe_droplevel(vol_df)
-
-        df[self.output_col] = vol_df
-
-        return df
+        out = df.copy()
+        out[self.output_col] = vol.reindex(df.index)
+        return out

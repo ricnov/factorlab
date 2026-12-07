@@ -2,7 +2,18 @@ import pandas as pd
 import numpy as np
 from typing import Optional, Union
 
-from factorlab.feature_engineering.transformations import Transform
+from factorlab.features.transforms.normalization import Normalization, PowerTransform
+from factorlab.features.transforms.discretization import Quantize
+from factorlab.features.transforms.ranking import Rank
+from factorlab.signals.continuous import ScoreSignal, QuantileSignal, RankSignal
+
+
+def _apply_colwise(df: pd.DataFrame, fn) -> pd.DataFrame:
+    out = pd.DataFrame(index=df.index)
+    for col in df.columns:
+        res = fn(df[[col]], col)
+        out[col] = res
+    return out
 
 
 class Signal:
@@ -26,42 +37,6 @@ class Signal:
                  window_type: str = 'expanding',
                  window_size: int = 360,
                  ):
-        """
-        Constructor
-
-        Parameters
-        ----------
-        factors: pd.DataFrame - Single or MultiIndex
-            Dataframe with DatetimeIndex (level 0), tickers (level 1) and factors (cols).
-        returns: optional, pd.Series or pd.DataFrame - Single or MultiIndex, default None
-            Dataframe or series with DatetimeIndex (level 0), tickers (level 1) and returns (cols).
-        strategy: str, {'time_series', 'cross_sectional', 'dual'}, default 'time_series'
-            Time series (aka directional), cross-sectional (market-neutral) or dual strategy.
-        direction: str, {'long_short', 'long', 'short'}, default 'long_short'
-            Long/short, long or short strategy.
-        signal: str, {'continuous', 'discrete'}, default 'continuous'
-            Signal to compute.
-        signal_thresh: float, default 0
-            Threshold cutoff for converting continuous signal values to discrete signals.
-        bins: int, default 5
-            Number of bins to use for quantization.
-        n_factors: int, optional, default None
-            Number of factors to use for converting to ranking to discrete signals in cross-sectional strategies.
-        normalize: bool, default True
-            Normalize factors.
-        transform: bool, default False
-            Power transform factors.
-        quantize: bool, default False
-            Quantize factors.
-        rank: bool, default False
-            Rank factors.
-        combine: bool, default False
-            Combine factors using a summary statistic.
-        window_type: str, {'fixed', 'expanding', 'rolling'}, default 'expanding'
-            Window type for normalization.
-        window_size: int, default 90
-            Minimal number of observations to include in moving window (rolling or expanding).
-        """
         self.factors = factors
         self.returns = returns
         self.strategy = strategy
@@ -84,42 +59,63 @@ class Signal:
         self.signal_corr = None
 
     def check_params(self):
-        """
-        Check signal parameters.
-        """
         if self.strategy not in ['time_series', 'cross_sectional', 'dual']:
-            raise ValueError(f"Strategy type must be either time series, cross-sectional or dual.")
+            raise ValueError("Strategy type must be either time series, cross-sectional or dual.")
         if self.direction not in ['long_short', 'long', 'short']:
-            raise ValueError(f"Direction must be either long_short, long_only or short_only.")
+            raise ValueError("Direction must be either long_short, long_only or short_only.")
         if self.signal not in ['continuous', 'discrete']:
-            raise ValueError(f"Signal type must be either continuous or discrete.")
+            raise ValueError("Signal type must be either continuous or discrete.")
         if self.signal_thresh > 1 or self.signal_thresh < 0:
-            raise ValueError(f"Signal threshold must be between 0 and 1.")
+            raise ValueError("Signal threshold must be between 0 and 1.")
         if self.bins < 2:
-            raise ValueError(f"Number of bins must be larger than 1.")
+            raise ValueError("Number of bins must be larger than 1.")
         if self.window_type not in ['fixed', 'expanding', 'rolling']:
-            raise ValueError(f"Window type must be either fixed, expanding or rolling.")
+            raise ValueError("Window type must be either fixed, expanding or rolling.")
         if self.window_size < 2:
-            raise ValueError(f"Window size must be larger than 1.")
+            raise ValueError("Window size must be larger than 1.")
 
     def preprocess_data(self) -> None:
-        """
-        Preprocess the data for signal generation.
-        """
-        # check signal parameters
         self.check_params()
 
-        # factors
         if isinstance(self.factors, pd.Series):
             self.factors = self.factors.to_frame().astype('float64')
         elif isinstance(self.factors, pd.DataFrame):
             self.factors = self.factors.astype('float64')
 
-        # returns
         if isinstance(self.returns, pd.Series):
             self.returns = self.returns.to_frame().astype('float64')
         elif isinstance(self.returns, pd.DataFrame):
             self.returns = self.returns.astype('float64')
+
+    @staticmethod
+    def _map_norm_method(method: str) -> str:
+        alias = {
+            'z-score': 'zscore',
+            'zscore': 'zscore',
+            'iqr': 'robust_zscore',
+            'robust_zscore': 'robust_zscore',
+            'mod_z': 'mod_zscore',
+            'mod_zscore': 'mod_zscore',
+            'min-max': 'min_max',
+            'min_max': 'min_max',
+            'percentile': 'percentile',
+        }
+        if method not in alias:
+            raise ValueError(f"Unsupported normalization method: {method}")
+        return alias[method]
+
+    def _run_norm(self, df: pd.DataFrame, method: str, axis: str, centering: bool, winsorize: Optional[int]) -> pd.DataFrame:
+        v2_method = self._map_norm_method(method)
+
+        def _col_fn(sub: pd.DataFrame, col: str) -> pd.Series:
+            kw = dict(input_col=col, output_col='_out', axis=axis, window_type=self.window_type, window_size=self.window_size)
+            if v2_method != 'percentile':
+                kw['centering'] = centering
+            if winsorize is not None and v2_method in ('zscore', 'robust_zscore', 'mod_zscore'):
+                kw['winsorize'] = winsorize
+            return Normalization(method=v2_method, **kw).compute(sub)['_out']
+
+        return _apply_colwise(df, _col_fn)
 
     def normalize_factors(self,
                           method: str = 'z-score',
@@ -127,164 +123,65 @@ class Signal:
                           ts_norm: bool = False,
                           winsorize: Optional[int] = None
                           ) -> pd.DataFrame:
-        """
-        Normalizes factors and/or targets.
-
-        Parameters
-        ---------
-        method: str, {'z-score', 'iqr', 'mod_z', 'min-max', 'percentile'}, default 'z-score'
-            z-score: subtracts mean and divides by standard deviation.
-            iqr:  subtracts median and divides by interquartile range.
-            mod_z: modified z-score using median absolute deviation.
-            min-max: rescales to values between 0 and 1 by subtracting the min and dividing by the range.
-            percentile: converts values to their percentile rank relative to the observations in the
-            defined window type.
-        centering: bool, default True
-            Centers values using the appropriate measure of central tendency used for the selected method. Otherwise,
-            0 is used.
-        ts_norm: bool, default False
-            Normalizes factors over the time series before normalizing over the cross-section.
-        winsorize: int, default None
-            Winsorizes/clips values to between positive and negative values of specified integer.
-
-        Returns
-        -------
-        factors: pd.DataFrame
-            Normalized factors with DatetimeIndex and normalized values (cols).
-        """
         if self.normalize:
-
-            # time series
             if self.strategy == 'time_series':
-                self.factors = Transform(self.factors).normalize(method=method,
-                                                                 axis='ts',
-                                                                 centering=centering,
-                                                                 window_type=self.window_type,
-                                                                 window_size=self.window_size,
-                                                                 winsorize=winsorize)
-
-            # cross-sectional
+                self.factors = self._run_norm(self.factors, method, 'ts', centering, winsorize)
             elif self.strategy == 'cross_sectional':
                 if ts_norm:
-                    factor_norm_ts = Transform(self.factors).normalize(method=method,
-                                                                       axis='ts',
-                                                                       centering=centering,
-                                                                       window_type=self.window_type,
-                                                                       window_size=self.window_size,
-                                                                       winsorize=winsorize)
-
-                    self.factors = Transform(factor_norm_ts).normalize(method=method,
-                                                                       axis='cs',
-                                                                       centering=centering,
-                                                                       winsorize=winsorize)
-
+                    factor_norm_ts = self._run_norm(self.factors, method, 'ts', centering, winsorize)
+                    self.factors = self._run_norm(factor_norm_ts, method, 'cs', centering, winsorize)
                 else:
-                    self.factors = Transform(self.factors).normalize(method=method,
-                                                                     axis='cs',
-                                                                     centering=centering,
-                                                                     winsorize=winsorize)
+                    self.factors = self._run_norm(self.factors, method, 'cs', centering, winsorize)
 
         return self.factors
 
     def transform_factors(self, method: str = 'yeo-johnson') -> pd.DataFrame:
-        """
-        Power transforms factors.
-
-        Parameters
-        ---------
-        method: str, {'yeo-johnson', 'box-cox'}, default 'yeo-johnson'
-            Transformation method to use for power transformation.
-
-        Returns
-        -------
-        factors: pd.DataFrame
-            Power transformed factors with DatetimeIndex and transformed values (cols).
-        """
         if self.transform:
-
-            # time series
-            if self.strategy == 'time_series':
-                self.factors = Transform(self.factors).power_transform(axis='ts',
-                                                                       method=method,
-                                                                       window_type=self.window_type,
-                                                                       window_size=self.window_size)
-
-            # cross-sectional
-            elif self.strategy == 'cross_sectional':
-                self.factors = Transform(self.factors).power_transform(axis='cs',
-                                                                       method=method)
-
+            axis = 'ts' if self.strategy == 'time_series' else 'cs'
+            self.factors = _apply_colwise(
+                self.factors,
+                lambda sub, col: PowerTransform(
+                    input_col=col, output_col='_out', method=method, axis=axis,
+                    window_type=self.window_type, window_size=self.window_size
+                ).compute(sub)['_out'],
+            )
             return self.factors
 
     def quantize_factors(self) -> pd.DataFrame:
-        """
-        Quantize factors.
-
-        Returns
-        -------
-        factors: pd.Series or pd.DataFrame
-            Quantized factors with DatetimeIndex and quantized values (cols).
-        """
         if self.quantize:
-
-            # time series
-            if self.strategy == 'time_series':
-                self.factors = Transform(self.factors).quantize(bins=self.bins,
-                                                                axis='ts',
-                                                                window_type=self.window_type,
-                                                                window_size=self.window_size)
-
-            # cross-sectional
-            elif self.strategy == 'cross_sectional':
-                self.factors = Transform(self.factors).quantize(bins=self.bins,
-                                                                axis='cs')
-
+            axis = 'ts' if self.strategy == 'time_series' else 'cs'
+            self.factors = _apply_colwise(
+                self.factors,
+                lambda sub, col: Quantize(
+                    input_col=col, output_col='_out', bins=self.bins, axis=axis,
+                    window_type=self.window_type, window_size=self.window_size
+                ).compute(sub)['_out'],
+            )
             return self.factors
 
     def rank_factors(self) -> pd.DataFrame:
-        """
-        Ranks factors in the cross-section.
-
-        Returns
-        -------
-        signals: pd.Series or pd.DataFrame - Single or MultiIndex
-            Signal ranks with DatetimeIndex (level 0), tickers (level 1) and signal rank values (cols).
-        """
         if self.rank:
-
-            # time series
             if self.strategy == 'time_series':
-                self.factors = Transform(self.factors).rank(axis='ts',
-                                                            percentile=True,
-                                                            window_type=self.window_type,
-                                                            window_size=self.window_size)
-
-            # cross-sectional
+                self.factors = _apply_colwise(
+                    self.factors,
+                    lambda sub, col: Rank(
+                        input_col=col, output_col='_out', axis='ts', percentile=True,
+                        window_type=self.window_type, window_size=self.window_size
+                    ).compute(sub)['_out'],
+                )
             else:
-                # min n cross-section cutoff
-                if self.n_factors is not None:
-                    self.factors = self.factors[(self.factors.groupby(level=0).count() >= self.n_factors * 2)].dropna()
-
-                self.factors = Transform(self.factors).rank(axis='cs')
+                if self.n_factors is not None and isinstance(self.factors.index, pd.MultiIndex):
+                    counts = self.factors.groupby(level=0).transform('count')
+                    self.factors = self.factors.where(counts >= self.n_factors * 2).dropna(how='all')
+                self.factors = _apply_colwise(
+                    self.factors,
+                    lambda sub, col: Rank(input_col=col, output_col='_out', axis='cs').compute(sub)['_out'],
+                )
 
         return self.factors
 
     def combine_factors(self, method: str = 'mean') -> pd.DataFrame:
-        """
-        Combines factors using a summary statistic.
-
-        Parameters
-        ---------
-        method: str, {'mean', 'median', 'min', 'max', 'sum', 'prod', 'value-weighted'}
-            Summary statistic to compute combined factors.
-
-        Returns
-        -------
-        combined_factor: pd.DataFrame
-            Combined factor with DatetimeIndex and combined factor values (cols).
-        """
         if self.combine:
-
             if method == 'mean':
                 self.factors = self.factors.mean(axis=1)
             elif method == 'median':
@@ -303,104 +200,53 @@ class Signal:
                 raise ValueError(f"Combine method {method} is not available.")
 
             self.factors = self.factors.to_frame('combined_factor')
-
             return self.factors
 
     def factors_to_signals(self, transformation: str = 'norm') -> pd.DataFrame:
-        """
-        Converts raw factors to continuous signals between 1 and -1.
-
-        Parameters
-        ----------
-        transformation: str, {'norm', 'logistic', 'adj_norm', 'percentile', 'min-max', 'sign'}, default 'norm'
-            Transformation to convert raw factor values to signals between 1 and -1.
-
-        Returns
-        -------
-        signals: pd.Series or pd.DataFrame - Single or MultiIndex
-            Continuous signals with DatetimeIndex (level 0), tickers (level 1) and signal values (cols).
-        """
-        # convert to signals
-        if transformation in ['norm', 'logistic', 'adj_norm', 'min-max', 'percentile']:
-            self.signals = Transform(self.factors).scores_to_signals(transformation=transformation)
-
-        # sign
+        if transformation in ['norm', 'logistic', 'adj_norm', 'min-max', 'min_max', 'percentile', 'tanh']:
+            self.signals = _apply_colwise(
+                self.factors,
+                lambda sub, col: ScoreSignal(input_col=col, output_col='_out', mapping=transformation).compute(sub)['_out'],
+            )
         elif transformation == 'sign':
             self.signals = np.sign(self.factors)
-
         else:
-            self.signals = self.factors
+            self.signals = self.factors.copy()
 
         return self.signals
 
     def quantiles_to_signals(self) -> pd.DataFrame:
-        """
-        Converts factor quantiles to signals.
-
-        Returns
-        -------
-        signals: pd.Series or pd.DataFrame - Single or MultiIndex
-            Continuous signals with DatetimeIndex (level 0), tickers (level 1) and signal values (cols).
-        """
-        # time series
-        if self.strategy == 'time_series':
-            self.signals = Transform(self.factors).quantiles_to_signals(axis='ts',
-                                                                        bins=self.bins)
-
-        # cross-sectional
-        elif self.strategy == 'cross_sectional':
-            self.signals = Transform(self.factors).quantiles_to_signals(axis='cs',
-                                                                        bins=self.bins)
-
+        axis = 'ts' if self.strategy == 'time_series' else 'cs'
+        self.signals = _apply_colwise(
+            self.factors,
+            lambda sub, col: QuantileSignal(input_col=col, output_col='_out', axis=axis, bins=self.bins).compute(sub)['_out'],
+        )
         return self.signals
 
     def ranks_to_signals(self) -> pd.DataFrame:
-        """
-        Converts factor ranks to signals.
-
-        Returns
-        -------
-        signals: pd.Series or pd.DataFrame - Single or MultiIndex
-            Continuous signals with DatetimeIndex (level 0), tickers (level 1) and signal values (cols).
-        """
-        # time series
-        if self.strategy == 'time_series':
-            self.signals = Transform(self.factors).ranks_to_signals(axis='ts')
-
-        # cross-sectional
-        elif self.strategy == 'cross_sectional':
-            self.signals = Transform(self.factors).ranks_to_signals(axis='cs')
-
+        axis = 'ts' if self.strategy == 'time_series' else 'cs'
+        self.signals = _apply_colwise(
+            self.factors,
+            lambda sub, col: RankSignal(input_col=col, output_col='_out', axis=axis).compute(sub)['_out'],
+        )
         return self.signals
 
     def discretize_signals(self) -> pd.DataFrame:
-        """
-        Discretize continuous factor signals to discrete signals in [-1, 0, 1].
-
-        Returns
-        -------
-        signals: pd.Series or pd.DataFrame - Single or MultiIndex
-            Discrete signals [-1, 0, 1] with DatetimeIndex (level 0), tickers (level 1) and signal values (cols).
-        """
-        # cross-sectional rank n factors cutoff
         if self.n_factors is not None and self.strategy == 'cross_sectional':
+            upper_thresh = self.factors.groupby(level=0).transform('max') - self.n_factors
+            lower_thresh = self.factors.groupby(level=0).transform('min') + self.n_factors
 
-            # upper/lower threshold values
-            upper_thresh = self.factors.groupby(level=0).max() - self.n_factors
-            lower_thresh = self.factors.groupby(level=0).min() + self.n_factors
-
-            # sort top/bottom n
             bottom_n = self.factors.lt(lower_thresh)
             top_n = self.factors.gt(upper_thresh)
 
-            # assign 1 to highest n values, -1 to lowest n values, and 0 to the rest
             self.signals = pd.DataFrame(data=0.0, index=self.factors.index, columns=self.factors.columns)
             self.signals[top_n] = 1.0
             self.signals[bottom_n] = -1.0
-
-        # continuous signal threshold cutoff
+            self.signals[self.factors.isna()] = np.nan
         else:
-            self.signals = self.signals.apply(lambda x: np.where(np.abs(x) >= self.signal_thresh, np.sign(x), 0))
+            self.signals = self.signals.apply(
+                lambda x: np.where(x.isna(), np.nan, np.where(np.abs(x) >= self.signal_thresh, np.sign(x), 0.0))
+            )
 
         return self.signals
 
@@ -581,30 +427,75 @@ class Signal:
         if self.strategy != 'dual':
             raise ValueError("Dual strategy must be selected to compute dual signals.")
 
-        # factors
-        self.strategy = 'time_series'
-        ts_factors = self.compute_signals(signal_type=None, transformation=transformation, norm_method=norm_method,
-                                          norm_transformation=norm_transformation, centering=centering, ts_norm=ts_norm,
-                                          winsorize=winsorize, leverage=leverage, lags=lags)
+        raw_factors = self.factors.copy()
+        orig_signal = self.signal
+        orig_direction = self.direction
 
-        self.strategy = 'cross_sectional'
-        cs_factors = self.compute_signals(signal_type=None, transformation=transformation, norm_method=norm_method,
-                                          norm_transformation=norm_transformation, centering=centering, ts_norm=ts_norm,
-                                          winsorize=winsorize, leverage=leverage, lags=lags)
+        try:
+            # compute raw normalized/transformed factors along time_series and cross_sectional independently
+            self.signal = 'continuous'
+            self.direction = 'long_short'
 
-        # compute dual factors
-        self.factors, self.signals = None, None
+            self.strategy = 'time_series'
+            self.factors = raw_factors.copy()
+            self.signals = None
+            ts_factors = self.compute_signals(signal_type=None, transformation=transformation, norm_method=norm_method,
+                                              norm_transformation=norm_transformation, centering=centering,
+                                              ts_norm=ts_norm, winsorize=winsorize, leverage=None, lags=None).copy()
+
+            self.strategy = 'cross_sectional'
+            self.factors = raw_factors.copy()
+            self.signals = None
+            cs_factors = self.compute_signals(signal_type=None, transformation=transformation, norm_method=norm_method,
+                                              norm_transformation=norm_transformation, centering=centering,
+                                              ts_norm=ts_norm, winsorize=winsorize, leverage=None, lags=None).copy()
+        finally:
+            self.signal = orig_signal
+            self.direction = orig_direction
+            self.strategy = 'dual'
+
+        # compute combined dual factors (require both TS and CS components to be valid)
         factors = pd.concat([ts_factors, cs_factors], axis=1, join='inner')
-        for factor in ts_factors.columns:
-            self.factors = pd.concat([self.factors,
-                                      getattr(factors[factor], summary_stat)(axis=1).to_frame(factor)], axis=1)
+        dual_cols = [
+            getattr(factors[factor], summary_stat)(axis=1, skipna=False).to_frame(factor)
+            for factor in ts_factors.columns
+        ]
+        self.factors = pd.concat(dual_cols, axis=1) if dual_cols else pd.DataFrame(index=factors.index)
+        self.signals = None
 
-        # compute dual signals
-        self.strategy = 'dual'
-        self.signals = self.compute_signals(signal_type=signal_type, transformation=transformation,
-                                            norm_method=norm_method, norm_transformation=norm_transformation,
-                                            centering=centering, ts_norm=ts_norm, winsorize=winsorize,
-                                            leverage=leverage, lags=lags)
+        # convert combined dual factors to final signals without re-running per-axis transform/quantize/rank/combine
+        orig_flags = (self.transform, self.quantize, self.rank, self.combine)
+        try:
+            self.transform = False
+            self.combine = False
+            if signal_type is None:
+                self.signals = self.factors.copy()
+            elif signal_type == 'signal':
+                if self.normalize is False:
+                    raise ValueError("Normalization must be enabled to compute signals. Set normalize=True.")
+                self.factors_to_signals(transformation=transformation)
+            elif signal_type == 'signal_quantiles':
+                if self.quantize is False:
+                    raise ValueError("Quantization must be enabled to compute quantized signals. Set quantize=True.")
+                self.quantiles_to_signals()
+            elif signal_type == 'signal_ranks':
+                if self.rank is False:
+                    raise ValueError("Ranking must be enabled to compute ranked signals. Set rank=True.")
+                self.ranks_to_signals()
+
+            if self.signal == 'discrete':
+                self.discretize_signals()
+            if self.direction in ['long', 'short']:
+                self.filter_direction()
+            if leverage is not None:
+                self.signals *= leverage
+            if lags is not None:
+                if isinstance(self.signals.index, pd.MultiIndex):
+                    self.signals = self.signals.groupby(level=1).shift(lags)
+                else:
+                    self.signals = self.signals.shift(lags)
+        finally:
+            self.transform, self.quantize, self.rank, self.combine = orig_flags
 
         return self.signals
 

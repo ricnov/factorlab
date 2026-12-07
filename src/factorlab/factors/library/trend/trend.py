@@ -40,6 +40,7 @@ class Trend(Factor):
     _METHOD_MAP: ClassVar[Dict[str, Type[BaseTransform]]] = {
         'breakout': Breakout,
         'price_momentum': PriceMomentum,
+        'price_mom': PriceMomentum,
         'ewma': EWMA,
         'divergence': Divergence,
         'time_trend': TimeTrend,
@@ -58,26 +59,20 @@ class Trend(Factor):
 
     @classmethod
     def get_factor_metadata(cls) -> pd.DataFrame:
-        """
-        Returns a DataFrame detailing all available factor aliases and descriptions
-        by temporarily instantiating each class and accessing its 'name' and 'description' properties.
-        """
         data = []
+        seen = set()
         for alias, factor_class in cls._METHOD_MAP.items():
+            if factor_class in seen:
+                continue
+            seen.add(factor_class)
             try:
-                # 1. Create a temporary, dummy instance.
-                # This ensures BaseTransform.__init__ runs and sets the default .name and .description.
                 factor_instance = factor_class()
-
-                # 2. Directly access the properties of the instance.
                 data.append({
                     'Alias': alias,
                     'Class': factor_class.__name__,
                     'Description': factor_instance.description,
                 })
-
             except Exception as e:
-                # Important safety check: factors must be instantiable without arguments.
                 print(f"Warning: Could not instantiate {factor_class.__name__} for metadata retrieval. Error: {e}")
                 data.append({
                     'Alias': alias,
@@ -89,7 +84,7 @@ class Trend(Factor):
         return df
 
     def __init__(self,
-                 method: str = 'price_mom',
+                 method: str = 'price_momentum',
                  **kwargs):
 
         super().__init__(name='Trend', description='A factory for various trend factors.', category='Trend')
@@ -103,25 +98,21 @@ class Trend(Factor):
         trend_class = self._METHOD_MAP[self.method]
         self._factor: Factor = trend_class(**self.kwargs)
 
-    def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Trend':
-        """
-        Fits the underlying factor (e.g., calculates log parameters, smoother parameters).
+    @property
+    def inputs(self):
+        return self._factor.inputs
 
-        Delegates the call to the internal factor instance.
-        """
-        self.validate_inputs(X)
-        self._factor.fit(X)
+    def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Trend':
+        from factorlab.core.utils.utils import to_dataframe
+        df_input = to_dataframe(X)
+        self.validate_inputs(df_input)
+        self._factor.fit(df_input)
         self._is_fitted = True
         return self
 
     def transform(self, data: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Applies the transformation using the fitted underlying factor.
-
-        Delegates the call to the internal factor instance.
-        """
         if not self._is_fitted:
-            raise RuntimeError("Value transform must be fitted before calling transform().")
+            raise RuntimeError("Trend transform must be fitted before calling transform().")
 
         return self._factor.transform(data)
 

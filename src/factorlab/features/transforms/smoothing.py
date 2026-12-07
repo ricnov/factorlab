@@ -45,14 +45,20 @@ class WindowSmoother(BaseTransform):
         super().__init__(name="WindowSmoother", description="Applies rolling, expanding, or ewm smoothing.")
 
         self.input_cols = input_cols if isinstance(input_cols, list) else [input_cols]
-        self.output_cols = output_cols if output_cols is not None else \
-            [f"{col}_{window_type}_{central_tendency}_{window_size}" for col in self.input_cols]
+        if output_cols is None:
+            self.output_cols = [f"{col}_{window_type}_{central_tendency}_{window_size}" for col in self.input_cols]
+        else:
+            self.output_cols = output_cols if isinstance(output_cols, list) else [output_cols]
         self.window_type = window_type
         self.window_size = window_size
         self.central_tendency = central_tendency
         self.window_fcn = window_fcn
         self.lags = lags
         self.kwargs = kwargs
+
+    @property
+    def inputs(self) -> List[str]:
+        return self.input_cols
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) \
             -> 'WindowSmoother':
@@ -98,8 +104,9 @@ class WindowSmoother(BaseTransform):
         df = X
         multiindex = isinstance(df.index, pd.MultiIndex)
 
-        # group
-        g = grouped(df)
+        # group only on sorted input_cols to avoid touching non-numeric metadata columns
+        df_sub = df[self.input_cols].sort_index()
+        g = grouped(df_sub)
 
         # window operation
         window_op = self._get_window_op(g)
@@ -121,7 +128,9 @@ class WindowSmoother(BaseTransform):
             else:
                 smooth_series = smooth_series.shift(self.lags)
 
-        # assign to output column
-        df[self.output_cols] = smooth_series[self.input_cols]
+        # assign to output column aligned to original index
+        smooth_aligned = smooth_series[self.input_cols].reindex(df.index)
+        for in_col, out_col in zip(self.input_cols, self.output_cols):
+            df[out_col] = smooth_aligned[in_col].astype("float64")
 
         return df

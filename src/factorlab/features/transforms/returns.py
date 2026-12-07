@@ -108,10 +108,11 @@ class Difference(BaseTransform):
         pd.DataFrame
             The input data with the new 'diff' column appended.
         """
-        # Calculate the difference
-        result = grouped(df_input[self.input_col].to_frame()).diff(self.lags).squeeze()
+        # Sort chronologically before differencing and align back to original index
+        s_sorted = df_input[self.input_col].sort_index()
+        result = grouped(s_sorted.to_frame()).diff(self.lags).squeeze()
 
-        df_input[self.output_col] = result
+        df_input[self.output_col] = result.reindex(df_input.index)
         return df_input
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
@@ -175,7 +176,7 @@ class LogReturn(BaseTransform):
         pd.DataFrame
             The input data with the new 'ret' column appended.
         """
-        series = df_input[self.input_col]
+        series = df_input[self.input_col].sort_index()
 
         # Handle non-positive prices by converting to NaN, then taking log
         series = series.where(series > 0, np.nan)
@@ -186,7 +187,7 @@ class LogReturn(BaseTransform):
 
         result = log_diff.replace([np.inf, -np.inf], np.nan)
 
-        df_input[self.output_col] = result
+        df_input[self.output_col] = result.reindex(df_input.index)
         return df_input
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
@@ -250,11 +251,12 @@ class PctChange(BaseTransform):
         pd.DataFrame
             The input data with the new 'ret' column appended.
         """
-        result = grouped(df_input[self.input_col].to_frame()).pct_change(
+        s_sorted = df_input[self.input_col].sort_index()
+        result = grouped(s_sorted.to_frame()).pct_change(
             periods=self.lags, fill_method=None
-        ).squeeze()
+        ).squeeze().replace([np.inf, -np.inf], np.nan)
 
-        df_input[self.output_col] = result
+        df_input[self.output_col] = result.reindex(df_input.index)
         return df_input
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
@@ -318,24 +320,37 @@ class CumulativeReturn(BaseTransform):
         pd.DataFrame
             The input data with the new 'cum_ret' column appended.
         """
-        price_series = df_input[self.input_col]
+        if self.base_index < 0:
+            raise IndexError(f"base_index {self.base_index} must be >= 0")
 
-        # Check bounds
-        if not (0 <= self.base_index < len(price_series)):
-            raise IndexError(f"base_index {self.base_index} out of bounds for DataFrame of length {len(price_series)}")
+        price_series = df_input[self.input_col].sort_index()
 
         if isinstance(price_series.index, pd.MultiIndex):
-            def _get_base(g):
-                return g.iloc[self.base_index]
-            base = price_series.to_frame().groupby(level=1).transform(_get_base).squeeze()
+            max_group_len = int(price_series.groupby(level=1).size().max()) if len(price_series) > 0 else 0
+            if self.base_index >= max_group_len:
+                raise IndexError(
+                    f"base_index {self.base_index} out of bounds for max ticker length {max_group_len}"
+                )
+
+            def _get_base(g: pd.Series) -> pd.Series:
+                val = float(g.iloc[self.base_index]) if len(g) > self.base_index else np.nan
+                return pd.Series(val, index=g.index, dtype="float64")
+
+            base = price_series.groupby(level=1, group_keys=False).apply(_get_base)
         else:
-            base = price_series.iloc[self.base_index]
-            base = pd.Series([base] * len(price_series), index=price_series.index)
+            if self.base_index >= len(price_series):
+                raise IndexError(
+                    f"base_index {self.base_index} out of bounds for DataFrame of length {len(price_series)}"
+                )
+            base_val = price_series.iloc[self.base_index]
+            base = pd.Series([base_val] * len(price_series), index=price_series.index, dtype="float64")
+
+        base = base.replace(0.0, np.nan)
 
         # Calculate cumulative return: (p_t / p_0) - 1
-        cum_ret = (price_series / base) - 1
+        cum_ret = ((price_series / base) - 1).replace([np.inf, -np.inf], np.nan)
 
-        df_input[self.output_col] = cum_ret
+        df_input[self.output_col] = cum_ret.reindex(df_input.index)
         return df_input
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:

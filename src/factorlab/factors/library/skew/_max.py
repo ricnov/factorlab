@@ -48,20 +48,23 @@ class Max(SkewFactor):
         pd.DataFrame
             A DataFrame with the computed extreme-return factor.
         """
-        # Group the DataFrame by asset identifier
-        g = grouped(df)
+        df_sub = df[[self.return_col]].sort_index()
+        g = grouped(df_sub)
+        min_p = min(int(self.n_top), self.window_size) if (self.n_top is not None and self.n_top > 1) else self.window_size
+        w = g.expanding(min_periods=min_p) if self.window_type == 'expanding' else g.rolling(self.window_size, min_periods=min_p)
 
-        # Compute the rolling maximum
         if self.n_top is not None and self.n_top > 1:
-            # Compute the average of the top n returns in the rolling window
-            max_df = g.rolling(self.window_size).apply(lambda x: np.mean(np.sort(x)[-self.n_top:]), raw=False)
+            n_top = int(self.n_top)
+
+            def _top_mean(x: np.ndarray) -> float:
+                fin = x[np.isfinite(x)]
+                if len(fin) < n_top:
+                    return np.nan
+                return float(np.mean(np.sort(fin)[-n_top:]))
+
+            max_df = w.apply(_top_mean, raw=True)
         else:
-            max_df = g.rolling(self.window_size).max()
+            max_df = w.max()
 
-        # Drop the first level of the MultiIndex
-        max_df = maybe_droplevel(max_df, level=0)
-
-        # rename the column to 'skew'
-        max_df['skew'] = max_df[self.return_col]
-
-        return max_df[['skew']]
+        max_df = maybe_droplevel(max_df, level=0).reindex(df.index)
+        return max_df[[self.return_col]].rename(columns={self.return_col: 'skew'})

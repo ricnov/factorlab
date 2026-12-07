@@ -67,7 +67,7 @@ class ReturnEstimators:
         if isinstance(self.returns.index, pd.MultiIndex):  # convert to single index
             self.returns = self.returns.unstack()
         self.returns.index = pd.to_datetime(self.returns.index)  # convert to index to datetime
-        self.returns = self.returns.dropna(how='all')  # drop missing rows
+        self.returns = self.returns.sort_index().dropna(how='all')  # sort chronologically and drop missing rows
 
         # method
         if self.method not in ['historical_mean', 'historical_median', 'rolling_mean', 'rolling_median', 'ewma',
@@ -79,7 +79,13 @@ class ReturnEstimators:
         if self.risk_free_rate is None:
             self.risk_free_rate = 0.0
         elif isinstance(self.risk_free_rate, (pd.Series, pd.DataFrame)):
-            self.risk_free_rate = self.returns.join(self.risk_free_rate).ffill().iloc[:, -1]
+            rf_s = self.risk_free_rate.iloc[:, 0].copy() if isinstance(self.risk_free_rate, pd.DataFrame) else self.risk_free_rate.copy()
+            rf_s.index = pd.to_datetime(rf_s.index)
+            rf_s = rf_s.sort_index()
+            union_idx = self.returns.index.union(rf_s.index).sort_values()
+            self.risk_free_rate = rf_s.reindex(union_idx).ffill().reindex(self.returns.index).astype('float64')
+        else:
+            self.risk_free_rate = float(self.risk_free_rate)
 
         # freq
         self.freq = pd.infer_freq(self.returns.index)
@@ -91,6 +97,9 @@ class ReturnEstimators:
         # window size
         if self.window_size is None:
             self.window_size = self.ann_factor
+
+        self._rf_deannualized = False
+        self._excess_computed = False
 
     def historical_mean(self) -> Union[pd.Series, pd.DataFrame]:
         """
@@ -127,15 +136,16 @@ class ReturnEstimators:
         Compute expected returns using rolling Sharpe ratio.
         """
         self.exp_returns = (self.returns.rolling(window=self.window_size).mean() /
-                            self.returns.rolling(window=self.window_size).std()).iloc[-1]
+                            self.returns.rolling(window=self.window_size).std().replace(0.0, np.nan)).iloc[-1]
 
     def rolling_sortino(self):
         """
-        Compute expected returns using rolling Sortino ratio.
+        Compute expected returns using rolling Sortino ratio (Sortino & Price 1994 LPM2).
         """
+        downside_sq = np.minimum(self.returns, 0.0) ** 2
+        downside_dev = np.sqrt(downside_sq.rolling(window=self.window_size, min_periods=1).mean()).replace(0.0, np.nan)
         self.exp_returns = (
-                self.returns.rolling(window=self.window_size, min_periods=1).mean() /
-                self.returns[self.returns < 0].rolling(window=self.window_size, min_periods=2).std()
+            self.returns.rolling(window=self.window_size, min_periods=1).mean() / downside_dev
         ).iloc[-1]
 
     def annualize_returns(self):
@@ -150,24 +160,31 @@ class ReturnEstimators:
 
     def deannualize_rf_rate(self):
         """
-        De-annualize the risk-free rate.
+        De-annualize the risk-free rate (idempotent).
         """
-        self.risk_free_rate = np.log(1 + self.risk_free_rate) / self.ann_factor
+        if not getattr(self, '_rf_deannualized', False):
+            self.risk_free_rate = np.log(1 + self.risk_free_rate) / self.ann_factor
+            self._rf_deannualized = True
 
     def compute_excess_returns(self):
         """
-        Compute excess returns.
+        Compute excess returns (idempotent, supports Series/DataFrame and scalar float risk_free_rate).
         """
-        if self.as_excess_returns:
+        if self.as_excess_returns and not getattr(self, '_excess_computed', False):
             if isinstance(self.risk_free_rate, (pd.Series, pd.DataFrame)):
                 self.deannualize_rf_rate()
-                self.returns = self.returns.sub(self.risk_free_rate, axis=0)
+                rf_s = self.risk_free_rate.iloc[:, 0] if isinstance(self.risk_free_rate, pd.DataFrame) else self.risk_free_rate
+                self.returns = self.returns.sub(rf_s, axis=0)
+            elif isinstance(self.risk_free_rate, (int, float, np.floating)) and float(self.risk_free_rate) != 0.0:
+                self.deannualize_rf_rate()
+                self.returns = self.returns - float(self.risk_free_rate)
+            self._excess_computed = True
 
     def compute_expected_returns(self):
         """
         Compute expected returns.
         """
-        # excess returns
+        # excess returns (idempotent)
         self.compute_excess_returns()
 
         # expected returns
@@ -175,14 +192,5 @@ class ReturnEstimators:
 
         # annualize returns
         self.annualize_returns()
-
-        # excess returns for annualized returns
-        if self.as_excess_returns and self.method not in ['rolling_sharpe', 'rolling_sortino']:
-            if isinstance(self.risk_free_rate, float):
-                if self.as_ann_returns:
-                    self.exp_returns = self.exp_returns - self.risk_free_rate
-                else:
-                    self.deannualize_rf_rate()
-                    self.exp_returns = self.exp_returns - self.risk_free_rate
 
         return self.exp_returns

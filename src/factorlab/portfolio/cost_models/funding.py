@@ -20,7 +20,15 @@ class FundingCostModel(CostModelBase):
         if mode not in {"perpetual", "short_borrow"}:
             raise ValueError("mode must be 'perpetual' or 'short_borrow'.")
         super().__init__(name="FundingCostModel")
-        self.rates = rates.sort_index() if isinstance(rates, pd.DataFrame) else rates
+        if isinstance(rates, pd.DataFrame):
+            if isinstance(rates.index, pd.MultiIndex):
+                self.rates = rates.iloc[:, 0].sort_index().unstack(level=1).sort_index()
+            else:
+                self.rates = rates.sort_index()
+        elif isinstance(rates, pd.Series) and isinstance(rates.index, pd.MultiIndex):
+            self.rates = rates.sort_index().unstack(level=1).sort_index()
+        else:
+            self.rates = rates
         self.mode = mode
         self.default_rate = float(default_rate)
         self._current_rates: Optional[Union[float, pd.Series]] = None
@@ -34,7 +42,7 @@ class FundingCostModel(CostModelBase):
             self._current_rates = rates
         elif date is not None and isinstance(self.rates, pd.DataFrame):
             prior = self.rates.loc[:date]
-            self._current_rates = prior.iloc[-1] if not prior.empty else None
+            self._current_rates = prior.iloc[-1] if not prior.empty else pd.Series(dtype=float)
 
     def _resolve_rates(self, assets: pd.Index, prices: Optional[pd.Series]) -> pd.Series:
         source = self._current_rates

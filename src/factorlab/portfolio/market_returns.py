@@ -29,10 +29,22 @@ class MarketReturns(BaseTransform):
         # transformer
         self._transformer = self._method_map[self.method](**self.kwargs)
 
+    @property
+    def inputs(self) -> List[str]:
+        return self._transformer.inputs
+
+    @property
+    def output_col(self) -> str:
+        return self._transformer.output_col
+
+    def validate_inputs(self, df: pd.DataFrame) -> bool:
+        return self._transformer.validate_inputs(df)
+
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'MarketReturns':
         """Fit the delegated market return transformer (may be stateless or stateful)."""
-        self.validate_inputs(X)
-        self._transformer.fit(X)
+        df_input = to_dataframe(X)
+        self.validate_inputs(df_input)
+        self._transformer.fit(df_input)
         self._is_fitted = True
         return self
 
@@ -68,20 +80,29 @@ class BaseWeightedMarketReturn(BaseTransform):
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
+        import numpy as np
+
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
         df = to_dataframe(X).copy()
         self.validate_inputs(df)
 
-        # Core aggregation logic
-        df['weighted_return'] = df[self.weight_col] * df[self.return_col]
+        ret_s = df[self.return_col].astype(float)
+        w_s = df[self.weight_col].astype(float)
+        valid = ret_s.notna() & w_s.notna()
+        active_w = w_s.where(valid)
+        weighted = active_w * ret_s.where(valid)
 
-        # Use transform('sum') to ensure alignment (broadcasting) back to the MultiIndex
-        df[self.output_col] = df.groupby(level=0)['weighted_return'].transform('sum')
+        if isinstance(df.index, pd.MultiIndex):
+            num = weighted.groupby(level=0).sum(min_count=1)
+            den = active_w.abs().groupby(level=0).sum(min_count=1)
+            per_date = num / den.replace(0.0, np.nan)
+            df[self.output_col] = df.index.get_level_values(0).map(per_date).to_numpy(dtype=float)
+        else:
+            df[self.output_col] = weighted
 
-        # Drop the temporary column and return the aligned MultiIndex DataFrame
-        return df.drop(columns='weighted_return')
+        return df
 
 
 class EqualWeightedMarketReturn(BaseTransform):
@@ -103,6 +124,18 @@ class EqualWeightedMarketReturn(BaseTransform):
         """
         return [self.return_col]
 
+    def validate_inputs(self, df: pd.DataFrame) -> bool:
+        import numpy as np
+
+        if not isinstance(df.index, pd.MultiIndex) and self.return_col not in df.columns:
+            num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c != self.output_col]
+            if not num_cols:
+                raise ValueError(
+                    f"Missing required columns for feature '{self.name}': {{{self.return_col!r}}}"
+                )
+            return True
+        return super().validate_inputs(df)
+
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'EqualWeightedMarketReturn':
         """
         Minimal fit implementation for a stateless class.
@@ -116,25 +149,21 @@ class EqualWeightedMarketReturn(BaseTransform):
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         """
         Computes the equal-weighted market return by averaging returns across all assets at each time step.
-
-        Parameters
-        ----------
-        X: Union[pd.Series, pd.DataFrame]
-            Input data with a MultiIndex (Time, AssetID) and a column for returns.
-
-        Returns
-        -------
-        pd.DataFrame
-            DataFrame with a single column 'market' representing the equal-weighted market return at each time step.
-
         """
+        import numpy as np
+
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
         df = to_dataframe(X).copy()
         self.validate_inputs(df)
 
-        # compute mean return across assets at each time step
-        df[self.output_col] = df.groupby(level=0)[self.return_col].transform('mean')
+        if isinstance(df.index, pd.MultiIndex):
+            df[self.output_col] = df.groupby(level=0)[self.return_col].transform('mean')
+        elif self.return_col in df.columns:
+            df[self.output_col] = df[self.return_col].astype(float)
+        else:
+            num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c != self.output_col]
+            df[self.output_col] = df[num_cols].mean(axis=1)
 
         return df

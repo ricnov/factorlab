@@ -48,19 +48,25 @@ class GarmanKlass(VolFactor):
         ValueError
             If the input DataFrame is missing the required columns for computation.
         """
-        # Calculate the Parkinson's volatility
-        hl = np.log(df['high'] / df['low']) ** 2
-        co = np.log(df['close'] / df['open']) ** 2
+        df_s = df[self.inputs].sort_index().astype(float).where(lambda x: x > 0.0, np.nan)
+        hl = np.log(df_s['high'] / df_s['low']) ** 2
+        co = np.log(df_s['close'] / df_s['open']) ** 2
 
-        const = 2 * np.log(2) - 1
+        const = 2.0 * np.log(2.0) - 1.0
+        gk_bar = 0.5 * hl - const * co
 
-        g_hl = grouped(hl)
-        g_co = grouped(co)
+        g = grouped(gk_bar)
+        if self.window_type == 'rolling':
+            gk_var = g.rolling(self.window_size).mean()
+        elif self.window_type == 'ewm':
+            gk_var = g.ewm(span=self.window_size, min_periods=2).mean()
+        elif self.window_type == 'expanding':
+            gk_var = g.expanding(min_periods=2).mean()
+        else:
+            raise ValueError(f"Unsupported window_type '{self.window_type}'.")
 
-        vol_df = (0.5 * g_hl.rolling(self.window_size).mean() - const * g_co.rolling(self.window_size).mean()) ** 0.5
+        vol = np.sqrt(maybe_droplevel(gk_var).clip(lower=0.0))
 
-        vol_df = maybe_droplevel(vol_df)
-
-        df[self.output_col] = vol_df
-
-        return df
+        out = df.copy()
+        out[self.output_col] = vol.reindex(df.index)
+        return out

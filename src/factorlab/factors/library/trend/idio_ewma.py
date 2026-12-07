@@ -23,12 +23,10 @@ class IdiosyncraticEWMA(TrendFactor):
     def __init__(self,
                  return_col: str = 'ret',
                  factor_cols: Union[str, List[str]] = 'market',
-                 smooth: bool = True, **kwargs):
-        """
-        Constructor.
-
-        """
-        super().__init__(smooth=smooth, **kwargs)
+                 smooth: bool = True,
+                 scale: bool = False,
+                 **kwargs):
+        super().__init__(input_col=return_col, smooth=smooth, scale=scale, **kwargs)
         self.name = 'IdiosyncraticEWMA'
         self.description = ('Idiosyncratic EWMA factor computes EWMA of idiosyncratic returns from '
                             'a linear regression of asset returns on the market portfolio.')
@@ -42,16 +40,15 @@ class IdiosyncraticEWMA(TrendFactor):
 
     def _compute_trend(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Computes the alpha momentum signal.
+        Computes the idiosyncratic EWMA signal.
         """
-        # idiosyncratic returns
+        ols_win = 'expanding' if self.window_type == 'expanding' else 'rolling'
         trend_df = IdiosyncraticReturns(return_col=self.return_col,
                                         factor_cols=self.factor_cols,
                                         model='linear',
                                         incl_alpha=True,
-                                        window_type='rolling',
+                                        window_type=ols_win,
                                         window_size=self.window_size).compute(df)
-        # rename column
         trend_df.rename(columns={'idio_ret': 'trend'}, inplace=True)
 
         return trend_df[['trend']]

@@ -18,12 +18,15 @@ class LinearDeviation(ReversalFactor):
         """
         Computes the linear deviation reversal factor.
         """
-        resid = TSA(df,
+        tsa_win = 'expanding' if self.window_type == 'expanding' else 'rolling'
+        resid = TSA(df[[self.input_col]],
                     trend='ct',
-                    window_type=self.window_type,
+                    window_type=tsa_win,
                     window_size=self.window_size).linear_regression(output='resid')
 
-        # rename column
-        resid.columns = ['reversal']
+        if isinstance(resid, pd.Series):
+            resid = resid.to_frame('reversal')
+        else:
+            resid.columns = ['reversal']
 
         return resid

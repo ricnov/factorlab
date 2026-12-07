@@ -91,6 +91,55 @@ class Metrics:
             return np.log(1.0 + rf_ann) / float(self.ann_factor)
         return (1.0 + rf_ann) ** (1.0 / float(self.ann_factor)) - 1.0
 
+    @staticmethod
+    def _infer_ann_factor(idx: pd.DatetimeIndex, freq: Optional[str]) -> int:
+        if freq is not None:
+            f_up = str(freq).upper().lstrip("0123456789")
+            if f_up.startswith(("BM", "BMS", "BME")):
+                return 12
+            if f_up.startswith(("BQ", "BQS", "BQE")):
+                return 4
+            if f_up.startswith(("BY", "BA", "BYS", "BYE", "BAS", "BAE")):
+                return 1
+            if f_up.startswith(("B", "C")):
+                return 252
+            if f_up.startswith("D"):
+                return 365
+            if f_up.startswith("W"):
+                return 52
+            if f_up.startswith(("M", "SM")):
+                return 12
+            if f_up.startswith("Q"):
+                return 4
+            if f_up.startswith(("Y", "A")):
+                return 1
+            if f_up.startswith("H"):
+                return 8760
+
+        u_idx = idx.unique().sort_values()
+        if len(u_idx) >= 2:
+            diffs_ns = np.diff(u_idx.asi8)
+            if len(diffs_ns) > 0:
+                dt_days = float(np.median(diffs_ns)) / 86_400_000_000_000.0
+                if 0.8 <= dt_days <= 1.5:
+                    has_weekend = bool(np.any(u_idx.day_of_week >= 5))
+                    return 365 if has_weekend else 252
+                if 5.0 <= dt_days <= 9.0:
+                    return 52
+                if 25.0 <= dt_days <= 35.0:
+                    return 12
+                if 80.0 <= dt_days <= 100.0:
+                    return 4
+                if dt_days >= 350.0:
+                    return 1
+                if (u_idx[-1] - u_idx[0]).days >= 330:
+                    yr_max = pd.Series(1, index=u_idx).groupby(u_idx.year).count().max()
+                    if np.isfinite(yr_max) and yr_max > 0:
+                        return int(yr_max)
+                if dt_days > 0.0:
+                    return max(1, int(round(365.25 / dt_days)))
+        return 252
+
     def _preprocess_data(self) -> None:
         if isinstance(self.returns.index, pd.MultiIndex):
             raise ValueError("MultiIndex not supported. Convert to single index.")
@@ -98,11 +147,16 @@ class Metrics:
             raise ValueError("returns must be a pd.DataFrame or pd.Series")
         self.returns = self.returns.to_frame() if isinstance(self.returns, pd.Series) else self.returns.copy()
         self.returns.index = pd.to_datetime(self.returns.index)
+        raw_sorted_idx = self.returns.index.sort_values()
         self.returns = self.returns.sort_index().astype(float).dropna(how="all")
-        self.freq = pd.infer_freq(self.returns.index) if len(self.returns.index) >= 3 else None
+        ref_idx = self.returns.index if len(self.returns.index) >= 2 else raw_sorted_idx
+        try:
+            self.freq = pd.infer_freq(ref_idx) if len(ref_idx) >= 3 else None
+        except ValueError:
+            self.freq = None
 
         if self.ann_factor is None:
-            self.ann_factor = int(self.returns.groupby(self.returns.index.year).count().max().max())
+            self.ann_factor = self._infer_ann_factor(ref_idx, self.freq)
 
         if self.risk_free_rate is None:
             self.risk_free_rate = 0.0
@@ -119,23 +173,52 @@ class Metrics:
 
         if self.factor_returns is None:
             self.factor_returns = self.returns.mean(axis=1)
+            self._default_factor = True
         else:
             fr = self.factor_returns.iloc[:, 0] if isinstance(self.factor_returns, pd.DataFrame) else self.factor_returns
             fr = fr.copy()
             fr.index = pd.to_datetime(fr.index)
             self.factor_returns = fr.sort_index().astype(float)
+            self._default_factor = False
 
         if self.window_size is None:
             self.window_size = self.ann_factor
 
+        self._excess_applied = False
         self.excess_returns()
 
     def excess_returns(self) -> None:
-        if self.as_excess_returns:
+        if self.as_excess_returns and not getattr(self, "_excess_applied", False):
             self.returns = self.returns.sub(self.risk_free_rate, axis=0)
+            if getattr(self, "_default_factor", False):
+                self.factor_returns = self.returns.mean(axis=1)
+            elif isinstance(self.risk_free_rate, pd.Series):
+                rf_fac = self.risk_free_rate.reindex(self.factor_returns.index).ffill().bfill().fillna(0.0)
+                self.factor_returns = self.factor_returns - rf_fac
+            else:
+                self.factor_returns = self.factor_returns - float(self.risk_free_rate)
+            self._excess_applied = True
+
+    def _get_excess_returns(self) -> pd.DataFrame:
+        if getattr(self, "_excess_applied", False):
+            return self.returns
+        return self.returns.sub(self.risk_free_rate, axis=0)
+
+    def _get_excess_factor_returns(self) -> pd.Series:
+        if getattr(self, "_excess_applied", False):
+            return self.factor_returns
+        if getattr(self, "_default_factor", False):
+            return self._get_excess_returns().mean(axis=1)
+        if isinstance(self.risk_free_rate, pd.Series):
+            rf_fac = self.risk_free_rate.reindex(self.factor_returns.index).ffill().bfill().fillna(0.0)
+            return self.factor_returns - rf_fac
+        return self.factor_returns - float(self.risk_free_rate)
 
     def cumulative_returns(self, start_val: Optional[int] = 0) -> Union[pd.Series, pd.DataFrame]:
-        cum_ret = (1.0 + self.returns).cumprod() if self.ret_type == "simple" else np.exp(self.returns.cumsum())
+        if self.ret_type == "simple":
+            cum_ret = (1.0 + self.returns).clip(lower=0.0).cumprod()
+        else:
+            cum_ret = np.exp(self.returns.cumsum())
         return (cum_ret - 1.0) if start_val == 0 else (cum_ret * start_val)
 
     def annualized_return(self) -> Union[pd.DataFrame, pd.Series, float]:
@@ -143,7 +226,7 @@ class Metrics:
             v = x[np.isfinite(x)]
             if len(v) == 0:
                 return np.nan
-            return float(max(float(np.prod(1.0 + v)), 0.0) ** (self.ann_factor / len(v)) - 1.0)
+            return float(float(np.prod(np.maximum(1.0 + v, 0.0))) ** (self.ann_factor / len(v)) - 1.0)
 
         if self.window_type == "rolling":
             if self.ret_type == "log":
@@ -153,6 +236,8 @@ class Metrics:
             if self.ret_type == "log":
                 return np.expm1(self.returns.expanding().mean() * self.ann_factor)
             return self.returns.expanding().apply(_simple_cagr, raw=True)
+        if self.returns.empty:
+            return pd.Series(np.nan, index=self.returns.columns, dtype=float)
         if self.ret_type == "log":
             return np.expm1(self.returns.mean() * self.ann_factor)
         cum_last = self.cumulative_returns(start_val=1).ffill().iloc[-1].clip(lower=0.0)
@@ -287,17 +372,19 @@ class Metrics:
         return np.abs(self.returns.quantile(1.0 - alpha)) / np.abs(self.returns.quantile(alpha)).replace(0.0, np.nan)
 
     def sharpe_ratio(self) -> Union[float, pd.Series, pd.DataFrame]:
+        ex_ret = self._get_excess_returns()
         if self.window_type == "rolling":
-            return (self.returns.rolling(self.window_size).mean() / self.returns.rolling(self.window_size).std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+            return (ex_ret.rolling(self.window_size).mean() / ex_ret.rolling(self.window_size).std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
         if self.window_type == "expanding":
-            return (self.returns.expanding().mean() / self.returns.expanding().std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
-        return (self.returns.mean() / self.returns.std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+            return (ex_ret.expanding().mean() / ex_ret.expanding().std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+        return (ex_ret.mean() / ex_ret.std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
 
     def probabilistic_sharpe_ratio(self, benchmark_sr: float = 0.0) -> pd.Series:
+        ex_ret = self._get_excess_returns()
         sr_star = float(benchmark_sr) / np.sqrt(self.ann_factor)
         results = {}
-        for col in self.returns.columns:
-            r = self.returns[col].dropna()
+        for col in ex_ret.columns:
+            r = ex_ret[col].dropna()
             t_obs, std = len(r), float(r.std(ddof=1))
             if t_obs < 3 or std <= 1e-12:
                 results[col] = np.nan
@@ -313,9 +400,10 @@ class Metrics:
         if n_trials < 1: raise ValueError("n_trials must be >= 1.")
         if n_trials == 1: return self.probabilistic_sharpe_ratio(benchmark_sr=0.0).rename("dsr")
         euler_gamma = 0.5772156649015329
+        ex_ret = self._get_excess_returns()
         if sr_std is None:
-            if self.returns.shape[1] >= 2:
-                ann_srs = (self.returns.mean() / self.returns.std(ddof=1).replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+            if ex_ret.shape[1] >= 2:
+                ann_srs = (ex_ret.mean() / ex_ret.std(ddof=1).replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
                 sr_std_ann = float(ann_srs.std(ddof=1))
                 if not np.isfinite(sr_std_ann) or sr_std_ann <= 1e-12: sr_std_ann = 0.5
             else:
@@ -374,8 +462,8 @@ class Metrics:
         s2 = sse / float(dof)
         se_beta = np.sqrt(max(s2 / sxx, 0.0))
         se_alpha = np.sqrt(max(s2 * (1.0 / n + (xm ** 2) / sxx), 0.0))
-        p_beta = float(2.0 * student_t.sf(abs(beta) / se_beta, df=dof)) if se_beta > 1e-16 else 0.0
-        p_alpha = float(2.0 * student_t.sf(abs(alpha) / se_alpha, df=dof)) if se_alpha > 1e-16 else 0.0
+        p_beta = float(2.0 * student_t.sf(abs(beta) / se_beta, df=dof)) if se_beta > 1e-16 else (0.0 if abs(beta) > 1e-16 else 1.0)
+        p_alpha = float(2.0 * student_t.sf(abs(alpha) / se_alpha, df=dof)) if se_alpha > 1e-16 else (0.0 if abs(alpha) > 1e-16 else 1.0)
         return alpha, beta, p_alpha, p_beta, r2
 
     def stability(self) -> pd.DataFrame:
@@ -400,26 +488,28 @@ class Metrics:
         return pd.DataFrame([self._ols_1d(cum_log[c].to_numpy(dtype=float), t_vec)[4] for c in cum_log.columns], index=cum_log.columns, columns=["stability"])
 
     def _fit_factor_regression(self) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-        f_series = self.factor_returns.reindex(self.returns.index).to_numpy(dtype=float)
-        n_rows = len(self.returns)
+        ex_ret = self._get_excess_returns()
+        ex_fac = self._get_excess_factor_returns()
+        f_series = ex_fac.reindex(ex_ret.index).to_numpy(dtype=float)
+        n_rows = len(ex_ret)
         if self.window_type == "fixed":
             a_l, b_l, pa_l, pb_l = [], [], [], []
-            for col in self.returns.columns:
-                a, b, pa, pb, _ = self._ols_1d(self.returns[col].to_numpy(dtype=float), f_series)
+            for col in ex_ret.columns:
+                a, b, pa, pb, _ = self._ols_1d(ex_ret[col].to_numpy(dtype=float), f_series)
                 a_l.append(a); b_l.append(b); pa_l.append(pa); pb_l.append(pb)
-            idx = self.returns.columns
+            idx = ex_ret.columns
             return pd.DataFrame({"alpha": a_l}, index=idx), pd.DataFrame({"beta": b_l}, index=idx), pd.DataFrame({"p_val": pa_l}, index=idx), pd.DataFrame({"p_val": pb_l}, index=idx)
         w = int(self.window_size)
         a_d, b_d, pa_d, pb_d = {}, {}, {}, {}
-        for col in self.returns.columns:
-            y = self.returns[col].to_numpy(dtype=float)
+        for col in ex_ret.columns:
+            y = ex_ret[col].to_numpy(dtype=float)
             a_arr, b_arr, pa_arr, pb_arr = np.full(n_rows, np.nan), np.full(n_rows, np.nan), np.full(n_rows, np.nan), np.full(n_rows, np.nan)
             start_i = (w - 1) if self.window_type == "rolling" else 2
             for i in range(start_i, n_rows):
                 lo = (i - w + 1) if self.window_type == "rolling" else 0
                 a_arr[i], b_arr[i], pa_arr[i], pb_arr[i], _ = self._ols_1d(y[lo : i + 1], f_series[lo : i + 1])
             a_d[col], b_d[col], pa_d[col], pb_d[col] = a_arr, b_arr, pa_arr, pb_arr
-        idx = self.returns.index
+        idx = ex_ret.index
         return pd.DataFrame(a_d, index=idx), pd.DataFrame(b_d, index=idx), pd.DataFrame(pa_d, index=idx), pd.DataFrame(pb_d, index=idx)
 
     def beta(self) -> pd.DataFrame:
@@ -437,12 +527,12 @@ class Metrics:
 
     def beta_returns(self) -> pd.DataFrame:
         _, b_df, _, _ = self._fit_factor_regression()
-        f = self.factor_returns.reindex(self.returns.index)
+        f = self._get_excess_factor_returns().reindex(self.returns.index)
         if self.window_type == "fixed":
             return pd.DataFrame({c: b_df.loc[c, "beta"] * f for c in self.returns.columns}, index=self.returns.index)
         return b_df.mul(f, axis=0)
 
-    def alpha_returns(self) -> pd.DataFrame: return self.returns - self.beta_returns()
+    def alpha_returns(self) -> pd.DataFrame: return self._get_excess_returns() - self.beta_returns()
 
     def appraisal_ratio(self) -> Union[pd.Series, pd.DataFrame]:
         ar_ret = self.alpha_returns()
@@ -454,7 +544,7 @@ class Metrics:
 
 try:
     from factorlab.research.sota import minimum_track_record_length, probability_of_backtest_overfitting
-    Metrics.minimum_track_record_length = lambda self, benchmark_sr=0.0, confidence=0.95: minimum_track_record_length(self.returns, benchmark_sr=benchmark_sr, confidence=confidence, ann_factor=self.ann_factor)
-    Metrics.probability_of_backtest_overfitting = lambda self, n_splits=8: probability_of_backtest_overfitting(self.returns, n_splits=n_splits, ann_factor=self.ann_factor)
+    Metrics.minimum_track_record_length = lambda self, benchmark_sr=0.0, confidence=0.95: minimum_track_record_length(self._get_excess_returns(), benchmark_sr=benchmark_sr, confidence=confidence, ann_factor=self.ann_factor)
+    Metrics.probability_of_backtest_overfitting = lambda self, n_splits=8: probability_of_backtest_overfitting(self._get_excess_returns(), n_splits=n_splits, ann_factor=self.ann_factor)
 except ImportError:
     pass

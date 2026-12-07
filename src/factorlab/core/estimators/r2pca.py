@@ -67,7 +67,6 @@ class R2PCA(BaseTransform):
         if clean_df.empty or clean_df.shape[1] < (self.n_components or 1):
             raise ValueError("Not enough data after cleaning missing values for PCA computation.")
 
-        self.n_components = min(clean_df.shape) if self.n_components is None else self.n_components
         return clean_df
 
     @staticmethod
@@ -107,11 +106,12 @@ class R2PCA(BaseTransform):
         eigenvecs : np.ndarray
             Loadings matrix with PC1 sign corrected.
         """
+        eigenvecs = eigenvecs.copy()
         pc1_loadings = eigenvecs[:, 0]
         pc1_ts = np.dot(window_data.values, pc1_loadings)
         market_proxy = window_data.mean(axis=1).values
         if np.dot(pc1_ts, market_proxy) < 0:
-            eigenvecs *= -1
+            eigenvecs[:, 0] *= -1
         return eigenvecs
 
     @staticmethod
@@ -242,38 +242,59 @@ class R2PCA(BaseTransform):
             self._fitted_params['eigenvectors_aligned'] = curr_ev
             return
 
-        # Align current eigenvectors to reference
+        # Align current eigenvectors to active reference slots (preserving non-contiguous active slots across k_eff drops)
+        target_k = self._fitted_params['target_k']
         k_eff = self._fitted_params['k_eff']
         curr_ev_eff = curr_ev[:, :k_eff]
-        ref_k_eff = previous_params.get('k_eff', ref_ev.shape[1])
-        ref_ev_eff = ref_ev[:, :ref_k_eff]
+        ref_cols_avail = min(ref_ev.shape[1], target_k)
+        prev_mask = previous_params.get('active_mask')
+        if prev_mask is not None and len(prev_mask) >= ref_cols_avail:
+            active_ref_slots = np.where(np.asarray(prev_mask[:ref_cols_avail], dtype=bool))[0]
+        else:
+            ref_norms = np.linalg.norm(np.nan_to_num(ref_ev[:, :ref_cols_avail], nan=0.0), axis=0)
+            active_ref_slots = np.where(ref_norms > 1e-12)[0]
+        if len(active_ref_slots) == 0:
+            active_ref_slots = np.arange(min(previous_params.get('k_eff', ref_cols_avail), ref_cols_avail))
+        ref_ev_eff = np.nan_to_num(ref_ev[:, active_ref_slots], nan=0.0)
 
-        # Compute correlation matrix and apply Hungarian algorithm for optimal matching
-        corr_matrix = np.dot(curr_ev_eff.T, ref_ev_eff)
+        # Rows = active reference slots, Cols = current EVs (0..k_eff-1)
+        corr_matrix = np.dot(ref_ev_eff.T, curr_ev_eff)
         cost_matrix = -np.abs(corr_matrix)
         row_ind, col_ind = linear_sum_assignment(cost_matrix)
 
-        # Extract similarities
-        similarities = np.abs(corr_matrix[row_ind, col_ind])
-
-        # Reorder current eigenvectors to match reference order
-        reordered_ev = curr_ev_eff[:, col_ind]
-        for j in range(reordered_ev.shape[1]):
-            if np.dot(reordered_ev[:, j], ref_ev_eff[:, j]) < 0:
-                reordered_ev[:, j] *= -1
-
-        # Pad aligned eigenvectors and similarity scores to target_k
-        target_k = self._fitted_params['target_k']
         aligned_full = np.zeros((curr_ev.shape[0], target_k))
-        aligned_full[:, :reordered_ev.shape[1]] = reordered_ev
+        scores_full = np.full(target_k, np.nan)
+        expl_raw = self._fitted_params['expl_var_ratio_raw']
+        expl_full = np.full(target_k, np.nan)
+        active_mask = np.zeros(target_k, dtype=bool)
+
+        for r_idx, c in zip(row_ind, col_ind):
+            slot = int(active_ref_slots[r_idx])
+            vec = curr_ev_eff[:, c].copy()
+            if np.dot(vec, ref_ev_eff[:, r_idx]) < 0:
+                vec *= -1
+            aligned_full[:, slot] = vec
+            scores_full[slot] = np.abs(corr_matrix[r_idx, c])
+            expl_full[slot] = expl_raw[c]
+            active_mask[slot] = True
+
+        # Place any unmatched current EVs (when k_eff > len(col_ind)) into remaining free slots
+        if k_eff > len(col_ind):
+            matched_c = set(col_ind.tolist())
+            unmatched_c = [c for c in range(k_eff) if c not in matched_c]
+            free_slots = [s for s in range(target_k) if not active_mask[s]]
+            for slot, c in zip(free_slots, unmatched_c):
+                aligned_full[:, slot] = curr_ev_eff[:, c]
+                scores_full[slot] = np.nan
+                expl_full[slot] = expl_raw[c]
+                active_mask[slot] = True
 
         # store fitted parameters
         self._fitted_params['eigenvectors_aligned'] = aligned_full
         self._fitted_params['col_map'] = col_ind
-        self._fitted_params['alignment_scores'] = self._pad_vector(similarities, target_k)
-        expl = self._fitted_params['expl_var_ratio_raw']
-        mapped = expl[col_ind]
-        self._fitted_params['expl_var_ratio'] = self._pad_vector(mapped, target_k)
+        self._fitted_params['active_mask'] = active_mask
+        self._fitted_params['alignment_scores'] = scores_full
+        self._fitted_params['expl_var_ratio'] = expl_full
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         """
@@ -304,17 +325,21 @@ class R2PCA(BaseTransform):
         target_k = self._fitted_params['target_k']
         k_eff = self._fitted_params['k_eff']
         ev_full = self._fitted_params.get('eigenvectors_aligned', self._fitted_params['eigenvectors_full'])
+        active_mask = self._fitted_params.get('active_mask', None)
 
         # Normalize using fitted parameters
         norm_df = (df[cols] - mu) / sigma
         clean_indices = universe_cols.get_indexer(cols)
-        ev_clean = ev_full[clean_indices, :k_eff]
-        pcs_k = np.dot(norm_df.values, ev_clean)
 
-        # Pad PCs to target_k and create DataFrame with appropriate column names
         pc_cols = [f"PC{k + 1}" for k in range(target_k)]
-        pcs_full = np.full((pcs_k.shape[0], target_k), np.nan)
-        pcs_full[:, :k_eff] = pcs_k
+        pcs_full = np.full((norm_df.shape[0], target_k), np.nan)
+        if active_mask is not None:
+            ev_active = ev_full[clean_indices][:, active_mask]
+            pcs_full[:, active_mask] = np.dot(norm_df.values, ev_active)
+        else:
+            ev_clean = ev_full[clean_indices, :k_eff]
+            pcs_full[:, :k_eff] = np.dot(norm_df.values, ev_clean)
+
         pcs = pd.DataFrame(pcs_full, index=df.index, columns=pc_cols)
         self.output = pcs
 

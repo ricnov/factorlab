@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 
 from factorlab.core.base_transform import BaseTransform
@@ -59,8 +60,9 @@ class LiquidityFilter(BaseTransform):
 
     def fit(self, X: pd.DataFrame, y=None) -> 'LiquidityFilter':
         """Fit method to validate inputs."""
-        self.validate_inputs(X)
-        self.liquidity_factor.fit(X)
+        df_input = to_dataframe(X)
+        self.validate_inputs(df_input)
+        self.liquidity_factor.fit(df_input)
         self._is_fitted = True
         return self
 
@@ -70,21 +72,26 @@ class LiquidityFilter(BaseTransform):
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
         # validate and create copy
-        df_input = to_dataframe(X).copy(deep=True)
-        self.validate_inputs(df_input)
+        df_out = to_dataframe(X).copy(deep=True)
+        self.validate_inputs(df_out)
 
         # Compute liquidity measure
-        df = self.liquidity_factor.transform(df_input)
+        df = self.liquidity_factor.transform(df_out.copy(deep=True))
+        liq_col = self.liquidity_factor.output_col if self.liquidity_factor.output_col in df.columns else 'NotionalValue'
 
         # Filter assets based on liquidity threshold
         if self.rank:
             # rank assets by liquidity
-            df['rank'] = df['NotionalValue'].groupby(level=0).rank(ascending=False, method='first')
+            if isinstance(df.index, pd.MultiIndex):
+                df['rank'] = df[liq_col].groupby(level=0).rank(ascending=False, method='first')
+            else:
+                df['rank'] = df[liq_col].rank(ascending=False, method='first')
             filtered_df = df[df['rank'] <= self.n_assets].drop(columns=['rank'])
         else:
             # Filter based on threshold
-            filtered_df = df[df['NotionalValue'] >= self.liquidity_threshold]
+            filtered_df = df[df[liq_col] >= self.liquidity_threshold]
 
-        X[self.filter_col] = filtered_df[self.filter_col]
+        df_out[self.filter_col] = np.nan
+        df_out.loc[filtered_df.index, self.filter_col] = filtered_df[self.filter_col]
 
-        return X
+        return df_out

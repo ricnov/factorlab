@@ -32,8 +32,11 @@ class RollingOLSFeatureBase(BaseTransform):
         return self
 
     def _rolling_ols_1d(self, sub: pd.DataFrame) -> Tuple[pd.Series, pd.Series, pd.Series]:
-        y = sub[self.target_col].astype(float)
-        x = sub[self.feature_col].astype(float)
+        y_raw = sub[self.target_col].astype(float)
+        x_raw = sub[self.feature_col].astype(float)
+        valid = np.isfinite(y_raw) & np.isfinite(x_raw)
+        y = y_raw.where(valid)
+        x = x_raw.where(valid)
         w = self.window_size
         if self.window_type == "expanding":
             cov_xy = y.expanding(min_periods=w).cov(x)
@@ -47,7 +50,7 @@ class RollingOLSFeatureBase(BaseTransform):
             mean_x = x.rolling(w, min_periods=w).mean()
         beta = cov_xy / var_x.replace(0.0, np.nan)
         alpha = mean_y - beta * mean_x
-        resid = y - (alpha + beta * x)
+        resid = y_raw - (alpha + beta * x_raw)
         return alpha, beta, resid
 
 
@@ -107,25 +110,28 @@ class IdiosyncraticReturns(BaseTransform):
 
     def _compute_single_asset(self, sub: pd.DataFrame) -> pd.Series:
         n, w, k = len(sub), self.window_size, len(self.factor_cols)
-        if n < max(w, k + 2):
+        min_req = max(w, k + 2)
+        if n < min_req:
             return pd.Series(np.nan, index=sub.index, dtype=float)
         if k == 1 and self.window_type == "rolling":
-            y, x = sub[self.return_col].astype(float), sub[self.factor_cols[0]].astype(float)
+            y_raw, x_raw = sub[self.return_col].astype(float), sub[self.factor_cols[0]].astype(float)
+            valid = np.isfinite(y_raw) & np.isfinite(x_raw)
+            y, x = y_raw.where(valid), x_raw.where(valid)
             beta = y.rolling(w, min_periods=w).cov(x) / x.rolling(w, min_periods=w).var().replace(0.0, np.nan)
             if self.incl_alpha:
-                return y - beta * x
+                return y_raw - beta * x_raw
             alpha = y.rolling(w, min_periods=w).mean() - beta * x.rolling(w, min_periods=w).mean()
-            return y - (alpha + beta * x)
+            return y_raw - (alpha + beta * x_raw)
 
         y_arr = sub[self.return_col].to_numpy(dtype=float)
         x_arr = sub[self.factor_cols].to_numpy(dtype=float)
         out = np.full(n, np.nan, dtype=float)
-        start_i = (w - 1) if self.window_type == "rolling" else max(k + 2, 3)
+        start_i = min_req - 1
         for i in range(start_i, n):
             lo = (i - w + 1) if self.window_type == "rolling" else 0
             yw, xw = y_arr[lo : i + 1], x_arr[lo : i + 1]
             valid = np.isfinite(yw) & np.all(np.isfinite(xw), axis=1)
-            if int(valid.sum()) < k + 2 or not (np.isfinite(y_arr[i]) and np.all(np.isfinite(x_arr[i]))):
+            if int(valid.sum()) < min_req or not (np.isfinite(y_arr[i]) and np.all(np.isfinite(x_arr[i]))):
                 continue
             X_des = np.column_stack([np.ones(int(valid.sum())), xw[valid]])
             coef, _, _, _ = np.linalg.lstsq(X_des, yw[valid], rcond=None)

@@ -31,27 +31,15 @@ def moment_params(request):
 
 # --- Data Fixtures (Using the same fixtures as test_smoothing.py) ---
 
+from tests.conftest import load_binance_spot_csv
+
+
 @pytest.fixture
 def binance_spot():
     """
     Fixture for crypto OHLCV prices (MultiIndex).
-    Note: Requires 'datasets/data/binance_spot_prices.csv' to be available.
     """
-    df = pd.read_csv("../../datasets/data/binance_spot_prices.csv",
-                     index_col=['date', 'ticker'],
-                     parse_dates=['date']).loc[:, : 'close']
-
-    # drop tickers with nobs < ts_obs
-    obs = df.groupby(level=1).count().min(axis=1)
-    drop_tickers_list = obs[obs < 365].index.to_list()
-    df = df.drop(drop_tickers_list, level=1, axis=0)
-
-    # drop tickers with nobs < cs_obs
-    obs = df.groupby(level=0).count().min(axis=1)
-    idx_start = obs[obs > 3].index[0]
-    df = df.unstack()[df.unstack().index > idx_start].stack()
-
-    return df
+    return load_binance_spot_csv(include_volume=False)
 
 
 @pytest.fixture
@@ -60,7 +48,7 @@ def btc_spot_prices(binance_spot):
     Fixture for BTC OHLCV prices (Single Index, subset of MultiIndex).
     """
     # Selects 'BTC' data from the MultiIndex fixture
-    return binance_spot.loc[pd.IndexSlice[:, 'BTC'], :]
+    return binance_spot.loc[pd.IndexSlice[:, 'BTC'], :].droplevel(1)
 
 
 # --- Test Class for Skewness ---
@@ -134,12 +122,12 @@ class TestSkewness:
         actual_single = skewness_instance.fit(btc_spot_prices).transform(btc_spot_prices)
 
         # Extract the 'BTC' subset from the MultiIndex result
-        multi_subset = actual_multi.loc[pd.IndexSlice[:, 'BTC'], :]
+        multi_subset = actual_multi.loc[pd.IndexSlice[:, 'BTC'], :].droplevel(1)
 
         expected_col = 'skew'
 
         # Check that the two derived series are almost identical (handling NaNs)
-        np.allclose(multi_subset[expected_col], actual_single[expected_col], equal_nan=True)
+        assert np.allclose(multi_subset[expected_col], actual_single[expected_col], equal_nan=True)
 
     def test_ts_fixed_value_consistency(self, binance_spot):
         """
@@ -244,11 +232,11 @@ class TestKurtosis:
         # Single Index transformation
         actual_single = kurtosis_instance.fit(btc_spot_prices).transform(btc_spot_prices)
 
-        multi_subset = actual_multi.loc[pd.IndexSlice[:, 'BTC'], :]
+        multi_subset = actual_multi.loc[pd.IndexSlice[:, 'BTC'], :].droplevel(1)
 
         expected_col = 'kurt'
 
-        np.allclose(multi_subset[expected_col], actual_single[expected_col], equal_nan=True)
+        assert np.allclose(multi_subset[expected_col], actual_single[expected_col], equal_nan=True)
 
     def test_ts_fixed_value_consistency(self, binance_spot):
         """

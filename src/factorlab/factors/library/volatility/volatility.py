@@ -86,6 +86,13 @@ class Vol(Factor):
         vol_class = self._METHOD_MAP[self.method]
         self._factor: Factor = vol_class(**self.kwargs)
 
+    @property
+    def inputs(self):
+        return self._factor.inputs
+
+    def validate_inputs(self, df: pd.DataFrame) -> None:
+        self._factor.validate_inputs(df)
+
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Vol':
         """
         Fits the underlying factor (e.g., calculates log parameters, smoother parameters).

@@ -39,27 +39,15 @@ def smoother_instance(smoother_params):
 
 # --- Data Fixtures (Copied from User Input) ---
 
+from tests.conftest import load_binance_spot_csv
+
+
 @pytest.fixture
 def binance_spot():
     """
     Fixture for crypto OHLCV prices (MultiIndex).
-    Note: Requires 'datasets/data/binance_spot_prices.csv' to be available.
     """
-    df = pd.read_csv("../../datasets/data/binance_spot_prices.csv",
-                     index_col=['date', 'ticker'],
-                     parse_dates=['date']).loc[:, : 'close']
-
-    # drop tickers with nobs < ts_obs
-    obs = df.groupby(level=1).count().min(axis=1)
-    drop_tickers_list = obs[obs < 365].index.to_list()
-    df = df.drop(drop_tickers_list, level=1, axis=0)
-
-    # drop tickers with nobs < cs_obs
-    obs = df.groupby(level=0).count().min(axis=1)
-    idx_start = obs[obs > 3].index[0]
-    df = df.unstack()[df.unstack().index > idx_start].stack()
-
-    return df
+    return load_binance_spot_csv(include_volume=False)
 
 
 @pytest.fixture
@@ -67,8 +55,7 @@ def btc_spot_prices(binance_spot):
     """
     Fixture for BTC OHLCV prices (Single Index).
     """
-    # Selects 'BTC' data from the MultiIndex fixture
-    return binance_spot.loc[pd.IndexSlice[:, 'BTC'], :]
+    return binance_spot.loc[pd.IndexSlice[:, 'BTC'], :].droplevel(1)
 
 
 # --- Test Class ---
@@ -120,19 +107,11 @@ class TestWindowSmoother:
         """
         Tests that the calculation for the 'BTC' subset is identical whether performed
         on the MultiIndex frame or the Single Index frame (ensures group-wise logic is correct).
-        This is the most critical test for correctness.
         """
-        # MultiIndex transformation
         actual_multi = smoother_instance.fit(binance_spot).transform(binance_spot)
-
-        # Single Index transformation
         actual_single = smoother_instance.fit(btc_spot_prices).transform(btc_spot_prices)
-
-        # Extract the 'BTC' subset from the MultiIndex result
-        multi_subset = actual_multi.loc[pd.IndexSlice[:, 'BTC'], :]
-
-        # Check that the two results are almost identical (handling NaNs)
-        np.allclose(multi_subset, actual_single, equal_nan=True)
+        multi_subset = actual_multi.loc[pd.IndexSlice[:, 'BTC'], :].droplevel(1)
+        assert np.allclose(multi_subset, actual_single, equal_nan=True)
 
     # --- Error Handling Test ---
 

@@ -153,17 +153,18 @@ class VolFactor(Factor, ABC):
         """
         df = X
 
-        # compute vol
-        vol_df = self._compute_vol(df)
+        # compute vol on an isolated copy so subclasses never mutate or pollute df
+        vol_df = self._compute_vol(df.copy())
+        vol_s = vol_df[self.output_col].astype("float64").copy()
 
         # annualize
         if self.annualize:
-            vol_df = vol_df * np.sqrt(self.ann_factor)
+            vol_s = vol_s * np.sqrt(self.ann_factor)
 
         # sign flip if needed
         if self.sign_flip:
-            vol_df *= -1
-        
-        df[self._generate_name()] = vol_df[self.output_col]
+            vol_s = vol_s * -1.0
+
+        df[self._generate_name()] = vol_s
 
         return df

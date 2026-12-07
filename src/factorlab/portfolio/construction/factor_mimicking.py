@@ -72,12 +72,37 @@ class FMP:
         self.normalize_weights = normalize_weights
         self.ann_factor = ann_factor
 
-        ret_df = returns.to_frame() if isinstance(returns, pd.Series) else returns.copy()
-        fac_df = factors.to_frame(name=factors.name or "factor") if isinstance(factors, pd.Series) else factors.copy()
+        if isinstance(returns.index, pd.MultiIndex):
+            ret_s = returns.iloc[:, 0] if isinstance(returns, pd.DataFrame) else returns
+            ret_df = ret_s.sort_index().unstack(level=1)
+        else:
+            ret_df = returns.to_frame() if isinstance(returns, pd.Series) else returns.copy()
 
+        if isinstance(factors.index, pd.MultiIndex):
+            fac_raw = factors.to_frame(name=factors.name or "factor") if isinstance(factors, pd.Series) else factors.copy()
+            fac_df = fac_raw.sort_index().groupby(level=0).first()
+        else:
+            fac_df = factors.to_frame(name=factors.name or "factor") if isinstance(factors, pd.Series) else factors.copy()
+
+        ret_df = ret_df.sort_index()
+        fac_df = fac_df.sort_index()
         common_idx = ret_df.index.intersection(fac_df.index).sort_values()
-        ret_df = ret_df.loc[common_idx].astype(float).replace([np.inf, -np.inf], np.nan)
+        ret_df = ret_df.loc[common_idx].astype(float).replace([np.inf, -np.inf], np.nan).dropna(axis=1, how="all")
         fac_df = fac_df.loc[common_idx].astype(float).replace([np.inf, -np.inf], np.nan)
+
+        fac_ok = fac_df.notna().all(axis=1)
+        ret_df = ret_df.loc[fac_ok]
+        fac_df = fac_df.loc[fac_ok]
+
+        min_obs_req = max(3, fac_df.shape[1] + 2)
+        if len(ret_df) >= min_obs_req and ret_df.isna().any().any():
+            min_keep = max(min_obs_req, len(ret_df) // 2)
+            if ret_df.dropna(how="any").shape[0] < min_keep:
+                col_counts = ret_df.notna().sum(axis=0)
+                dense_cols = col_counts[col_counts >= min_keep].index
+                if len(dense_cols) >= 1:
+                    ret_df = ret_df[dense_cols]
+
         valid_mask = ret_df.notna().all(axis=1) & fac_df.notna().all(axis=1)
 
         self.returns = ret_df.loc[valid_mask]
@@ -117,6 +142,38 @@ class FMP:
     def _compute_weights_window(self, ret_win: pd.DataFrame, fac_win: pd.DataFrame) -> np.ndarray:
         fac_eff = _lowdin_orthogonalize(fac_win) if (self.orthogonalize and fac_win.shape[1] > 1) else fac_win
         _, B, idio_var = self._estimate_exposures(ret_win, fac_eff)
+        n_assets, k_facs = B.shape
+
+        if self.normalize_weights == "dollar_neutral":
+            ones = np.ones((n_assets, 1), dtype=float)
+            resid_1 = ones - B @ (np.linalg.pinv(B) @ ones)
+            can_jointly_constrain = n_assets > k_facs and float(np.linalg.norm(resid_1)) > 1e-10
+            B_aug = np.hstack([ones, B])
+            rhs = np.vstack([np.zeros((1, k_facs), dtype=float), np.eye(k_facs, dtype=float)])
+
+            if self.method == "mcp":
+                inv_cov = np.linalg.pinv(_estimate_cov(ret_win, self.risk_estimator))
+                rc = ret_win.to_numpy(dtype=float) - ret_win.to_numpy(dtype=float).mean(axis=0, keepdims=True)
+                fc = fac_eff.to_numpy(dtype=float) - fac_eff.to_numpy(dtype=float).mean(axis=0, keepdims=True)
+                cov_rf = (rc.T @ fc) / float(max(len(ret_win) - 1, 1))
+                W0 = inv_cov @ cov_rf
+                s_inv_1 = inv_cov @ ones
+                denom = float(ones.T @ s_inv_1)
+                W = W0 - (s_inv_1 @ (ones.T @ W0)) / denom if denom > 1e-30 else (W0 - W0.mean(axis=0, keepdims=True))
+                norms = np.sum(np.abs(W), axis=0, keepdims=True)
+                safe_n = np.where(norms > 1e-12, norms, 1.0)
+                return np.where(norms > 1e-12, W / safe_n, 0.0)
+
+            if can_jointly_constrain:
+                if self.method == "ols-csr":
+                    return B_aug @ np.linalg.pinv(B_aug.T @ B_aug) @ rhs
+                if self.method == "wls-csr":
+                    inv_d = 1.0 / idio_var
+                    d_inv_ba = B_aug * inv_d[:, None]
+                    return d_inv_ba @ np.linalg.pinv(B_aug.T @ d_inv_ba) @ rhs
+                inv_cov = np.linalg.pinv(_estimate_cov(ret_win, self.risk_estimator))
+                s_inv_ba = inv_cov @ B_aug
+                return s_inv_ba @ np.linalg.pinv(B_aug.T @ s_inv_ba) @ rhs
 
         if self.method == "ols-csr":
             W = B @ np.linalg.pinv(B.T @ B)
@@ -137,9 +194,6 @@ class FMP:
 
         if self.normalize_weights == "dollar_neutral":
             W = W - W.mean(axis=0, keepdims=True)
-            norms = np.sum(np.abs(W), axis=0, keepdims=True)
-            safe_n = np.where(norms > 1e-12, norms, 1.0)
-            W = np.where(norms > 1e-12, W / safe_n, 0.0)
         elif self.normalize_weights == "unit_l1":
             norms = np.sum(np.abs(W), axis=0, keepdims=True)
             safe_n = np.where(norms > 1e-12, norms, 1.0)
@@ -200,67 +254,115 @@ class PortfolioAnalysis:
         fac_df = factors.to_frame(name=factors.name or "factor") if isinstance(factors, pd.Series) else factors.copy()
 
         common = ret_df.index.intersection(fac_df.index).sort_values()
-        combined = pd.concat([ret_df.loc[common], fac_df.loc[common]], axis=1).astype(float).replace([np.inf, -np.inf], np.nan).dropna()
-        if len(combined) < max(3, fac_df.shape[1] + 2):
-            raise ValueError(f"Insufficient aligned rows ({len(combined)}) for {fac_df.shape[1]} factor(s).")
+        ret_sub = ret_df.loc[common].astype(float).replace([np.inf, -np.inf], np.nan)
+        fac_sub = fac_df.loc[common].astype(float).replace([np.inf, -np.inf], np.nan)
+        keep_rows = fac_sub.notna().all(axis=1) & ret_sub.notna().any(axis=1)
 
-        self.returns = combined.iloc[:, : ret_df.shape[1]].astype(float)
-        self.factors = combined.iloc[:, ret_df.shape[1] :].astype(float)
+        self.returns = ret_sub.loc[keep_rows]
+        self.factors = fac_sub.loc[keep_rows]
+        min_req = max(3, self.factors.shape[1] + 2)
+        if len(self.returns) < min_req or int(self.returns.notna().sum(axis=0).max()) < min_req:
+            raise ValueError(f"Insufficient aligned rows ({len(self.returns)}) for {self.factors.shape[1]} factor(s).")
+
         self.ann_factor = int(ann_factor)
+        self._col_fac_means = {}
+        self._col_fac_cov = {}
         self._fit_ols()
 
     def _fit_ols(self) -> None:
-        r_mat = self.returns.to_numpy(dtype=float)
-        f_mat = self.factors.to_numpy(dtype=float)
-        x = np.column_stack([np.ones(len(r_mat)), f_mat])
-        coef, _, _, _ = np.linalg.lstsq(x, r_mat, rcond=None)
-        resid = r_mat - x @ coef
-        ss_res = np.sum(resid ** 2, axis=0)
-        ss_tot = np.sum((r_mat - r_mat.mean(axis=0, keepdims=True)) ** 2, axis=0)
-        safe_tot = np.where(ss_tot > 1e-16, ss_tot, 1.0)
-        r2 = np.where(ss_tot > 1e-16, 1.0 - ss_res / safe_tot, 0.0)
+        f_all = self.factors.to_numpy(dtype=float)
+        n_rows, k_facs = f_all.shape
+        min_req = max(3, k_facs + 2)
 
-        self._alphas = pd.Series(coef[0, :], index=self.returns.columns, name="alpha")
-        self._betas = pd.DataFrame(coef[1:, :].T, index=self.returns.columns, columns=self.factors.columns)
-        self._resids = pd.DataFrame(resid, index=self.returns.index, columns=self.returns.columns)
-        self._r2 = pd.Series(r2, index=self.returns.columns, name="r_squared")
+        alphas = {}
+        betas = {}
+        resids = {}
+        r2s = {}
+
+        for col in self.returns.columns:
+            y_all = self.returns[col].to_numpy(dtype=float)
+            mask_c = np.isfinite(y_all)
+            n_c = int(np.sum(mask_c))
+            if n_c < min_req:
+                alphas[col] = np.nan
+                betas[col] = np.full(k_facs, np.nan, dtype=float)
+                resids[col] = np.full(n_rows, np.nan, dtype=float)
+                r2s[col] = np.nan
+                self._col_fac_means[col] = pd.Series(np.nan, index=self.factors.columns, dtype=float)
+                self._col_fac_cov[col] = np.full((k_facs, k_facs), np.nan, dtype=float)
+                continue
+
+            y_c = y_all[mask_c]
+            f_c = f_all[mask_c, :]
+            y_mean = float(np.mean(y_c))
+            f_mean = np.mean(f_c, axis=0)
+            dy = y_c - y_mean
+            df_mat = f_c - f_mean[None, :]
+
+            f_std = np.std(df_mat, axis=0, ddof=1)
+            active_f = f_std > 1e-15
+            beta_vec = np.zeros(k_facs, dtype=float)
+            if np.any(active_f):
+                beta_vec[active_f], _, _, _ = np.linalg.lstsq(df_mat[:, active_f], dy, rcond=None)
+
+            alpha_c = float(y_mean - float(np.dot(f_mean, beta_vec)))
+            resid_c = y_c - (alpha_c + f_c @ beta_vec)
+            resid_full = np.full(n_rows, np.nan, dtype=float)
+            resid_full[mask_c] = resid_c
+
+            ss_res = float(np.dot(resid_c, resid_c))
+            ss_tot = float(np.dot(dy, dy))
+            r2_c = float(1.0 - ss_res / ss_tot) if ss_tot > 1e-16 else 0.0
+
+            alphas[col] = alpha_c
+            betas[col] = beta_vec
+            resids[col] = resid_full
+            r2s[col] = r2_c
+            self._col_fac_means[col] = pd.Series(f_mean, index=self.factors.columns, dtype=float)
+            self._col_fac_cov[col] = np.atleast_2d(np.cov(f_c, rowvar=False, ddof=1))
+
+        self._alphas = pd.Series(alphas, index=self.returns.columns, name="alpha", dtype=float)
+        self._betas = pd.DataFrame.from_dict(betas, orient="index", columns=self.factors.columns).reindex(self.returns.columns)
+        self._resids = pd.DataFrame(resids, index=self.returns.index, columns=self.returns.columns)
+        self._r2 = pd.Series(r2s, index=self.returns.columns, name="r_squared", dtype=float)
 
     def get_correl_matrix(self) -> pd.DataFrame: return self.factors.corr()
     def get_cov_matrix(self) -> pd.DataFrame: return self.factors.cov()
 
     def beta_returns(self) -> pd.DataFrame:
-        return pd.DataFrame(self.factors.to_numpy(dtype=float) @ self._betas.to_numpy(dtype=float).T, index=self.returns.index, columns=self.returns.columns)
+        raw_br = pd.DataFrame(self.factors.to_numpy(dtype=float) @ self._betas.to_numpy(dtype=float).T, index=self.returns.index, columns=self.returns.columns)
+        return raw_br.where(self.returns.notna())
 
     def alpha_returns(self) -> pd.DataFrame:
         return self._resids.add(self._alphas, axis=1)
 
     def return_attribution(self, annualized: bool = True) -> pd.DataFrame:
         mult = float(self.ann_factor) if annualized else 1.0
-        fac_means = self.factors.mean()
         rows = {}
         for col in self.returns.columns:
+            fac_means = self._col_fac_means[col]
             row = {f: float(self._betas.loc[col, f] * fac_means[f] * mult) for f in self.factors.columns}
             row["alpha"] = float(self._alphas[col] * mult)
             row["total_explained"] = sum(row[f] for f in self.factors.columns)
-            row["total_return"] = float(self.returns[col].mean() * mult)
+            row["total_return"] = float(self.returns[col].dropna().mean() * mult)
             row["r_squared"] = float(self._r2[col])
             rows[col] = row
         return pd.DataFrame(rows).T
 
     def risk_attribution(self) -> pd.DataFrame:
-        cov_f = self.factors.cov().to_numpy(dtype=float)
         rows = {}
         for col in self.returns.columns:
+            cov_f = self._col_fac_cov[col]
             b = self._betas.loc[col].to_numpy(dtype=float)
             marg_var = b * (cov_f @ b)
-            idio_var = float(self._resids[col].var(ddof=1))
+            idio_var = float(self._resids[col].dropna().var(ddof=1))
             tot_var = float(np.sum(marg_var) + idio_var)
-            if tot_var > 1e-30:
+            if np.isfinite(tot_var) and tot_var > 1e-30:
                 row = {f: float(marg_var[i] / tot_var) for i, f in enumerate(self.factors.columns)}
                 row["idiosyncratic"] = float(idio_var / tot_var)
             else:
                 row = {f: 0.0 for f in self.factors.columns}
                 row["idiosyncratic"] = 0.0
-            row["ann_vol"] = float(np.sqrt(max(tot_var, 0.0) * self.ann_factor))
+            row["ann_vol"] = float(np.sqrt(max(tot_var, 0.0) * self.ann_factor)) if np.isfinite(tot_var) else np.nan
             rows[col] = row
         return pd.DataFrame(rows).T

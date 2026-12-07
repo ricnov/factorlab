@@ -199,11 +199,14 @@ class MeanVarianceOptimizer(PortfolioOptimizerBase):
         warn("MVO SciPy fallback did not converge; falling back to equal weights.")
         return np.zeros(n, dtype=float) if self.dollar_neutral else np.full(n, self.budget / n, dtype=float)
 
-    def _compute_weights(self, estimators: Dict[str, Any], signals: pd.Series, current_weights: Optional[pd.Series]) -> pd.Series:
+    def _compute_weights(self, estimators: Dict[str, Any], signals: Optional[pd.Series], current_weights: Optional[pd.Series]) -> pd.Series:
         n_assets = estimators["n_assets"]
         asset_names = estimators["assets"]
         cov_np = estimators.get("cov_matrix_np", np.asarray(estimators["cov_matrix"], dtype=float))
-        exp_ret = signals.reindex(asset_names).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
+        if signals is None:
+            exp_ret = np.zeros(n_assets, dtype=float)
+        else:
+            exp_ret = signals.reindex(asset_names).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
         prev_w = (
             current_weights.reindex(asset_names).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
             if current_weights is not None else None

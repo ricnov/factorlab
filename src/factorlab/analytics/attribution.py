@@ -1,20 +1,40 @@
-import pandas as pd
+from typing import Any, Optional, Union
+
 import numpy as np
-from typing import Optional, Union, Any
+import pandas as pd
 from statsmodels.api import OLS
 from statsmodels.tsa.tsatools import add_trend
 
-from factorlab.feature_engineering.transformations import Transform
-from factorlab.forecasting.time_series_analysis import rolling_window, expanding_window
+from factorlab.features.transforms.normalization import (
+    MinMaxScaler,
+    ModZScore,
+    Percentile,
+    RobustZScore,
+    ZScore,
+)
+from factorlab.learning.time_series_analysis import expanding_window, rolling_window
 
 
 class FactorModel:
     """
-    Factor model for the analytics for alpha or risk factors.
+    Factor model analytics for alpha or risk factors (FactorLab V2).
     """
+
+    _NORM_MAP = {
+        'z-score': ZScore,
+        'zscore': ZScore,
+        'iqr': RobustZScore,
+        'robust_zscore': RobustZScore,
+        'mod_z': ModZScore,
+        'mod_zscore': ModZScore,
+        'min-max': MinMaxScaler,
+        'minmax': MinMaxScaler,
+        'percentile': Percentile,
+    }
+
     def __init__(self,
-                 ret: Union[pd.DataFrame, pd.Series, np.array],
-                 factors: Union[pd.DataFrame, pd.Series, np.array],
+                 ret: Union[pd.DataFrame, pd.Series, np.ndarray],
+                 factors: Union[pd.DataFrame, pd.Series, np.ndarray],
                  strategy: str = 'ts',
                  ann_factor: Optional[int] = None,
                  window_type: str = 'fixed',
@@ -22,26 +42,6 @@ class FactorModel:
                  normalize: bool = False,
                  orthogonalize: bool = False
                  ):
-        """
-        Initialize FactorModel object.
-
-        Parameters
-        ----------
-        ret: pd.DataFrame or np.ndarray
-            Dataframe or numpy array of asset returns.
-        factors: pd.DataFrame or np.ndarray
-            Dataframe or numpy array of factors.
-        ann_factor: int, default=None
-            Annualization factor.
-        window_type: str, {'fixed', 'expanding', 'rolling'}, default='fixed'
-            Type of window to use for normalization or orthogonalization.
-        window_size: int, default=365
-            Window size for rolling window.
-        normalize: bool, default=False
-            Normalize factors and returns.
-        orthogonalize: bool, default=False
-            Orthogonalize factors.
-        """
         self.ret = ret
         self.factors = factors
         self.strategy = strategy
@@ -60,300 +60,296 @@ class FactorModel:
         self.normalize_data()
         self.orthogonalize_factors()
 
+    @staticmethod
+    def _ensure_datetime_index(df: pd.DataFrame) -> pd.DataFrame:
+        out = df.copy()
+        if isinstance(out.index, pd.MultiIndex):
+            if not isinstance(out.index.levels[0], pd.DatetimeIndex):
+                lvl0 = pd.to_datetime(out.index.get_level_values(0))
+                arrays = [lvl0] + [out.index.get_level_values(i) for i in range(1, out.index.nlevels)]
+                out.index = pd.MultiIndex.from_arrays(arrays, names=out.index.names)
+        else:
+            if not isinstance(out.index, pd.DatetimeIndex):
+                out.index = pd.to_datetime(out.index)
+        return out
+
     def preprocess_data(self) -> None:
-        """
-        Preprocess data.
-        """
-        # returns
-        if isinstance(self.ret, pd.Series):
-            self.ret = self.ret.to_frame().copy()
-        # factors
-        if isinstance(self.factors, pd.Series):
-            self.factors = self.factors.to_frame().copy()
+        """Preprocess returns and factors into aligned DataFrames."""
+        if isinstance(self.ret, np.ndarray):
+            arr_r = self.ret.reshape(-1, 1) if self.ret.ndim == 1 else self.ret
+            idx_r = pd.date_range('2000-01-01', periods=arr_r.shape[0], freq='D')
+            self.ret = pd.DataFrame(arr_r, index=idx_r, columns=[f"ret_{i}" for i in range(arr_r.shape[1])])
+        elif isinstance(self.ret, pd.Series):
+            self.ret = self.ret.to_frame(name=self.ret.name or 'ret').copy()
+        else:
+            self.ret = self.ret.copy()
+        self.ret = self._ensure_datetime_index(self.ret).sort_index()
 
-        # concat ret and factors
-        self.data = pd.concat([self.ret, self.factors], axis=1).dropna()
-        self.ret = self.data.iloc[:, 0].to_frame()
+        if isinstance(self.factors, np.ndarray):
+            arr_f = self.factors.reshape(-1, 1) if self.factors.ndim == 1 else self.factors
+            idx_f = self.ret.index[: arr_f.shape[0]] if len(self.ret) >= arr_f.shape[0] else pd.date_range('2000-01-01', periods=arr_f.shape[0], freq='D')
+            self.factors = pd.DataFrame(arr_f, index=idx_f, columns=[f"f_{i}" for i in range(arr_f.shape[1])])
+        elif isinstance(self.factors, pd.Series):
+            self.factors = self.factors.to_frame(name=self.factors.name or 'factor').copy()
+        else:
+            self.factors = self.factors.copy()
+        self.factors = self._ensure_datetime_index(self.factors).sort_index()
+
+        self.data = pd.concat([self.ret.iloc[:, [0]], self.factors], axis=1).sort_index().dropna()
+        self.ret = self.data.iloc[:, [0]]
         self.factors = self.data.iloc[:, 1:]
-
-        # index
         self.index = self.data.index
-        if isinstance(self.index, pd.MultiIndex):
-            if not isinstance(self.index.levels[0], pd.DatetimeIndex):
-                self.index = self.index.set_levels(pd.to_datetime(self.index.levels[0]), level=0)
-        else:
-            self.index = pd.to_datetime(self.index)
 
-        # freq
-        if isinstance(self.index, pd.MultiIndex):
-            self.freq = pd.infer_freq(self.index.get_level_values(0).unique())
-        else:
-            self.freq = pd.infer_freq(self.index)
+        try:
+            if isinstance(self.index, pd.MultiIndex):
+                lvl0_u = self.index.get_level_values(0).unique().sort_values()
+                self.freq = pd.infer_freq(lvl0_u) if len(lvl0_u) >= 3 else None
+            else:
+                self.freq = pd.infer_freq(self.index) if len(self.index) >= 3 else None
+        except ValueError:
+            self.freq = None
 
-    def get_ann_factor(self) -> str:
-        """
-        Get annualization factor.
-
-        Returns
-        -------
-        ann_factor: int
-            Annualization factor.
-        """
-        # get ann factor
+    def get_ann_factor(self) -> Optional[int]:
+        """Get annualization factor."""
         if self.ann_factor is None and self.freq is not None:
-            if self.freq == 'D':
+            f_up = str(self.freq).upper()
+            if f_up.startswith('D'):
                 self.ann_factor = 365
-            elif self.freq == 'W':
+            elif f_up.startswith('B'):
+                self.ann_factor = 252
+            elif f_up.startswith('W'):
                 self.ann_factor = 52
-            elif self.freq == 'M':
+            elif f_up.startswith('M'):
                 self.ann_factor = 12
-            elif self.freq == 'Q':
+            elif f_up.startswith('Q'):
                 self.ann_factor = 4
-            elif self.freq == 'Y':
+            elif f_up.startswith(('Y', 'A')):
                 self.ann_factor = 1
+        return self.ann_factor
+
+    def _apply_norm_df(self, df: pd.DataFrame, method: str, axis: str, centering: bool, winsorize: Optional[int]) -> pd.DataFrame:
+        norm_cls = self._NORM_MAP.get(method.lower())
+        if norm_cls is None:
+            raise ValueError(f"Unsupported normalization method '{method}'. Choose from {sorted(self._NORM_MAP)}.")
+        wt = self.window_type if axis == 'ts' else 'fixed'
+        out = pd.DataFrame(index=df.index)
+        for col in df.columns:
+            kw = dict(input_col=col, output_col=col, axis=axis, window_type=wt, window_size=self.window_size)
+            if norm_cls is not Percentile:
+                kw['centering'] = centering
+            if winsorize is not None and norm_cls in {ZScore, RobustZScore, ModZScore}:
+                kw['winsorize'] = winsorize
+            tr = norm_cls(**kw)
+            s = tr.fit_transform(df[[col]])[col]
+            if winsorize is not None and norm_cls not in {ZScore, RobustZScore, ModZScore}:
+                s = s.clip(-abs(winsorize), abs(winsorize))
+            out[col] = s
+        return out
 
     def normalize_data(self,
                        method: str = 'z-score',
                        centering: bool = True,
                        ts_norm: bool = False,
                        winsorize: Optional[int] = None
-                       ) -> pd.DataFrame:
-        """
-        Normalize factors and/or targets.
-
-        Parameters
-        ---------
-        method: str, {'z-score', 'iqr', 'mod_z', 'min-max', 'percentile'}, default 'z-score'
-            z-score: subtracts mean and divides by standard deviation.
-            iqr:  subtracts median and divides by interquartile range.
-            mod_z: modified z-score using median absolute deviation.
-            min-max: rescales to values between 0 and 1 by subtracting the min and dividing by the range.
-            percentile: rescales to values between 0 and 1 by computing the percentile rank.
-        centering: bool, default True
-            Centers values using the appropriate measure of central tendency used for the selected method. Otherwise,
-            0 is used.
-        ts_norm: bool, default False
-            Normalizes factors over the time series before normalizing over the cross-section.
-        winsorize: int, default None
-            Winsorizes/clips values to between positive and negative values of specified integer.
-
-        Returns
-        -------
-        factors: pd.DataFrame
-            Normalized factors with DatetimeIndex and normalized values (cols).
-        """
+                       ) -> Optional[pd.DataFrame]:
+        """Normalize factors and returns using FactorLab V2 normalization transforms."""
         if self.normalize:
+            f_df, r_df = self.factors, self.ret
             if ts_norm:
-                self.factors = Transform(self.factors).normalize(method=method, axis='ts', centering=centering,
-                                                                 window_type=self.window_type,
-                                                                 window_size=self.window_size, winsorize=winsorize)
-                self.ret = Transform(self.ret).normalize(method=method, axis='ts', centering=centering,
-                                                         window_type=self.window_type,
-                                                         window_size=self.window_size, winsorize=winsorize)
-
-            self.factors = Transform(self.factors).normalize(method=method, axis=self.strategy, centering=centering,
-                                                             window_type=self.window_type, window_size=self.window_size,
-                                                             winsorize=winsorize)
-            self.ret = Transform(self.ret).normalize(method=method, axis=self.strategy, centering=centering,
-                                                     window_type=self.window_type, window_size=self.window_size,
-                                                     winsorize=winsorize)
-
+                f_df = self._apply_norm_df(f_df, method=method, axis='ts', centering=centering, winsorize=winsorize)
+                r_df = self._apply_norm_df(r_df, method=method, axis='ts', centering=centering, winsorize=winsorize)
+            f_df = self._apply_norm_df(f_df, method=method, axis=self.strategy, centering=centering, winsorize=winsorize)
+            r_df = self._apply_norm_df(r_df, method=method, axis=self.strategy, centering=centering, winsorize=winsorize)
+            combined = pd.concat([r_df, f_df], axis=1).dropna()
+            self.data = combined
+            self.ret = combined.iloc[:, [0]]
+            self.factors = combined.iloc[:, 1:]
+            self.index = combined.index
             return self.factors
+        return None
 
     @staticmethod
-    def orthogonalize_data(df) -> pd.DataFrame:
+    def orthogonalize_data(df: Union[pd.DataFrame, np.ndarray]) -> pd.DataFrame:
         """
-        Orthogonalize factors.
-
-        As described by Klein and Chow (2013) in Orthogonalized Factors and Systematic Risk Decompositions:
-        https://www.sciencedirect.com/science/article/abs/pii/S1062976913000185
-
-        They propose an optimal simultaneous orthogonal transformation of factors, following the so-called symmetric
-        procedure of Schweinler and Wigner (1970) and Löwdin (1970).  The data transformation allows the identification
-        of the underlying uncorrelated components of common factors without changing their correlation with the original
-        factors. It also facilitates the systematic risk decomposition by disentangling the coefficient of determination
-        (R²) based on factor volatilities, which makes it easier to distinguish the marginal risk contribution of each
-
-        Returns
-        -------
-        orthogonal_factors: pd.DataFrame
-            Orthogonalized factors.
+        Symmetric Löwdin (1970) / Klein & Chow (2013) factor orthogonalization preserving factor means and variances.
         """
-        # convert to array
-        if isinstance(df, pd.DataFrame):
-            # convert to numpy
-            arr = df.to_numpy(dtype=np.float64)
-        else:
-            arr = df.copy()
-        # compute cov matrix
-        M = np.cov(arr.T)
-        # factorize cov matrix M
-        u, s, vh = np.linalg.svd(M)
-        # solve for symmetric matrix
-        S = u @ np.diag(s ** (-0.5)) @ vh
-        # rescale symmetric matrix to original variances
-        M[M < 0] = np.nan  # remove negative values
-        S_rs = S @ (np.diag(np.sqrt(M)) * np.eye(S.shape[0], S.shape[1]))
-        # convert to orthogonal matrix
-        orthogonal_arr = arr @ S_rs
+        is_df = isinstance(df, pd.DataFrame)
+        arr = df.to_numpy(dtype=np.float64) if is_df else np.asarray(df, dtype=np.float64).copy()
+        if arr.ndim == 1:
+            arr = arr.reshape(-1, 1)
+        idx = df.index if is_df else pd.RangeIndex(arr.shape[0])
+        cols = df.columns if is_df else pd.RangeIndex(arr.shape[1])
 
-        return pd.DataFrame(orthogonal_arr, index=df.index, columns=df.columns)
+        if arr.shape[1] <= 1 or arr.shape[0] < 2:
+            return pd.DataFrame(arr, index=idx, columns=cols)
 
-    def orthogonalize_factors(self) -> None:
-        """
-        Orthogonalize factors.
-        """
+        mu = np.mean(arr, axis=0, keepdims=True)
+        xc = arr - mu
+        cov = np.atleast_2d(np.cov(xc, rowvar=False))
+        cov = 0.5 * (cov + cov.T)
+        std = np.sqrt(np.maximum(np.diag(cov), 0.0))
+        eigvals, eigvecs = np.linalg.eigh(cov)
+        tol = 1e-12 * max(float(np.max(eigvals)), 1e-30)
+        safe_eigs = np.where(eigvals > tol, eigvals, 1.0)
+        inv_sqrt = np.where(eigvals > tol, safe_eigs ** (-0.5), 0.0)
+        s_rs = eigvecs @ np.diag(inv_sqrt) @ eigvecs.T @ np.diag(std)
+        orth_arr = (xc @ s_rs) + mu
+        return pd.DataFrame(orth_arr, index=idx, columns=cols)
+
+    def orthogonalize_factors(self) -> Optional[pd.DataFrame]:
+        """Orthogonalize factors over cross-section (strategy='cs') or fixed/rolling/expanding time-series windows."""
         if self.orthogonalize:
-
-            # rolling
-            if self.window_type == 'rolling':
+            if self.strategy == 'cs' and isinstance(self.factors.index, pd.MultiIndex):
+                self.factors = self.factors.groupby(level=0, group_keys=False).apply(self.orthogonalize_data).sort_index()
+            elif self.window_type == 'rolling':
                 if isinstance(self.factors.index, pd.MultiIndex):
-                    factors_df = pd.DataFrame()
+                    lvl_names = list(self.factors.index.names)
+                    parts = []
                     for ticker, ticker_df in self.factors.groupby(level=1):
-                        orth_factors = rolling_window(self.orthogonalize_data, self.factors.loc[:, ticker, :],
-                                                      window_size=self.window_size)
-                        idx = orth_factors.index
-                        df = pd.DataFrame(index=pd.MultiIndex.from_product([idx, [ticker]], names=['date', 'ticker']),
-                                          data=orth_factors.values, columns=orth_factors.columns)
-                        factors_df = pd.concat([factors_df, df])
-                    self.factors = factors_df
+                        sub = ticker_df.droplevel(1)
+                        if len(sub) < self.window_size:
+                            continue
+                        orth_factors = rolling_window(self.orthogonalize_data, sub, window_size=self.window_size)
+                        mi = pd.MultiIndex.from_product([orth_factors.index, [ticker]], names=lvl_names)
+                        parts.append(pd.DataFrame(orth_factors.to_numpy(), index=mi, columns=orth_factors.columns))
+                    if not parts:
+                        raise ValueError(f"No ticker has >= window_size={self.window_size} observations.")
+                    self.factors = pd.concat(parts, axis=0).sort_index()
                 else:
                     self.factors = rolling_window(self.orthogonalize_data, self.factors, window_size=self.window_size)
-
-            # expanding
             elif self.window_type == 'expanding':
+                min_o = min(30, max(2, len(self.factors)))
                 if isinstance(self.factors.index, pd.MultiIndex):
-                    factors_df = pd.DataFrame()
+                    lvl_names = list(self.factors.index.names)
+                    parts = []
                     for ticker, ticker_df in self.factors.groupby(level=1):
-                        orth_factors = expanding_window(self.orthogonalize_data, self.factors.loc[:, ticker, :],
-                                                        min_obs=30)
-                        idx = orth_factors.index
-                        df = pd.DataFrame(index=pd.MultiIndex.from_product([idx, [ticker]], names=['date', 'ticker']),
-                                          data=orth_factors.values, columns=orth_factors.columns)
-                        factors_df = pd.concat([factors_df, df])
-                    self.factors = factors_df
+                        sub = ticker_df.droplevel(1)
+                        if len(sub) < 2:
+                            continue
+                        eff_min = min(30, max(2, len(sub)))
+                        orth_factors = expanding_window(self.orthogonalize_data, sub, min_obs=eff_min)
+                        mi = pd.MultiIndex.from_product([orth_factors.index, [ticker]], names=lvl_names)
+                        parts.append(pd.DataFrame(orth_factors.to_numpy(), index=mi, columns=orth_factors.columns))
+                    if not parts:
+                        raise ValueError("No ticker has >= 2 observations for expanding orthogonalization.")
+                    self.factors = pd.concat(parts, axis=0).sort_index()
                 else:
-                    self.factors = expanding_window(self.orthogonalize_data, self.factors, min_obs=30)
-
-            # fixed
+                    self.factors = expanding_window(self.orthogonalize_data, self.factors, min_obs=min_o)
             else:
                 if isinstance(self.factors.index, pd.MultiIndex):
-                    self.factors = self.factors.groupby(level=1,
-                                                        group_keys=False).apply(self.orthogonalize_data).sort_index()
+                    self.factors = self.factors.groupby(level=1, group_keys=False).apply(self.orthogonalize_data).sort_index()
                 else:
                     self.factors = self.orthogonalize_data(self.factors)
 
+            common = self.ret.index.intersection(self.factors.index)
+            self.ret = self.ret.loc[common]
+            self.factors = self.factors.loc[common]
+            self.data = pd.concat([self.ret, self.factors], axis=1).dropna()
+            self.index = self.data.index
             return self.factors
+        return None
 
     def pooled_regression(self, multivariate: bool = True) -> Any:
-        """
-        Pooled regression of returns on factors.
+        """Pooled regression of returns on factors (without mutating self.factors)."""
+        y_vec = self.ret.iloc[:, 0]
+        const_s = pd.Series(1.0, index=self.factors.index, name='const')
 
-        Parameters
-        ----------
-        multivariate: bool, default False
-            Runs a multivariate regression on all factors. Otherwise, runs univariate regressions on each factor.
-
-        Returns
-        -------
-        results: Any
-            Dataframe/table containing pooled regrssion results.
-        """
-        # add intercept
-        self.factors = add_trend(self.factors, trend='c', prepend=True)
-
-        # multivariate regression
         if multivariate:
-            self.results = OLS(self.ret, self.factors, missing='drop').fit(cov_type='HAC',
-                                                                           cov_kwds={'maxlags': 1}).summary()
-        # individual factor regressions
+            active_cols = [c for c in self.factors.columns if float(self.factors[c].std(ddof=1)) > 1e-15]
+            x_design = pd.concat([const_s, self.factors[active_cols]], axis=1)
+            self.results = OLS(y_vec, x_design, missing='drop').fit(cov_type='HAC', cov_kwds={'maxlags': 1}).summary()
         else:
-            self.results = pd.DataFrame(index=self.factors.columns[1:],
-                                    columns=['params', 'bse', 'pvalues', 'f_pvalue', 'rsquared'])
-            # iterate over factors, stats
-            for factor in self.factors.columns[1:]:
-                for stat in self.results.columns:
-                    # run regression
-                    res = OLS(self.ret, self.factors[['const', factor]],
-                              missing='drop').fit(cov_type='HAC', cov_kwds={'maxlags': 1})
-                    # store results
-                    if stat in ['params', 'bse', 'pvalues']:
-                        self.results.loc[factor, stat] = getattr(res, stat).iloc[1]
-                    else:
-                        self.results.loc[factor, stat] = getattr(res, stat)
-
-            # sort by beta, rename columns
-            self.results = self.results.sort_values(by='rsquared', ascending=False)
-            self.results.columns = ['beta', 'std_error', 'p-val', 'f_p-val', 'R-squared']
+            rows = {}
+            for factor in self.factors.columns:
+                sub_xy = pd.concat([y_vec.rename('_y'), self.factors[factor].rename(factor)], axis=1).dropna()
+                if len(sub_xy) < 3 or float(sub_xy[factor].std(ddof=1)) <= 1e-15:
+                    rows[factor] = {
+                        'beta': 0.0,
+                        'std_error': np.nan,
+                        'p-val': np.nan,
+                        'f_p-val': np.nan,
+                        'R-squared': 0.0,
+                    }
+                else:
+                    x_uni = pd.concat([pd.Series(1.0, index=sub_xy.index, name='const'), sub_xy[[factor]]], axis=1)
+                    res = OLS(sub_xy['_y'], x_uni).fit(cov_type='HAC', cov_kwds={'maxlags': 1})
+                    rows[factor] = {
+                        'beta': float(res.params.iloc[1]),
+                        'std_error': float(res.bse.iloc[1]),
+                        'p-val': float(res.pvalues.iloc[1]),
+                        'f_p-val': float(res.f_pvalue),
+                        'R-squared': float(res.rsquared),
+                    }
+            self.results = pd.DataFrame.from_dict(rows, orient='index').sort_values(by='R-squared', ascending=False)
 
         return self.results
 
     def check_min_obs(self, min_obs: int = 10) -> None:
-        """
-        Check minimum number of observations in the cross-section and reset start date of dataframe.
+        """Check minimum number of cross-sectional observations per date (level 0)."""
+        counts = self.factors.groupby(level=0).count()
+        valid_dates = counts[(counts >= min_obs).all(axis=1)].index
+        if len(valid_dates) == 0:
+            raise ValueError(
+                f"Cross-section does not meet minimum number of observations (min_obs={min_obs}). "
+                "Lower min_obs or increase asset universe."
+            )
+        lvl0 = self.data.index.get_level_values(0)
+        keep = lvl0 >= valid_dates.min()
+        self.data = self.data.loc[keep]
+        self.factors = self.factors.loc[self.factors.index.get_level_values(0) >= valid_dates.min()]
+        self.ret = self.ret.loc[self.ret.index.get_level_values(0) >= valid_dates.min()]
 
-        Parameters
-        ----------
-        min_obs: int, default 10
-            Minimum number of observations in the cross-section.
-        """
-        if self.factors.groupby('date').count()[(self.factors.groupby('date').count() > min_obs)].\
-                dropna(how='all').empty:
-            raise Exception(f"Cross-section does not meet minimum number of observations. Change min_obs parameter or "
-                            f"increase asset universe.")
-        else:
-            # reset start date
-            start_idx = self.data.groupby('date').count()[(self.data.groupby('date').count()
-                                                           > min_obs)].dropna().index[0]
-            self.data = self.data.loc[start_idx:]
-            self.factors = self.factors.loc[start_idx:]
-            self.ret = self.ret.loc[start_idx:]
-
-    def fama_macbeth_regression(self, min_obs: int = 10, multivariate: bool = False) -> pd.DataFrame:
-        """
-        Runs cross-sectional Fama-Macbeth regressions for each time period to compute factor/characteristic betas.
-
-        Parameters
-        ----------
-        min_obs: int, default 5
-            Minimum number of observations in the cross-section to run the Fama Macbeth regression.
-        multivariate: bool, default False
-            Runs a multivariate regression on all factors. Otherwise, runs univariate regressions on each factor.
-
-        Returns
-        -------
-        results: pd.DataFrame
-            Dataframe with DatetimeIndex and estimated factor betas.
-        """
-        # check df index
+    def fama_macbeth_regression(self, min_obs: int = 10, multivariate: bool = False, add_intercept: bool = False) -> pd.DataFrame:
+        """Runs cross-sectional Fama-MacBeth regressions for each time period to compute factor risk premia."""
         if not isinstance(self.factors.index, pd.MultiIndex):
-            raise Exception("Dataframe index must be a MultiIndex with date and ticker levels.")
+            raise TypeError("Dataframe index must be a MultiIndex with (date, ticker) levels.")
 
-        # check n obs for factors in cross-section
         self.check_min_obs(min_obs=min_obs)
 
-        # multivariate regression
+        def _fit_cs(df_cs: pd.DataFrame, cols: list) -> Optional[pd.Series]:
+            sub = df_cs[[self.data.columns[0]] + cols].dropna()
+            if len(sub) < min_obs:
+                return None
+            if add_intercept:
+                active = [c for c in cols if float(sub[c].std(ddof=1)) > 1e-15]
+                out_p = pd.Series(0.0, index=cols, dtype=float)
+                if not active:
+                    return out_p
+                x_cs = pd.concat([pd.Series(1.0, index=sub.index, name='_const'), sub[active]], axis=1)
+                if len(sub) < max(min_obs, x_cs.shape[1] + 1):
+                    return None
+                params = OLS(sub.iloc[:, 0], x_cs).fit().params
+                out_p.loc[active] = params[active].astype(float)
+                return out_p
+            if len(sub) < max(min_obs, len(cols) + 1):
+                return None
+            params = OLS(sub.iloc[:, 0], sub[cols]).fit().params
+            return params[cols]
+
+        factor_cols = list(self.factors.columns)
         if multivariate:
-            # estimate cross-sectional betas
-            betas_df = self.data.groupby(level=0).apply(lambda x: OLS(x.iloc[:, 0], x.iloc[:, 1:], missing='drop').
-                                                     fit(cov_type='HAC', cov_kwds={'maxlags': 1}).params)
-
-        # individual factor regressions
+            cs_rows = {}
+            for dt, grp in self.data.groupby(level=0):
+                p = _fit_cs(grp, factor_cols)
+                if p is not None:
+                    cs_rows[dt] = p
+            betas_df = pd.DataFrame.from_dict(cs_rows, orient='index')
         else:
-            betas_df = pd.DataFrame()
-            # iterate over factors, stats
-            for i in range(1, self.data.shape[1]):
-                # estimate cross-senal betas
-                betas = self.data.groupby(level=0).apply(lambda x: OLS(x.iloc[:, 0], x.iloc[:, i], missing='drop').
-                                                         fit(cov_type='HAC', cov_kwds={'maxlags': 1}).params)
-                betas_df = pd.concat([betas_df, betas], axis=1)
+            series_list = []
+            for f_col in factor_cols:
+                f_vals = {}
+                for dt, grp in self.data.groupby(level=0):
+                    p = _fit_cs(grp, [f_col])
+                    if p is not None:
+                        f_vals[dt] = float(p.iloc[0])
+                series_list.append(pd.Series(f_vals, name=f_col, dtype=float))
+            betas_df = pd.concat(series_list, axis=1)
 
-        # get stats
-        self.results = betas_df.describe().T
-        self.results['std_error'] = self.results['std'] / np.sqrt(self.results['count'])
-        self.results['t-stat'] = self.results['mean'] / self.results['std_error']
+        if betas_df.empty:
+            raise ValueError("No cross-sectional dates had enough observations for Fama-MacBeth regression.")
 
-        self.results = self.results[['mean', 'std_error', 't-stat']]
-        self.results.columns = ['beta', 'std_error', 't-stat']
-
+        desc = betas_df.describe().T
+        desc['std_error'] = desc['std'] / np.sqrt(desc['count'].clip(lower=1.0))
+        desc['t-stat'] = desc['mean'] / desc['std_error'].replace(0.0, np.nan)
+        self.results = desc[['mean', 'std_error', 't-stat']].rename(columns={'mean': 'beta'})
         return self.results.sort_values(by='t-stat', ascending=False)

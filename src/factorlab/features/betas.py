@@ -32,8 +32,11 @@ class RollingOLSFeatureBase(BaseTransform):
         return self
 
     def _rolling_ols_1d(self, sub: pd.DataFrame) -> Tuple[pd.Series, pd.Series, pd.Series]:
-        y = sub[self.target_col].astype(float)
-        x = sub[self.feature_col].astype(float)
+        y_raw = sub[self.target_col].astype(float)
+        x_raw = sub[self.feature_col].astype(float)
+        valid = np.isfinite(y_raw) & np.isfinite(x_raw)
+        y = y_raw.where(valid)
+        x = x_raw.where(valid)
         w = self.window_size
         if self.window_type == "expanding":
             cov_xy = y.expanding(min_periods=w).cov(x)
@@ -47,7 +50,7 @@ class RollingOLSFeatureBase(BaseTransform):
             mean_x = x.rolling(w, min_periods=w).mean()
         beta = cov_xy / var_x.replace(0.0, np.nan)
         alpha = mean_y - beta * mean_x
-        resid = y - (alpha + beta * x)
+        resid = y_raw - (alpha + beta * x_raw)
         return alpha, beta, resid
 
 

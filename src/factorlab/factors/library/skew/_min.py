@@ -48,18 +48,23 @@ class Min(SkewFactor):
         pd.DataFrame
             A DataFrame with the computed extreme-return factor.
         """
-        # Group the DataFrame by asset identifier
-        g = grouped(df)
-        # Compute the rolling maximum
+        df_sub = df[[self.return_col]].sort_index()
+        g = grouped(df_sub)
+        min_p = min(int(self.n_top), self.window_size) if (self.n_top is not None and self.n_top > 1) else self.window_size
+        w = g.expanding(min_periods=min_p) if self.window_type == 'expanding' else g.rolling(self.window_size, min_periods=min_p)
+
         if self.n_top is not None and self.n_top > 1:
-            # Compute the average of the top n returns in the rolling window
-            min_df = g.rolling(self.window_size).apply(lambda x: np.mean(np.sort(x)[:self.n_top]), raw=False)
+            n_top = int(self.n_top)
+
+            def _bot_mean(x: np.ndarray) -> float:
+                fin = x[np.isfinite(x)]
+                if len(fin) < n_top:
+                    return np.nan
+                return float(np.mean(np.sort(fin)[:n_top]))
+
+            min_df = w.apply(_bot_mean, raw=True)
         else:
-            min_df = g.rolling(self.window_size).min()
-        # Drop the first level of the MultiIndex
-        min_df = maybe_droplevel(min_df, level=0)
+            min_df = w.min()
 
-        # rename the column to 'skew'
-        min_df['skew'] = min_df[self.return_col]
-
-        return min_df[['skew']]
+        min_df = maybe_droplevel(min_df, level=0).reindex(df.index)
+        return min_df[[self.return_col]].rename(columns={self.return_col: 'skew'})

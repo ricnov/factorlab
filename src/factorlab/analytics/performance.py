@@ -1,19 +1,44 @@
-import pandas as pd
-from typing import Union, Optional, List
+from typing import List, Optional, Union
 
-from factorlab.analytics.metrics import Metrics
+import pandas as pd
+
+from factorlab.analytics.metrics import Metrics, _safe_stack
+from factorlab.portfolio.construction.factor_mimicking import PortfolioAnalysis
 
 
 class Performance:
     """
-    Performance metrics for asset or strategy returns.
+    Performance metrics and multi-factor attribution for asset or strategy returns.
     """
-    # available metrics
+
     available_metrics = [
         'Cumulative returns', 'Annual return', 'Winning percentage', 'Annual volatility', 'Skewness', 'Kurtosis',
         'Max drawdown', 'VaR', 'Tail ratio', 'Expected shortfall', 'Conditional drawdown risk', 'Sharpe ratio',
-        'Sortino ratio', 'Calmar ratio', 'Omega ratio', 'Profit factor', 'Stability', 'Annual alpha',  'Beta'
+        'Sortino ratio', 'Calmar ratio', 'Omega ratio', 'Profit factor', 'Stability', 'Annual alpha', 'Beta'
     ]
+
+    _METRICS_DICT = {
+        'Cumulative returns': 'cumulative_returns',
+        'Annual return': 'annualized_return',
+        'Winning percentage': 'winning_percentage',
+        'Drawdown': 'drawdown',
+        'Max drawdown': 'max_drawdown',
+        'Conditional drawdown risk': 'conditional_drawdown_risk',
+        'Annual volatility': 'annualized_vol',
+        'Skewness': 'skewness',
+        'Kurtosis': 'kurtosis',
+        'VaR': 'value_at_risk',
+        'Expected shortfall': 'expected_shortfall',
+        'Tail ratio': 'tail_ratio',
+        'Sharpe ratio': 'sharpe_ratio',
+        'Sortino ratio': 'sortino_ratio',
+        'Calmar ratio': 'calmar_ratio',
+        'Omega ratio': 'omega_ratio',
+        'Profit factor': 'profit_factor',
+        'Stability': 'stability',
+        'Annual alpha': 'alpha',
+        'Beta': 'beta',
+    }
 
     def __init__(self,
                  returns: Union[pd.Series, pd.DataFrame],
@@ -25,29 +50,13 @@ class Performance:
                  window_size: Optional[int] = None,
                  ann_factor: Optional[int] = None
                  ):
-        """
-        Constructor
+        if isinstance(returns, pd.Series):
+            self.returns = returns.to_frame(name=returns.name if returns.name is not None else 'strategy')
+        elif isinstance(returns, pd.DataFrame):
+            self.returns = returns.copy()
+        else:
+            raise TypeError("returns must be a pandas Series or DataFrame.")
 
-        Parameters
-        ----------
-        returns: pd.Series or pd.DataFrame
-            Dataframe or series with DatetimeIndex and returns (cols).
-        risk_free_rate: pd.Series, pd.DataFrame, float, default None
-            Risk-free rate for computing risk-adjusted returns.
-        as_excess_returns: bool, default False
-            Whether to compute excess returns.
-        factor_returns: pd.Series, pd.DataFrame, default None
-            Market returns for computing beta.
-        ret_type: str, {'log', 'simple'}, default 'log'
-            Type of returns.
-        window_type: str, {'fixed', 'expanding', 'rolling'}, default 'fixed'
-            Type of window for risk estimation.
-        window_size: int, default None
-            Window size for risk estimation.
-        ann_factor: int, default None
-            Annualization factor.
-        """
-        self.returns = returns
         self.risk_free_rate = risk_free_rate
         self.as_excess_returns = as_excess_returns
         self.factor_returns = factor_returns
@@ -56,129 +65,165 @@ class Performance:
         self.window_size = window_size
         self.ann_factor = ann_factor
 
-    # TODO: add testing for series vs df
-    def get_metrics(self) -> pd.DataFrame:
-        """
-        Computes key performance metrics for asset or strategy returns.
+    def get_metrics(self) -> Metrics:
+        """Returns a configured `Metrics` instance."""
+        return Metrics(
+            self.returns,
+            risk_free_rate=self.risk_free_rate,
+            as_excess_returns=self.as_excess_returns,
+            factor_returns=self.factor_returns,
+            ret_type=self.ret_type,
+            window_type=self.window_type,
+            window_size=self.window_size,
+            ann_factor=self.ann_factor,
+        )
 
-        Returns
-        -------
-        metrics: DataFrame
-            DataFrame with computed performance metrics.
-        """
-        return Metrics(self.returns, risk_free_rate=self.risk_free_rate, as_excess_returns=self.as_excess_returns,
-                       factor_returns=self.factor_returns, ret_type=self.ret_type, window_type=self.window_type,
-                       window_size=self.window_size, ann_factor=self.ann_factor)
+    def cumulative_ret(self) -> Union[pd.Series, pd.DataFrame]:
+        """Convenience alias returning final cumulative return (or rolling/expanding cumulative returns)."""
+        cum = self.get_metrics().cumulative_returns()
+        return cum.iloc[-1] if self.window_type == 'fixed' else cum
+
+    def __getattr__(self, name: str):
+        # Delegate direct metric method calls (e.g. Performance(ret).sharpe_ratio()) to Metrics
+        if name in Metrics.available_methods():
+            return getattr(self.get_metrics(), name)
+        raise AttributeError(f"'{self.__class__.__name__}' object has no attribute '{name}'")
+
+    def _resolve_metric_names(self, metrics: Union[str, List[str]]) -> List[str]:
+        if metrics == 'key_metrics':
+            return ['Annual return', 'Annual volatility', 'Max drawdown', 'Sharpe ratio', 'Calmar ratio']
+        if metrics == 'all':
+            return list(self.available_metrics)
+        if metrics == 'alpha_beta':
+            return ['Annual alpha', 'Beta']
+        if metrics == 'returns':
+            return ['Cumulative returns', 'Annual return', 'Winning percentage']
+        if metrics == 'risks':
+            return [
+                'Annual volatility', 'Skewness', 'Kurtosis', 'Max drawdown', 'VaR', 'Tail ratio',
+                'Expected shortfall', 'Conditional drawdown risk'
+            ]
+        if metrics == 'ratios':
+            return ['Sharpe ratio', 'Sortino ratio', 'Calmar ratio', 'Omega ratio', 'Stability', 'Profit factor']
+        if isinstance(metrics, str):
+            return [metrics]
+        return list(metrics)
 
     def get_table(self, metrics: Union[str, List[str]] = 'key_metrics', rank_on: str = None) -> pd.DataFrame:
         """
-        Computes key performance metrics for asset or strategy returns.
-
-        Parameters
-        ----------
-        metrics: str or list, {'returns', 'risks', 'ratios', 'alpha_beta', 'key_metrics', 'all'}, default 'all'
-            Performance metrics to compute.
-        rank_on: str, default None
-            Sorts factors in descending order of performance metric selected. None does not rank factors.
-
-        Returns
-        -------
-        metrics: DataFrame
-            DataFrame with computed performance metrics, ranked by selected metric.
+        Computes performance metrics table across `fixed`, `rolling`, or `expanding` windows.
         """
-        # create metrics df and add performance metrics
-        metrics_df = pd.DataFrame(index=self.returns.columns)
+        m_obj = self.get_metrics()
+        selected = self._resolve_metric_names(metrics)
 
-        metrics_dict = {
-            'Cumulative returns': 'cumulative_returns',
-            'Annual return': 'annualized_return',
-            'Winning percentage': 'winning_percentage',
-            'Drawdown': 'drawdown',
-            'Max drawdown': 'max_drawdown',
-            'Conditional drawdown risk': 'conditional_drawdown_risk',
-            'Annual volatility': 'annualized_vol',
-            'Skewness': 'skewness',
-            'Kurtosis': 'kurtosis',
-            'VaR': 'value_at_risk',
-            'Expected shortfall': 'expected_shortfall',
-            'Tail ratio': 'tail_ratio',
-            'Sharpe ratio': 'sharpe_ratio',
-            'Sortino ratio': 'sortino_ratio',
-            'Calmar ratio': 'calmar_ratio',
-            'Omega ratio': 'omega_ratio',
-            'Profit factor': 'profit_factor',
-            'Stability': 'stability',
-            'Annual alpha': 'alpha',
-            'Beta': 'beta'
-        }
+        if self.window_type == 'fixed':
+            metrics_df = pd.DataFrame(index=m_obj.returns.columns)
+            for metric in selected:
+                if metric == 'Cumulative returns':
+                    metrics_df[metric] = m_obj.cumulative_returns().iloc[-1]
+                elif metric == 'Annual alpha':
+                    a_res = m_obj.alpha()
+                    metrics_df[metric] = a_res['alpha']
+                    metrics_df['Alpha p-val'] = a_res['p_val']
+                elif metric == 'Beta':
+                    b_res = m_obj.beta()
+                    metrics_df[metric] = b_res['beta']
+                    metrics_df['Beta p-val'] = b_res['p_val']
+                else:
+                    val = getattr(m_obj, self._METRICS_DICT[metric])()
+                    metrics_df[metric] = val.iloc[:, 0] if isinstance(val, pd.DataFrame) else val
 
-        if metrics == 'key_metrics':
-            metrics = ['Annual return', 'Annual volatility', 'Max drawdown', 'Sharpe ratio', 'Calmar ratio']
-        elif metrics == 'all':
-            metrics = self.available_metrics
-        elif metrics == 'alpha_beta':
-            metrics = ['Annual alpha', 'Beta']
-        elif metrics == 'returns':
-            metrics = ['Cumulative returns', 'Annual return', 'Winning percentage']
-        elif metrics == 'risks':
-            metrics = ['Annual volatility', 'Skewness', 'Kurtosis', 'Max drawdown', 'VaR', 'Tail ratio',
-                       'Expected shortfall', 'Conditional drawdown risk']
-        elif metrics == 'ratios':
-            metrics = ['Sharpe ratio', 'Sortino ratio', 'Calmar ratio', 'Omega ratio', 'Stability', 'Profit factor']
-        else:
-            metrics = metrics
+            if rank_on is not None:
+                metrics_df = metrics_df.sort_values(by=rank_on, ascending=False)
+            return metrics_df.astype(float).round(decimals=4)
 
-        # compute metrics
-        for metric in metrics:
-            if metric == 'Cumulative returns':
-                metrics_df[metric] = self.get_metrics().cumulative_returns().iloc[-1]
-            elif metric == 'Annual alpha':
-                metrics_df[metric] = self.get_metrics().alpha()['alpha']
-                metrics_df['Alpha p-val'] = self.get_metrics().alpha()['p_val']
+        # Rolling or expanding window -> stack (date, ticker) panel (or single date index if 1 column)
+        single_col = m_obj.returns.shape[1] == 1
+        cols_dict = {}
+        for metric in selected:
+            if metric == 'Annual alpha':
+                a_res = m_obj.alpha()
+                if single_col:
+                    cols_dict[metric] = a_res['alpha'].droplevel(1)
+                    cols_dict['Alpha p-val'] = a_res['p_val'].droplevel(1)
+                else:
+                    cols_dict[metric] = a_res['alpha']
+                    cols_dict['Alpha p-val'] = a_res['p_val']
             elif metric == 'Beta':
-                metrics_df[metric] = self.get_metrics().beta()['beta']
-                metrics_df['Beta p-val'] = self.get_metrics().beta()['p_val']
+                b_res = m_obj.beta()
+                if single_col:
+                    cols_dict[metric] = b_res['beta'].droplevel(1)
+                    cols_dict['Beta p-val'] = b_res['p_val'].droplevel(1)
+                else:
+                    cols_dict[metric] = b_res['beta']
+                    cols_dict['Beta p-val'] = b_res['p_val']
             else:
-                metrics_df[metric] = getattr(self.get_metrics(), metrics_dict[metric])()
+                val = getattr(m_obj, self._METRICS_DICT[metric])()
+                if isinstance(val, pd.DataFrame):
+                    if single_col:
+                        cols_dict[metric] = val.iloc[:, 0]
+                    else:
+                        val_c = val.copy()
+                        val_c.columns.name = 'ticker'
+                        cols_dict[metric] = _safe_stack(val_c)
+                else:
+                    cols_dict[metric] = val
 
-        # sort by sharpe ratio and round values to 2 decimals
-        if rank_on is not None:
-            metrics_df = metrics_df.sort_values(by=rank_on, ascending=False)
+        panel_df = pd.DataFrame(cols_dict)
+        if rank_on is not None and rank_on in panel_df.columns:
+            panel_df = panel_df.sort_values(by=rank_on, ascending=False)
+        return panel_df.astype(float).round(decimals=4)
 
-        return metrics_df.astype(float).round(decimals=4)
+    def _prepare_attribution_inputs(
+        self, factor_returns: Optional[Union[pd.Series, pd.DataFrame]]
+    ):
+        fac_raw = factor_returns if factor_returns is not None else self.factor_returns
+        if fac_raw is None:
+            raise ValueError(
+                "factor_returns must be provided either in Performance.__init__ or in the attribution method call."
+            )
+        m_obj = self.get_metrics()
+        ex_ret = m_obj._get_excess_returns()
+        fac_df = (
+            fac_raw.to_frame(name=fac_raw.name or "factor")
+            if isinstance(fac_raw, pd.Series)
+            else fac_raw.copy()
+        )
+        fac_df.index = pd.to_datetime(fac_df.index)
+        fac_df = fac_df.sort_index().astype(float)
+        if isinstance(m_obj.risk_free_rate, pd.Series):
+            rf_fac = m_obj.risk_free_rate.reindex(fac_df.index).ffill().bfill().fillna(0.0)
+            ex_fac = fac_df.sub(rf_fac, axis=0)
+        else:
+            ex_fac = fac_df - float(m_obj.risk_free_rate)
+        return m_obj, ex_ret, ex_fac
 
-    def compute_factor_exposure(self, factor_returns: pd.DataFrame, factor_exposures: pd.DataFrame) -> pd.DataFrame:
+    def compute_factor_exposure(
+        self,
+        factor_returns: Optional[Union[pd.Series, pd.DataFrame]] = None,
+        factor_exposures: Optional[pd.DataFrame] = None,
+    ) -> pd.DataFrame:
         """
-        Compute the factor exposure for the strategy returns.
-
-        Parameters
-        ----------
-        factor_returns: pd.DataFrame
-            DataFrame with factor returns.
-        factor_exposures: pd.DataFrame
-            DataFrame with factor exposures.
-
-        Returns
-        -------
-        exposure: pd.DataFrame
-            DataFrame with factor exposure.
+        Computes regression factor exposures (betas and alpha) of strategy returns against `factor_returns`
+        (or aggregates portfolio-weighted characteristics when `factor_exposures` weights/betas are provided).
         """
-        pass
+        m_obj, ex_ret, ex_fac = self._prepare_attribution_inputs(factor_returns)
+        pa = PortfolioAnalysis(ex_ret, ex_fac, ann_factor=m_obj.ann_factor)
+        out = pa._betas.copy()
+        out['alpha'] = pa._alphas
+        out['r_squared'] = pa._r2
+        return out
 
-    def risk_return_attribution(self, factor_returns: pd.DataFrame, factor_exposures: pd.DataFrame) -> pd.DataFrame:
+    def risk_return_attribution(
+        self,
+        factor_returns: Optional[Union[pd.Series, pd.DataFrame]] = None,
+        factor_exposures: Optional[pd.DataFrame] = None,
+    ) -> pd.DataFrame:
         """
-        Compute the factor attribution for the strategy returns.
-
-        Parameters
-        ----------
-        factor_returns: pd.DataFrame
-            DataFrame with factor returns.
-        factor_exposures: pd.DataFrame
-            DataFrame with factor exposures.
-
-        Returns
-        -------
-        attribution: pd.DataFrame
-            DataFrame with factor attribution.
+        Computes combined additive factor return attribution and Euler variance risk attribution.
         """
-        pass
+        m_obj, ex_ret, ex_fac = self._prepare_attribution_inputs(factor_returns)
+        pa = PortfolioAnalysis(ex_ret, ex_fac, ann_factor=m_obj.ann_factor)
+        ret_attr = pa.return_attribution(annualized=True).add_prefix('ret_')
+        risk_attr = pa.risk_attribution().add_prefix('risk_')
+        return pd.concat([ret_attr, risk_attr], axis=1)

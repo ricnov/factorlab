@@ -75,14 +75,23 @@ class TrendFactor(Factor, ABC):
         self.smoother: Optional[WindowSmoother] = None
 
         if self.scale:
-            self.return_transformer = Returns(method='log', lags=1)
-            self.scaler = Dispersion(
-                input_col='ret',
-                output_col='scaling_factor',
-                method=self.scaling_method,
-                window_type='rolling',
-                window_size=self.scaling_window
-            )
+            if self.scaling_method == 'atr':
+                self.return_transformer = None
+                self.scaler = Dispersion(
+                    output_col='scaling_factor',
+                    method='atr',
+                    window_type='rolling',
+                    window_size=self.scaling_window
+                )
+            else:
+                self.return_transformer = Returns(method='log', input_col=self.input_col, output_col='_trend_ret', lags=1)
+                self.scaler = Dispersion(
+                    input_col='_trend_ret',
+                    output_col='scaling_factor',
+                    method=self.scaling_method,
+                    window_type='rolling',
+                    window_size=self.scaling_window
+                )
 
         if self.smooth:
             self.smoother = WindowSmoother(
@@ -100,32 +109,38 @@ class TrendFactor(Factor, ABC):
         """
         return [self.input_col]
 
+    def _prepare_scale_input(self, df: pd.DataFrame) -> pd.DataFrame:
+        if self.scaling_method == 'atr' or self.return_transformer is None:
+            return df
+        price_col = self.input_col
+        if price_col not in df.columns:
+            for attr in ('close_col', 'target_col'):
+                cand = getattr(self, attr, None)
+                if cand and cand in df.columns:
+                    price_col = cand
+                    break
+        if price_col in df.columns:
+            rt = Returns(method='log', input_col=price_col, output_col='_trend_ret', lags=1)
+            return rt.compute(df)
+        if 'ret' in df.columns:
+            out = df.copy()
+            out['_trend_ret'] = out['ret']
+            return out
+        raise ValueError(f"Cannot compute return scaling for '{self.name}': missing '{self.input_col}' or 'ret'.")
+
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None):
         """
         Initializes and fits any internal transformers.
-
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data (e.g., OHLCV data).
-
-        Returns
-        -------
-        self
-            The fitted transformer instance.
         """
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
 
-        # scaling
         if self.scale:
-            self.return_transformer.fit(df_input)
-            returns_data = self.return_transformer.transform(df_input)
+            returns_data = self._prepare_scale_input(df_input)
             self.scaler.fit(returns_data)
 
-        # smoothing
-        if self.smooth:
-            self.smoother.fit(df_input)
+        if self.smooth and self.smoother is not None:
+            self.smoother._is_fitted = True
 
         self._is_fitted = True
         return self
@@ -134,9 +149,6 @@ class TrendFactor(Factor, ABC):
     def _compute_trend(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Abstract method to be implemented by subclasses.
-
-        This method should contain the unique logic for computing the trend factor,
-        without any normalization or winsorization.
         """
         raise NotImplementedError
 
@@ -146,59 +158,47 @@ class TrendFactor(Factor, ABC):
         """
         name_parts = [self.name]
 
-        # Add window size
         if hasattr(self, 'window_size') and self.window_size:
             name_parts.append(str(self.window_size))
 
         return "_".join(name_parts)
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the vol factor.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_input)
-
-        # transform and return
         return self._transform(df_input)
 
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Applies the full TrendFactor computation pipeline.
-
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data containing the required columns.
-
-        Returns
-        -------
-        pd.DataFrame
-            A DataFrame containing the computed trend factor.
-        """
         df = X
 
         # compute trend
-        trend_df = self._compute_trend(df)
+        trend_df = self._compute_trend(df.copy())
+        if isinstance(trend_df, pd.Series):
+            trend_df = trend_df.to_frame('trend')
+        elif 'trend' not in trend_df.columns:
+            trend_df = trend_df.iloc[:, [-1]].rename(columns={trend_df.columns[-1]: 'trend'})
+        else:
+            trend_df = trend_df[['trend']]
 
         # scaling
         if self.scale:
-            scaling_factor = self.scaler.compute(df)
+            returns_data = self._prepare_scale_input(df)
+            scaling_factor = self.scaler.transform(returns_data)
             trend_df = safe_divide(trend_df[['trend']], scaling_factor[['scaling_factor']])
 
         # smoothing
         if self.smooth:
+            if not self.smoother._is_fitted:
+                self.smoother._is_fitted = True
             trend_df = self.smoother.transform(trend_df)
 
         if self.winsorize is not None:
             trend_df = trend_df.clip(-self.winsorize, self.winsorize)
 
         # add to original df
-        X[self._generate_name()] = trend_df.iloc[:, -1]
+        X[self._generate_name()] = trend_df.iloc[:, -1].reindex(X.index).astype("float64")
 
         return X

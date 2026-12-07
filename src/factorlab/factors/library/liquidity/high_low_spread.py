@@ -64,52 +64,42 @@ class HighLowSpreadEstimator(LiquidityFactor):
 
         """
 
-        # preserve shape
         is_multi = isinstance(df.index, pd.MultiIndex)
-        df_unstacked = df.unstack() if is_multi else df
+        df_sorted = df[[self.high_col, self.low_col, self.close_col]].sort_index().astype(float)
+        df_unstacked = df_sorted.unstack() if is_multi else df_sorted
 
-        high = df_unstacked[self.high_col]
-        low = df_unstacked[self.low_col]
-        close = df_unstacked[self.close_col]
+        high = df_unstacked[self.high_col].where(lambda x: x > 0.0, np.nan)
+        low = df_unstacked[self.low_col].where(lambda x: x > 0.0, np.nan)
+        close = df_unstacked[self.close_col].where(lambda x: x > 0.0, np.nan)
 
-        # 2-day highs/lows and midpoint
-        high_2d = high.rolling(2).max()
-        low_2d = low.rolling(2).min()
-
-        # adjust for overnight gaps
+        prev_high = high.shift(1)
+        prev_low = low.shift(1)
         prev_close = close.shift(1)
-        gap_up = low - prev_close
-        gap_down = high - prev_close
 
-        high_adj = high.where(gap_down >= 0, high - gap_down)
-        low_adj = low.where(gap_down >= 0, low - gap_down)
-        high_adj = high_adj.where(gap_up <= 0, high_adj - gap_up)
-        low_adj = low_adj.where(gap_up <= 0, low_adj - gap_up)
+        # Corwin & Schultz (2012, Sec. I.E): adjust day t high/low for overnight gap vs C_{t-1}
+        # ONLY when forming the 2-day range G; keep single-day log(H_t / L_t) unadjusted in B.
+        gap_up = (low - prev_close).clip(lower=0.0)
+        gap_down = (prev_close - high).clip(lower=0.0)
+        high_adj = high - gap_up + gap_down
+        low_adj = low - gap_up + gap_down
 
-        # compute B and G
-        B = (np.log(high_adj / low_adj)) ** 2 + (np.log(high_adj.shift(1) / low_adj.shift(1))) ** 2
+        high_2d = np.maximum(prev_high, high_adj)
+        low_2d = np.minimum(prev_low, low_adj).where(lambda x: x > 0.0, np.nan)
+
+        B = (np.log(high / low)) ** 2 + (np.log(prev_high / prev_low)) ** 2
         G = (np.log(high_2d / low_2d)) ** 2
 
-        # compute alpha
-        denom = (3 - 2 * np.sqrt(2))
-        alpha = (np.sqrt(2 * B) - np.sqrt(B)) / denom - np.sqrt(G / denom)
-        alpha = np.clip(alpha, 0, None)
+        denom = 3.0 - 2.0 * np.sqrt(2.0)
+        alpha = (np.sqrt(2.0 * B) - np.sqrt(B)) / denom - np.sqrt(G / denom)
+        alpha = np.clip(alpha, 0.0, None)
 
-        # compute high-low spread estimator
-        S = (2 * (np.exp(alpha) - 1)) / (1 + np.exp(alpha))
+        S = (2.0 * (np.exp(alpha) - 1.0)) / (1.0 + np.exp(alpha))
 
-        # moving window
         if self.smooth:
-            g = grouped(S)
-            window_op = self._get_ts_window_op(g)
-            # apply mean
-            S = window_op.mean()
-            # drop multiindex level if present
-            S = maybe_droplevel(S, level=0)
+            S = self._get_ts_window_op(S).mean()
 
-        # restore original index structure
         if is_multi:
-            S = S.stack().reindex(df.index).rename(self.output_col)
+            S = S.stack(future_stack=True).reindex(df.index).rename(self.output_col)
         else:
             S = S.reindex(df.index).rename(self.output_col)
 

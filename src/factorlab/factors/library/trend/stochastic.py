@@ -62,52 +62,50 @@ class Stochastic(TrendFactor):
 
     @property
     def inputs(self) -> List[str]:
-        """
-        Required input columns.
-        Override in subclasses as needed.
-        """
-        return ['high', 'low', 'close']
+        return [self.high_col, self.low_col, self.close_col]
 
-    def _compute_trend(self, df: pd.DataFrame) -> pd.DataFrame:
-        """
-        Computes the RSI indicator.
-        """
-        # short window
-        if self.short_window_size is None:
-            self.short_window_size = max(2, int(np.ceil(np.sqrt(self.window_size))))  # sqrt of long-term window
+    def _compute_both(self, df: pd.DataFrame) -> pd.DataFrame:
+        short_w = self.short_window_size if self.short_window_size is not None else max(2, int(np.ceil(np.sqrt(self.window_size))))
+        long_w = self.long_window_size if self.long_window_size is not None else self.window_size
 
-        # compute k
-        if isinstance(df.index, pd.MultiIndex):
-            num = df[self.close_col].sort_index(level=1) - \
-                  df[self.low_col].groupby(level=1).rolling(self.window_size).min().values
-            denom = (df[self.high_col].groupby(level=1).rolling(self.window_size).max() -
-                     df[self.low_col].groupby(level=1).rolling(self.window_size).min().values).droplevel(0)
-            k = num/denom
-
+        df_s = df[[self.high_col, self.low_col, self.close_col]].sort_index().astype("float64")
+        if isinstance(df_s.index, pd.MultiIndex):
+            low_min = df_s[self.low_col].groupby(level=1).rolling(long_w).min().droplevel(0)
+            high_max = df_s[self.high_col].groupby(level=1).rolling(long_w).max().droplevel(0)
         else:
-            k = (df[self.close_col] - df[self.low_col].rolling(self.window_size).min()) / \
-                (df[self.high_col].rolling(self.window_size).max() - df[self.low_col].rolling(self.window_size).min())
+            low_min = df_s[self.low_col].rolling(long_w).min()
+            high_max = df_s[self.high_col].rolling(long_w).max()
 
-        # clip extreme values
-        k = k.clip(0, 1)
-        k = to_dataframe(k, name='k')
+        denom = (high_max - low_min).replace(0.0, np.nan)
+        k = ((df_s[self.close_col] - low_min) / denom).clip(0.0, 1.0)
+        k_df = to_dataframe(k, name='k')
 
-        # smoothing
         stoch_df = WindowSmoother(input_cols='k',
                                   output_cols='d',
                                   window_type=self.window_type,
-                                  window_size=self.short_window_size,
-                                  central_tendency=self.central_tendency).compute(k)
+                                  window_size=short_w,
+                                  central_tendency=self.central_tendency).compute(k_df)[['k', 'd']]
 
-        # create df
-        stoch_df = stoch_df[['k', 'd']]
-
-        # convert to signal
         if self.signal:
-            stoch_df = (stoch_df * 2) - 1
+            stoch_df = (stoch_df * 2.0) - 1.0
 
-        # stochastic
-        trend_df = stoch_df[[self.stochastic]].sort_index()
-        trend_df.columns = ['trend']
+        return stoch_df.reindex(df.index)
 
-        return trend_df[['trend']]
+    def _compute_trend(self, df: pd.DataFrame) -> pd.DataFrame:
+        stoch_df = self._compute_both(df)
+        if self.stochastic in ('k', 'd'):
+            trend_df = stoch_df[[self.stochastic]].rename(columns={self.stochastic: 'trend'})
+            return trend_df
+        elif self.stochastic == 'all':
+            return stoch_df[['d']].rename(columns={'d': 'trend'})
+        else:
+            raise ValueError(f"Invalid stochastic '{self.stochastic}', must be 'k', 'd', or 'all'.")
+
+    def _transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        if self.stochastic == 'all':
+            stoch_df = self._compute_both(X.copy())
+            w_tag = f"_{self.window_size}" if self.window_size else ""
+            X[f"StochasticK{w_tag}"] = stoch_df['k'].astype("float64")
+            X[f"StochasticD{w_tag}"] = stoch_df['d'].astype("float64")
+            return X
+        return super()._transform(X)
