@@ -1,15 +1,17 @@
-from typing import Any, Callable, List, Optional, Union
-import pandas as pd
-import numpy as np
-from typing import Optional, Union, Any, Callable, Dict
+import contextlib
 import inspect
+import io
+from typing import Any, Callable, Dict, List, Optional, Union
+
+import numpy as np
+import pandas as pd
 import statsmodels
-from statsmodels.tsa.tsatools import add_trend
 from statsmodels.api import OLS, RecursiveLS
 from statsmodels.regression.rolling import RollingOLS
 from statsmodels.tsa.stattools import adfuller, grangercausalitytests
+from statsmodels.tsa.tsatools import add_trend
 
-# from factorlab.feature_engineering.transformations import Transform
+from factorlab.core.utils.utils import infer_freq_str
 
 
 def rolling_window(
@@ -23,17 +25,29 @@ def rolling_window(
     """Applies a callable or (class, method) over chronological rolling windows of `data`."""
     is_pandas = isinstance(data, (pd.DataFrame, pd.Series))
     work = data.sort_index() if is_pandas else np.asarray(data)
-    n_rows = work.shape[0]
+    is_mi = is_pandas and isinstance(work.index, pd.MultiIndex)
+    if is_mi:
+        unique_dates = work.index.get_level_values(0).unique().sort_values()
+        lvl0 = work.index.get_level_values(0)
+        n_steps = len(unique_dates)
+    else:
+        n_steps = work.shape[0]
     w_sz = int(window_size)
-    if n_rows < 1 or w_sz > n_rows or w_sz < 1:
-        raise ValueError(f"window_size must be in [1, {n_rows}], got {window_size}.")
+    if n_steps < 1 or w_sz > n_steps or w_sz < 1:
+        raise ValueError(f"window_size must be in [1, {n_steps}], got {window_size}.")
 
     df_rows, arr_rows, list_rows = [], [], []
     tuple_acc: Optional[List[list]] = None
     out_kind: Optional[str] = None
 
-    for i in range(n_rows - w_sz + 1):
-        window_slice = work.iloc[i : i + w_sz] if is_pandas else work[i : i + w_sz]
+    for i in range(n_steps - w_sz + 1):
+        if is_mi:
+            win_dates = unique_dates[i : i + w_sz]
+            window_slice = work.loc[lvl0.isin(win_dates)]
+        elif is_pandas:
+            window_slice = work.iloc[i : i + w_sz]
+        else:
+            window_slice = work[i : i + w_sz]
         if inspect.isfunction(callable_obj) or (callable(callable_obj) and not inspect.isclass(callable_obj)):
             call_args = (method, *args) if method is not None else args
             try:
@@ -59,10 +73,13 @@ def rolling_window(
         if isinstance(res, pd.DataFrame):
             out_kind = "df"
             if len(res) > 0:
-                df_rows.append(res.iloc[[-1]])
+                if is_mi and isinstance(res.index, pd.MultiIndex):
+                    df_rows.append(res.loc[res.index.get_level_values(0) == win_dates[-1]])
+                else:
+                    df_rows.append(res.iloc[[-1]])
         elif isinstance(res, pd.Series):
             out_kind = "series"
-            idx_label = window_slice.index[-1] if is_pandas else i + w_sz - 1
+            idx_label = (win_dates[-1] if is_mi else window_slice.index[-1]) if is_pandas else i + w_sz - 1
             df_rows.append(pd.DataFrame([res.to_numpy()], index=[idx_label], columns=res.index))
         elif isinstance(res, np.ndarray):
             out_kind = "ndarray"
@@ -78,7 +95,7 @@ def rolling_window(
             list_rows.append(res)
 
     if out_kind in {"df", "series"}:
-        return pd.concat(df_rows, axis=0) if df_rows else pd.DataFrame()
+        return pd.concat(df_rows, axis=0, sort=False) if df_rows else pd.DataFrame()
     if out_kind == "ndarray":
         return np.vstack(arr_rows) if arr_rows else np.empty((0, 0), dtype=float)
     if out_kind == "tuple" and tuple_acc is not None:
@@ -97,17 +114,29 @@ def expanding_window(
     """Applies a callable or (class, method) over chronological expanding windows of `data`."""
     is_pandas = isinstance(data, (pd.DataFrame, pd.Series))
     work = data.sort_index() if is_pandas else np.asarray(data)
-    n_rows = work.shape[0]
+    is_mi = is_pandas and isinstance(work.index, pd.MultiIndex)
+    if is_mi:
+        unique_dates = work.index.get_level_values(0).unique().sort_values()
+        lvl0 = work.index.get_level_values(0)
+        n_steps = len(unique_dates)
+    else:
+        n_steps = work.shape[0]
     m_obs = int(min_obs)
-    if n_rows < 1 or m_obs > n_rows or m_obs < 1:
-        raise ValueError(f"min_obs must be in [1, {n_rows}], got {min_obs}.")
+    if n_steps < 1 or m_obs > n_steps or m_obs < 1:
+        raise ValueError(f"min_obs must be in [1, {n_steps}], got {min_obs}.")
 
     df_rows, arr_rows, list_rows = [], [], []
     tuple_acc: Optional[List[list]] = None
     out_kind: Optional[str] = None
 
-    for row in range(m_obs, n_rows + 1):
-        window_slice = work.iloc[:row] if is_pandas else work[:row]
+    for row in range(m_obs, n_steps + 1):
+        if is_mi:
+            win_dates = unique_dates[:row]
+            window_slice = work.loc[lvl0.isin(win_dates)]
+        elif is_pandas:
+            window_slice = work.iloc[:row]
+        else:
+            window_slice = work[:row]
         if inspect.isfunction(callable_obj) or (callable(callable_obj) and not inspect.isclass(callable_obj)):
             call_args = (method, *args) if method is not None else args
             try:
@@ -133,10 +162,13 @@ def expanding_window(
         if isinstance(res, pd.DataFrame):
             out_kind = "df"
             if len(res) > 0:
-                df_rows.append(res.iloc[[-1]])
+                if is_mi and isinstance(res.index, pd.MultiIndex):
+                    df_rows.append(res.loc[res.index.get_level_values(0) == win_dates[-1]])
+                else:
+                    df_rows.append(res.iloc[[-1]])
         elif isinstance(res, pd.Series):
             out_kind = "series"
-            idx_label = window_slice.index[-1] if is_pandas else row - 1
+            idx_label = (win_dates[-1] if is_mi else window_slice.index[-1]) if is_pandas else row - 1
             df_rows.append(pd.DataFrame([res.to_numpy()], index=[idx_label], columns=res.index))
         elif isinstance(res, np.ndarray):
             out_kind = "ndarray"
@@ -152,7 +184,7 @@ def expanding_window(
             list_rows.append(res)
 
     if out_kind in {"df", "series"}:
-        return pd.concat(df_rows, axis=0) if df_rows else pd.DataFrame()
+        return pd.concat(df_rows, axis=0, sort=False) if df_rows else pd.DataFrame()
     if out_kind == "ndarray":
         return np.vstack(arr_rows) if arr_rows else np.empty((0, 0), dtype=float)
     if out_kind == "tuple" and tuple_acc is not None:
@@ -162,45 +194,33 @@ def expanding_window(
 
 def add_lags(data: Union[pd.DataFrame, pd.Series], n_lags: int) -> pd.DataFrame:
     """
-    Adds lags to time series data.
-
-    Parameters
-    ----------
-    data: DataFrame or Series
-        DataFrame or Series with time series data.
-    n_lags: int
-        Number of lags to include in the model.
-
-    Returns
-    -------
-    new_df: pd.DataFrame
-        DataFrame with the time series data and lags of those data added.
+    Adds causal lags to time series data after sorting chronologically.
     """
-    # check n lags
     if n_lags < 1:
         raise ValueError(f"Number of lags {n_lags} must be greater than 0.")
 
-    # convert series to dataframe
     if isinstance(data, pd.Series):
         data = data.to_frame()
 
-    # create emtpy list for lagged columns
+    orig_idx = data.index
+    data_s = data.sort_index()
     lagged_cols_list = []
 
-    # loop through each column
-    for col in data.columns:
-        if isinstance(data.index, pd.MultiIndex):
-            lagged_cols = [data.groupby(level=1)[col].shift(lag).rename(f"{str(col)}_L{str(lag)}")
-                           for lag in range(1, n_lags + 1)]
+    for col in data_s.columns:
+        if isinstance(data_s.index, pd.MultiIndex):
+            lagged_cols = [
+                data_s.groupby(level=1)[col].shift(lag).rename(f"{str(col)}_L{str(lag)}")
+                for lag in range(1, n_lags + 1)
+            ]
         else:
-            lagged_cols = [data[col].shift(lag).rename(f"{str(col)}_L{str(lag)}")
-                           for lag in range(1, n_lags + 1)]
+            lagged_cols = [
+                data_s[col].shift(lag).rename(f"{str(col)}_L{str(lag)}")
+                for lag in range(1, n_lags + 1)
+            ]
         lagged_cols_list.extend(lagged_cols)
 
-    # concat data and lagged values
-    new_df = pd.concat([data] + lagged_cols_list, axis=1)
-
-    return new_df
+    new_df = pd.concat([data_s] + lagged_cols_list, axis=1, sort=False)
+    return new_df.reindex(orig_idx)
 
 
 class TimeSeriesAnalysis:
@@ -298,7 +318,7 @@ class TimeSeriesAnalysis:
                 feats = feats.groupby(level=1).diff() if isinstance(feats.index, pd.MultiIndex) else feats.diff()
 
         # concat features and target
-        self.data = pd.concat([tgt, feats], axis=1).dropna()
+        self.data = pd.concat([tgt, feats], axis=1, sort=False).dropna()
         self.target = self.data.iloc[:, 0]
         self.features = self.data.iloc[:, 1:]
 
@@ -318,14 +338,11 @@ class TimeSeriesAnalysis:
                 self.features.index = self.index
 
         # freq
-        try:
-            if isinstance(self.index, pd.MultiIndex):
-                lvl0_u = self.index.get_level_values(0).unique().sort_values()
-                self.freq = pd.infer_freq(lvl0_u) if len(lvl0_u) >= 3 else None
-            else:
-                self.freq = pd.infer_freq(self.index) if len(self.index) >= 3 else None
-        except ValueError:
-            self.freq = None
+        if isinstance(self.index, pd.MultiIndex):
+            lvl0_u = self.index.get_level_values(0).unique().sort_values()
+            self.freq = infer_freq_str(lvl0_u) if len(lvl0_u) >= 3 else None
+        else:
+            self.freq = infer_freq_str(self.index) if len(self.index) >= 3 else None
 
         self._clean_data = self.data.copy()
         self._clean_target = self.target.copy()
@@ -337,7 +354,7 @@ class TimeSeriesAnalysis:
         """Restore clean preprocessed data and clear model/results before estimation."""
         self.data = self._clean_data.copy()
         self.target = self._clean_target.copy()
-        self.features = self._clean_features.copy()
+        self.features = self.features.copy() if self._clean_features is None else self._clean_features.copy()
         self.index = self.data.index
         self.model = {}
         self.results = None
@@ -355,7 +372,7 @@ class TimeSeriesAnalysis:
             target = add_lags(self.target, self.n_lags)
             if self.features is not None and self.features.shape[1] > 0:
                 features = add_lags(self.features, self.n_lags)
-                self.data = pd.concat([target, features], axis=1).dropna()
+                self.data = pd.concat([target, features], axis=1, sort=False).dropna()
             else:
                 self.data = target.dropna()
             self.target = self.data.iloc[:, 0]
@@ -391,7 +408,7 @@ class TimeSeriesAnalysis:
                 else:
                     self.features = add_trend(self.features, trend=self.trend, prepend=True)
 
-            self.data = pd.concat([self.target, self.features], axis=1).dropna()
+            self.data = pd.concat([self.target, self.features], axis=1, sort=False).dropna()
             self.target = self.data.iloc[:, 0]
             self.features = self.data.iloc[:, 1:]
             self.index = self.data.index
@@ -467,10 +484,18 @@ class TimeSeriesAnalysis:
         """
         if isinstance(self.target.index, pd.MultiIndex):
             for ticker, ticker_df in self.target.groupby(level=1):
-                self.model[ticker] = RollingOLS(self.target.loc[:, ticker, :], self.features.loc[:, ticker, :],
+                t_ser = self.target.loc[:, ticker, :]
+                f_df = self.features.loc[:, ticker, :]
+                if len(t_ser) < self.window_size:
+                    continue
+                self.model[ticker] = RollingOLS(t_ser, f_df,
                                                window=self.window_size, missing='drop').fit(cov_type=cov_type,
                                                                                             cov_kwds=cov_kwds)
         else:
+            if len(self.target) < self.window_size:
+                raise ValueError(
+                    f"Target length ({len(self.target)}) must be >= window_size ({self.window_size}) for RollingOLS."
+                )
             self.model = RollingOLS(self.target, self.features, window=self.window_size,
                                     missing='drop').fit(cov_type=cov_type, cov_kwds=cov_kwds)
 
@@ -577,8 +602,9 @@ class TimeSeriesAnalysis:
                                       columns=[output])
                     self.results = pd.concat([self.results, df])
                 # sort index
-                self.results.sort_index(inplace=True)
-                if output == 'predict':
+                if self.results is not None:
+                    self.results = self.results.sort_index()
+                if output == 'predict' and self.results is not None:
                     self.results.columns = ['y_hat']
         else:
             if output in ['predict', 'resid']:
@@ -633,7 +659,8 @@ class TimeSeriesAnalysis:
                                       data=vals, columns=self.features.columns)
                     self.results = pd.concat([self.results, df])
                 # sort index
-                self.results.sort_index(inplace=True)
+                if self.results is not None:
+                    self.results = self.results.sort_index()
 
             elif output == 'resid':
                 for ticker in self.model.keys():
@@ -644,7 +671,8 @@ class TimeSeriesAnalysis:
                                       columns=[output])
                     self.results = pd.concat([self.results, df])
                 # sort index
-                self.results.sort_index(inplace=True)
+                if self.results is not None:
+                    self.results = self.results.sort_index()
 
             elif output == 'predict':
                 for ticker in self.model.keys():
@@ -654,7 +682,8 @@ class TimeSeriesAnalysis:
                                       data=vals.values, columns=['y_hat'])
                     self.results = pd.concat([self.results, df])
                 # sort index
-                self.results.sort_index(inplace=True)
+                if self.results is not None:
+                    self.results = self.results.sort_index()
 
             elif output in ['pvalues', 'summary']:
                 self.results = pd.DataFrame(index=self.model.keys(),
@@ -765,7 +794,18 @@ class TimeSeriesAnalysis:
                 raise ValueError(f"Output {output} is not a valid output. "
                                  f"Select from ['params', 'pvalues', 'predict', 'resid', 'rsquared', 'f_pvalue'].")
             # sort index
-            self.results.sort_index(inplace=True)
+            if self.results is not None:
+                self.results = self.results.sort_index()
+            else:
+                empty_cols = (
+                    list(self.features.columns)
+                    if output in ['params', 'pvalues']
+                    else (['y_hat'] if output == 'predict' else [output])
+                )
+                self.results = pd.DataFrame(
+                    columns=empty_cols,
+                    index=pd.MultiIndex.from_arrays([[], []], names=['date', 'ticker']),
+                )
 
         else:
             if output == 'pvalues':
@@ -894,70 +934,29 @@ class TimeSeriesAnalysis:
                           ) -> pd.DataFrame:
         """
         Runs four tests for granger non causality of 2 time series (target, feature).
-
-        All four tests give similar results. params_ftest and ssr_ftest are equivalent based on F test
-        which is identical to lmtest:grangertest in R.
-
-        Notes
-        -----
-        The Null hypothesis for grangercausalitytests is that the time series in the second column,
-        x2, does NOT Granger cause the time series in the first column, x1.
-        Grange causality means that past values of x2 have a statistically significant effect on
-        the current value of x1, taking past values of x1 into account as regressors. We reject the null hypothesis
-        that x2 does not Granger cause x1 if the pvalues are below a desired size of the test.
-
-        The null hypothesis for
-        all four test is that the coefficients corresponding to past values of the second time series are zero.
-
-        params_ftest, ssr_ftest are based on F distribution
-        ssr_chi2test, lrtest are based on chi-square distribution
-
-        References
-
-        [1]
-        https://en.wikipedia.org/wiki/Granger_causality
-
-        [2]
-        Greene: Econometric Analysis
-
-        Parameters
-        ----------
-        test: str, {'ssr_ftest', 'ssr_chi2test', 'lrtest', 'params_ftest'}, default 'ssr_ftest'
-            Type of test.
-            'ssr_ftest': F-test for joint hypothesis that coefficients are zero.
-            'ssr_chi2test': Chi-squared test for joint hypothesis that coefficients are zero.
-            'lrtest': Likelihood ratio test.
-            'params_ftest': F-test for joint hypothesis that coefficients are zero with restricted model.
-        add_const: bool, default True
-            Flag indicating whether to add a constant to the model.
-        alpha: float, default 0.05
-            Level of confidence/significance.
-
-        Returns
-        -------
-        results: pd.DataFrame
-            Dataframe with granger causality F-test statistic and p-value.
         """
         # check index
         if isinstance(self.target.index, pd.MultiIndex):
             raise TypeError("Granger causality test is not supported for MultiIndex dataframes.")
         # lags
         if self.n_lags is None:
-            self.n_lags = int(np.log(len(self.features)))
+            eff_lags = max(1, int(np.log(max(len(self.features), 2))))
+        else:
+            eff_lags = int(self.n_lags)
+            if eff_lags < 1:
+                raise ValueError(f"n_lags must be >= 1 for Granger causality, got {self.n_lags}.")
+        self.n_lags = eff_lags
 
         # gc stats df
         self.results = pd.DataFrame(columns=[test, 'p-val'])
 
         for feature in self.features.columns:  # loop through features
-            print(f"Running Granger causality test for feature {feature}.")
-            # concat ret and feature
-            data = pd.concat([self.target, self.features[feature]], axis=1)
-            # granger causality
-            res = grangercausalitytests(data, maxlag=self.n_lags, addconst=add_const)
+            data = pd.concat([self.target, self.features[feature]], axis=1, sort=False)
+            with contextlib.redirect_stdout(io.StringIO()):
+                res = grangercausalitytests(data, maxlag=eff_lags, addconst=add_const)
             # add to df
-            for i in range(1, self.n_lags + 1):
+            for i in range(1, eff_lags + 1):
                 if res[i][0][test][1] <= alpha:
-                    print(f"p-value {res[i][0][test][1]} for lag {i} is less than alpha {alpha}.")
                     self.results.loc[f"{feature}_L{i}", test] = res[i][0][test][0]
                     self.results.loc[f"{feature}_L{i}", 'p-val'] = res[i][0][test][1]
 

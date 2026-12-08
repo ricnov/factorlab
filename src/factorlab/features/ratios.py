@@ -33,6 +33,6 @@ class Ratios(BaseTransform):
         df = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df)
         denom = df[self.denominator_col].astype(float).replace(0.0, np.nan)
-        df[self.output_col] = df[self.numerator_col].astype(float).div(denom)
+        df[self.output_col] = df[self.numerator_col].astype(float).div(denom).replace([np.inf, -np.inf], np.nan)
         return df
 

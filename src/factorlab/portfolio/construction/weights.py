@@ -17,6 +17,8 @@ class Weights(BaseTransform):
                  output_col: str = 'weight',
                  lags: int = 1,
                  ):
+        if isinstance(lags, bool) or int(lags) < 0:
+            raise ValueError(f"lags must be a non-negative integer, got {lags}.")
 
         # Corrected name and description for generic weight calculation
         super().__init__(name="Weights",
@@ -29,6 +31,22 @@ class Weights(BaseTransform):
     def inputs(self) -> List[str]:
 
         return [self.metric_col]
+
+    def validate_inputs(self, df: pd.DataFrame) -> bool:
+        if not isinstance(df.index, pd.MultiIndex) and self.metric_col in df.columns:
+            raise ValueError(
+                "Weights requires a MultiIndex (date, ticker) panel (or wide multi-asset DataFrame) "
+                "to compute cross-sectional weights without cross-time lookahead."
+            )
+        if not isinstance(df.index, pd.MultiIndex):
+            import numpy as np
+            num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c != self.output_col]
+            if len(num_cols) < 2:
+                raise ValueError(
+                    "Weights requires a MultiIndex (date, ticker) panel or a wide multi-asset DataFrame (>= 2 columns)."
+                )
+            return True
+        return super().validate_inputs(df)
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'Weights':
         """
@@ -53,19 +71,14 @@ class Weights(BaseTransform):
         self.validate_inputs(df)
 
         if isinstance(df.index, pd.MultiIndex):
-            s_sorted = df[self.metric_col].sort_index().astype(float)
-            n_dates = s_sorted.index.get_level_values(0).nunique()
-            if self.lags > 0 and n_dates > self.lags:
-                metric_eff = s_sorted.groupby(level=1).shift(self.lags)
-            else:
-                metric_eff = s_sorted
+            s_sorted = df[self.metric_col].sort_index().astype(float).replace([np.inf, -np.inf], np.nan)
+            metric_eff = s_sorted.groupby(level=1).shift(self.lags) if self.lags > 0 else s_sorted
             total_val = metric_eff.abs().groupby(level=0).transform(lambda g: g.sum(min_count=1))
-            weights = (metric_eff / total_val.replace(0.0, np.nan)).reindex(df.index)
-        else:
-            s_float = df[self.metric_col].astype(float)
-            metric_eff = s_float.shift(self.lags) if (self.lags > 0 and len(s_float) > self.lags) else s_float
-            tot = float(metric_eff.abs().sum())
-            weights = metric_eff / (tot if tot > 0.0 else np.nan)
+            df[self.output_col] = (metric_eff / total_val.replace(0.0, np.nan)).reindex(df.index)
+            return df
 
-        df[self.output_col] = weights
-        return df
+        num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c != self.output_col]
+        wide = df[num_cols].sort_index().astype(float).replace([np.inf, -np.inf], np.nan)
+        wide_eff = wide.shift(self.lags) if self.lags > 0 else wide
+        row_tot = wide_eff.abs().sum(axis=1, min_count=1).replace(0.0, np.nan)
+        return wide_eff.div(row_tot, axis=0).reindex(df.index)

@@ -84,7 +84,7 @@ class SpreadCostModel(CostModelBase):
                     prior = self.spreads.loc[:lookup_date]
                     source = prior.iloc[-1] if not prior.empty else None
                 else:
-                    source = self.spreads.iloc[-1]
+                    source = None
             else:
                 source = self.spreads
 

@@ -137,9 +137,15 @@ def compute_metric(
     """
     Compute performance metric to be used in grid search.
     """
-    strat_ret = factor_ret(factor, ret, factor_args, ret_args)
+    factor_part = factor_partial(factor, ret, **factor_args)
+    strat_ret = ret_partial(factor_part, **ret_args)
     if isinstance(strat_ret.index, pd.MultiIndex):
-        strat_ret = strat_ret.groupby(level=0).mean()
+        sigs = getattr(factor_part, "signals", None)
+        if isinstance(sigs, pd.DataFrame) and isinstance(sigs.index, pd.MultiIndex):
+            gross = sigs.reindex(strat_ret.index).abs().groupby(level=0).sum().replace(0.0, np.nan)
+            strat_ret = strat_ret.groupby(level=0).sum(min_count=1).div(gross)
+        else:
+            strat_ret = strat_ret.groupby(level=0).mean()
     perf = Performance(strat_ret)
     return getattr(perf, metric)()
 

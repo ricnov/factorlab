@@ -107,8 +107,10 @@ class Skewness(BaseTransform):
                             index=df.index,
                             dtype="float64",
                         )
-                    else:
+                    elif not multiindex and not isinstance(fitted_skew, pd.Series):
                         df[self.output_col] = float(fitted_skew)
+                    else:
+                        raise ValueError("Index structure (MultiIndex vs SingleIndex) does not match fitted Skewness parameters.")
                 elif multiindex:
                     fixed_skew_series = df.groupby(level=1)[self.input_col].skew()
                     df[self.output_col] = pd.Series(
@@ -250,8 +252,10 @@ class Kurtosis(BaseTransform):
                             index=df.index,
                             dtype="float64",
                         )
-                    else:
+                    elif not multiindex and not isinstance(fitted_kurt, pd.Series):
                         df[self.output_col] = float(fitted_kurt)
+                    else:
+                        raise ValueError("Index structure (MultiIndex vs SingleIndex) does not match fitted Kurtosis parameters.")
                 elif multiindex:
                     fixed_kurt_series = df.groupby(level=1)[self.input_col].apply(pd.Series.kurt)
                     df[self.output_col] = pd.Series(

@@ -30,9 +30,14 @@ class Min(SkewFactor):
                  n_top: Optional[int] = None,
                  **kwargs):
         super().__init__(**kwargs)
+        if n_top is not None:
+            if int(n_top) < 1:
+                raise ValueError("n_top must be >= 1.")
+            if self.window_type != 'expanding' and int(n_top) > int(self.window_size):
+                raise ValueError(f"n_top ({n_top}) cannot exceed window_size ({self.window_size}).")
         self.name = 'Min'
         self.description = 'Skewness factor calculated using the minimum of asset returns.'
-        self.n_top = n_top
+        self.n_top = int(n_top) if n_top is not None else None
 
     def _compute_skew(self, df: pd.DataFrame) -> pd.DataFrame:
         """

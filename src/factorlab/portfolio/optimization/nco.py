@@ -116,7 +116,7 @@ class NCO(PortfolioOptimizerBase):
                 best_q, best_labels = q_stat, labels
         return best_labels
 
-    def _solve_max_sharpe_charnes_cooper(self, cov_s: np.ndarray, mu: np.ndarray, lb: float, ub: float) -> Optional[np.ndarray]:
+    def _solve_max_sharpe_charnes_cooper(self, cov_s: np.ndarray, mu: np.ndarray, lb_vec: np.ndarray, ub_vec: np.ndarray) -> Optional[np.ndarray]:
         """Exact strictly convex Charnes-Cooper QP for constrained Max Sharpe."""
         m = cov_s.shape[0]
         # Scale mu to O(1) for clean solver tolerance
@@ -125,25 +125,24 @@ class NCO(PortfolioOptimizerBase):
         # Feasible positive-return starting weights (including long-short when all mu <= 0)
         pos_w = np.maximum(mu_s, 0.0)
         w_init = pos_w / float(pos_w.sum()) if float(pos_w.sum()) > 1e-12 else np.full(m, 1.0 / m)
-        w_init = np.clip(w_init, lb, ub)
+        w_init = np.clip(w_init, lb_vec, ub_vec)
         if abs(float(w_init.sum())) > 1e-12:
-            w_init = w_init / float(w_init.sum())
+            w_init = np.clip(w_init / float(w_init.sum()), lb_vec, ub_vec)
+        if abs(float(w_init.sum()) - 1.0) > 1e-8 or float(mu_s @ w_init) <= 1e-12:
+            if float(np.max(mu_s) - np.min(mu_s)) > 1e-12:
+                order = np.argsort(mu_s)[::-1]
+                w_ls = lb_vec.astype(float).copy()
+                rem = 1.0 - float(np.sum(w_ls))
+                for idx_a in order:
+                    if rem <= 1e-12:
+                        break
+                    add = min(float(ub_vec[idx_a] - w_ls[idx_a]), rem)
+                    w_ls[idx_a] += add
+                    rem -= add
+                if abs(float(np.sum(w_ls)) - 1.0) < 1e-8 and float(mu_s @ w_ls) > 1e-12:
+                    w_init = w_ls
         mu_dot = float(mu_s @ w_init)
-        if mu_dot <= 1e-12 and lb < 0.0 and float(np.max(mu_s) - np.min(mu_s)) > 1e-12:
-            # Construct feasible long-short starting portfolio with sum(w)==1 and mu_s @ w > 0
-            order = np.argsort(mu_s)[::-1]
-            w_ls = np.full(m, lb, dtype=float)
-            rem = 1.0 - float(np.sum(w_ls))
-            for idx_a in order:
-                if rem <= 1e-12:
-                    break
-                add = min(ub - w_ls[idx_a], rem)
-                w_ls[idx_a] += add
-                rem -= add
-            if abs(float(np.sum(w_ls)) - 1.0) < 1e-8 and float(mu_s @ w_ls) > 1e-12:
-                w_init = w_ls
-                mu_dot = float(mu_s @ w_init)
-        if mu_dot <= 1e-12:
+        if abs(float(w_init.sum()) - 1.0) > 1e-6 or mu_dot <= 1e-12:
             return None
 
         kappa0 = 1.0 / mu_dot
@@ -161,8 +160,8 @@ class NCO(PortfolioOptimizerBase):
         cons = [
             {"type": "eq", "fun": lambda x: float(mu_s @ x[:m]) - 1.0, "jac": lambda x: np.append(mu_s, 0.0)},
             {"type": "eq", "fun": lambda x: float(np.sum(x[:m])) - x[m], "jac": lambda x: np.append(np.ones(m), -1.0)},
-            {"type": "ineq", "fun": lambda x: x[:m] - lb * x[m], "jac": lambda x: np.hstack([np.eye(m), -np.full((m, 1), lb)])},
-            {"type": "ineq", "fun": lambda x: ub * x[m] - x[:m], "jac": lambda x: np.hstack([-np.eye(m), np.full((m, 1), ub)])},
+            {"type": "ineq", "fun": lambda x: x[:m] - lb_vec * x[m], "jac": lambda x: np.hstack([np.eye(m), -lb_vec.reshape(m, 1)])},
+            {"type": "ineq", "fun": lambda x: ub_vec * x[m] - x[:m], "jac": lambda x: np.hstack([-np.eye(m), ub_vec.reshape(m, 1)])},
         ]
         res = minimize(
             obj, x0, method="SLSQP", jac=jac,
@@ -170,13 +169,19 @@ class NCO(PortfolioOptimizerBase):
             constraints=cons, options={"ftol": 1e-13, "maxiter": 600},
         )
         if res.success and np.all(np.isfinite(res.x)) and res.x[m] > 1e-12:
-            w = np.clip(res.x[:m] / res.x[m], lb, ub)
+            w = np.clip(res.x[:m] / res.x[m], lb_vec, ub_vec)
             s = float(np.sum(w))
             if abs(s) > 1e-12:
                 return w / s
         return None
 
-    def _solve_subproblem(self, cov: np.ndarray, mu: Optional[np.ndarray], is_outer: bool = False) -> np.ndarray:
+    def _solve_subproblem(
+        self,
+        cov: np.ndarray,
+        mu: Optional[np.ndarray],
+        is_outer: bool = False,
+        cluster_sizes: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
         m = cov.shape[0]
         if m == 1:
             return np.array([1.0], dtype=float)
@@ -184,23 +189,49 @@ class NCO(PortfolioOptimizerBase):
         scale = max(float(np.mean(np.diag(cov_sym))), 1e-30)
         cov_s = cov_sym / scale
 
-        lb = self.min_weight
-        ub = self.max_weight if is_outer else 1.0
-        if lb * m > 1.0 + 1e-10 or ub * m < 1.0 - 1e-10:
-            lb, ub = 0.0, 1.0
+        if is_outer and cluster_sizes is not None:
+            cs = np.asarray(cluster_sizes, dtype=float)
+            raw_lb = cs * self.min_weight
+            raw_ub = cs * self.max_weight
+            lb_vec = np.minimum(raw_lb, raw_ub)
+            ub_vec = np.maximum(raw_lb, raw_ub)
+        else:
+            lb_vec = np.full(m, min(self.min_weight, 0.0), dtype=float)
+            ub_vec = np.full(m, max(1.0, self.max_weight), dtype=float)
+
+        if float(np.sum(lb_vec)) > 1.0 + 1e-10 or float(np.sum(ub_vec)) < 1.0 - 1e-10:
+            lb_vec = np.zeros(m, dtype=float)
+            ub_vec = np.ones(m, dtype=float)
 
         effective_obj = self.objective
-        if effective_obj == "max_sharpe" and mu is not None and lb >= 0.0 and np.all(mu <= 0.0):
+        if effective_obj == "max_sharpe" and mu is not None and np.all(lb_vec >= 0.0) and np.all(mu <= 0.0):
             warn("NCO max_sharpe subproblem has all non-positive expected returns; falling back to min_var.")
             effective_obj = "min_var"
 
         if effective_obj == "max_sharpe" and mu is not None:
-            w_cc = self._solve_max_sharpe_charnes_cooper(cov_s, mu, lb, ub)
+            w_cc = self._solve_max_sharpe_charnes_cooper(cov_s, mu, lb_vec, ub_vec)
             if w_cc is not None:
                 return w_cc
 
-        bounds = [(lb, ub)] * m
-        w0 = np.full(m, 1.0 / m, dtype=float)
+        bounds = [(float(lb_vec[i]), float(ub_vec[i])) for i in range(m)]
+        if is_outer and cluster_sizes is not None and float(np.sum(cluster_sizes)) > 0:
+            w0 = np.asarray(cluster_sizes, dtype=float) / float(np.sum(cluster_sizes))
+        else:
+            w0 = np.full(m, 1.0 / m, dtype=float)
+        w0 = np.clip(w0, lb_vec, ub_vec)
+        if abs(float(np.sum(w0)) - 1.0) > 1e-10:
+            rem = 1.0 - float(np.sum(w0))
+            for idx_a in range(m):
+                if abs(rem) <= 1e-12:
+                    break
+                if rem > 0.0:
+                    add = min(float(ub_vec[idx_a] - w0[idx_a]), rem)
+                    w0[idx_a] += add
+                    rem -= add
+                else:
+                    sub = min(float(w0[idx_a] - lb_vec[idx_a]), -rem)
+                    w0[idx_a] -= sub
+                    rem += sub
         constraints = [{"type": "eq", "fun": lambda w: np.sum(w) - 1.0, "jac": lambda w: np.ones(m)}]
 
         if effective_obj == "min_var" or mu is None:
@@ -282,13 +313,18 @@ class NCO(PortfolioOptimizerBase):
                 mu_vec = signals.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
             unique_clusters = np.unique(labels)
             w_intra = np.zeros((n, len(unique_clusters)), dtype=float)
+            cluster_sizes = np.zeros(len(unique_clusters), dtype=float)
             for col_idx, cid in enumerate(unique_clusters):
                 members = np.where(labels == cid)[0]
+                cluster_sizes[col_idx] = float(len(members))
                 w_intra[members, col_idx] = self._solve_subproblem(
                     cov_mat[np.ix_(members, members)], mu_vec[members] if mu_vec is not None else None, is_outer=False
                 )
             w_inter = self._solve_subproblem(
-                w_intra.T @ cov_mat @ w_intra, (w_intra.T @ mu_vec) if mu_vec is not None else None, is_outer=True
+                w_intra.T @ cov_mat @ w_intra,
+                (w_intra.T @ mu_vec) if mu_vec is not None else None,
+                is_outer=True,
+                cluster_sizes=cluster_sizes,
             )
             nco_w = self._project_portfolio_box(pd.Series(w_intra @ w_inter, index=assets, dtype=float))
 

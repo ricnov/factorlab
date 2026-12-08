@@ -30,29 +30,26 @@ class MaxMin(SkewFactor):
                  n_top: Optional[int] = None,
                  **kwargs):
         super().__init__(**kwargs)
+        if n_top is not None:
+            if int(n_top) < 1:
+                raise ValueError("n_top must be >= 1.")
+            if self.window_type != 'expanding' and int(n_top) > int(self.window_size):
+                raise ValueError(f"n_top ({n_top}) cannot exceed window_size ({self.window_size}).")
         self.name = 'MaxMin'
-        self.description = 'Skewness factor calculated using the max - abs(min) of asset returns.'
-        self.n_top = n_top
+        self.description = 'Skewness factor calculated using location-invariant extreme return asymmetry.'
+        self.n_top = int(n_top) if n_top is not None else None
 
     def _compute_skew(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Computes the extreme-return skew factor.
-
-        Parameters
-        ----------
-        df : pd.DataFrame
-            Input DataFrame containing the required return column.
-
-        Returns
-        -------
-        pd.DataFrame
-            A DataFrame with the computed extreme-return factor.
+        Computes location-invariant extreme-return asymmetry:
+            (top_ret - median_ret) - (median_ret - bot_ret) = top_ret + bot_ret - 2 * median_ret.
         """
         df_sub = df[[self.return_col]].sort_index()
         g = grouped(df_sub)
         min_p = min(int(self.n_top), self.window_size) if (self.n_top is not None and self.n_top > 1) else self.window_size
         w = g.expanding(min_periods=min_p) if self.window_type == 'expanding' else g.rolling(self.window_size, min_periods=min_p)
 
+        med_ret = w.median()
         if self.n_top is not None and self.n_top > 1:
             n_top = int(self.n_top)
 
@@ -69,11 +66,11 @@ class MaxMin(SkewFactor):
                 return float(np.mean(np.sort(fin)[:n_top]))
 
             max_ret = w.apply(_top_mean, raw=True)
-            min_ret = w.apply(_bot_mean, raw=True).abs()
+            min_ret = w.apply(_bot_mean, raw=True)
         else:
             max_ret = w.max()
-            min_ret = w.min().abs()
+            min_ret = w.min()
 
-        max_min_ret = maybe_droplevel(max_ret - min_ret, level=0).reindex(df.index)
-        return max_min_ret[[self.return_col]].rename(columns={self.return_col: 'skew'})
+        asym = maybe_droplevel((max_ret + min_ret) - 2.0 * med_ret, level=0).reindex(df.index)
+        return asym[[self.return_col]].rename(columns={self.return_col: 'skew'})
 

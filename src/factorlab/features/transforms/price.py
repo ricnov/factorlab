@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from typing import List, Optional, Union
 
@@ -7,24 +8,12 @@ from factorlab.core.utils.utils import grouped, maybe_droplevel, to_dataframe
 
 class VWAP(BaseTransform):
     """
-    Computes a simplified Volume Weighted Average Price (VWAP) using OHLC data.
+    Computes Volume Weighted Average Price (VWAP).
 
-    VWAP_t = (Close + Typical Price) / 2
-    Typical Price = (Open + High + Low) / 3
-
-    Implements the Phase 1: Accumulation Contract: returns the full input DataFrame
-    with the new 'vwap' column appended.
-
-    Parameters
-    ----------
-    open_col : str, default 'open'
-        Column name for opening price.
-    high_col : str, default 'high'
-        Column name for highest price.
-    low_col : str, default 'low'
-        Column name for lowest price.
-    close_col : str, default 'close'
-        Column name for closing price.
+    When `volume_col` is None (default), computes the simplified OHLC bar proxy:
+        VWAP_t = (Close + (Open + High + Low) / 3) / 2
+    When `volume_col` is specified, computes true rolling volume-weighted typical price:
+        VWAP_t = sum_{s in W_t} (((High_s + Low_s + Close_s) / 3) * Volume_s) / sum_{s in W_t} Volume_s
     """
 
     def __init__(
@@ -33,11 +22,15 @@ class VWAP(BaseTransform):
         high_col: str = "high",
         low_col: str = "low",
         close_col: str = "close",
-        output_col: str = "vwap"
+        output_col: str = "vwap",
+        volume_col: Optional[str] = None,
+        window_size: int = 1,
     ):
+        if int(window_size) < 1:
+            raise ValueError("window_size must be >= 1.")
         super().__init__(
             name="VWAP",
-            description="Computes simplified VWAP from OHLC data."
+            description="Computes VWAP from OHLC or OHLCV data."
         )
 
         self.open_col = open_col
@@ -45,10 +38,14 @@ class VWAP(BaseTransform):
         self.low_col = low_col
         self.close_col = close_col
         self.output_col = output_col
+        self.volume_col = volume_col
+        self.window_size = int(window_size)
 
     @property
     def inputs(self) -> List[str]:
         """Required input columns for this transform."""
+        if self.volume_col is not None:
+            return [self.high_col, self.low_col, self.close_col, self.volume_col]
         return [self.open_col, self.high_col, self.low_col, self.close_col]
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'VWAP':
@@ -59,31 +56,27 @@ class VWAP(BaseTransform):
         return self
 
     def _transform(self, df_input: pd.DataFrame) -> pd.DataFrame:
-        """
-        Private method containing the core VWAP calculation logic and accumulation.
+        if self.volume_col is None:
+            typical_price = (
+                df_input[self.open_col] +
+                df_input[self.high_col] +
+                df_input[self.low_col]
+            ) / 3.0
+            vwap = (df_input[self.close_col] + typical_price) / 2.0
+            df_input[self.output_col] = vwap
+            return df_input
 
-        Parameters
-        ----------
-        df_input : pd.DataFrame
-            The input data containing all columns (context).
-
-        Returns
-        -------
-        pd.DataFrame
-            The input data with the new 'vwap' column appended.
-        """
-        # typical price
-        typical_price = (
-            df_input[self.open_col] +
-            df_input[self.high_col] +
-            df_input[self.low_col]
-        ) / 3
-
-        # vwap
-        vwap = (df_input[self.close_col] + typical_price) / 2
-
-        df_input[self.output_col] = vwap
-
+        df_s = df_input[[self.high_col, self.low_col, self.close_col, self.volume_col]].sort_index()
+        tp = (df_s[self.high_col] + df_s[self.low_col] + df_s[self.close_col]) / 3.0
+        vol = df_s[self.volume_col].astype("float64").where(df_s[self.volume_col] > 0.0, np.nan)
+        pv = tp * vol
+        if self.window_size == 1:
+            vwap_s = tp.where(vol.notna(), np.nan)
+        else:
+            pv_sum = maybe_droplevel(grouped(pv).rolling(window=self.window_size, min_periods=1).sum())
+            vol_sum = maybe_droplevel(grouped(vol).rolling(window=self.window_size, min_periods=1).sum())
+            vwap_s = pv_sum / vol_sum.replace(0.0, np.nan)
+        df_input[self.output_col] = vwap_s.reindex(df_input.index)
         return df_input
 
     def transform(self, X: pd.DataFrame) -> pd.DataFrame:

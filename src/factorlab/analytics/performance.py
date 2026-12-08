@@ -175,7 +175,9 @@ class Performance:
         return panel_df.astype(float).round(decimals=4)
 
     def _prepare_attribution_inputs(
-        self, factor_returns: Optional[Union[pd.Series, pd.DataFrame]]
+        self,
+        factor_returns: Optional[Union[pd.Series, pd.DataFrame]],
+        factors_are_excess: bool = True,
     ):
         fac_raw = factor_returns if factor_returns is not None else self.factor_returns
         if fac_raw is None:
@@ -191,8 +193,10 @@ class Performance:
         )
         fac_df.index = pd.to_datetime(fac_df.index)
         fac_df = fac_df.sort_index().astype(float)
-        if isinstance(m_obj.risk_free_rate, pd.Series):
-            rf_fac = m_obj.risk_free_rate.reindex(fac_df.index).ffill().bfill().fillna(0.0)
+        if factors_are_excess:
+            ex_fac = fac_df
+        elif isinstance(m_obj.risk_free_rate, pd.Series):
+            rf_fac = Metrics._causal_align_series(m_obj.risk_free_rate, fac_df.index)
             ex_fac = fac_df.sub(rf_fac, axis=0)
         else:
             ex_fac = fac_df - float(m_obj.risk_free_rate)
@@ -202,12 +206,29 @@ class Performance:
         self,
         factor_returns: Optional[Union[pd.Series, pd.DataFrame]] = None,
         factor_exposures: Optional[pd.DataFrame] = None,
+        factors_are_excess: bool = True,
     ) -> pd.DataFrame:
         """
         Computes regression factor exposures (betas and alpha) of strategy returns against `factor_returns`
-        (or aggregates portfolio-weighted characteristics when `factor_exposures` weights/betas are provided).
+        (or evaluates alpha/R^2 given pre-supplied `factor_exposures` betas DataFrame).
         """
-        m_obj, ex_ret, ex_fac = self._prepare_attribution_inputs(factor_returns)
+        import numpy as np
+
+        m_obj, ex_ret, ex_fac = self._prepare_attribution_inputs(factor_returns, factors_are_excess=factors_are_excess)
+        if factor_exposures is not None:
+            common = ex_ret.index.intersection(ex_fac.index).sort_values()
+            r_sub = ex_ret.loc[common]
+            f_sub = ex_fac.loc[common]
+            b_df = factor_exposures.reindex(index=r_sub.columns, columns=f_sub.columns).astype(float).fillna(0.0)
+            out = b_df.copy()
+            fitted = pd.DataFrame(f_sub.to_numpy(dtype=float) @ b_df.to_numpy(dtype=float).T, index=common, columns=r_sub.columns)
+            resid = r_sub - fitted
+            out["alpha"] = resid.mean(axis=0)
+            ss_res = (resid.sub(out["alpha"], axis=1) ** 2).sum(axis=0)
+            ss_tot = ((r_sub.sub(r_sub.mean(axis=0), axis=1)) ** 2).sum(axis=0)
+            out["r_squared"] = np.where(ss_tot > 1e-16, 1.0 - ss_res / ss_tot.replace(0.0, np.nan), 0.0)
+            return out
+
         pa = PortfolioAnalysis(ex_ret, ex_fac, ann_factor=m_obj.ann_factor)
         out = pa._betas.copy()
         out['alpha'] = pa._alphas
@@ -218,12 +239,31 @@ class Performance:
         self,
         factor_returns: Optional[Union[pd.Series, pd.DataFrame]] = None,
         factor_exposures: Optional[pd.DataFrame] = None,
+        factors_are_excess: bool = True,
     ) -> pd.DataFrame:
         """
         Computes combined additive factor return attribution and Euler variance risk attribution.
         """
-        m_obj, ex_ret, ex_fac = self._prepare_attribution_inputs(factor_returns)
+        import numpy as np
+
+        m_obj, ex_ret, ex_fac = self._prepare_attribution_inputs(factor_returns, factors_are_excess=factors_are_excess)
         pa = PortfolioAnalysis(ex_ret, ex_fac, ann_factor=m_obj.ann_factor)
+        if factor_exposures is not None:
+            b_override = factor_exposures.reindex(index=pa.returns.columns, columns=pa.factors.columns).astype(float).fillna(0.0)
+            pa._betas = b_override
+            for col in pa.returns.columns:
+                y_s = pa.returns[col]
+                mask = y_s.notna()
+                if mask.any():
+                    b_vec = b_override.loc[col].to_numpy(dtype=float)
+                    f_mat = pa.factors.loc[mask].to_numpy(dtype=float)
+                    y_v = y_s.loc[mask].to_numpy(dtype=float)
+                    alpha_c = float(np.mean(y_v - f_mat @ b_vec))
+                    resid_c = y_v - (alpha_c + f_mat @ b_vec)
+                    pa._alphas.loc[col] = alpha_c
+                    pa._resids.loc[mask, col] = resid_c
+                    ss_tot = float(np.sum((y_v - np.mean(y_v)) ** 2))
+                    pa._r2.loc[col] = float(1.0 - float(np.sum(resid_c ** 2)) / ss_tot) if ss_tot > 1e-16 else 0.0
         ret_attr = pa.return_attribution(annualized=True).add_prefix('ret_')
         risk_attr = pa.risk_attribution().add_prefix('risk_')
         return pd.concat([ret_attr, risk_attr], axis=1)

@@ -15,6 +15,8 @@ class RollingOLSFeatureBase(BaseTransform):
     def __init__(self, target_col: str, feature_col: str, output_col: str, window_size: int = 60, window_type: str = "rolling", name: str = "RollingOLS", description: str = ""):
         if window_type not in {"rolling", "expanding"}:
             raise ValueError("window_type must be 'rolling' or 'expanding'.")
+        if int(window_size) < 2:
+            raise ValueError("window_size must be >= 2.")
         super().__init__(name=name, description=description)
         self.target_col = target_col
         self.feature_col = feature_col
@@ -58,6 +60,8 @@ class Betas(RollingOLSFeatureBase):
     """Fixed Betas feature: string name/description + SingleIndex & MultiIndex."""
 
     def __init__(self, target_col: str, feature_col: str, output_col: str = "beta", model: str = "linear", window_type: str = "rolling", window_size: int = 60):
+        if model != "linear":
+            raise ValueError(f"Unsupported model '{model}'. Only 'linear' is supported.")
         super().__init__(target_col=target_col, feature_col=feature_col, output_col=output_col, window_size=window_size, window_type=window_type, name="Beta", description="Rolling/expanding OLS beta.")
         self.model = model
         self.window_type = window_type

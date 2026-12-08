@@ -26,14 +26,12 @@ class InverseVolatility(PortfolioOptimizerBase):
         """
         Estimates the annualized volatility (sigma) for each asset from the
         historical returns provided by the Backtester.
-
-        Parameters
-        ----------
-        returns : Dict[str, Any]
-            Dictionary containing estimators calculated from historical returns.
         """
-        # drop missing returns for covariance calculation
-        returns = returns.dropna(axis=1, how='all')
+        clean_ret = returns.astype(float).replace([np.inf, -np.inf], np.nan).dropna(axis=1, how='all')
+        valid_cols = clean_ret.columns[clean_ret.notna().sum(axis=0) >= 2]
+        if len(valid_cols) < 1:
+            raise ValueError("InverseVolatility requires at least 1 asset with >= 2 finite return observations.")
+        clean_ret = clean_ret[valid_cols]
 
         # risk estimator function
         try:
@@ -45,8 +43,8 @@ class InverseVolatility(PortfolioOptimizerBase):
             )
 
         # Execute the chosen risk estimator function
-        cov_matrix = risk_func(returns, **self.risk_estimator_params)
-        assets = cov_matrix.columns.tolist() if isinstance(cov_matrix, pd.DataFrame) else returns.columns.tolist()
+        cov_matrix = risk_func(clean_ret, **self.risk_estimator_params)
+        assets = cov_matrix.columns.tolist() if isinstance(cov_matrix, pd.DataFrame) else clean_ret.columns.tolist()
 
         return {
             'assets': assets,

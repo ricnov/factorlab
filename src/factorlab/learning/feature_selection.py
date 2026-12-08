@@ -127,20 +127,22 @@ class FeatureSelection:
             t_lagged = add_lags(self.target.iloc[:, [0]], self.n_lags)
             self.lagged_target = t_lagged.iloc[:, 1:]
 
-        # target look ahead (group by level=1 on MultiIndex rather than hardcoded 'ticker')
+        # target look ahead (panel date grid shift on MultiIndex to prevent leaking across missing ticker dates)
         if self.n_lookahead is not None and self.n_lookahead > 0:
             if isinstance(self.target.index, pd.MultiIndex):
-                self.target = self.target.groupby(level=1).shift(-self.n_lookahead)
+                wide_t = self.target.iloc[:, 0].unstack(level=1).sort_index()
+                shifted_s = wide_t.shift(-int(self.n_lookahead)).stack(future_stack=True).reindex(self.target.index)
+                self.target = shifted_s.to_frame(f"{self.target.columns[0]}_F{self.n_lookahead}")
             else:
-                self.target = self.target.shift(-self.n_lookahead)
-            self.target.columns = [f"{self.target.columns[0]}_F{self.n_lookahead}"]
+                self.target = self.target.shift(-int(self.n_lookahead))
+                self.target.columns = [f"{self.target.columns[0]}_F{self.n_lookahead}"]
 
         # concat features, lags and target
         parts = [self.features]
         if self.lagged_target is not None:
             parts.append(self.lagged_target)
         parts.append(self.target.iloc[:, [0]])
-        self.data = pd.concat(parts, join='inner', axis=1).dropna()
+        self.data = pd.concat(parts, join='inner', axis=1, sort=False).dropna()
         self.target = self.data.iloc[:, [-1]]
         self.features = self.data.iloc[:, :-1]
 
@@ -160,14 +162,12 @@ class FeatureSelection:
                 self.features.index = self.index
 
         # freq
-        try:
-            if isinstance(self.index, pd.MultiIndex):
-                lvl0_u = self.index.get_level_values(0).unique().sort_values()
-                self.freq = pd.infer_freq(lvl0_u) if len(lvl0_u) >= 3 else None
-            else:
-                self.freq = pd.infer_freq(self.index) if len(self.index) >= 3 else None
-        except ValueError:
-            self.freq = None
+        from factorlab.core.utils.utils import infer_freq_str
+        if isinstance(self.index, pd.MultiIndex):
+            lvl0_u = self.index.get_level_values(0).unique().sort_values()
+            self.freq = infer_freq_str(lvl0_u)
+        else:
+            self.freq = infer_freq_str(self.index)
 
         return self.data
 
@@ -186,7 +186,7 @@ class FeatureSelection:
             zs_t = ZScore(input_col=t_col, output_col=t_col, axis=self.strategy, window_type=wt, window_size=self.window_size)
             norm_t = zs_t.fit_transform(self.target[[t_col]])[[t_col]]
 
-            combined = pd.concat([norm_f, norm_t], axis=1).dropna()
+            combined = pd.concat([norm_f, norm_t], axis=1, sort=False).dropna()
             self.features = combined.iloc[:, :-1]
             self.target = combined.iloc[:, [-1]]
             self.data = combined
@@ -211,7 +211,7 @@ class FeatureSelection:
                             window_type=wt, window_size=self.window_size)
             quant_t = qt_t.fit_transform(self.target[[t_col]])[[t_col]]
 
-            combined = pd.concat([quant_f, quant_t], axis=1).dropna()
+            combined = pd.concat([quant_f, quant_t], axis=1, sort=False).dropna()
             self._quant_features = combined.iloc[:, :-1]
             self._quant_target = combined.iloc[:, [-1]]
         return self._quant_features, self._quant_target
@@ -222,7 +222,7 @@ class FeatureSelection:
         """
         if self.quantize and not self._is_quantized:
             qf, qt = self._get_quantized_pair()
-            combined = pd.concat([qf, qt], axis=1)
+            combined = pd.concat([qf, qt], axis=1, sort=False)
             self.features = qf
             self.target = qt
             self.data = combined
@@ -230,41 +230,55 @@ class FeatureSelection:
             self._is_quantized = True
         return self.data
 
-    def spearman_rank(self) -> pd.DataFrame:
-        """
-        Computes the Spearman Rank correlation coefficient with associated p-values.
-        """
-        self.ranked_features = pd.DataFrame(index=self.features.columns)
+    def _rank_corr_summary(self, col_name: str, method: str) -> pd.DataFrame:
+        from scipy.stats import t as student_t
+        ranked = pd.DataFrame(index=self.features.columns)
         y_s = self.target.iloc[:, 0]
-
+        is_cs_mi = (self.strategy == 'cs') and isinstance(self.features.index, pd.MultiIndex)
         for feat in self.features.columns:
-            res = spearmanr(self.features[feat], y_s, nan_policy='omit')
-            self.ranked_features.loc[feat, 'spearman_rank'] = float(res[0])
-            self.ranked_features.loc[feat, 'p-val'] = float(res[1])
+            if is_cs_mi:
+                pair = pd.DataFrame({"f": self.features[feat], "y": y_s}).dropna()
+                ics = []
+                for _, grp in pair.groupby(level=0):
+                    if len(grp) >= 3 and grp["f"].nunique() >= 2 and grp["y"].nunique() >= 2:
+                        c = float(grp["f"].corr(grp["y"], method=method))
+                        if np.isfinite(c):
+                            ics.append(c)
+                if len(ics) == 0:
+                    corr_v, p_v = np.nan, np.nan
+                elif len(ics) == 1:
+                    corr_v, p_v = float(ics[0]), np.nan
+                else:
+                    arr = np.asarray(ics, dtype=float)
+                    corr_v = float(np.mean(arr))
+                    sd = float(np.std(arr, ddof=1))
+                    if sd > 1e-15:
+                        t_val = abs(corr_v) / (sd / np.sqrt(len(arr)))
+                        p_v = float(2.0 * (1.0 - student_t.cdf(t_val, df=len(arr) - 1)))
+                    else:
+                        p_v = 0.0 if abs(corr_v) > 1e-15 else 1.0
+            else:
+                res = spearmanr(self.features[feat], y_s, nan_policy='omit') if method == 'spearman' else kendalltau(self.features[feat], y_s, nan_policy='omit')
+                corr_v, p_v = float(res[0]), float(res[1])
+            ranked.loc[feat, col_name] = corr_v
+            ranked.loc[feat, 'p-val'] = p_v
 
-        self.ranked_features = self.ranked_features.sort_values(by='spearman_rank', ascending=False).round(decimals=2)
+        self.ranked_features = ranked.sort_values(by=col_name, key=lambda s: s.abs(), ascending=False).round(decimals=4)
         self.ranked_features_list = self.ranked_features.index.tolist()
         self.feature_importance = self.ranked_features.iloc[: self.n_feat]
-
         return self.feature_importance
+
+    def spearman_rank(self) -> pd.DataFrame:
+        """
+        Computes the Spearman Rank correlation coefficient with associated p-values, ranked by |correlation|.
+        """
+        return self._rank_corr_summary('spearman_rank', 'spearman')
 
     def kendall_tau(self) -> pd.DataFrame:
         """
-        Computes the Kendall Tau correlation with associated p-values.
+        Computes the Kendall Tau correlation with associated p-values, ranked by |correlation|.
         """
-        self.ranked_features = pd.DataFrame(index=self.features.columns)
-        y_s = self.target.iloc[:, 0]
-
-        for feat in self.features.columns:
-            res = kendalltau(self.features[feat], y_s, nan_policy='omit')
-            self.ranked_features.loc[feat, 'kendall_tau'] = float(res[0])
-            self.ranked_features.loc[feat, 'p-val'] = float(res[1])
-
-        self.ranked_features = self.ranked_features.sort_values(by='kendall_tau', ascending=False).round(decimals=2)
-        self.ranked_features_list = self.ranked_features.index.tolist()
-        self.feature_importance = self.ranked_features.iloc[: self.n_feat]
-
-        return self.feature_importance
+        return self._rank_corr_summary('kendall_tau', 'kendall')
 
     def cramer_v(self) -> pd.DataFrame:
         """
@@ -647,165 +661,60 @@ class FeatureSelection:
     def catboost(self, loss_function='RMSE', iterations=2, depth=2, learning_rate=1, **kwargs) -> pd.DataFrame:
         """
         CatBoost supervised learning feature selection.
-
-        Selects a subset of relevant features from a broader set of features by removing the redundant
-        or irrelevant features, or features which are strongly correlated in the data without much loss of information.
-
-        See scitkit-learn documentation for more details:
-        https://catboost.ai/docs/concepts/python-reference_catboostregressor.html
-
-        Parameters
-        ----------
-        loss_function: str, default 'RMSE'
-            The loss function to be optimized.
-        iterations: int, default 2
-            The number of trees in the forest.
-        depth: int, default 2
-            Depth of the trees.
-        learning_rate: float, default 1
-            The learning rate.
-
-        **kwargs: dict
-            Additional keyword arguments to pass to the CatBoost model.
-
-        Returns
-        -------
-        selected_features: pd.DataFrame
-            Selected features from the CatBoost regression.
         """
-        pass
+        raise NotImplementedError("FeatureSelection.catboost is not yet implemented.")
 
     def mrmr(self, n_features: int = 10) -> pd.DataFrame:
         """
         Minimum Redundancy Maximum Relevance (mRMR) unsupervised feature selection.
-
-        Selects a subset of relevant features from a broader set of features by removing the redundant
-        or irrelevant features, or features which are strongly correlated in the data without much loss of information.
-        The mRMR method is an unsupervised feature selection method that selects features with maximum relevance
-        to the target and minimum redundancy to the features already selected.
-
-        Parameters
-        ----------
-        n_features: int, default 10
-            Number of features to select.
-
-        Returns
-        -------
-        selected_features: list
-            List of the subset of selected features from the mRMR feature selection.
         """
-        pass
+        raise NotImplementedError("FeatureSelection.mrmr is not yet implemented.")
 
     def mifs(self, n_features: int = 10) -> pd.DataFrame:
         """
         Mutual Information Feature Selection (MIFS) unsupervised feature selection.
-
-        Selects a subset of relevant features from a broader set of features by removing the redundant
-        or irrelevant features, or features which are strongly correlated in the data without much loss of information.
-        The MIFS method is an unsupervised feature selection method that selects features with maximum relevance
-        to the target and minimum redundancy to the features already selected.
-
-        Parameters
-        ----------
-        n_features: int, default 10
-            Number of features to select.
-
-        Returns
-        -------
-        selected_features: list
-            List of the subset of selected features from the MIFS feature selection.
         """
-        pass
+        raise NotImplementedError("FeatureSelection.mifs is not yet implemented.")
 
     def mrmr_mifs(self, n_features: int = 10) -> pd.DataFrame:
         """
-        Minimum Redundancy Maximum Relevance (mRMR) and Mutual Information Feature Selection (MIFS)
-        unsupervised feature selection.
-
-        Selects a subset of relevant features from a broader set of features by removing the redundant
-        or irrelevant features, or features which are strongly correlated in the data without much loss of information.
-        The mRMR and MIFS method is an unsupervised feature selection method that selects features with
-        maximum relevance to the target and minimum redundancy to the features already selected.
-
-        Parameters
-        ----------
-        n_features: int, default 10
-            Number of features to select.
-
-        Returns
-        -------
-        selected_features: list
-            List of the subset of selected features from the mRMR and MIFS feature selection.
+        Minimum Redundancy Maximum Relevance (mRMR) and Mutual Information Feature Selection (MIFS).
         """
-        pass
+        raise NotImplementedError("FeatureSelection.mrmr_mifs is not yet implemented.")
 
     def spearman_mrmr(self, n_features: int = 10) -> pd.DataFrame:
         """
         Spearman Minimum Redundancy Maximum Relevance (mRMR) unsupervised feature selection.
-
-        Parameters
-        ----------
-        n_features
-
-        Returns
-        -------
-
         """
-        pass
+        raise NotImplementedError("FeatureSelection.spearman_mrmr is not yet implemented.")
 
     def stepwise(self) -> np.array:
         """
         Stepwise supervised learning feature selection.
-
-        Returns
-        -------
-
         """
-        pass
+        raise NotImplementedError("FeatureSelection.stepwise is not yet implemented.")
 
     def backward(self) -> np.array:
         """
         Backward supervised learning feature selection.
-
-        Returns
-        -------
-
         """
-        pass
+        raise NotImplementedError("FeatureSelection.backward is not yet implemented.")
 
     def forward(self) -> np.array:
         """
         Forward supervised learning feature selection.
-
-        Returns
-        -------
-
         """
-        pass
+        raise NotImplementedError("FeatureSelection.forward is not yet implemented.")
 
     def exhaustive(self) -> np.array:
         """
         Exhaustive supervised learning feature selection.
-
-        Returns
-        -------
-
         """
-        pass
+        raise NotImplementedError("FeatureSelection.exhaustive is not yet implemented.")
 
     def rfe(self) -> np.array:
         """
         Recursive Feature Elimination (RFE) supervised learning feature selection.
-
-        Selects a subset of relevant features from a broader set of features by removing the redundant
-        or irrelevant features, or features which are strongly correlated in the data without much loss of information.
-
-        Parameters
-        ----------
-
-        Returns
-        -------
-        selected_features: pd.DataFrame
-            Selected features from the RFE regression.
         """
-        pass
+        raise NotImplementedError("FeatureSelection.rfe is not yet implemented.")
+

@@ -140,10 +140,10 @@ class MinVolOptimizer(PortfolioOptimizerBase):
             optimal_weights = None
             if _HAS_CVXPY:
                 scale = max(float(np.mean(np.diag(cov_np))), 1e-30)
-                cov_s = cov_np / scale
+                cov_s = 0.5 * (cov_np + cov_np.T) / scale
                 weights = cp.Variable(n_assets)
                 prob = cp.Problem(
-                    cp.Minimize(cp.quad_form(weights, cov_s)),
+                    cp.Minimize(cp.quad_form(weights, cp.psd_wrap(cov_s))),
                     [cp.sum(weights) == self.budget, weights >= lb, weights <= ub],
                 )
                 try:

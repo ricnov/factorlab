@@ -37,6 +37,7 @@ class LiquidityFactor(Factor, ABC):
                  window_type: str = "rolling",
                  window_size: int = 30,
                  smooth: bool = False,
+                 sign_flip: bool = False,
                  **kwargs):
         super().__init__(name=self.__class__.__name__,
                          description='Base class for liquidity factors.',
@@ -46,6 +47,7 @@ class LiquidityFactor(Factor, ABC):
         self.window_type = window_type
         self.window_size = window_size
         self.smooth = smooth
+        self.sign_flip = bool(sign_flip)
         self.kwargs = kwargs
 
     @property
@@ -87,7 +89,7 @@ class LiquidityFactor(Factor, ABC):
 
     def _generate_name(self) -> str:
         """
-        Generates a standardized name for the low risk factor based on its parameters.
+        Generates a standardized name for the liquidity factor based on its parameters.
         """
         name_parts = [self.name]
 
@@ -96,21 +98,18 @@ class LiquidityFactor(Factor, ABC):
     def _get_ts_window_op(self, g: Union[pd.DataFrame, DataFrameGroupBy]) -> Any:
         """Helper to determine and initialize the correct window operation for time series."""
         if self.window_type == 'ewm':
-            # Returns Rolling GroupBy object
             return g.ewm(span=self.window_size)
         elif self.window_type == 'rolling':
-            # Returns Rolling GroupBy object
             return g.rolling(window=self.window_size)
         elif self.window_type == 'expanding':
-            # Returns Expanding GroupBy object
             return g.expanding()
         else:
             raise ValueError(f"Unsupported window type: {self.window_type} for axis 'ts'. "
-                             f"Must be 'rolling', 'expanding', or 'fixed'.")
+                             f"Must be 'rolling', 'expanding', or 'ewm'.")
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         """
-        Public interface for applying the skew factor.
+        Public interface for applying the liquidity factor.
         Performs checks and prepares data before calling the internal _transform method.
         """
         if not self._is_fitted:
@@ -125,22 +124,14 @@ class LiquidityFactor(Factor, ABC):
 
     def _transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         """
-        Applies the full LowRiskFactor computation pipeline.
-
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data containing the required columns.
-
-        Returns
-        -------
-        pd.DataFrame
-            A DataFrame containing the computed low risk factor.
+        Applies the full LiquidityFactor computation pipeline.
         """
         df = X.copy()
 
         # compute liquidity
         liq_df = self._compute_liquidity(df)
+        if self.sign_flip:
+            liq_df = -liq_df
 
         # add to original df honoring subclass output_col when defined
         out_col = getattr(self, "output_col", None) or self._generate_name()

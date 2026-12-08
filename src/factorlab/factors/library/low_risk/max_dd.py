@@ -61,59 +61,67 @@ class MaxDD(Factor):
 
     def _compute_single_asset(self, s: pd.Series) -> pd.Series:
         s = s.astype(float)
-        if self.is_price:
-            wealth = s.where(s > 0.0, np.nan)
-        elif self.ret_type == "simple":
-            wealth = (1.0 + s.clip(lower=-1.0)).cumprod()
-        else:
-            wealth = np.exp(s.cumsum())
-
-        w_arr = wealth.to_numpy(dtype=float)
-        n = len(w_arr)
+        n = len(s)
         if n == 0:
             return pd.Series(dtype=float, index=s.index)
 
-        if self.window_type == "expanding":
-            peak = pd.Series(w_arr, index=s.index).expanding(min_periods=1).max()
-            if not self.is_price:
-                peak = peak.clip(lower=1.0)
-            dd = (wealth / peak.replace(0.0, np.nan)) - 1.0
-            return dd.expanding(min_periods=1).min()
+        if self.is_price:
+            lw = np.log(s.where(s > 0.0, np.nan)).to_numpy(dtype=float)
+            wiped_mask = np.zeros(n, dtype=bool)
+        elif self.ret_type == "simple":
+            r_c = s.clip(lower=-1.0)
+            wiped_bar = (r_c <= -1.0).to_numpy(dtype=bool)
+            wiped_mask = np.maximum.accumulate(wiped_bar)
+            log_r = np.log1p(r_c.where(r_c > -1.0, np.nan))
+            lw = log_r.cumsum().to_numpy(dtype=float)
+            lw = np.where(wiped_mask & s.notna().to_numpy(dtype=bool), -np.inf, lw)
+        else:
+            lw = s.cumsum().to_numpy(dtype=float)
+            wiped_mask = np.zeros(n, dtype=bool)
 
-        # Exact window-local rolling MaxDD over [t - W + 1 .. t]:
-        # - For prices (is_price=True): window contains W prices [t-W+1 .. t]
-        # - For returns (is_price=False): window of W returns starts from forward-filled entry wealth w_{t-W} (w_{-1} = 1.0)
+        def _dd_from_lw(vals: np.ndarray, rmax: np.ndarray) -> np.ndarray:
+            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+                diff = vals - rmax
+                res = np.expm1(diff)
+            res = np.where((vals == -np.inf) & np.isfinite(rmax), -1.0, res)
+            res = np.where(~np.isfinite(rmax) | np.isnan(vals), np.nan, res)
+            return res
+
+        if self.window_type == "expanding":
+            valid_lw = ~np.isnan(lw)
+            run_max = np.maximum.accumulate(np.where(valid_lw, lw, -np.inf))
+            if not self.is_price:
+                run_max = np.maximum(run_max, 0.0)
+            dd_arr = _dd_from_lw(lw, run_max)
+            return pd.Series(dd_arr, index=s.index, dtype=float).expanding(min_periods=1).min()
+
         W = self.window_size
         out = np.full(n, np.nan, dtype=float)
         prefix_end = min(W - 1, n)
         for t in range(prefix_end):
-            sub = w_arr[: t + 1] if self.is_price else np.concatenate([[1.0], w_arr[: t + 1]])
-            valid = sub[np.isfinite(sub) & (sub > 0.0 if self.is_price else sub >= 0.0)]
+            sub = lw[: t + 1] if self.is_price else np.concatenate([[0.0], lw[: t + 1]])
+            valid = sub[~np.isnan(sub)]
             if len(valid) > 0:
                 rmax = np.maximum.accumulate(valid)
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    dds = np.where(rmax > 0.0, (valid / rmax) - 1.0, np.nan)
+                dds = _dd_from_lw(valid, rmax)
                 body = dds if self.is_price else dds[1:]
                 fin = body[np.isfinite(body)]
                 out[t] = float(np.min(fin)) if len(fin) > 0 else np.nan
 
         if n >= W:
             if self.is_price:
-                wins = sliding_window_view(w_arr, W)
-                valid_mask = np.isfinite(wins) & (wins > 0.0)
+                wins = sliding_window_view(lw, W)
+                valid_mask = ~np.isnan(wins)
                 run_max = np.maximum.accumulate(np.where(valid_mask, wins, -np.inf), axis=1)
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    dd_win = np.where(valid_mask & (run_max > 0.0), (wins / run_max) - 1.0, np.nan)
+                dd_win = _dd_from_lw(wins, run_max)
             else:
-                # Forward-fill ONLY the prepended entry-equity reference so an internal NaN never erases pre-gap wealth
-                w_ffill = pd.Series(w_arr).ffill().fillna(1.0).to_numpy(dtype=float)
-                entry_ref = np.concatenate([[1.0], w_ffill[:-1]])
-                wins_body = sliding_window_view(w_arr, W)
+                lw_ffill = pd.Series(lw).ffill().fillna(0.0).to_numpy(dtype=float)
+                entry_ref = np.concatenate([[0.0], lw_ffill[:-1]])
+                wins_body = sliding_window_view(lw, W)
                 wins = np.column_stack([entry_ref[: len(wins_body)], wins_body])
-                valid_mask = np.isfinite(wins) & (wins >= 0.0)
+                valid_mask = ~np.isnan(wins)
                 run_max = np.maximum.accumulate(np.where(valid_mask, wins, -np.inf), axis=1)
-                with np.errstate(divide="ignore", invalid="ignore"):
-                    dd_win = np.where(valid_mask & (run_max > 0.0), (wins / run_max) - 1.0, np.nan)[:, 1:]
+                dd_win = _dd_from_lw(wins, run_max)[:, 1:]
             has_any = np.any(np.isfinite(dd_win), axis=1)
             mdd_tail = np.full(len(wins), np.nan, dtype=float)
             if has_any.any():

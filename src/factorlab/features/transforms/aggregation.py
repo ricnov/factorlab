@@ -42,6 +42,8 @@ class WeightedSum(BaseTransform):
     def fit(self, X: pd.DataFrame, y=None) -> 'WeightedSum':
         """Stateless fit: validates input columns and marks the transform as fitted."""
         df_input = to_dataframe(X)
+        if not isinstance(df_input.index, pd.MultiIndex):
+            raise ValueError("WeightedSum requires a MultiIndex DataFrame (date, ticker).")
         self.validate_inputs(df_input)
         self._is_fitted = True
         return self
@@ -56,6 +58,8 @@ class WeightedSum(BaseTransform):
 
         # validate and create copy
         df_input = to_dataframe(X).copy(deep=True)
+        if not isinstance(df_input.index, pd.MultiIndex):
+            raise ValueError("WeightedSum requires a MultiIndex DataFrame (date, ticker).")
         self.validate_inputs(df_input)
 
         # transform and return
@@ -77,7 +81,7 @@ class WeightedSum(BaseTransform):
         # weighted values
         weighted_values = df[self.input_col] * df[self.weight_col]
 
-        # weighted sum
-        df[self.output_col] = weighted_values.groupby(level=0).transform('sum')
+        # weighted sum preserving NaN when an entire date cross-section is NaN
+        df[self.output_col] = weighted_values.groupby(level=0).transform(lambda s: s.sum(min_count=1))
 
         return df

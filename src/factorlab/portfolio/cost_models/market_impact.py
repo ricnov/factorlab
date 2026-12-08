@@ -57,8 +57,27 @@ class SquareRootImpactModel(CostModelBase):
             raise ValueError("max_participation must be strictly positive when specified.")
 
         super().__init__(name="SquareRootImpactModel")
-        self.volatilities = volatilities.sort_index() if isinstance(volatilities, pd.DataFrame) else volatilities
-        self.adv = adv.sort_index() if isinstance(adv, pd.DataFrame) else adv
+        if isinstance(volatilities, pd.DataFrame):
+            self.volatilities = (
+                volatilities.iloc[:, 0].sort_index().unstack(level=1).sort_index()
+                if isinstance(volatilities.index, pd.MultiIndex)
+                else volatilities.sort_index()
+            )
+        elif isinstance(volatilities, pd.Series) and isinstance(volatilities.index, pd.MultiIndex):
+            self.volatilities = volatilities.sort_index().unstack(level=1).sort_index()
+        else:
+            self.volatilities = volatilities
+
+        if isinstance(adv, pd.DataFrame):
+            self.adv = (
+                adv.iloc[:, 0].sort_index().unstack(level=1).sort_index()
+                if isinstance(adv.index, pd.MultiIndex)
+                else adv.sort_index()
+            )
+        elif isinstance(adv, pd.Series) and isinstance(adv.index, pd.MultiIndex):
+            self.adv = adv.sort_index().unstack(level=1).sort_index()
+        else:
+            self.adv = adv
         self.impact_coeff = float(impact_coeff)
         self.permanent_impact_coeff = float(permanent_impact_coeff)
         self.exponent = float(exponent)
@@ -108,7 +127,7 @@ class SquareRootImpactModel(CostModelBase):
                     prior = stored.loc[:lookup_date]
                     source = prior.iloc[-1] if not prior.empty else None
                 else:
-                    source = stored.iloc[-1]
+                    source = None
             else:
                 source = stored
 

@@ -44,9 +44,14 @@ class Returns(BaseTransform):
         """Required input columns for this transform, delegated to the specific return transformer."""
         return self._transformer.inputs
 
+    @property
+    def output_col(self) -> str:
+        return self._transformer.output_col
+
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'Returns':
         """Fit the delegated return transformer. For stateless transforms, marks as fitted."""
         self._transformer.fit(X, y)
+        self._fitted_params = self._transformer._fitted_params
         self._is_fitted = True
         return self
 
@@ -76,11 +81,13 @@ class Difference(BaseTransform):
         Number of periods to lag.
     """
     def __init__(self, input_col: str = 'close', output_col: str = 'diff', lags: int = 1):
+        if int(lags) < 1:
+            raise ValueError("lags must be >= 1.")
         super().__init__(name="Difference")
 
         self.input_col = input_col
         self.output_col = output_col
-        self.lags = lags
+        self.lags = int(lags)
 
     @property
     def inputs(self) -> List[str]:
@@ -110,7 +117,7 @@ class Difference(BaseTransform):
         """
         # Sort chronologically before differencing and align back to original index
         s_sorted = df_input[self.input_col].sort_index()
-        result = grouped(s_sorted.to_frame()).diff(self.lags).squeeze()
+        result = grouped(s_sorted.to_frame()).diff(self.lags)[self.input_col]
 
         df_input[self.output_col] = result.reindex(df_input.index)
         return df_input
@@ -144,11 +151,13 @@ class LogReturn(BaseTransform):
         Number of periods to lag.
     """
     def __init__(self, input_col: str = 'close', output_col: str = 'ret', lags: int = 1):
+        if int(lags) < 1:
+            raise ValueError("lags must be >= 1.")
         super().__init__(name="LogReturn")
 
         self.input_col = input_col
         self.output_col = output_col
-        self.lags = lags
+        self.lags = int(lags)
 
     @property
     def inputs(self) -> List[str]:
@@ -219,11 +228,13 @@ class PctChange(BaseTransform):
         Number of periods to lag.
     """
     def __init__(self, input_col: str = 'close', output_col: str = 'ret', lags: int = 1):
+        if int(lags) < 1:
+            raise ValueError("lags must be >= 1.")
         super().__init__(name="PctChange")
 
         self.input_col = input_col
         self.output_col = output_col
-        self.lags = lags
+        self.lags = int(lags)
 
     @property
     def inputs(self) -> List[str]:
@@ -254,7 +265,7 @@ class PctChange(BaseTransform):
         s_sorted = df_input[self.input_col].sort_index()
         result = grouped(s_sorted.to_frame()).pct_change(
             periods=self.lags, fill_method=None
-        ).squeeze().replace([np.inf, -np.inf], np.nan)
+        )[self.input_col].replace([np.inf, -np.inf], np.nan)
 
         df_input[self.output_col] = result.reindex(df_input.index)
         return df_input
@@ -333,7 +344,13 @@ class CumulativeReturn(BaseTransform):
                 )
 
             def _get_base(g: pd.Series) -> pd.Series:
-                val = float(g.iloc[self.base_index]) if len(g) > self.base_index else np.nan
+                if len(g) <= self.base_index:
+                    val = np.nan
+                else:
+                    val = float(g.iloc[self.base_index])
+                    if self.base_index == 0 and np.isnan(val):
+                        valid_g = g.dropna()
+                        val = float(valid_g.iloc[0]) if len(valid_g) > 0 else np.nan
                 return pd.Series(val, index=g.index, dtype="float64")
 
             base = price_series.groupby(level=1, group_keys=False).apply(_get_base)
@@ -342,7 +359,10 @@ class CumulativeReturn(BaseTransform):
                 raise IndexError(
                     f"base_index {self.base_index} out of bounds for DataFrame of length {len(price_series)}"
                 )
-            base_val = price_series.iloc[self.base_index]
+            base_val = float(price_series.iloc[self.base_index])
+            if self.base_index == 0 and np.isnan(base_val):
+                valid_s = price_series.dropna()
+                base_val = float(valid_s.iloc[0]) if len(valid_s) > 0 else np.nan
             base = pd.Series([base_val] * len(price_series), index=price_series.index, dtype="float64")
 
         base = base.replace(0.0, np.nan)
@@ -430,7 +450,8 @@ class TotalReturn(BaseTransform):
         tr = df_input[self.ret_col] - df_input[self.financing_col]
 
         if self.dividend_col is not None:
-            tr += df_input[self.dividend_col]
+            div = df_input[self.dividend_col].fillna(0.0).where(tr.notna(), np.nan)
+            tr = tr + div
 
         df_input[self.output_col] = tr
         return df_input

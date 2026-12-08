@@ -32,29 +32,45 @@ class WindowSmoother(BaseTransform):
         Additional arguments passed to the pandas window method (e.g., `min_periods` for rolling).
     """
 
+    _WIN_FCN_KWARGS = {"std", "beta", "power", "width", "sym", "tau"}
+
     def __init__(self,
                  input_cols: Union[str, List[str]] = 'close',
                  output_cols: Union[str, List[str]] = None,
                  window_type: str = 'rolling',
                  window_size: int = 30,
                  central_tendency: str = 'mean',
-
                  window_fcn: Optional[str] = None,
                  lags: int = 0,
                  **kwargs):
+        if int(lags) < 0:
+            raise ValueError("lags must be >= 0 (negative lags introduce future lookahead).")
+        if window_fcn is not None and central_tendency == 'median':
+            raise ValueError("Custom window_fcn is not supported with central_tendency='median'.")
         super().__init__(name="WindowSmoother", description="Applies rolling, expanding, or ewm smoothing.")
 
-        self.input_cols = input_cols if isinstance(input_cols, list) else [input_cols]
+        kw = dict(kwargs)
+        if "input_col" in kw:
+            input_cols = kw.pop("input_col")
+        if "output_col" in kw and output_cols is None:
+            output_cols = kw.pop("output_col")
+
+        self.input_cols = list(input_cols) if isinstance(input_cols, (list, tuple)) else [input_cols]
         if output_cols is None:
             self.output_cols = [f"{col}_{window_type}_{central_tendency}_{window_size}" for col in self.input_cols]
         else:
-            self.output_cols = output_cols if isinstance(output_cols, list) else [output_cols]
+            self.output_cols = list(output_cols) if isinstance(output_cols, (list, tuple)) else [output_cols]
+        if len(self.input_cols) != len(self.output_cols):
+            raise ValueError(
+                f"Length of input_cols ({len(self.input_cols)}) must match output_cols ({len(self.output_cols)})."
+            )
         self.window_type = window_type
         self.window_size = window_size
         self.central_tendency = central_tendency
         self.window_fcn = window_fcn
-        self.lags = lags
-        self.kwargs = kwargs
+        self.lags = int(lags)
+        self.win_fcn_kwargs = {k: kw.pop(k) for k in list(kw.keys()) if k in self._WIN_FCN_KWARGS and window_fcn is not None}
+        self.kwargs = kw
 
     @property
     def inputs(self) -> List[str]:
@@ -106,20 +122,28 @@ class WindowSmoother(BaseTransform):
 
         # group only on sorted input_cols to avoid touching non-numeric metadata columns
         df_sub = df[self.input_cols].sort_index()
-        g = grouped(df_sub)
-
-        # window operation
-        window_op = self._get_window_op(g)
-
         # central tendency
         if self.central_tendency not in ['mean', 'median']:
             raise ValueError(f"Unsupported central_tendency: {self.central_tendency}. Must be 'mean' or 'median'.")
 
-        # smoothing
-        smooth_df = getattr(window_op, self.central_tendency)()
-
-        # drop level 0 if MultiIndex to align with original df
-        smooth_series = maybe_droplevel(smooth_df, level=0)
+        # pandas DataFrameGroupBy.rolling silently discards win_type; apply per-entity rolling kernel on MultiIndex
+        if multiindex and self.window_type == 'rolling' and self.window_fcn is not None:
+            parts = []
+            for _, grp in df_sub.groupby(level=1, sort=False):
+                win_op = grp.rolling(window=self.window_size, win_type=self.window_fcn, **self.kwargs)
+                if self.win_fcn_kwargs:
+                    parts.append(getattr(win_op, self.central_tendency)(**self.win_fcn_kwargs))
+                else:
+                    parts.append(getattr(win_op, self.central_tendency)())
+            smooth_series = pd.concat(parts).sort_index() if parts else df_sub.copy()
+        else:
+            g = grouped(df_sub)
+            window_op = self._get_window_op(g)
+            if self.window_fcn is not None and self.win_fcn_kwargs:
+                smooth_df = getattr(window_op, self.central_tendency)(**self.win_fcn_kwargs)
+            else:
+                smooth_df = getattr(window_op, self.central_tendency)()
+            smooth_series = maybe_droplevel(smooth_df, level=0)
 
         # lagging
         if self.lags > 0:

@@ -55,7 +55,8 @@ class Rank(BaseTransform):
                  window_type: str = 'expanding',
                  window_size: int = 30,
                  min_periods: int = 2,
-                 target_col: Optional[str] = None):
+                 target_col: Optional[str] = None,
+                 cs_cols: Optional[list[str]] = None):
         super().__init__(name="Rank", description="Ranks values along time or cross-section.")
 
         self.input_col = target_col if target_col is not None else input_col
@@ -65,6 +66,7 @@ class Rank(BaseTransform):
         self.window_type = window_type
         self.window_size = window_size
         self.min_periods = min_periods
+        self.cs_cols = list(cs_cols) if cs_cols is not None else None
 
     @property
     def inputs(self):
@@ -135,6 +137,8 @@ class Rank(BaseTransform):
                         arr = df[self.input_col].to_numpy(dtype="float64")
                         df[self.output_col] = _searchsorted_rank(arr, ref, pct=self.percentile)
                         return df
+                    else:
+                        raise ValueError("Index structure (MultiIndex vs SingleIndex) does not match fitted Rank parameters.")
 
             df_sub = df[[self.input_col]].sort_index()
             g = grouped(df_sub)
@@ -157,8 +161,17 @@ class Rank(BaseTransform):
             if multiindex:
                 df[self.output_col] = df.groupby(level=0)[self.input_col].rank(pct=self.percentile).astype("float64")
             else:
-                num_cols = df.select_dtypes(include=[np.number]).columns
-                ranked = df[num_cols].rank(axis=1, pct=self.percentile)
+                if self.cs_cols is not None:
+                    cols = [c for c in self.cs_cols if c in df.columns]
+                else:
+                    num_cols = list(df.select_dtypes(include=[np.number]).columns)
+                    exclude = {self.output_col}
+                    if self.input_col not in {"volume", "notional_value"}:
+                        exclude.update({"volume", "notional_value"})
+                    cols = [c for c in num_cols if c not in exclude]
+                if self.input_col not in cols and self.input_col in df.columns:
+                    cols.append(self.input_col)
+                ranked = df[cols].rank(axis=1, pct=self.percentile)
                 df[self.output_col] = ranked[self.input_col].astype("float64")
             return df
 

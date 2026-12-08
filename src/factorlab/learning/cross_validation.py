@@ -48,33 +48,46 @@ class PurgedKFold:
         unique_dates: pd.DatetimeIndex,
         eval_times: Optional[pd.Series],
     ) -> pd.DatetimeIndex:
-        if eval_times is not None:
-            if isinstance(eval_times, pd.Series):
-                if eval_times.index.equals(X.index):
-                    aligned = eval_times
-                elif len(eval_times.index.intersection(X.index)) > 0:
-                    aligned = eval_times.reindex(X.index)
-                elif len(eval_times) == len(X):
-                    aligned = eval_times
-                else:
-                    raise ValueError("eval_times length/index does not match X.")
-                t1_idx = pd.DatetimeIndex(aligned.to_numpy()).fillna(unique_dates[-1])
-            else:
-                if len(eval_times) != len(X):
-                    raise ValueError("eval_times length must match X.")
-                t1_idx = pd.DatetimeIndex(eval_times).fillna(unique_dates[-1])
-            # Preserve timezone (e.g. UTC crypto panels) before comparing asi8
-            if timestamps.tz is not None:
-                if t1_idx.tz is None:
-                    t1_idx = t1_idx.tz_localize(timestamps.tz)
-                else:
-                    t1_idx = t1_idx.tz_convert(timestamps.tz)
-            elif t1_idx.tz is not None:
-                t1_idx = t1_idx.tz_localize(None)
-            # Guarantee causal t1 >= timestamps
-            return pd.DatetimeIndex(np.maximum(t1_idx.asi8, timestamps.asi8), tz=timestamps.tz)
         date_pos = unique_dates.searchsorted(timestamps)
-        return unique_dates[np.minimum(date_pos + self.horizon, len(unique_dates) - 1)]
+        default_t1 = unique_dates[np.minimum(date_pos + self.horizon, len(unique_dates) - 1)]
+        if eval_times is None:
+            return default_t1
+
+        if isinstance(eval_times, pd.Series):
+            if eval_times.index.equals(X.index):
+                aligned = eval_times
+            elif len(eval_times.index.intersection(X.index)) > 0:
+                aligned = eval_times.reindex(X.index)
+            elif len(eval_times) == len(X):
+                aligned = eval_times
+            else:
+                raise ValueError("eval_times length/index does not match X.")
+            t1_idx = pd.DatetimeIndex(aligned.to_numpy())
+        else:
+            if len(eval_times) != len(X):
+                raise ValueError("eval_times length must match X.")
+            t1_idx = pd.DatetimeIndex(eval_times)
+
+        # Align timezone to timestamps before filling NaT or comparing (Pandas 3.x unit-safe)
+        if timestamps.tz is not None:
+            if t1_idx.tz is None:
+                t1_idx = t1_idx.tz_localize(timestamps.tz)
+            else:
+                t1_idx = t1_idx.tz_convert(timestamps.tz)
+        elif t1_idx.tz is not None:
+            t1_idx = t1_idx.tz_localize(None)
+
+        # Align datetime resolution (e.g. datetime64[us] vs datetime64[ns]) without raw .asi8 ns cast
+        ts_unit = getattr(timestamps.dtype, "unit", None)
+        if ts_unit is not None and hasattr(t1_idx, "as_unit"):
+            t1_idx = t1_idx.as_unit(ts_unit)
+
+        t1_s = pd.Series(t1_idx, index=np.arange(len(timestamps)))
+        def_s = pd.Series(default_t1, index=np.arange(len(timestamps)))
+        ts_s = pd.Series(timestamps, index=np.arange(len(timestamps)))
+        t1_filled = t1_s.fillna(def_s)
+        t1_causal = t1_filled.where(t1_filled >= ts_s, ts_s)
+        return pd.DatetimeIndex(t1_causal)
 
     @staticmethod
     def _embargo_end_date(
@@ -84,9 +97,23 @@ class PurgedKFold:
         t1_pos = int(np.clip(unique_dates.searchsorted(test_max_t1, side="right") - 1, 0, len(unique_dates) - 1))
         return unique_dates[min(t1_pos + embargo_steps, len(unique_dates) - 1)]
 
+    @staticmethod
+    def _coerce_groups_eval_times(groups, eval_times):
+        if eval_times is None and groups is not None:
+            if isinstance(groups, pd.DatetimeIndex) or (
+                isinstance(groups, (pd.Series, np.ndarray)) and pd.api.types.is_datetime64_any_dtype(groups)
+            ):
+                return groups
+        return eval_times
+
     def split(
-        self, X: Union[pd.DataFrame, pd.Series], y=None, eval_times: Optional[pd.Series] = None
+        self,
+        X: Union[pd.DataFrame, pd.Series],
+        y=None,
+        groups=None,
+        eval_times: Optional[pd.Series] = None,
     ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+        eval_times = self._coerce_groups_eval_times(groups, eval_times)
         timestamps = self._extract_timestamps(X)
         unique_dates = pd.DatetimeIndex(timestamps.unique()).sort_values()
         n_dates = len(unique_dates)
@@ -148,8 +175,13 @@ class CombinatorialPurgedCV(PurgedKFold):
         return paths
 
     def split(
-        self, X: Union[pd.DataFrame, pd.Series], y=None, eval_times: Optional[pd.Series] = None
+        self,
+        X: Union[pd.DataFrame, pd.Series],
+        y=None,
+        groups=None,
+        eval_times: Optional[pd.Series] = None,
     ) -> Iterator[Tuple[np.ndarray, np.ndarray]]:
+        eval_times = self._coerce_groups_eval_times(groups, eval_times)
         timestamps = self._extract_timestamps(X)
         unique_dates = pd.DatetimeIndex(timestamps.unique()).sort_values()
         n_dates = len(unique_dates)

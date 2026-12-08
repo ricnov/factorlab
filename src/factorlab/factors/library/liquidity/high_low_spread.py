@@ -50,57 +50,52 @@ class HighLowSpreadEstimator(LiquidityFactor):
 
     def _compute_liquidity(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Computes the high-low spread estimator.
-
-        Parameters
-        ----------
-        df: pd.DataFrame
-            The input DataFrame containing the required high, low, and close price columns.
-
-        Returns
-        -------
-        pd.Series
-            A Series with the computed high-low spread estimates in the specified output column.
-
+        Computes the high-low spread estimator per asset on active trading bars.
         """
-
         is_multi = isinstance(df.index, pd.MultiIndex)
         df_sorted = df[[self.high_col, self.low_col, self.close_col]].sort_index().astype(float)
-        df_unstacked = df_sorted.unstack() if is_multi else df_sorted
 
-        high = df_unstacked[self.high_col].where(lambda x: x > 0.0, np.nan)
-        low = df_unstacked[self.low_col].where(lambda x: x > 0.0, np.nan)
-        close = df_unstacked[self.close_col].where(lambda x: x > 0.0, np.nan)
+        valid_bar = (
+            (df_sorted[self.high_col] > 0.0)
+            & (df_sorted[self.low_col] > 0.0)
+            & (df_sorted[self.close_col] > 0.0)
+            & (df_sorted[self.high_col] >= df_sorted[self.low_col])
+        )
+        high = df_sorted[self.high_col].where(valid_bar, np.nan)
+        low = df_sorted[self.low_col].where(valid_bar, np.nan)
+        close = df_sorted[self.close_col].where(valid_bar, np.nan)
 
-        prev_high = high.shift(1)
-        prev_low = low.shift(1)
-        prev_close = close.shift(1)
+        def _cs_single(h: pd.Series, l: pd.Series, c: pd.Series) -> pd.Series:
+            valid_idx = h.notna() & l.notna() & c.notna()
+            hc, lc, cc = h[valid_idx], l[valid_idx], c[valid_idx]
+            if len(hc) < 2:
+                return pd.Series(np.nan, index=h.index, dtype="float64")
+            ph, pl, pc = hc.shift(1), lc.shift(1), cc.shift(1)
+            gap_up = (lc - pc).clip(lower=0.0)
+            gap_down = (pc - hc).clip(lower=0.0)
+            h_adj = hc - gap_up + gap_down
+            l_adj = lc - gap_up + gap_down
 
-        # Corwin & Schultz (2012, Sec. I.E): adjust day t high/low for overnight gap vs C_{t-1}
-        # ONLY when forming the 2-day range G; keep single-day log(H_t / L_t) unadjusted in B.
-        gap_up = (low - prev_close).clip(lower=0.0)
-        gap_down = (prev_close - high).clip(lower=0.0)
-        high_adj = high - gap_up + gap_down
-        low_adj = low - gap_up + gap_down
+            h_2d = np.maximum(ph, h_adj)
+            l_2d = np.minimum(pl, l_adj).where(lambda x: x > 0.0, np.nan)
 
-        high_2d = np.maximum(prev_high, high_adj)
-        low_2d = np.minimum(prev_low, low_adj).where(lambda x: x > 0.0, np.nan)
+            B = (np.log(hc / lc)) ** 2 + (np.log(ph / pl)) ** 2
+            G = (np.log(h_2d / l_2d)) ** 2
 
-        B = (np.log(high / low)) ** 2 + (np.log(prev_high / prev_low)) ** 2
-        G = (np.log(high_2d / low_2d)) ** 2
-
-        denom = 3.0 - 2.0 * np.sqrt(2.0)
-        alpha = (np.sqrt(2.0 * B) - np.sqrt(B)) / denom - np.sqrt(G / denom)
-        alpha = np.clip(alpha, 0.0, None)
-
-        S = (2.0 * (np.exp(alpha) - 1.0)) / (1.0 + np.exp(alpha))
-
-        if self.smooth:
-            S = self._get_ts_window_op(S).mean()
+            denom = 3.0 - 2.0 * np.sqrt(2.0)
+            alpha = (np.sqrt(2.0 * B) - np.sqrt(B)) / denom - np.sqrt(G / denom)
+            alpha = np.clip(alpha, 0.0, None)
+            s_est = (2.0 * (np.exp(alpha) - 1.0)) / (1.0 + np.exp(alpha))
+            if self.smooth:
+                s_est = self._get_ts_window_op(s_est).mean()
+            return s_est.reindex(h.index)
 
         if is_multi:
-            S = S.stack(future_stack=True).reindex(df.index).rename(self.output_col)
+            parts = []
+            for _, grp in pd.DataFrame({"h": high, "l": low, "c": close}).groupby(level=1, sort=False):
+                parts.append(_cs_single(grp["h"], grp["l"], grp["c"]))
+            S = pd.concat(parts).reindex(df.index).rename(self.output_col) if parts else pd.Series(dtype="float64", index=df.index, name=self.output_col)
         else:
-            S = S.reindex(df.index).rename(self.output_col)
+            S = _cs_single(high, low, close).reindex(df.index).rename(self.output_col)
 
         return S

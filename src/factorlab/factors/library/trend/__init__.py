@@ -14,5 +14,6 @@ from factorlab.factors.library.trend.triple_ewma_diff import TripleEWMADifferenc
 from factorlab.factors.library.trend.energy import Energy
 from factorlab.factors.library.trend.snr import SNR
 from factorlab.factors.library.trend.adx import ADX
+from factorlab.factors.library.trend.trend import Trend
 
-__all__ = ['Breakout', 'PriceMomentum', 'EWMA', 'Divergence', 'TimeTrend', 'PriceAcceleration', 'AlphaMomentum', 'IdiosyncraticEWMA', 'RSI', 'Stochastic', 'Intensity', 'MWDifference', 'TripleEWMADifference', 'Energy', 'SNR', 'ADX']
+__all__ = ['Trend', 'Breakout', 'PriceMomentum', 'EWMA', 'Divergence', 'TimeTrend', 'PriceAcceleration', 'AlphaMomentum', 'IdiosyncraticEWMA', 'RSI', 'Stochastic', 'Intensity', 'MWDifference', 'TripleEWMADifference', 'Energy', 'SNR', 'ADX']

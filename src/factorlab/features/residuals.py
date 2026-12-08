@@ -15,6 +15,8 @@ class RollingOLSFeatureBase(BaseTransform):
     def __init__(self, target_col: str, feature_col: str, output_col: str, window_size: int = 60, window_type: str = "rolling", name: str = "RollingOLS", description: str = ""):
         if window_type not in {"rolling", "expanding"}:
             raise ValueError("window_type must be 'rolling' or 'expanding'.")
+        if int(window_size) < 2:
+            raise ValueError("window_size must be >= 2.")
         super().__init__(name=name, description=description)
         self.target_col = target_col
         self.feature_col = feature_col
@@ -58,6 +60,8 @@ class Residuals(RollingOLSFeatureBase):
     """Fixed Residuals feature: string name/description + SingleIndex & MultiIndex."""
 
     def __init__(self, target_col: str, feature_col: str, output_col: str = "residual", model: str = "linear", window_type: str = "rolling", window_size: int = 60, incl_alpha: bool = False):
+        if model != "linear":
+            raise ValueError(f"Unsupported model '{model}'. Only 'linear' is supported.")
         super().__init__(target_col=target_col, feature_col=feature_col, output_col=output_col, window_size=window_size, window_type=window_type, name="Residual", description="Rolling/expanding OLS residuals.")
         self.model = model
         self.window_type = window_type
@@ -89,6 +93,10 @@ class IdiosyncraticReturns(BaseTransform):
     def __init__(self, return_col: str = "ret", factor_cols: Union[str, List[str]] = "market", output_col: str = "idio_ret", model: str = "linear", incl_alpha: bool = True, window_type: str = "rolling", window_size: int = 60, **kwargs):
         if window_type not in {"rolling", "expanding"}:
             raise ValueError("window_type must be 'rolling' or 'expanding'.")
+        if model != "linear":
+            raise ValueError(f"Unsupported model '{model}'. Only 'linear' is supported.")
+        if int(window_size) < 2:
+            raise ValueError("window_size must be >= 2.")
         super().__init__(name="IdiosyncraticReturns", description="Multi-factor rolling/expanding idiosyncratic returns.")
         self.return_col = return_col
         self.factor_cols = [factor_cols] if isinstance(factor_cols, str) else list(factor_cols)
@@ -133,7 +141,10 @@ class IdiosyncraticReturns(BaseTransform):
             valid = np.isfinite(yw) & np.all(np.isfinite(xw), axis=1)
             if int(valid.sum()) < min_req or not (np.isfinite(y_arr[i]) and np.all(np.isfinite(x_arr[i]))):
                 continue
-            X_des = np.column_stack([np.ones(int(valid.sum())), xw[valid]])
+            xw_valid = xw[valid]
+            if np.any(np.std(xw_valid, axis=0, ddof=1) <= 1e-15):
+                continue
+            X_des = np.column_stack([np.ones(int(valid.sum())), xw_valid])
             coef, _, _, _ = np.linalg.lstsq(X_des, yw[valid], rcond=None)
             beta_ret = float(np.dot(x_arr[i], coef[1:]))
             out[i] = (y_arr[i] - beta_ret) if self.incl_alpha else (y_arr[i] - float(coef[0]) - beta_ret)

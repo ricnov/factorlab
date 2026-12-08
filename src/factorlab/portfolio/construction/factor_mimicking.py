@@ -21,16 +21,48 @@ except ImportError:
 
 def _lowdin_orthogonalize(factors_df: pd.DataFrame) -> pd.DataFrame:
     arr = factors_df.to_numpy(dtype=float)
+    if arr.shape[0] <= 1 or arr.shape[1] <= 1:
+        return factors_df.copy()
     mu = arr.mean(axis=0, keepdims=True)
     xc = arr - mu
-    cov = np.atleast_2d(0.5 * (np.cov(xc, rowvar=False) + np.cov(xc, rowvar=False).T))
-    std = np.sqrt(np.maximum(np.diag(cov), 0.0))
-    eigvals, eigvecs = np.linalg.eigh(cov)
+    std = np.std(xc, axis=0, ddof=1)
+    active = std > 1e-15
+    out = arr.copy()
+    if int(np.sum(active)) <= 1:
+        return pd.DataFrame(out, index=factors_df.index, columns=factors_df.columns)
+    z = xc[:, active] / std[active][None, :]
+    corr = np.atleast_2d(np.cov(z, rowvar=False, ddof=1))
+    corr = 0.5 * (corr + corr.T)
+    np.fill_diagonal(corr, 1.0)
+    eigvals, eigvecs = np.linalg.eigh(corr)
     tol = 1e-12 * max(float(np.max(eigvals)), 1e-30)
-    safe_eigs = np.where(eigvals > tol, eigvals, 1.0)
-    inv_sqrt = np.where(eigvals > tol, safe_eigs ** (-0.5), 0.0)
-    s_mat = eigvecs @ np.diag(inv_sqrt) @ eigvecs.T @ np.diag(std)
-    return pd.DataFrame(xc @ s_mat + mu, index=factors_df.index, columns=factors_df.columns)
+    inv_sqrt = np.where(eigvals > tol, np.maximum(eigvals, tol) ** (-0.5), 0.0)
+    c_inv_sqrt = eigvecs @ np.diag(inv_sqrt) @ eigvecs.T
+    z_orth = z @ c_inv_sqrt
+    out[:, active] = z_orth * std[active][None, :] + mu[:, active]
+    return pd.DataFrame(out, index=factors_df.index, columns=factors_df.columns)
+
+
+def _infer_ann_factor_from_dates(dates: pd.DatetimeIndex) -> int:
+    if not isinstance(dates, pd.DatetimeIndex) or len(dates) <= 1:
+        return 252
+    sorted_d = dates.unique().sort_values()
+    if len(sorted_d) <= 1:
+        return 252
+    med_sec = float(np.median((sorted_d[1:] - sorted_d[:-1]).total_seconds()))
+    if med_sec <= 0.0:
+        return 252
+    if med_sec < 86400.0 * 0.9:
+        return max(1, int(round((365.25 * 86400.0) / med_sec)))
+    if med_sec <= 86400.0 * 1.5:
+        return 365 if bool((sorted_d.day_of_week >= 5).any()) else 252
+    if med_sec <= 86400.0 * 10.0:
+        return 52
+    if med_sec <= 86400.0 * 45.0:
+        return 12
+    if med_sec <= 86400.0 * 120.0:
+        return 4
+    return 1
 
 
 def _estimate_cov(returns_df: pd.DataFrame, risk_estimator: str = "ledoit_wolf") -> np.ndarray:
@@ -80,6 +112,13 @@ class FMP:
 
         if isinstance(factors.index, pd.MultiIndex):
             fac_raw = factors.to_frame(name=factors.name or "factor") if isinstance(factors, pd.Series) else factors.copy()
+            if not fac_raw.empty:
+                max_nunique = int(fac_raw.groupby(level=0).nunique(dropna=True).max().max())
+                if max_nunique > 1:
+                    raise ValueError(
+                        "FMP expects time-series factor realizations (constant across tickers on each date); "
+                        "received cross-sectionally varying asset characteristics on a MultiIndex."
+                    )
             fac_df = fac_raw.sort_index().groupby(level=0).first()
         else:
             fac_df = factors.to_frame(name=factors.name or "factor") if isinstance(factors, pd.Series) else factors.copy()
@@ -117,8 +156,7 @@ class FMP:
         self.factor_cols = self.factors.columns.tolist()
 
         if self.ann_factor is None and isinstance(self.index, pd.DatetimeIndex) and len(self.index) > 1:
-            counts = pd.Series(1, index=self.index).groupby(self.index.year).count()
-            self.ann_factor = int(counts.max()) if len(counts) > 0 else 252
+            self.ann_factor = _infer_ann_factor_from_dates(self.index)
 
         self.betas: Optional[pd.DataFrame] = None
         self.idio_var: Optional[pd.Series] = None
@@ -158,11 +196,8 @@ class FMP:
                 cov_rf = (rc.T @ fc) / float(max(len(ret_win) - 1, 1))
                 W0 = inv_cov @ cov_rf
                 s_inv_1 = inv_cov @ ones
-                denom = float(ones.T @ s_inv_1)
-                W = W0 - (s_inv_1 @ (ones.T @ W0)) / denom if denom > 1e-30 else (W0 - W0.mean(axis=0, keepdims=True))
-                norms = np.sum(np.abs(W), axis=0, keepdims=True)
-                safe_n = np.where(norms > 1e-12, norms, 1.0)
-                return np.where(norms > 1e-12, W / safe_n, 0.0)
+                denom = float((ones.T @ s_inv_1).item())
+                return W0 - (s_inv_1 @ (ones.T @ W0)) / denom if denom > 1e-30 else (W0 - W0.mean(axis=0, keepdims=True))
 
             if can_jointly_constrain:
                 if self.method == "ols-csr":
@@ -352,11 +387,26 @@ class PortfolioAnalysis:
     def risk_attribution(self) -> pd.DataFrame:
         rows = {}
         for col in self.returns.columns:
-            cov_f = self._col_fac_cov[col]
+            y_s = self.returns[col]
+            mask = y_s.notna() & self.factors.notna().all(axis=1)
+            n_v = int(mask.sum())
+            if n_v < 2:
+                row = {f: 0.0 for f in self.factors.columns}
+                row["idiosyncratic"] = 0.0
+                row["ann_vol"] = np.nan
+                rows[col] = row
+                continue
+            y_v = y_s.loc[mask].to_numpy(dtype=float)
+            f_v = self.factors.loc[mask].to_numpy(dtype=float)
+            e_v = self._resids.loc[mask, col].to_numpy(dtype=float)
             b = self._betas.loc[col].to_numpy(dtype=float)
-            marg_var = b * (cov_f @ b)
-            idio_var = float(self._resids[col].dropna().var(ddof=1))
-            tot_var = float(np.sum(marg_var) + idio_var)
+            yc = y_v - np.mean(y_v)
+            fc = f_v - np.mean(f_v, axis=0, keepdims=True)
+            ec = e_v - np.mean(e_v)
+            denom = float(n_v - 1)
+            marg_var = b * ((fc.T @ yc) / denom)
+            idio_var = float(np.dot(ec, yc) / denom)
+            tot_var = float(np.dot(yc, yc) / denom)
             if np.isfinite(tot_var) and tot_var > 1e-30:
                 row = {f: float(marg_var[i] / tot_var) for i, f in enumerate(self.factors.columns)}
                 row["idiosyncratic"] = float(idio_var / tot_var)

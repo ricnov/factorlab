@@ -35,7 +35,7 @@ class ValueFactor(Factor, ABC):
                  price_col: str,
                  output_col: Optional[str] = None,
                  value_function: Optional[str] = None,
-                 sign_flip: bool = True,
+                 sign_flip: bool = False,
                  **kwargs):
 
         # Ensure name is set for subclass to override later
@@ -76,21 +76,27 @@ class ValueFactor(Factor, ABC):
 
     def _apply_value_function(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Applies the non-linear value function transformation to the fundamental column.
+        Applies the non-linear network/fundamental value function transformation to the fundamental column.
         """
         fund_col = self.fundamental_col
 
         if self.value_function is not None:
+            pos = df[fund_col].astype("float64").where(df[fund_col] > 0.0, np.nan)
             if self.value_function == 'Metcalfe':
-                df[fund_col] = df[fund_col] ** 2
+                df[fund_col] = pos ** 2
             elif self.value_function == 'Zipf':
-                # Use np.log for natural log, guarding against non-positive values
-                df[fund_col] = df[fund_col] * np.log(df[fund_col].clip(lower=1e-9))
+                df[fund_col] = pos * np.log1p(pos)
             elif self.value_function == 'Metcalfe_gen':
-                df[fund_col] = df[fund_col] ** 1.5
+                df[fund_col] = pos ** 1.5
             elif self.value_function == 'Metcalfe_sqrt':
-                # This is equivalent to absolute value: sqrt(x^2) = |x|
-                df[fund_col] = np.sqrt(df[fund_col] ** 2)
+                df[fund_col] = np.sqrt(pos)
+            elif self.value_function in {'Sarnoff', 'Sardoff'}:
+                df[fund_col] = pos
+            else:
+                raise ValueError(
+                    f"Unsupported value_function '{self.value_function}'. "
+                    "Must be one of {'Metcalfe', 'Zipf', 'Metcalfe_gen', 'Metcalfe_sqrt', 'Sarnoff', 'Sardoff'}."
+                )
 
         return df
 

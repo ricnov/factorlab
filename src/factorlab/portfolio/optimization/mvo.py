@@ -44,14 +44,21 @@ class MeanVarianceOptimizer(PortfolioOptimizerBase):
         fully_invested: bool = False,
         risk_estimator: str = "ledoit_wolf",
         solver: Optional[str] = None,
+        ic: Optional[float] = None,
         **kwargs: Any,
     ):
         if risk_aversion <= 0.0:
             raise ValueError("risk_aversion must be strictly positive.")
         if turnover_penalty < 0.0:
             raise ValueError("turnover_penalty must be >= 0.0.")
+        if min_weight > max_weight:
+            raise ValueError(f"min_weight ({min_weight}) must be <= max_weight ({max_weight}).")
         if dollar_neutral and min_weight >= 0.0:
             raise ValueError("dollar_neutral=True requires min_weight < 0.0.")
+        if dollar_neutral and max_weight <= 0.0:
+            raise ValueError("dollar_neutral=True requires max_weight > 0.0.")
+        if ic is not None and (isinstance(ic, bool) or not np.isfinite(float(ic)) or float(ic) <= 0.0):
+            raise ValueError("ic must be a finite positive float when specified.")
 
         kwargs.setdefault("risk_estimator_params", {})
         kwargs.setdefault("normalize_weights", False)
@@ -67,6 +74,7 @@ class MeanVarianceOptimizer(PortfolioOptimizerBase):
         self.dollar_neutral = bool(dollar_neutral)
         self.fully_invested = bool(fully_invested)
         self.solver = solver or "CLARABEL"
+        self.ic = float(ic) if ic is not None else None
 
         self._n_assets: Optional[int] = None
         self._asset_names: Optional[List[str]] = None
@@ -86,11 +94,16 @@ class MeanVarianceOptimizer(PortfolioOptimizerBase):
 
     def _effective_bounds(self, n_assets: int) -> tuple:
         lb, ub = self.min_weight, self.max_weight
-        if not self.dollar_neutral and self.fully_invested:
-            if lb * n_assets > self.budget + 1e-10 or ub * n_assets < self.budget - 1e-10:
-                warn(f"{self.name}: Bounds [{lb}, {ub}] infeasible for fully_invested n={n_assets}; relaxing.")
+        if not self.dollar_neutral:
+            if self.fully_invested:
+                if lb * n_assets > self.budget + 1e-10 or ub * n_assets < self.budget - 1e-10:
+                    warn(f"{self.name}: Bounds [{lb}, {ub}] infeasible for fully_invested n={n_assets}; relaxing.")
+                    lb = min(lb, self.budget / n_assets)
+                    ub = max(ub, self.budget / n_assets)
+            elif lb * n_assets > self.budget + 1e-10:
+                warn(f"{self.name}: Lower bound {lb} infeasible for budget={self.budget} with n={n_assets}; relaxing.")
                 lb = min(lb, self.budget / n_assets)
-                ub = max(ub, self.budget / n_assets)
+                ub = max(ub, lb)
         return lb, ub
 
     def _compute_estimators(self, returns: pd.DataFrame) -> Dict[str, Any]:
@@ -184,7 +197,7 @@ class MeanVarianceOptimizer(PortfolioOptimizerBase):
                 return res.x[:n] - res.x[n:]
 
         else:
-            w0 = np.full(n, self.budget / n, dtype=float)
+            w0 = np.clip(np.full(n, self.budget / n, dtype=float), lb, ub)
             b_type = "eq" if self.fully_invested else "ineq"
             res = minimize(
                 lambda w: float(self.risk_aversion * (w @ cov_s @ w) - (mu_s @ w)), w0, method="SLSQP",
@@ -206,7 +219,12 @@ class MeanVarianceOptimizer(PortfolioOptimizerBase):
         if signals is None:
             exp_ret = np.zeros(n_assets, dtype=float)
         else:
-            exp_ret = signals.reindex(asset_names).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
+            raw_sig = signals.reindex(asset_names).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
+            if self.ic is not None:
+                sigma_vec = np.sqrt(np.maximum(np.diag(cov_np), 0.0))
+                exp_ret = self.ic * sigma_vec * raw_sig
+            else:
+                exp_ret = raw_sig
         prev_w = (
             current_weights.reindex(asset_names).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
             if current_weights is not None else None
@@ -217,7 +235,8 @@ class MeanVarianceOptimizer(PortfolioOptimizerBase):
             avg_diag = float(np.mean(np.maximum(np.diag(cov_np), 0.0)))
             obj_scale = max(self.risk_aversion * avg_diag, float(np.max(np.abs(exp_ret))), self.turnover_penalty, 1e-30)
             weights = cp.Variable(n_assets)
-            obj_expr = self.risk_aversion * cp.quad_form(weights, cov_np / obj_scale) - ((exp_ret / obj_scale) @ weights)
+            cov_psd = cp.psd_wrap(0.5 * (cov_np + cov_np.T) / obj_scale)
+            obj_expr = self.risk_aversion * cp.quad_form(weights, cov_psd) - ((exp_ret / obj_scale) @ weights)
             if self.turnover_penalty > 0.0 and prev_w is not None:
                 obj_expr = obj_expr + (self.turnover_penalty / obj_scale) * cp.norm1(weights - prev_w)
             constraints = [weights >= lb, weights <= ub]

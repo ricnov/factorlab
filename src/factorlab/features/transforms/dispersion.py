@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from pandas.core.groupby import DataFrameGroupBy
 from typing import Union, Optional, Any
@@ -44,48 +45,87 @@ class Dispersion(BaseTransform):
 
     @property
     def inputs(self) -> list[str]:
-        """Required input columns for this transform, delegated to the specific return transformer."""
         return self._transformer.inputs
 
+    @property
+    def output_col(self) -> str:
+        return self._transformer.output_col
+
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> 'Dispersion':
-        """Fit the delegated return transformer. For stateless transforms, marks as fitted."""
         self._transformer.fit(X, y)
+        self._fitted_params = self._transformer._fitted_params
         self._is_fitted = True
         return self
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """Apply the delegated return transformation."""
         if not self._is_fitted:
-            raise RuntimeError("Returns transformer must be fitted before transform()")
+            raise RuntimeError("Dispersion transformer must be fitted before transform()")
         return self._transformer.transform(X)
 
 
+def _apply_fixed_dispersion(df: pd.DataFrame, output_col: str, fitted_val: Any, multiindex: bool) -> pd.DataFrame:
+    if multiindex and isinstance(fitted_val, pd.Series):
+        df[output_col] = pd.Series(
+            df.index.get_level_values(1).map(fitted_val).values,
+            index=df.index,
+            dtype="float64",
+        )
+    elif not multiindex and not isinstance(fitted_val, (pd.Series, pd.DataFrame, dict)):
+        df[output_col] = float(fitted_val)
+    else:
+        raise ValueError("Index structure (MultiIndex vs SingleIndex) does not match fitted dispersion parameters.")
+    return df
+
+
+def _compute_1d_window_mad(arr: np.ndarray, window_type: str, window_size: int, min_periods: int, norm_factor: float) -> np.ndarray:
+    """Exact causal per-window Median Absolute Deviation: median_{s in W_t} |x_s - median(W_t)| / norm_factor."""
+    import numpy as np
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    n = len(arr)
+    out = np.full(n, np.nan, dtype="float64")
+    min_p = max(1, int(min_periods))
+
+    if window_type == "rolling":
+        w = max(1, int(window_size))
+        for i in range(min_p - 1, min(w - 1, n)):
+            sub = arr[: i + 1]
+            v = sub[np.isfinite(sub)]
+            if len(v) >= min_p:
+                out[i] = float(np.median(np.abs(v - np.median(v)))) / norm_factor
+        if n >= w:
+            wins = sliding_window_view(arr, w)
+            all_fin = np.all(np.isfinite(wins), axis=1)
+            if np.any(all_fin):
+                clean_w = wins[all_fin]
+                meds = np.median(clean_w, axis=1, keepdims=True)
+                mads = np.median(np.abs(clean_w - meds), axis=1) / norm_factor
+                tail = np.full(len(wins), np.nan, dtype="float64")
+                tail[all_fin] = mads
+            else:
+                tail = np.full(len(wins), np.nan, dtype="float64")
+            for idx in np.where(~all_fin)[0]:
+                v = wins[idx][np.isfinite(wins[idx])]
+                if len(v) >= min_p:
+                    tail[idx] = float(np.median(np.abs(v - np.median(v)))) / norm_factor
+            out[w - 1 :] = tail
+        return out
+
+    if window_type == "expanding":
+        for i in range(min_p - 1, n):
+            sub = arr[: i + 1]
+            v = sub[np.isfinite(sub)]
+            if len(v) >= min_p:
+                out[i] = float(np.median(np.abs(v - np.median(v)))) / norm_factor
+        return out
+
+    raise ValueError(
+        f"Unsupported window type: {window_type} for MedianAbsoluteDeviation. Must be 'rolling', 'expanding', or 'fixed'."
+    )
+
+
 class StandardDeviation(BaseTransform):
-    """
-    Computes the standard deviation (volatility) over time series or cross-section.
-
-    Standard Deviation is a measure of the dispersion of a set of values from its mean.
-    This is a stateless transform and is fully compatible with the
-    fit/transform/fit_transform API for pipeline chaining.
-
-    Parameters
-    ----------
-    input_col: str, default 'ret'
-        Returns column to use when computing standard deviation.
-    output_col: str, default 'std'
-        Name of the output column to store the computed standard deviation.
-    axis: str, {'ts', 'cs'}, default 'ts'
-        Axis over which to compute the standard deviation:
-        'ts' (time series): Rolling, expanding, or fixed standard deviation per asset.
-        'cs' (cross-section): Standard deviation across assets at each point in time.
-    window_type: str, {'ewm', 'rolling', 'expanding', 'fixed'}, default 'rolling'
-        Type of window to apply the standard deviation calculation over for 'ts' axis.
-        'fixed' computes standard deviation over the entire time series.
-    window_size: int, default 30
-        Size of the window for rolling computations. Ignored if window_type is 'expanding' or 'fixed'.
-    min_periods: int, default 2
-        Minimum number of observations in the window required to have a value.
-    """
+    """Computes the standard deviation (volatility) over time series or cross-section."""
 
     def __init__(self,
                  input_col: str = 'ret',
@@ -111,7 +151,6 @@ class StandardDeviation(BaseTransform):
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'StandardDeviation':
-        """Fit transform: validates input and stores fixed-window parameters if applicable."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
         if self.axis == 'ts' and self.window_type == 'fixed':
@@ -123,7 +162,6 @@ class StandardDeviation(BaseTransform):
         return self
 
     def _get_ts_window_op(self, g: Union[pd.DataFrame, DataFrameGroupBy]) -> Any:
-        """Helper to determine and initialize the correct window operation for time series."""
         if self.window_type == 'ewm':
             return g.ewm(span=self.window_size, min_periods=self.min_periods)
         elif self.window_type == 'rolling':
@@ -132,13 +170,9 @@ class StandardDeviation(BaseTransform):
             return g.expanding(min_periods=self.min_periods)
         else:
             raise ValueError(f"Unsupported window type: {self.window_type} for axis 'ts'. "
-                             f"Must be 'rolling', 'expanding', or 'fixed'.")
+                             f"Must be 'ewm', 'rolling', 'expanding', or 'fixed'.")
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
-        """
-        Public interface for applying the standard deviation transformation.
-        Performs checks and prepares data before calling the internal _transform method.
-        """
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
@@ -147,32 +181,14 @@ class StandardDeviation(BaseTransform):
         return self._transform(df_input)
 
     def _transform(self, X: pd.DataFrame) -> pd.DataFrame:
-        """Core logic to apply the standard deviation transformation and append the new feature."""
         df = X
         multiindex = isinstance(df.index, pd.MultiIndex)
 
         if self.axis == 'ts':
             if self.window_type == 'fixed':
-                if 'fixed_std' in self._fitted_params:
-                    fitted_val = self._fitted_params['fixed_std']
-                    if multiindex and isinstance(fitted_val, pd.Series):
-                        df[self.output_col] = pd.Series(
-                            df.index.get_level_values(1).map(fitted_val).values,
-                            index=df.index,
-                            dtype="float64",
-                        )
-                    else:
-                        df[self.output_col] = float(fitted_val)
-                elif multiindex:
-                    fixed_std_series = df.groupby(level=1)[self.input_col].std()
-                    df[self.output_col] = pd.Series(
-                        df.index.get_level_values(1).map(fixed_std_series).values,
-                        index=df.index,
-                        dtype="float64",
-                    )
-                else:
-                    df[self.output_col] = float(df[self.input_col].std())
-                return df
+                if 'fixed_std' not in self._fitted_params:
+                    raise RuntimeError("StandardDeviation(window_type='fixed') missing fitted parameters.")
+                return _apply_fixed_dispersion(df, self.output_col, self._fitted_params['fixed_std'], multiindex)
 
             df_sub = df[[self.input_col]].sort_index()
             g = grouped(df_sub)
@@ -193,9 +209,7 @@ class StandardDeviation(BaseTransform):
 
 
 class Quantile(BaseTransform):
-    """
-    Computes quantiles over time series or cross-section.
-    """
+    """Computes quantiles over time series or cross-section."""
 
     def __init__(self,
                  input_col: str = 'ret',
@@ -220,9 +234,10 @@ class Quantile(BaseTransform):
         return [self.input_col]
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Quantile':
-        """Fit transform: validates input and stores fixed-window parameters if applicable."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
+        if self.axis == 'ts' and self.window_type == 'ewm':
+            raise ValueError("window_type='ewm' is not supported for Quantile; use 'rolling', 'expanding', or 'fixed'.")
         if self.axis == 'ts' and self.window_type == 'fixed':
             if isinstance(df_input.index, pd.MultiIndex):
                 self._fitted_params['fixed_q'] = df_input.groupby(level=1)[self.input_col].quantile(self.q)
@@ -232,7 +247,6 @@ class Quantile(BaseTransform):
         return self
 
     def _get_ts_window_op(self, g: Union[pd.DataFrame, DataFrameGroupBy]) -> Any:
-        """Helper to determine and initialize the correct window operation for time series."""
         if self.window_type == 'rolling':
             return g.rolling(window=self.window_size, min_periods=self.min_periods)
         elif self.window_type == 'expanding':
@@ -255,26 +269,9 @@ class Quantile(BaseTransform):
 
         if self.axis == 'ts':
             if self.window_type == 'fixed':
-                if 'fixed_q' in self._fitted_params:
-                    fitted_val = self._fitted_params['fixed_q']
-                    if multiindex and isinstance(fitted_val, pd.Series):
-                        df[self.output_col] = pd.Series(
-                            df.index.get_level_values(1).map(fitted_val).values,
-                            index=df.index,
-                            dtype="float64",
-                        )
-                    else:
-                        df[self.output_col] = float(fitted_val)
-                elif multiindex:
-                    fixed_q_series = df.groupby(level=1)[self.input_col].quantile(self.q)
-                    df[self.output_col] = pd.Series(
-                        df.index.get_level_values(1).map(fixed_q_series).values,
-                        index=df.index,
-                        dtype="float64",
-                    )
-                else:
-                    df[self.output_col] = float(df[self.input_col].quantile(self.q))
-                return df
+                if 'fixed_q' not in self._fitted_params:
+                    raise RuntimeError("Quantile(window_type='fixed') missing fitted parameters.")
+                return _apply_fixed_dispersion(df, self.output_col, self._fitted_params['fixed_q'], multiindex)
 
             df_sub = df[[self.input_col]].sort_index()
             g = grouped(df_sub)
@@ -286,7 +283,7 @@ class Quantile(BaseTransform):
 
         elif self.axis == 'cs':
             if not multiindex:
-                raise ValueError("Cross-sectional standard deviation ('cs') requires a MultiIndex DataFrame.")
+                raise ValueError("Cross-sectional quantile ('cs') requires a MultiIndex DataFrame.")
             X[self.output_col] = df.groupby(level=0)[self.input_col].transform('quantile', q=self.q).astype("float64")
             return X
 
@@ -324,9 +321,10 @@ class InterquartileRange(BaseTransform):
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'InterquartileRange':
-        """Fit transform: validates input and stores fixed-window parameters if applicable."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
+        if self.axis == 'ts' and self.window_type == 'ewm':
+            raise ValueError("window_type='ewm' is not supported for InterquartileRange; use 'rolling', 'expanding', or 'fixed'.")
         if self.axis == 'ts' and self.window_type == 'fixed':
             if isinstance(df_input.index, pd.MultiIndex):
                 q75 = df_input.groupby(level=1)[self.input_col].quantile(0.75)
@@ -343,8 +341,6 @@ class InterquartileRange(BaseTransform):
             return g.rolling(window=self.window_size, min_periods=self.min_periods)
         elif self.window_type == 'expanding':
             return g.expanding(min_periods=self.min_periods)
-        elif self.window_type == 'ewm':
-            return g.rolling(window=self.window_size, min_periods=self.min_periods)
         else:
             raise ValueError(f"Unsupported window type: {self.window_type} for axis 'ts'. "
                              f"Must be 'rolling', 'expanding', or 'fixed'.")
@@ -363,30 +359,9 @@ class InterquartileRange(BaseTransform):
 
         if self.axis == 'ts':
             if self.window_type == 'fixed':
-                if 'fixed_iqr' in self._fitted_params:
-                    fitted_val = self._fitted_params['fixed_iqr']
-                    if multiindex and isinstance(fitted_val, pd.Series):
-                        df[self.output_col] = pd.Series(
-                            df.index.get_level_values(1).map(fitted_val).values,
-                            index=df.index,
-                            dtype="float64",
-                        )
-                    else:
-                        df[self.output_col] = float(fitted_val)
-                elif multiindex:
-                    q75 = df.groupby(level=1)[self.input_col].quantile(0.75)
-                    q25 = df.groupby(level=1)[self.input_col].quantile(0.25)
-                    iqr_series = (q75 - q25) / 1.349
-                    df[self.output_col] = pd.Series(
-                        df.index.get_level_values(1).map(iqr_series).values,
-                        index=df.index,
-                        dtype="float64",
-                    )
-                else:
-                    iqr_val = df[self.input_col].quantile(0.75) - df[self.input_col].quantile(0.25)
-                    df[self.output_col] = float(iqr_val / 1.349)
-
-                return df
+                if 'fixed_iqr' not in self._fitted_params:
+                    raise RuntimeError("InterquartileRange(window_type='fixed') missing fitted parameters.")
+                return _apply_fixed_dispersion(df, self.output_col, self._fitted_params['fixed_iqr'], multiindex)
 
             df_sub = df[[self.input_col]].sort_index()
             g = grouped(df_sub)
@@ -446,9 +421,10 @@ class MedianAbsoluteDeviation(BaseTransform):
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'MedianAbsoluteDeviation':
-        """Fit transform: validates input and stores fixed-window parameters if applicable."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
+        if self.axis == 'ts' and self.window_type == 'ewm':
+            raise ValueError("window_type='ewm' is not supported for MedianAbsoluteDeviation; use 'rolling', 'expanding', or 'fixed'.")
         if self.axis == 'ts' and self.window_type == 'fixed':
             if isinstance(df_input.index, pd.MultiIndex):
                 med = df_input.groupby(level=1)[self.input_col].median()
@@ -461,64 +437,43 @@ class MedianAbsoluteDeviation(BaseTransform):
         self._is_fitted = True
         return self
 
-    def _get_ts_window_op(self, g: Union[pd.DataFrame, DataFrameGroupBy]) -> Any:
-        if self.window_type in ('rolling', 'ewm'):
-            return g.rolling(window=self.window_size, min_periods=self.min_periods)
-        elif self.window_type == 'expanding':
-            return g.expanding(min_periods=self.min_periods)
-        else:
-            raise ValueError(f"Unsupported window type: {self.window_type} for axis 'ts'. "
-                             f"Must be 'rolling', 'expanding', or 'fixed'.")
-
     def _transform(self, X: pd.DataFrame) -> pd.DataFrame:
         df = X
         multiindex = isinstance(df.index, pd.MultiIndex)
 
         if self.axis == 'ts':
             if self.window_type == 'fixed':
-                if 'fixed_mad' in self._fitted_params:
-                    fitted_val = self._fitted_params['fixed_mad']
-                    if multiindex and isinstance(fitted_val, pd.Series):
-                        df[self.output_col] = pd.Series(
-                            df.index.get_level_values(1).map(fitted_val).values,
-                            index=df.index,
-                            dtype="float64",
-                        )
-                    else:
-                        df[self.output_col] = float(fitted_val)
-                elif multiindex:
-                    med = df.groupby(level=1)[self.input_col].median()
-                    med_mapped = pd.Series(df.index.get_level_values(1).map(med).values, index=df.index, dtype="float64")
-                    abs_dev_series = (df[self.input_col] - med_mapped).abs()
-                    mad_series = abs_dev_series.groupby(level=1).median() / self._norm_factor
-                    df[self.output_col] = pd.Series(
-                        df.index.get_level_values(1).map(mad_series).values,
-                        index=df.index,
-                        dtype="float64",
-                    )
-                else:
-                    abs_dev_series = (df[self.input_col] - df[self.input_col].median()).abs()
-                    mad_val = abs_dev_series.median()
-                    df[self.output_col] = float(mad_val / self._norm_factor)
+                if 'fixed_mad' not in self._fitted_params:
+                    raise RuntimeError("MedianAbsoluteDeviation(window_type='fixed') missing fitted parameters.")
+                return _apply_fixed_dispersion(df, self.output_col, self._fitted_params['fixed_mad'], multiindex)
 
-                return df
+            if self.window_type == 'ewm':
+                raise ValueError("window_type='ewm' is not supported for MedianAbsoluteDeviation; use 'rolling', 'expanding', or 'fixed'.")
 
             df_sub = df[[self.input_col]].sort_index()
-            g = grouped(df_sub)
-            window_op = self._get_ts_window_op(g)
-            median_windowed = window_op[self.input_col].median()
-            median_realigned = maybe_droplevel(median_windowed, level=0).reindex(df_sub.index)
-
-            abs_dev_df = (df_sub[self.input_col] - median_realigned).abs().to_frame(self.input_col)
-            g_abs_dev = grouped(abs_dev_df)
-
-            if self.window_type in ('rolling', 'ewm'):
-                mad_df = g_abs_dev.rolling(window=self.window_size, min_periods=self.min_periods).median()
+            if multiindex:
+                parts = []
+                for _, grp in df_sub.groupby(level=1, sort=False):
+                    vals = _compute_1d_window_mad(
+                        grp[self.input_col].to_numpy(dtype="float64"),
+                        self.window_type,
+                        self.window_size,
+                        self.min_periods,
+                        self._norm_factor,
+                    )
+                    parts.append(pd.Series(vals, index=grp.index, dtype="float64"))
+                mad_result = pd.concat(parts) if parts else pd.Series(dtype="float64", index=df_sub.index)
             else:
-                mad_df = g_abs_dev.expanding(min_periods=self.min_periods).median()
+                vals = _compute_1d_window_mad(
+                    df_sub[self.input_col].to_numpy(dtype="float64"),
+                    self.window_type,
+                    self.window_size,
+                    self.min_periods,
+                    self._norm_factor,
+                )
+                mad_result = pd.Series(vals, index=df_sub.index, dtype="float64")
 
-            mad_result = maybe_droplevel(mad_df[self.input_col], level=0)
-            X[self.output_col] = (mad_result.reindex(df.index) / self._norm_factor).astype("float64")
+            X[self.output_col] = mad_result.reindex(df.index).astype("float64")
             return X
 
         elif self.axis == 'cs':
@@ -544,9 +499,7 @@ class MedianAbsoluteDeviation(BaseTransform):
 
 
 class Variance(BaseTransform):
-    """
-    Computes the variance over time series or cross-section.
-    """
+    """Computes the variance over time series or cross-section."""
 
     def __init__(self,
                  input_col: str = 'ret',
@@ -571,7 +524,6 @@ class Variance(BaseTransform):
     def fit(self,
             X: Union[pd.Series, pd.DataFrame],
             y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'Variance':
-        """Fit transform: validates input and stores fixed-window parameters if applicable."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
         if self.axis == 'ts' and self.window_type == 'fixed':
@@ -591,7 +543,7 @@ class Variance(BaseTransform):
             return g.expanding(min_periods=self.min_periods)
         else:
             raise ValueError(f"Unsupported window type: {self.window_type} for axis 'ts'. "
-                             f"Must be 'rolling', 'expanding', or 'fixed'.")
+                             f"Must be 'ewm', 'rolling', 'expanding', or 'fixed'.")
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         if not self._is_fitted:
@@ -607,27 +559,9 @@ class Variance(BaseTransform):
 
         if self.axis == 'ts':
             if self.window_type == 'fixed':
-                if 'fixed_var' in self._fitted_params:
-                    fitted_val = self._fitted_params['fixed_var']
-                    if multiindex and isinstance(fitted_val, pd.Series):
-                        df[self.output_col] = pd.Series(
-                            df.index.get_level_values(1).map(fitted_val).values,
-                            index=df.index,
-                            dtype="float64",
-                        )
-                    else:
-                        df[self.output_col] = float(fitted_val)
-                elif multiindex:
-                    fixed_var_series = df.groupby(level=1)[self.input_col].var()
-                    df[self.output_col] = pd.Series(
-                        df.index.get_level_values(1).map(fixed_var_series).values,
-                        index=df.index,
-                        dtype="float64",
-                    )
-                else:
-                    df[self.output_col] = float(df[self.input_col].var())
-
-                return df
+                if 'fixed_var' not in self._fitted_params:
+                    raise RuntimeError("Variance(window_type='fixed') missing fitted parameters.")
+                return _apply_fixed_dispersion(df, self.output_col, self._fitted_params['fixed_var'], multiindex)
 
             df_sub = df[[self.input_col]].sort_index()
             g = grouped(df_sub)
@@ -639,7 +573,7 @@ class Variance(BaseTransform):
 
         elif self.axis == 'cs':
             if not multiindex:
-                raise ValueError("Cross-sectional standard deviation ('cs') requires a MultiIndex DataFrame.")
+                raise ValueError("Cross-sectional variance ('cs') requires a MultiIndex DataFrame.")
             X[self.output_col] = df.groupby(level=0)[self.input_col].transform('var').astype("float64")
             return X
 
@@ -648,9 +582,7 @@ class Variance(BaseTransform):
 
 
 class MinMax(BaseTransform):
-    """
-    Computes the range (max - min) over time series or cross-section.
-    """
+    """Computes the range (max - min) over time series or cross-section."""
 
     def __init__(self,
                  input_col: str = 'ret',
@@ -673,9 +605,10 @@ class MinMax(BaseTransform):
         return [self.input_col]
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'MinMax':
-        """Fit transform: validates input and stores fixed-window parameters if applicable."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
+        if self.axis == 'ts' and self.window_type == 'ewm':
+            raise ValueError("window_type='ewm' is not supported for MinMax; use 'rolling', 'expanding', or 'fixed'.")
         if self.axis == 'ts' and self.window_type == 'fixed':
             if isinstance(df_input.index, pd.MultiIndex):
                 self._fitted_params['fixed_range'] = (
@@ -689,7 +622,7 @@ class MinMax(BaseTransform):
         return self
 
     def _get_ts_window_op(self, g: Union[pd.DataFrame, DataFrameGroupBy]) -> Any:
-        if self.window_type in ('rolling', 'ewm'):
+        if self.window_type == 'rolling':
             return g.rolling(window=self.window_size, min_periods=self.min_periods)
         elif self.window_type == 'expanding':
             return g.expanding(min_periods=self.min_periods)
@@ -711,30 +644,9 @@ class MinMax(BaseTransform):
 
         if self.axis == 'ts':
             if self.window_type == 'fixed':
-                if 'fixed_range' in self._fitted_params:
-                    fitted_val = self._fitted_params['fixed_range']
-                    if multiindex and isinstance(fitted_val, pd.Series):
-                        df[self.output_col] = pd.Series(
-                            df.index.get_level_values(1).map(fitted_val).values,
-                            index=df.index,
-                            dtype="float64",
-                        )
-                    else:
-                        X[self.output_col] = float(fitted_val)
-                elif multiindex:
-                    max_vals = df.groupby(level=1)[self.input_col].max()
-                    min_vals = df.groupby(level=1)[self.input_col].min()
-                    range_vals = max_vals - min_vals
-                    df[self.output_col] = pd.Series(
-                        df.index.get_level_values(1).map(range_vals).values,
-                        index=df.index,
-                        dtype="float64",
-                    )
-                else:
-                    range_vals = df[self.input_col].max() - df[self.input_col].min()
-                    X[self.output_col] = float(range_vals)
-
-                return X
+                if 'fixed_range' not in self._fitted_params:
+                    raise RuntimeError("MinMax(window_type='fixed') missing fitted parameters.")
+                return _apply_fixed_dispersion(df, self.output_col, self._fitted_params['fixed_range'], multiindex)
 
             df_sub = df[[self.input_col]].sort_index()
             g = grouped(df_sub)
@@ -764,9 +676,7 @@ class MinMax(BaseTransform):
 
 
 class AverageTrueRange(BaseTransform):
-    """
-    Computes the Average True Range (ATR) over a time series using OHLC data.
-    """
+    """Computes the Average True Range (ATR) over a time series using HLC data."""
 
     def __init__(self,
                  open_col: str = 'open',
@@ -777,7 +687,7 @@ class AverageTrueRange(BaseTransform):
                  window_type: str = 'expanding',
                  window_size: int = 30,
                  min_periods: int = 1):
-        super().__init__(name="AverageTrueRange", description="Computes Average True Range (ATR) from OHLC data.")
+        super().__init__(name="AverageTrueRange", description="Computes Average True Range (ATR) from HLC data.")
 
         self.open_col = open_col
         self.high_col = high_col
@@ -790,22 +700,24 @@ class AverageTrueRange(BaseTransform):
 
     @property
     def inputs(self) -> list[str]:
-        """Required input columns for this transform."""
-        return [self.open_col, self.high_col, self.low_col, self.close_col]
+        return [self.high_col, self.low_col, self.close_col]
 
     def _compute_tr(self, df_sorted: pd.DataFrame) -> pd.Series:
+        import numpy as np
+
         is_multi = isinstance(df_sorted.index, pd.MultiIndex)
-        high = df_sorted[self.high_col]
-        low = df_sorted[self.low_col]
-        close = df_sorted[self.close_col]
+        high = df_sorted[self.high_col].astype("float64")
+        low = df_sorted[self.low_col].astype("float64")
+        close = df_sorted[self.close_col].astype("float64")
         prev_close = close.groupby(level=1).shift(1) if is_multi else close.shift(1)
+        valid_hl = high.notna() & low.notna() & (high >= low)
         tr1 = high - low
         tr2 = (high - prev_close).abs()
         tr3 = (low - prev_close).abs()
-        return pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+        tr = pd.concat([tr1, tr2, tr3], axis=1).max(axis=1)
+        return tr.where(valid_hl, np.nan)
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Optional[Union[pd.Series, pd.DataFrame]] = None) -> 'AverageTrueRange':
-        """Fit transform: validates input and stores fixed-window ATR if applicable."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
         if self.window_type == 'fixed':
@@ -817,15 +729,6 @@ class AverageTrueRange(BaseTransform):
                 self._fitted_params['fixed_atr'] = float(tr.mean())
         self._is_fitted = True
         return self
-
-    def _get_ts_window_op(self, g: Union[pd.DataFrame, DataFrameGroupBy]) -> Any:
-        if self.window_type == 'rolling':
-            return g.rolling(window=self.window_size, min_periods=self.min_periods)
-        elif self.window_type == 'expanding':
-            return g.expanding(min_periods=self.min_periods)
-        else:
-            raise ValueError(f"Unsupported window type: {self.window_type} for axis 'ts'. "
-                             f"Must be 'rolling', 'expanding', or 'fixed'.")
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         if not self._is_fitted:
@@ -841,6 +744,11 @@ class AverageTrueRange(BaseTransform):
 
         df = X
         is_multi = isinstance(df.index, pd.MultiIndex)
+        if self.window_type == 'fixed':
+            if 'fixed_atr' not in self._fitted_params:
+                raise RuntimeError("AverageTrueRange(window_type='fixed') missing fitted parameters.")
+            return _apply_fixed_dispersion(df, self.output_col, self._fitted_params['fixed_atr'], is_multi)
+
         df_sorted = df[[self.high_col, self.low_col, self.close_col]].sort_index()
         tr = self._compute_tr(df_sorted)
         g = grouped(tr.to_frame('tr'))
@@ -851,31 +759,10 @@ class AverageTrueRange(BaseTransform):
             res = g.rolling(window=self.window_size, min_periods=self.min_periods).mean()
         elif self.window_type == 'expanding':
             res = g.expanding(min_periods=self.min_periods).mean()
-        elif self.window_type == 'fixed':
-            if 'fixed_atr' in self._fitted_params:
-                fitted_val = self._fitted_params['fixed_atr']
-                if is_multi and isinstance(fitted_val, pd.Series):
-                    df[self.output_col] = pd.Series(
-                        df.index.get_level_values(1).map(fitted_val).values,
-                        index=df.index,
-                        dtype="float64",
-                    )
-                else:
-                    df[self.output_col] = float(fitted_val)
-            else:
-                res_fixed = g.mean().tr
-                if is_multi:
-                    df[self.output_col] = pd.Series(
-                        df.index.get_level_values(1).map(res_fixed).values,
-                        index=df.index,
-                        dtype="float64",
-                    )
-                else:
-                    df[self.output_col] = float(res_fixed)
-            return df
         else:
             raise ValueError(f"Unsupported window type: {self.window_type}")
 
         atr = maybe_droplevel(res, level=0)
         df[self.output_col] = atr.tr.reindex(df.index).astype("float64")
         return df
+

@@ -35,16 +35,22 @@ class LiquidityFilter(BaseTransform):
                  smooth: bool = True,
                  thresh: float = 1e6,
                  rank: bool = False,
-                 n_assets: int = 10
+                 n_assets: int = 10,
+                 lags: int = 0
                  ):
         super().__init__(name="LiquidityFilter", description="Filters assets based on liquidity measures.")
+        if int(lags) < 0:
+            raise ValueError("lags must be >= 0.")
+        if int(n_assets) < 1:
+            raise ValueError("n_assets must be >= 1.")
 
         self.price_col = price_col
         self.volume_col = volume_col
         self.filter_col = filter_col
         self.liquidity_threshold = thresh
         self.rank = rank
-        self.n_assets = n_assets
+        self.n_assets = int(n_assets)
+        self.lags = int(lags)
         self.output_col = filter_col
 
         # Initialize the NotionalValue factor to compute liquidity
@@ -62,6 +68,8 @@ class LiquidityFilter(BaseTransform):
         """Fit method to validate inputs."""
         df_input = to_dataframe(X)
         self.validate_inputs(df_input)
+        if self.rank and not isinstance(df_input.index, pd.MultiIndex):
+            raise ValueError("LiquidityFilter(rank=True) requires a MultiIndex (date, ticker) DataFrame.")
         self.liquidity_factor.fit(df_input)
         self._is_fitted = True
         return self
@@ -71,27 +79,32 @@ class LiquidityFilter(BaseTransform):
         if not self._is_fitted:
             raise RuntimeError(f"Transform '{self.name}' must be fitted before calling transform()")
 
-        # validate and create copy
         df_out = to_dataframe(X).copy(deep=True)
         self.validate_inputs(df_out)
+        is_mi = isinstance(df_out.index, pd.MultiIndex)
+        if self.rank and not is_mi:
+            raise ValueError("LiquidityFilter(rank=True) requires a MultiIndex (date, ticker) DataFrame.")
 
-        # Compute liquidity measure
         df = self.liquidity_factor.transform(df_out.copy(deep=True))
         liq_col = self.liquidity_factor.output_col if self.liquidity_factor.output_col in df.columns else 'NotionalValue'
 
-        # Filter assets based on liquidity threshold
+        liq_s = df[liq_col].astype(float)
+        if self.lags > 0:
+            s_sorted = liq_s.sort_index()
+            liq_s = (
+                s_sorted.groupby(level=1).shift(self.lags)
+                if is_mi
+                else s_sorted.shift(self.lags)
+            ).reindex(df.index)
+
         if self.rank:
-            # rank assets by liquidity
-            if isinstance(df.index, pd.MultiIndex):
-                df['rank'] = df[liq_col].groupby(level=0).rank(ascending=False, method='first')
-            else:
-                df['rank'] = df[liq_col].rank(ascending=False, method='first')
-            filtered_df = df[df['rank'] <= self.n_assets].drop(columns=['rank'])
+            # Exclude halted / zero-volume / negative-liquidity stocks before cross-sectional ranking
+            pos_liq = liq_s.sort_index().where(liq_s.sort_index() > 0.0, np.nan)
+            ranks = pos_liq.groupby(level=0).rank(ascending=False, method='min').reindex(df.index)
+            eligible = ranks.notna() & (ranks <= self.n_assets)
         else:
-            # Filter based on threshold
-            filtered_df = df[df[liq_col] >= self.liquidity_threshold]
+            eligible = liq_s.notna() & (liq_s > 0.0) & (liq_s >= self.liquidity_threshold)
 
-        df_out[self.filter_col] = np.nan
-        df_out.loc[filtered_df.index, self.filter_col] = filtered_df[self.filter_col]
-
+        df_out[self.filter_col] = df_out[self.filter_col].where(eligible, np.nan)
         return df_out
+

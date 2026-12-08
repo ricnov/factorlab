@@ -12,6 +12,8 @@ def create_factor_tear_sheet(
     quantiles: int = 5,
     method: str = "spearman",
     ann_factor: int = 252,
+    horizon: int = 1,
+    ret_type: str = "simple",
 ) -> Dict[str, Any]:
     """
     Builds a complete factor tear-sheet dictionary containing IC series & summary,
@@ -21,9 +23,9 @@ def create_factor_tear_sheet(
     r_s = forward_returns.iloc[:, 0] if isinstance(forward_returns, pd.DataFrame) else forward_returns.copy()
 
     ic_s = compute_ic(f_s, r_s, method=method)
-    ic_stats = ic_summary(ic_s, ann_factor=ann_factor)
-    q_rets = compute_quantile_returns(f_s, r_s, quantiles=quantiles)
-    sp_stats = quantile_spread(q_rets, ann_factor=ann_factor)
+    ic_stats = ic_summary(ic_s, ann_factor=ann_factor, horizon=horizon)
+    q_rets = compute_quantile_returns(f_s, r_s, quantiles=quantiles, ret_type=ret_type)
+    sp_stats = quantile_spread(q_rets, ann_factor=ann_factor, horizon=horizon)
     ac_s = factor_autocorrelation(f_s, lag=1, method=method)
     to_df = quantile_turnover(f_s, quantiles=quantiles, lag=1)
 

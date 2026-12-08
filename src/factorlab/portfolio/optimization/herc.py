@@ -165,8 +165,14 @@ class HERC(PortfolioOptimizerBase):
         if self.risk_measure == "equal_weight" or len(indices) == 1:
             return np.full(len(indices), 1.0 / len(indices), dtype=float)
         risks = np.array([self._compute_series_risk(returns_mat[:, i], var_override=float(cov_mat[i, i])) for i in indices], dtype=float)
-        inv = 1.0 / np.maximum(risks, 1e-30)
-        return inv / inv.sum()
+        col_stds = np.std(returns_mat[:, indices], axis=0, ddof=1) if returns_mat.shape[0] > 1 else np.ones(len(indices), dtype=float)
+        max_std = max(float(np.max(col_stds)), 0.0)
+        active = (col_stds > max(1e-15, 1e-10 * max_std)) & (risks > 1e-25)
+        if not np.any(active):
+            return np.full(len(indices), 1.0 / len(indices), dtype=float)
+        inv = np.where(active, 1.0 / np.maximum(risks, 1e-30), 0.0)
+        s_inv = float(inv.sum())
+        return (inv / s_inv) if s_inv > 0.0 else np.full(len(indices), 1.0 / len(indices), dtype=float)
 
     def _cluster_portfolio_risk(self, returns_mat: np.ndarray, cov_mat: np.ndarray, indices: List[int], intra_w: np.ndarray) -> float:
         if self.risk_measure == "equal_weight":
@@ -210,7 +216,15 @@ class HERC(PortfolioOptimizerBase):
         return clean_labels
 
     def _compute_estimators(self, returns: pd.DataFrame) -> Dict[str, Any]:
-        clean_ret = RiskMetrics._clean_complete_panel(returns).sort_index()
+        clean_ret_all = RiskMetrics._clean_complete_panel(returns).sort_index()
+        all_assets = clean_ret_all.columns.tolist()
+        col_stds = clean_ret_all.std(axis=0, ddof=1) if len(clean_ret_all) > 1 else pd.Series(1.0, index=all_assets)
+        max_std = float(col_stds.max()) if len(col_stds) > 0 else 0.0
+        active_mask = col_stds > max(1e-15, 1e-10 * max_std)
+        if self.risk_measure != "equal_weight" and 0 < int(active_mask.sum()) < len(all_assets):
+            clean_ret = clean_ret_all.loc[:, active_mask]
+        else:
+            clean_ret = clean_ret_all
         assets = clean_ret.columns.tolist()
         try:
             risk_func = getattr(RiskMetrics, self.risk_estimator)
@@ -241,9 +255,19 @@ class HERC(PortfolioOptimizerBase):
             k_opt = int(len(np.unique(labels)))
 
         self.optimal_n_clusters_ = k_opt
-        return {"assets": assets, "returns": clean_ret, "cov_matrix": cov_df, "corr_matrix": corr_df, "linkage": link, "cluster_labels": labels, "n_clusters": k_opt}
+        return {
+            "all_assets": all_assets,
+            "assets": assets,
+            "returns": clean_ret,
+            "cov_matrix": cov_df,
+            "corr_matrix": corr_df,
+            "linkage": link,
+            "cluster_labels": labels,
+            "n_clusters": k_opt,
+        }
 
     def _compute_weights(self, estimators: Dict[str, Any], signals: Optional[pd.Series], current_weights: Optional[pd.Series]) -> pd.Series:
+        all_assets: List[str] = estimators.get("all_assets", estimators["assets"])
         assets: List[str] = estimators["assets"]
         returns_mat = estimators["returns"].to_numpy(dtype=float)
         cov_mat = estimators["cov_matrix"].to_numpy(dtype=float)
@@ -263,47 +287,51 @@ class HERC(PortfolioOptimizerBase):
                 intra_weights[int(cid)] = w_in
                 cluster_risks[int(cid)] = self._cluster_portfolio_risk(returns_mat, cov_mat, m, w_in)
 
-            cluster_weights = {int(cid): 1.0 for cid in unique_clusters}
             root: ClusterNode = to_tree(link)
 
-            def _bisect_node(node: ClusterNode) -> None:
-                if node.is_leaf():
-                    return
-                lc = {int(labels[i]) for i in node.get_left().pre_order()}
-                rc = {int(labels[i]) for i in node.get_right().pre_order()}
-                if lc == rc:
-                    return
-                ol, or_ = lc - rc, rc - lc
-                if ol and or_:
-                    if self.risk_measure == "equal_weight":
-                        al = 0.5
+            def _subtree_allocation(node: ClusterNode):
+                cl_set = {int(labels[i]) for i in node.pre_order()}
+                if len(cl_set) == 1:
+                    cid = next(iter(cl_set))
+                    return cluster_members[cid], intra_weights[cid].copy(), cluster_risks[cid], 1
+
+                idx_l, w_l, rl, nl = _subtree_allocation(node.get_left())
+                idx_r, w_r, rr, nr = _subtree_allocation(node.get_right())
+
+                if self.risk_measure == "equal_weight":
+                    al = float(nl) / float(nl + nr)
+                elif self.risk_measure in {"std", "cvar", "cdar"}:
+                    if rl <= 0.0 and rr <= 0.0:
+                        al = float(nl) / float(nl + nr)
+                    elif rl <= 0.0:
+                        al = 0.0
+                    elif rr <= 0.0:
+                        al = 1.0
                     else:
-                        rl, rr = sum(cluster_risks[c] for c in ol), sum(cluster_risks[c] for c in or_)
-                        al = 0.5 if (rl + rr) <= 0.0 else rr / (rl + rr)
-                    for c in ol:
-                        cluster_weights[c] *= al
-                    for c in or_:
-                        cluster_weights[c] *= (1.0 - al)
-                if len(lc) > 1:
-                    _bisect_node(node.get_left())
-                if len(rc) > 1:
-                    _bisect_node(node.get_right())
+                        inv_l = np.sqrt(float(nl)) / rl
+                        inv_r = np.sqrt(float(nr)) / rr
+                        al = float(inv_l / (inv_l + inv_r))
+                else:
+                    al = 0.5 if (rl + rr) <= 0.0 else float(rr / (rl + rr))
 
-            if len(unique_clusters) > 1:
-                _bisect_node(root)
+                idx_comb = idx_l + idx_r
+                w_comb = np.concatenate([al * w_l, (1.0 - al) * w_r])
+                r_comb = self._cluster_portfolio_risk(returns_mat, cov_mat, idx_comb, w_comb)
+                return idx_comb, w_comb, r_comb, nl + nr
 
-            c_tot = sum(cluster_weights.values())
-            if c_tot > 0:
-                for c in cluster_weights:
-                    cluster_weights[c] /= c_tot
+            if len(unique_clusters) == 1:
+                only_cid = int(unique_clusters[0])
+                idx_all, w_all = cluster_members[only_cid], intra_weights[only_cid]
+            else:
+                idx_all, w_all, _, _ = _subtree_allocation(root)
 
             w_arr = np.zeros(n, dtype=float)
-            for cid, m in cluster_members.items():
-                w_arr[m] = cluster_weights[cid] * intra_weights[cid]
+            w_arr[idx_all] = w_all
             herc_w = pd.Series(w_arr / w_arr.sum() if w_arr.sum() > 0 else np.full(n, 1.0 / n), index=assets, dtype=float)
 
         if self.apply_signal and signals is not None:
             sig = signals.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
             target = sig * herc_w
-            return target if target.abs().sum() > 0.0 else pd.Series(0.0, index=assets, dtype=float)
-        return herc_w
+            out = target if target.abs().sum() > 0.0 else pd.Series(0.0, index=assets, dtype=float)
+            return out.reindex(all_assets, fill_value=0.0)
+        return herc_w.reindex(all_assets, fill_value=0.0)

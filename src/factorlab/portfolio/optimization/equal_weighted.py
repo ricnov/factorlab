@@ -24,11 +24,15 @@ class EqualWeighted(PortfolioOptimizerBase):
         """
         import numpy as np
 
-        returns = returns.dropna(axis=1, how='all')
-        assets = returns.columns.tolist()
+        clean_ret = returns.astype(float).replace([np.inf, -np.inf], np.nan).dropna(axis=1, how='all')
+        assets = clean_ret.columns.tolist()
         cov_matrix = None
 
         if self.vol_target is not None:
+            valid_cols = clean_ret.columns[clean_ret.notna().sum(axis=0) >= 2]
+            if len(valid_cols) < 1:
+                raise ValueError("EqualWeighted(vol_target=...) requires at least 1 asset with >= 2 finite observations.")
+            clean_ret = clean_ret[valid_cols]
             try:
                 risk_func = getattr(RiskMetrics, self.risk_estimator)
             except AttributeError:
@@ -36,7 +40,7 @@ class EqualWeighted(PortfolioOptimizerBase):
                     f"RiskMetrics has no method named '{self.risk_estimator}'. "
                     "Check available estimators."
                 )
-            cov_matrix = risk_func(returns, **self.risk_estimator_params)
+            cov_matrix = risk_func(clean_ret, **self.risk_estimator_params)
             if isinstance(cov_matrix, pd.DataFrame):
                 assets = cov_matrix.columns.tolist()
 

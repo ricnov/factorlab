@@ -63,16 +63,52 @@ def maybe_droplevel(result: Union[pd.Series, pd.DataFrame], level: int = 0) -> p
     return result
 
 
+def infer_freq_str(idx: pd.Index) -> Optional[str]:
+    """Infer frequency string safely across Pandas 2.x, 3.x, and 4.x without Pandas4Warning."""
+    import warnings
+
+    if len(idx) < 3:
+        return None
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*infer_freq.*")
+            f = pd.infer_freq(idx)
+        if f is None:
+            return None
+        return str(getattr(f, "freqstr", f))
+    except (ValueError, TypeError):
+        return None
+
+
 def _match_multiindex_level(mi: pd.MultiIndex, single_idx: pd.Index) -> int | None:
-    """Return MultiIndex level (preferring 1 then 0) that aligns with 1-level `single_idx` (including OOS subsets)."""
+    """Return MultiIndex level that aligns with 1-level `single_idx` (name-, dtype-, and equality-aware)."""
     denom_set = set(single_idx)
     if not denom_set:
         return None
-    for lvl in (1, 0):
+    if single_idx.name is not None:
+        for lvl in (0, 1):
+            if mi.names[lvl] == single_idx.name:
+                lvl_set = set(mi.get_level_values(lvl))
+                if lvl_set & denom_set:
+                    return lvl
+    single_is_dt = pd.api.types.is_datetime64_any_dtype(single_idx)
+    for lvl in (0, 1):
+        lvl_vals = mi.get_level_values(lvl)
+        if pd.api.types.is_datetime64_any_dtype(lvl_vals) == single_is_dt:
+            if set(lvl_vals) == denom_set:
+                return lvl
+    lvl_order = (0, 1) if single_is_dt else (1, 0)
+    for lvl in lvl_order:
+        lvl_vals = mi.get_level_values(lvl)
+        if pd.api.types.is_datetime64_any_dtype(lvl_vals) == single_is_dt:
+            lvl_set = set(lvl_vals)
+            if lvl_set and (lvl_set.issubset(denom_set) or denom_set.issubset(lvl_set)):
+                return lvl
+    for lvl in lvl_order:
         lvl_set = set(mi.get_level_values(lvl))
         if lvl_set and (lvl_set.issubset(denom_set) or denom_set.issubset(lvl_set)):
             return lvl
-    for lvl in (1, 0):
+    for lvl in lvl_order:
         if set(mi.get_level_values(lvl)) & denom_set:
             return lvl
     return None
@@ -83,9 +119,8 @@ def safe_divide(
     denom: Union[pd.DataFrame, pd.Series]
 ) -> Union[pd.DataFrame, pd.Series]:
     """
-    Safely divides a DataFrame or Series by another, handling shape and index alignment.
+    Safely divides a DataFrame or Series by another, handling shape, column label, and index alignment.
     """
-    # Ensure division by zero is handled
     denom = denom.replace(0, np.nan)
 
     if isinstance(numer, pd.Series) and isinstance(denom, pd.Series):
@@ -115,19 +150,26 @@ def safe_divide(
                     index=numer.index,
                 )
                 return numer.div(denom_aligned, axis=0).replace([np.inf, -np.inf], np.nan)
-        if denom.index.equals(numer.columns):
-            return numer.div(denom, axis=1).replace([np.inf, -np.inf], np.nan)
+        if denom.index.equals(numer.columns) or set(numer.columns).issubset(set(denom.index)):
+            return numer.div(denom.reindex(numer.columns), axis=1).replace([np.inf, -np.inf], np.nan)
         return numer.div(denom.reindex(numer.index), axis=0).replace([np.inf, -np.inf], np.nan)
+
+    def _divide_aligned_frames(num_df: pd.DataFrame, den_df: pd.DataFrame) -> pd.DataFrame:
+        if num_df.columns.equals(den_df.columns):
+            return (num_df / den_df).replace([np.inf, -np.inf], np.nan)
+        if set(num_df.columns) == set(den_df.columns):
+            return (num_df / den_df.reindex(columns=num_df.columns)).replace([np.inf, -np.inf], np.nan)
+        if den_df.shape[1] == 1:
+            return num_df.div(den_df.iloc[:, 0], axis=0).replace([np.inf, -np.inf], np.nan)
+        if set(num_df.columns) & set(den_df.columns):
+            return (num_df / den_df).replace([np.inf, -np.inf], np.nan)
+        if num_df.shape == den_df.shape:
+            return (num_df / den_df.values).replace([np.inf, -np.inf], np.nan)
+        return (num_df / den_df).replace([np.inf, -np.inf], np.nan)
 
     # Both numer and denom are DataFrames
     if numer.index.equals(denom.index):
-        if numer.columns.equals(denom.columns):
-            return (numer / denom).replace([np.inf, -np.inf], np.nan)
-        if denom.shape[1] == 1:
-            return numer.div(denom.iloc[:, 0], axis=0).replace([np.inf, -np.inf], np.nan)
-        if numer.shape == denom.shape:
-            return (numer / denom.values).replace([np.inf, -np.inf], np.nan)
-        return (numer / denom).replace([np.inf, -np.inf], np.nan)
+        return _divide_aligned_frames(numer, denom)
 
     # MultiIndex numer and 1-level denom
     if isinstance(numer.index, pd.MultiIndex) and denom.index.nlevels == 1:
@@ -135,20 +177,7 @@ def safe_divide(
         if lvl is not None:
             denom_reidx = denom.reindex(numer.index.get_level_values(lvl))
             denom_reidx.index = numer.index
-            if denom_reidx.shape[1] == 1:
-                return numer.div(denom_reidx.iloc[:, 0], axis=0).replace([np.inf, -np.inf], np.nan)
-            if numer.columns.equals(denom_reidx.columns):
-                return (numer / denom_reidx).replace([np.inf, -np.inf], np.nan)
-            if numer.shape == denom_reidx.shape:
-                return (numer / denom_reidx.values).replace([np.inf, -np.inf], np.nan)
+            return _divide_aligned_frames(numer, denom_reidx)
 
     denom_reidx = denom.reindex(numer.index)
-    if denom_reidx.shape[1] == 1:
-        return numer.div(denom_reidx.iloc[:, 0], axis=0)
-    if numer.columns.equals(denom_reidx.columns):
-        return numer / denom_reidx
-    if numer.shape == denom_reidx.shape:
-        return numer / denom_reidx.values
-    return numer / denom_reidx
-
-
+    return _divide_aligned_frames(numer, denom_reidx)

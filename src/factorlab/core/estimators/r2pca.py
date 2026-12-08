@@ -158,6 +158,8 @@ class R2PCA(BaseTransform):
         """
         # Ensure input is a DataFrame and store it for potential use in alignment
         df = pd.DataFrame(X) if not isinstance(X, pd.DataFrame) else X.copy()
+        if isinstance(df.index, pd.MultiIndex):
+            raise ValueError("R2PCA expects a wide SingleIndex DataFrame (dates x assets); unstack MultiIndex first.")
         self._data = df
         # Create a mapping of tickers to their column indices for later use in alignment
         self.ticker_to_idx = {ticker: i for i, ticker in enumerate(df.columns)}
@@ -184,17 +186,19 @@ class R2PCA(BaseTransform):
         clean_indices = df.columns.get_indexer(clean_df.columns)
         full_ev[clean_indices, :k_eff] = ev_corrected
 
-        # store fitted parameters for transform and alignment
-        self._fitted_params['mu'] = mu
-        self._fitted_params['sigma'] = sigma
-        self._fitted_params['clean_columns'] = clean_df.columns
-        self._fitted_params['universe_cols'] = df.columns
-        self._fitted_params['target_k'] = target_k
-        self._fitted_params['k_eff'] = k_eff
-        self._fitted_params['eigenvectors_full'] = full_ev
-        self._fitted_params['expl_var_ratio_raw'] = pca.explained_variance_ratio_
-        self._fitted_params['expl_var_ratio'] = self._pad_vector(pca.explained_variance_ratio_, target_k)
-        self._fitted_params['alignment_scores'] = self._pad_vector(np.ones(k_eff), target_k)
+        # store fresh fitted parameters for transform and alignment (clearing any stale align() keys)
+        self._fitted_params = {
+            'mu': mu,
+            'sigma': sigma,
+            'clean_columns': clean_df.columns,
+            'universe_cols': df.columns,
+            'target_k': target_k,
+            'k_eff': k_eff,
+            'eigenvectors_full': full_ev,
+            'expl_var_ratio_raw': pca.explained_variance_ratio_,
+            'expl_var_ratio': self._pad_vector(pca.explained_variance_ratio_, target_k),
+            'alignment_scores': self._pad_vector(np.ones(k_eff), target_k),
+        }
 
         # Fixed-results attributes for consistent access after fit()
         pc_cols = [f"PC{i + 1}" for i in range(target_k)]
@@ -222,27 +226,15 @@ class R2PCA(BaseTransform):
     def align(self, previous_params: dict) -> None:
         """
         Maps current eigenvectors to the full universe and aligns them to the reference eigenvectors
-        from previous_params using the Hungarian algorithm for optimal matching,
-        corrects signs to ensure positive correlation with reference eigenvectors,
-        and pads results to target_k length.
-
-        Parameters
-        ----------
-        previous_params: dict
-            The fitted parameters from the previous window, containing 'eigenvectors_aligned' or 'eigenvectors_full'
-            and 'k_eff' for reference alignment.
-
+        from previous_params using the Hungarian algorithm on common-universe cosine similarity.
         """
-        # Get current and reference eigenvectors for alignment
         curr_ev = self._fitted_params['eigenvectors_full']
         ref_ev = previous_params.get('eigenvectors_aligned', previous_params.get('eigenvectors_full'))
 
-        # If no reference eigenvectors are available, store the current ones as aligned and return
         if ref_ev is None:
             self._fitted_params['eigenvectors_aligned'] = curr_ev
             return
 
-        # Align current eigenvectors to active reference slots (preserving non-contiguous active slots across k_eff drops)
         target_k = self._fitted_params['target_k']
         k_eff = self._fitted_params['k_eff']
         curr_ev_eff = curr_ev[:, :k_eff]
@@ -257,8 +249,19 @@ class R2PCA(BaseTransform):
             active_ref_slots = np.arange(min(previous_params.get('k_eff', ref_cols_avail), ref_cols_avail))
         ref_ev_eff = np.nan_to_num(ref_ev[:, active_ref_slots], nan=0.0)
 
-        # Rows = active reference slots, Cols = current EVs (0..k_eff-1)
-        corr_matrix = np.dot(ref_ev_eff.T, curr_ev_eff)
+        # Common-intersection normalized cosine similarity (handles asset turnover cleanly)
+        corr_matrix = np.zeros((ref_ev_eff.shape[1], curr_ev_eff.shape[1]), dtype=float)
+        for r_i in range(ref_ev_eff.shape[1]):
+            rv = ref_ev_eff[:, r_i]
+            for c_i in range(curr_ev_eff.shape[1]):
+                cv = curr_ev_eff[:, c_i]
+                common = (np.abs(rv) > 1e-15) & (np.abs(cv) > 1e-15)
+                if np.any(common):
+                    rn = float(np.linalg.norm(rv[common]))
+                    cn = float(np.linalg.norm(cv[common]))
+                    if rn > 1e-15 and cn > 1e-15:
+                        corr_matrix[r_i, c_i] = float(np.clip(np.dot(rv[common], cv[common]) / (rn * cn), -1.0, 1.0))
+
         cost_matrix = -np.abs(corr_matrix)
         row_ind, col_ind = linear_sum_assignment(cost_matrix)
 
@@ -271,14 +274,13 @@ class R2PCA(BaseTransform):
         for r_idx, c in zip(row_ind, col_ind):
             slot = int(active_ref_slots[r_idx])
             vec = curr_ev_eff[:, c].copy()
-            if np.dot(vec, ref_ev_eff[:, r_idx]) < 0:
+            if corr_matrix[r_idx, c] < 0 or (corr_matrix[r_idx, c] == 0.0 and np.dot(vec, ref_ev_eff[:, r_idx]) < 0):
                 vec *= -1
             aligned_full[:, slot] = vec
             scores_full[slot] = np.abs(corr_matrix[r_idx, c])
             expl_full[slot] = expl_raw[c]
             active_mask[slot] = True
 
-        # Place any unmatched current EVs (when k_eff > len(col_ind)) into remaining free slots
         if k_eff > len(col_ind):
             matched_c = set(col_ind.tolist())
             unmatched_c = [c for c in range(k_eff) if c not in matched_c]
@@ -289,35 +291,48 @@ class R2PCA(BaseTransform):
                 expl_full[slot] = expl_raw[c]
                 active_mask[slot] = True
 
-        # store fitted parameters
         self._fitted_params['eigenvectors_aligned'] = aligned_full
         self._fitted_params['col_map'] = col_ind
         self._fitted_params['active_mask'] = active_mask
         self._fitted_params['alignment_scores'] = scores_full
         self._fitted_params['expl_var_ratio'] = expl_full
 
+        universe_cols = self._fitted_params.get('universe_cols', list(range(curr_ev.shape[0])))
+        pc_cols = [f"PC{i + 1}" for i in range(target_k)]
+        ev_cols = [f"EV{i + 1}" for i in range(target_k)]
+        last_idx = self.expl_var_ratio.index if isinstance(self.expl_var_ratio, pd.DataFrame) else [0]
+        self.eigenvecs = pd.DataFrame(aligned_full, index=universe_cols, columns=ev_cols)
+        self.expl_var_ratio = pd.DataFrame(np.atleast_2d(expl_full), index=last_idx, columns=pc_cols)
+        self.alignment_scores = pd.DataFrame(np.atleast_2d(scores_full), index=last_idx, columns=pc_cols)
+
+    @staticmethod
+    def _project_with_missing(norm_vals: np.ndarray, ev_mat: np.ndarray) -> np.ndarray:
+        """Projects normalized returns onto unit eigenvectors, rescaling cleanly across partial OOS NaNs."""
+        if not np.isnan(norm_vals).any():
+            return np.dot(norm_vals, ev_mat)
+        out = np.full((norm_vals.shape[0], ev_mat.shape[1]), np.nan, dtype=float)
+        for r_idx in range(norm_vals.shape[0]):
+            row = norm_vals[r_idx]
+            obs = np.isfinite(row)
+            if not np.any(obs):
+                continue
+            ev_sub = ev_mat[obs]
+            weight_sq = np.sum(ev_sub ** 2, axis=0)
+            proj = row[obs] @ ev_sub
+            out[r_idx] = np.where(weight_sq > 1e-12, proj / weight_sq, np.nan)
+        return out
+
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         """
         Transforms the input data X into principal component space using the fitted eigenvectors and
         normalization parameters.
-
-        Parameters
-        ----------
-        X: Union[pd.Series, pd.DataFrame]
-            Input data to transform. Should be a DataFrame of returns with shape (Observations x Assets).
-
-        Returns
-        -------
-        pcs_df: pd.DataFrame
-            DataFrame containing the principal component scores for each observation,
-            with columns named 'PC1', 'PC2', ..., 'PCk' where k is the number of components specified by n_components
         """
-
         if not self._is_fitted:
             raise RuntimeError("Transform called before fit.")
 
-        # get fitted parameters and ensure input is DataFrame
         df = pd.DataFrame(X) if not isinstance(X, pd.DataFrame) else X
+        if isinstance(df.index, pd.MultiIndex):
+            raise ValueError("R2PCA expects a wide SingleIndex DataFrame (dates x assets); unstack MultiIndex first.")
         cols = self._fitted_params['clean_columns']
         mu = self._fitted_params['mu']
         sigma = self._fitted_params['sigma']
@@ -327,23 +342,21 @@ class R2PCA(BaseTransform):
         ev_full = self._fitted_params.get('eigenvectors_aligned', self._fitted_params['eigenvectors_full'])
         active_mask = self._fitted_params.get('active_mask', None)
 
-        # Normalize using fitted parameters
-        norm_df = (df[cols] - mu) / sigma
+        norm_df = (df.reindex(columns=cols) - mu) / sigma
         clean_indices = universe_cols.get_indexer(cols)
 
         pc_cols = [f"PC{k + 1}" for k in range(target_k)]
         pcs_full = np.full((norm_df.shape[0], target_k), np.nan)
         if active_mask is not None:
             ev_active = ev_full[clean_indices][:, active_mask]
-            pcs_full[:, active_mask] = np.dot(norm_df.values, ev_active)
+            pcs_full[:, active_mask] = self._project_with_missing(norm_df.to_numpy(dtype=float), ev_active)
         else:
             ev_clean = ev_full[clean_indices, :k_eff]
-            pcs_full[:, :k_eff] = np.dot(norm_df.values, ev_clean)
+            pcs_full[:, :k_eff] = self._project_with_missing(norm_df.to_numpy(dtype=float), ev_clean)
 
         pcs = pd.DataFrame(pcs_full, index=df.index, columns=pc_cols)
         self.output = pcs
 
-        # Expose rolling-compatible outputs for window wrappers
         self._window_outputs = {
             'eigenvectors_full': ev_full,
             'expl_var_ratio': self._fitted_params['expl_var_ratio'],

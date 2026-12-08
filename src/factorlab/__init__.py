@@ -1,5 +1,7 @@
 # read version from installed package
-from importlib.metadata import version
-__version__ = version("factorlab")
+from importlib.metadata import PackageNotFoundError, version
 
-# add imports for easier access
+try:
+    __version__ = version("factorlab")
+except PackageNotFoundError:
+    __version__ = "0.0.0+unknown"

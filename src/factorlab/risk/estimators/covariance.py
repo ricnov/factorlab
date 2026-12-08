@@ -334,9 +334,23 @@ class RiskMetrics:
 
     @staticmethod
     def fit_pdf(var: float, eigenvalues: np.ndarray, q: float, bwidth: float = 0.25, kernel: str = "gaussian", pts: int = 1000) -> float:
-        pdf = RiskMetrics.mp_pdf(var, q, pts)
-        kde_pdf = RiskMetrics.fit_kde(eigenvalues, bwidth=bwidth, kernel=kernel, eval_pts=pdf.index.values)
-        return float(np.sum((kde_pdf - pdf) ** 2))
+        if isinstance(var, np.ndarray):
+            var = float(var.item())
+        var = max(float(var), 1e-8)
+        eig_min = var * (1.0 - (1.0 / q) ** 0.5) ** 2
+        eig_max = var * (1.0 + (1.0 / q) ** 0.5) ** 2
+        obs = np.asarray(eigenvalues, dtype=float).ravel()
+        obs_max = float(np.max(obs)) if obs.size > 0 else 1.0
+        upper = max(eig_max, obs_max, (1.0 + (1.0 / q) ** 0.5) ** 2) + 3.0 * float(bwidth)
+        grid = np.linspace(1e-6, upper, int(pts))
+        in_support = (grid > max(eig_min, 1e-12)) & (grid < eig_max)
+        mp_vals = np.zeros_like(grid)
+        if np.any(in_support):
+            g_sub = grid[in_support]
+            rad = np.maximum((eig_max - g_sub) * (g_sub - eig_min), 0.0)
+            mp_vals[in_support] = (q / (2.0 * np.pi * var * g_sub)) * np.sqrt(rad)
+        kde_vals = RiskMetrics.fit_kde(obs, bwidth=bwidth, kernel=kernel, eval_pts=grid).to_numpy(dtype=float)
+        return float(np.trapezoid((kde_vals - mp_vals) ** 2, x=grid))
 
     @staticmethod
     def find_max_eigenval(eigenvalues: np.ndarray, q: float, bwidth: float = 0.01) -> Tuple[float, float]:
@@ -411,19 +425,67 @@ class RiskMetrics:
         return pd.DataFrame(cov_dn, index=returns.columns, columns=returns.columns)
 
     @staticmethod
-    def turbulence_index(returns: pd.DataFrame, component: str = "turbulence") -> pd.DataFrame:
+    def turbulence_index(
+        returns: pd.DataFrame,
+        component: str = "turbulence",
+        window_type: str = "fixed",
+        window_size: int = 60,
+    ) -> pd.DataFrame:
         if component not in ["turbulence", "correlation_surprise", "magnitude_surprise"]:
             raise ValueError("Invalid component.")
-        returns = RiskMetrics._clean_complete_panel(returns)
-        ret_demeaned = (returns - returns.mean()).to_numpy(dtype=float)
-        cov_matrix = RiskMetrics.covariance(returns).to_numpy(dtype=float)
-        turb = np.einsum("ij,jk,ik->i", ret_demeaned, np.linalg.pinv(cov_matrix), ret_demeaned) / returns.shape[1]
-        if component != "turbulence":
-            mag = np.einsum("ij,jk,ik->i", ret_demeaned, np.linalg.pinv(np.diag(np.diag(cov_matrix))), ret_demeaned) / returns.shape[1]
-            if component == "magnitude_surprise":
-                return pd.DataFrame(mag, index=returns.index, columns=[component])
-            return pd.DataFrame(turb / np.maximum(mag, 1e-15), index=returns.index, columns=[component])
-        return pd.DataFrame(turb, index=returns.index, columns=[component])
+        if window_type not in {"fixed", "rolling", "expanding"}:
+            raise ValueError(f"window_type must be 'fixed', 'rolling', or 'expanding', got {window_type!r}.")
+        if window_type == "fixed":
+            returns = RiskMetrics._clean_complete_panel(returns)
+            n_obs, n_assets = returns.shape
+            ret_demeaned = (returns - returns.mean()).to_numpy(dtype=float)
+            cov_matrix = RiskMetrics.covariance(returns).to_numpy(dtype=float)
+            turb = np.einsum("ij,jk,ik->i", ret_demeaned, np.linalg.pinv(cov_matrix), ret_demeaned) / n_assets
+            if component != "turbulence":
+                mag = np.einsum("ij,jk,ik->i", ret_demeaned, np.linalg.pinv(np.diag(np.diag(cov_matrix))), ret_demeaned) / n_assets
+                if component == "magnitude_surprise":
+                    return pd.DataFrame(mag, index=returns.index, columns=[component])
+                return pd.DataFrame(turb / np.maximum(mag, 1e-15), index=returns.index, columns=[component])
+            return pd.DataFrame(turb, index=returns.index, columns=[component])
+
+        w_sz = int(window_size)
+        if w_sz < 2:
+            raise ValueError(f"window_size must be >= 2 for causal turbulence_index, got {window_size}.")
+        orig_index = returns.index
+        df_valid = RiskMetrics._validate_returns(returns)
+        returns_sorted = df_valid.sort_index()
+        arr = returns_sorted.to_numpy(dtype=float)
+        out = np.full(len(returns_sorted), np.nan, dtype=float)
+        for t in range(w_sz, len(returns_sorted)):
+            hist_raw = arr[t - w_sz : t] if window_type == "rolling" else arr[:t]
+            finite_t = np.isfinite(arr[t])
+            finite_hist_counts = np.isfinite(hist_raw).sum(axis=0)
+            min_col_obs = max(2, int(np.ceil(0.5 * len(hist_raw))))
+            col_mask = finite_t & (finite_hist_counts >= min_col_obs)
+            n_active = int(col_mask.sum())
+            if n_active == 0:
+                continue
+            hist_sub = hist_raw[:, col_mask]
+            complete_rows = np.all(np.isfinite(hist_sub), axis=1)
+            if int(complete_rows.sum()) >= 2:
+                hist = hist_sub[complete_rows]
+            else:
+                col_means = np.nanmean(hist_sub, axis=0)
+                hist = np.where(np.isfinite(hist_sub), hist_sub, col_means[None, :])
+            if len(hist) < 2:
+                continue
+            mu = hist.mean(axis=0)
+            diff = arr[t, col_mask] - mu
+            cov_h = np.atleast_2d(np.cov(hist, rowvar=False, ddof=1))
+            turb_t = float(diff @ np.linalg.pinv(cov_h) @ diff) / float(n_active)
+            if component == "turbulence":
+                out[t] = turb_t
+            else:
+                diag_inv = np.linalg.pinv(np.diag(np.diag(cov_h)))
+                mag_t = float(diff @ diag_inv @ diff) / float(n_active)
+                out[t] = mag_t if component == "magnitude_surprise" else (turb_t / max(mag_t, 1e-15))
+        res_df = pd.DataFrame(out, index=returns_sorted.index, columns=[component])
+        return res_df.reindex(orig_index)
 
 try:
     from factorlab.research.sota import gis_covariance, lis_covariance, qis_covariance

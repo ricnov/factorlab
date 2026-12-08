@@ -188,10 +188,10 @@ class RiskParity(PortfolioOptimizerBase):
 
             if _HAS_CVXPY:
                 scale = max(float(np.mean(np.diag(cov_np))), 1e-30)
-                cov_s = cov_np / scale
+                cov_s = 0.5 * (cov_np + cov_np.T) / scale
                 y = cp.Variable(n_assets, pos=True)
                 try:
-                    prob = cp.Problem(cp.Minimize(0.5 * cp.quad_form(y, cov_s) - b @ cp.log(y)))
+                    prob = cp.Problem(cp.Minimize(0.5 * cp.quad_form(y, cp.psd_wrap(cov_s)) - b @ cp.log(y)))
                     prob.solve(solver=self.solver)
                     if y.value is not None and prob.status in {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}:
                         y_val = np.asarray(y.value, dtype=float)

@@ -29,6 +29,9 @@ import pandas as pd
 from scipy.stats import norm, t as student_t
 
 
+from factorlab.core.utils.utils import infer_freq_str
+
+
 def _exact_lower_es(arr: np.ndarray, alpha: float) -> float:
     """Exact Acerbi & Tasche (2002) finite-sample lower-tail Expected Shortfall (tie-exact)."""
     v = arr[np.isfinite(arr)]
@@ -68,6 +71,10 @@ class Metrics:
         window_size: Optional[int] = None,
         ann_factor: Optional[int] = None,
     ):
+        if ret_type not in {"log", "simple"}:
+            raise ValueError(f"ret_type must be 'log' or 'simple', got {ret_type!r}.")
+        if window_type not in {"fixed", "rolling", "expanding"}:
+            raise ValueError(f"window_type must be 'fixed', 'rolling', or 'expanding', got {window_type!r}.")
         self.returns = returns
         self.risk_free_rate = risk_free_rate
         self.as_excess_returns = as_excess_returns
@@ -90,6 +97,15 @@ class Metrics:
         if self.ret_type == "log":
             return np.log(1.0 + rf_ann) / float(self.ann_factor)
         return (1.0 + rf_ann) ** (1.0 / float(self.ann_factor)) - 1.0
+
+    @staticmethod
+    def _causal_align_series(src: pd.Series, target_idx: pd.Index) -> pd.Series:
+        """Causally forward-fills `src` onto `target_idx` without backfilling future rates."""
+        if src.empty:
+            return pd.Series(0.0, index=target_idx, dtype=float)
+        src_clean = src[~src.index.duplicated(keep="last")].sort_index()
+        combined = src_clean.reindex(src_clean.index.union(target_idx)).sort_index().ffill()
+        return combined.reindex(target_idx).fillna(0.0)
 
     @staticmethod
     def _infer_ann_factor(idx: pd.DatetimeIndex, freq: Optional[str]) -> int:
@@ -118,9 +134,9 @@ class Metrics:
 
         u_idx = idx.unique().sort_values()
         if len(u_idx) >= 2:
-            diffs_ns = np.diff(u_idx.asi8)
-            if len(diffs_ns) > 0:
-                dt_days = float(np.median(diffs_ns)) / 86_400_000_000_000.0
+            diffs_sec = (u_idx[1:] - u_idx[:-1]).total_seconds().to_numpy(dtype=float)
+            if len(diffs_sec) > 0:
+                dt_days = float(np.median(diffs_sec)) / 86_400.0
                 if 0.8 <= dt_days <= 1.5:
                     has_weekend = bool(np.any(u_idx.day_of_week >= 5))
                     return 365 if has_weekend else 252
@@ -150,10 +166,7 @@ class Metrics:
         raw_sorted_idx = self.returns.index.sort_values()
         self.returns = self.returns.sort_index().astype(float).dropna(how="all")
         ref_idx = self.returns.index if len(self.returns.index) >= 2 else raw_sorted_idx
-        try:
-            self.freq = pd.infer_freq(ref_idx) if len(ref_idx) >= 3 else None
-        except ValueError:
-            self.freq = None
+        self.freq = infer_freq_str(ref_idx) if len(ref_idx) >= 3 else None
 
         if self.ann_factor is None:
             self.ann_factor = self._infer_ann_factor(ref_idx, self.freq)
@@ -165,7 +178,7 @@ class Metrics:
             rf_s = rf_s.copy()
             rf_s.index = pd.to_datetime(rf_s.index)
             rf_s = rf_s.sort_index().astype(float).replace([np.inf, -np.inf], np.nan)
-            rf_aligned = rf_s.reindex(self.returns.index).ffill().bfill().fillna(0.0)
+            rf_aligned = self._causal_align_series(rf_s, self.returns.index)
             self.risk_free_rate = self._deannualize_rf(rf_aligned)
         else:
             rf_val = float(self.risk_free_rate)
@@ -193,7 +206,7 @@ class Metrics:
             if getattr(self, "_default_factor", False):
                 self.factor_returns = self.returns.mean(axis=1)
             elif isinstance(self.risk_free_rate, pd.Series):
-                rf_fac = self.risk_free_rate.reindex(self.factor_returns.index).ffill().bfill().fillna(0.0)
+                rf_fac = self._causal_align_series(self.risk_free_rate, self.factor_returns.index)
                 self.factor_returns = self.factor_returns - rf_fac
             else:
                 self.factor_returns = self.factor_returns - float(self.risk_free_rate)
@@ -210,16 +223,29 @@ class Metrics:
         if getattr(self, "_default_factor", False):
             return self._get_excess_returns().mean(axis=1)
         if isinstance(self.risk_free_rate, pd.Series):
-            rf_fac = self.risk_free_rate.reindex(self.factor_returns.index).ffill().bfill().fillna(0.0)
+            rf_fac = self._causal_align_series(self.risk_free_rate, self.factor_returns.index)
             return self.factor_returns - rf_fac
         return self.factor_returns - float(self.risk_free_rate)
 
-    def cumulative_returns(self, start_val: Optional[int] = 0) -> Union[pd.Series, pd.DataFrame]:
+    def _wealth_index(self, start_val: float = 100.0) -> pd.DataFrame:
+        """Full-path wealth index used internally for drawdown, CAGR, and stability calculations."""
         if self.ret_type == "simple":
             cum_ret = (1.0 + self.returns).clip(lower=0.0).cumprod()
         else:
             cum_ret = np.exp(self.returns.cumsum())
         return (cum_ret - 1.0) if start_val == 0 else (cum_ret * start_val)
+
+    def cumulative_returns(self, start_val: Optional[int] = 0) -> Union[pd.Series, pd.DataFrame]:
+        if self.window_type == "rolling":
+            if self.ret_type == "simple":
+                def _roll_prod(x: np.ndarray) -> float:
+                    v = x[np.isfinite(x)]
+                    return float(np.prod(np.maximum(1.0 + v, 0.0))) if len(v) > 0 else np.nan
+                cum_ret = self.returns.rolling(window=self.window_size).apply(_roll_prod, raw=True)
+            else:
+                cum_ret = np.exp(self.returns.rolling(window=self.window_size).sum())
+            return (cum_ret - 1.0) if start_val == 0 else (cum_ret * start_val)
+        return self._wealth_index(start_val=0 if start_val == 0 else float(start_val))
 
     def annualized_return(self) -> Union[pd.DataFrame, pd.Series, float]:
         def _simple_cagr(x: np.ndarray) -> float:
@@ -240,7 +266,7 @@ class Metrics:
             return pd.Series(np.nan, index=self.returns.columns, dtype=float)
         if self.ret_type == "log":
             return np.expm1(self.returns.mean() * self.ann_factor)
-        cum_last = self.cumulative_returns(start_val=1).ffill().iloc[-1].clip(lower=0.0)
+        cum_last = self._wealth_index(start_val=1.0).ffill().iloc[-1].clip(lower=0.0)
         counts = self.returns.count().replace(0, np.nan)
         return cum_last ** (self.ann_factor / counts) - 1.0
 
@@ -257,7 +283,7 @@ class Metrics:
 
     def drawdown(self) -> Union[pd.Series, pd.DataFrame]:
         """Exact drawdown series including Day-0 initial wealth 100.0."""
-        cum_ret = self.cumulative_returns(start_val=100)
+        cum_ret = self._wealth_index(start_val=100.0)
         running_peak = cum_ret.expanding().max().clip(lower=100.0)
         return (cum_ret / running_peak) - 1.0
 
@@ -289,7 +315,7 @@ class Metrics:
 
     def max_drawdown(self) -> Union[float, pd.Series, pd.DataFrame]:
         if self.window_type == "rolling":
-            wealth = self.cumulative_returns(start_val=100)
+            wealth = self._wealth_index(start_val=100.0)
             return pd.DataFrame({col: self._rolling_window_max_dd(wealth[col]) for col in wealth.columns}, index=wealth.index)
         dd = self.drawdown()
         if self.window_type == "expanding":
@@ -321,7 +347,7 @@ class Metrics:
         if not (0.0 < alpha < 1.0):
             raise ValueError(f"alpha must lie strictly in (0, 1), got {alpha}.")
         if self.window_type == "rolling":
-            wealth = self.cumulative_returns(start_val=100)
+            wealth = self._wealth_index(start_val=100.0)
             return pd.DataFrame({col: self._rolling_window_cdar(wealth[col], alpha) for col in wealth.columns}, index=wealth.index)
         dd = self.drawdown()
         if self.window_type == "expanding":
@@ -397,17 +423,25 @@ class Metrics:
         return pd.Series(results, name="psr")
 
     def deflated_sharpe_ratio(self, n_trials: int = 1, sr_std: Optional[float] = None) -> pd.Series:
-        if n_trials < 1: raise ValueError("n_trials must be >= 1.")
-        if n_trials == 1: return self.probabilistic_sharpe_ratio(benchmark_sr=0.0).rename("dsr")
+        if n_trials < 1:
+            raise ValueError("n_trials must be >= 1.")
+        if sr_std is not None and (isinstance(sr_std, bool) or not np.isfinite(float(sr_std)) or float(sr_std) <= 0.0):
+            raise ValueError(f"sr_std must be a finite positive float when specified, got {sr_std!r}.")
+        if n_trials == 1:
+            return self.probabilistic_sharpe_ratio(benchmark_sr=0.0).rename("dsr")
         euler_gamma = 0.5772156649015329
         ex_ret = self._get_excess_returns()
+        t_counts = ex_ret.notna().sum(axis=0)
+        t_eff = max(int(t_counts.median()) if len(t_counts) > 0 else 2, 2)
+        null_sr_std = float(np.sqrt(float(self.ann_factor) / float(max(t_eff - 1, 1))))
         if sr_std is None:
             if ex_ret.shape[1] >= 2:
                 ann_srs = (ex_ret.mean() / ex_ret.std(ddof=1).replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
                 sr_std_ann = float(ann_srs.std(ddof=1))
-                if not np.isfinite(sr_std_ann) or sr_std_ann <= 1e-12: sr_std_ann = 0.5
+                if not np.isfinite(sr_std_ann) or sr_std_ann <= 1e-12:
+                    sr_std_ann = null_sr_std
             else:
-                sr_std_ann = 0.5
+                sr_std_ann = null_sr_std
         else:
             sr_std_ann = float(sr_std)
         p1 = np.clip(1.0 - 1.0 / float(n_trials), 1e-12, 1.0 - 1e-12)
@@ -415,9 +449,13 @@ class Metrics:
         exp_max_sr = sr_std_ann * ((1.0 - euler_gamma) * norm.ppf(p1) + euler_gamma * norm.ppf(p2))
         return self.probabilistic_sharpe_ratio(benchmark_sr=exp_max_sr).rename("dsr")
 
-    def sortino_ratio(self, mar: float = 0.0) -> Union[float, pd.Series, pd.DataFrame]:
+    def sortino_ratio(self, mar: Optional[float] = None) -> Union[float, pd.Series, pd.DataFrame]:
         """Exact Sortino & Price (1994) ratio using Lower Partial Moment downside deviation."""
-        excess = self.returns - float(mar)
+        if mar is None:
+            excess = self._get_excess_returns()
+        else:
+            mar_p = float(self._deannualize_rf(float(mar))) if float(mar) != 0.0 else 0.0
+            excess = self.returns - mar_p
         down_sq = np.minimum(excess, 0.0) ** 2
         if self.window_type == "rolling":
             dd = np.sqrt(down_sq.rolling(self.window_size).mean()).replace(0.0, np.nan)
@@ -431,16 +469,36 @@ class Metrics:
     def calmar_ratio(self) -> Union[float, pd.Series, pd.DataFrame]:
         return self.annualized_return() / (self.max_drawdown() * -1.0).replace(0.0, np.nan)
 
-    def omega_ratio(self) -> Union[float, pd.Series, pd.DataFrame]:
-        pos, neg = self.returns.clip(lower=0.0), self.returns.clip(upper=0.0)
-        if self.window_type == "rolling": return pos.rolling(self.window_size).sum() / (neg.rolling(self.window_size).sum() * -1.0).replace(0.0, np.nan)
-        if self.window_type == "expanding": return pos.expanding().sum() / (neg.expanding().sum() * -1.0).replace(0.0, np.nan)
-        return pos.sum() / (neg.sum() * -1.0).replace(0.0, np.nan)
+    def omega_ratio(self, threshold: Optional[float] = None) -> Union[float, pd.Series, pd.DataFrame]:
+        if threshold is None:
+            excess = self._get_excess_returns()
+        else:
+            thresh_p = float(self._deannualize_rf(float(threshold))) if float(threshold) != 0.0 else 0.0
+            excess = self.returns - thresh_p
+        pos, neg = excess.clip(lower=0.0), (-excess.clip(upper=0.0))
+        if self.window_type == "rolling":
+            return pos.rolling(self.window_size).sum() / neg.rolling(self.window_size).sum().replace(0.0, np.nan)
+        if self.window_type == "expanding":
+            return pos.expanding().sum() / neg.expanding().sum().replace(0.0, np.nan)
+        return pos.sum() / neg.sum().replace(0.0, np.nan)
 
     def profit_factor(self) -> Union[float, pd.Series, pd.DataFrame]:
+        """Gross profits divided by gross absolute losses (sum(gains) / sum(|losses|))."""
+        pos = self.returns.where(self.returns > 0.0, 0.0).where(self.returns.notna())
+        neg = (-self.returns.where(self.returns < 0.0, 0.0)).where(self.returns.notna())
+        if self.window_type == "rolling":
+            return pos.rolling(self.window_size, min_periods=1).sum() / neg.rolling(self.window_size, min_periods=1).sum().replace(0.0, np.nan)
+        if self.window_type == "expanding":
+            return pos.expanding(min_periods=1).sum() / neg.expanding(min_periods=1).sum().replace(0.0, np.nan)
+        return pos.sum() / neg.sum().replace(0.0, np.nan)
+
+    def payoff_ratio(self) -> Union[float, pd.Series, pd.DataFrame]:
+        """Average winning return divided by average absolute losing return."""
         pos, neg = self.returns.where(self.returns > 0.0), self.returns.where(self.returns < 0.0)
-        if self.window_type == "rolling": return pos.rolling(self.window_size, min_periods=1).mean() / (neg.rolling(self.window_size, min_periods=1).mean() * -1.0).replace(0.0, np.nan)
-        if self.window_type == "expanding": return pos.expanding(min_periods=1).mean() / (neg.expanding(min_periods=1).mean() * -1.0).replace(0.0, np.nan)
+        if self.window_type == "rolling":
+            return pos.rolling(self.window_size, min_periods=1).mean() / (neg.rolling(self.window_size, min_periods=1).mean() * -1.0).replace(0.0, np.nan)
+        if self.window_type == "expanding":
+            return pos.expanding(min_periods=1).mean() / (neg.expanding(min_periods=1).mean() * -1.0).replace(0.0, np.nan)
         return pos.mean() / (neg.mean() * -1.0).replace(0.0, np.nan)
 
     @staticmethod
@@ -466,8 +524,31 @@ class Metrics:
         p_alpha = float(2.0 * student_t.sf(abs(alpha) / se_alpha, df=dof)) if se_alpha > 1e-16 else (0.0 if abs(alpha) > 1e-16 else 1.0)
         return alpha, beta, p_alpha, p_beta, r2
 
+    @staticmethod
+    def _ols_appraisal_1d(y: np.ndarray, x: np.ndarray, ann_factor: float) -> float:
+        """Treynor & Black (1973) within-window Appraisal Ratio = (alpha / sigma_eps) * sqrt(ann_factor)."""
+        mask = np.isfinite(y) & np.isfinite(x)
+        y_v, x_v = y[mask], x[mask]
+        n = len(y_v)
+        if n < 3:
+            return np.nan
+        xm, ym = float(np.mean(x_v)), float(np.mean(y_v))
+        dx, dy = x_v - xm, y_v - ym
+        sxx = float(np.dot(dx, dx))
+        if sxx <= 1e-16:
+            sd_y = float(np.std(y_v, ddof=1))
+            return float((ym / sd_y) * np.sqrt(ann_factor)) if sd_y > 1e-15 else np.nan
+        beta = float(np.dot(dx, dy) / sxx)
+        alpha = ym - beta * xm
+        resid = y_v - (alpha + beta * x_v)
+        sse = float(np.dot(resid, resid))
+        sigma_eps = np.sqrt(max(sse / float(n - 2), 0.0))
+        if sigma_eps <= 1e-15:
+            return np.nan
+        return float((alpha / sigma_eps) * np.sqrt(ann_factor))
+
     def stability(self) -> pd.DataFrame:
-        cum_log = np.log(self.cumulative_returns(start_val=100).clip(lower=1e-12))
+        cum_log = np.log(self._wealth_index(start_val=100.0).clip(lower=1e-12))
         if self.window_type == "rolling":
             w, t_vec, out = int(self.window_size), np.arange(int(self.window_size), dtype=float), {}
             for col in cum_log.columns:
@@ -535,12 +616,28 @@ class Metrics:
     def alpha_returns(self) -> pd.DataFrame: return self._get_excess_returns() - self.beta_returns()
 
     def appraisal_ratio(self) -> Union[pd.Series, pd.DataFrame]:
-        ar_ret = self.alpha_returns()
-        if self.window_type == "rolling":
-            return (ar_ret.rolling(self.window_size).mean() / ar_ret.rolling(self.window_size).std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
-        if self.window_type == "expanding":
-            return (ar_ret.expanding().mean() / ar_ret.expanding().std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
-        return (ar_ret.mean() / ar_ret.std().replace(0.0, np.nan)) * np.sqrt(self.ann_factor)
+        """Single-window Treynor-Black (1973) Appraisal Ratio = (alpha / sigma_eps) * sqrt(ann_factor)."""
+        ex_ret = self._get_excess_returns()
+        ex_fac = self._get_excess_factor_returns()
+        f_series = ex_fac.reindex(ex_ret.index).to_numpy(dtype=float)
+        n_rows = len(ex_ret)
+        ann_f = float(self.ann_factor)
+        if self.window_type == "fixed":
+            return pd.Series(
+                {col: self._ols_appraisal_1d(ex_ret[col].to_numpy(dtype=float), f_series, ann_f) for col in ex_ret.columns},
+                dtype=float,
+            )
+        w = int(self.window_size)
+        out = {}
+        start_i = (w - 1) if self.window_type == "rolling" else 2
+        for col in ex_ret.columns:
+            y = ex_ret[col].to_numpy(dtype=float)
+            ar_arr = np.full(n_rows, np.nan, dtype=float)
+            for i in range(start_i, n_rows):
+                lo = (i - w + 1) if self.window_type == "rolling" else 0
+                ar_arr[i] = self._ols_appraisal_1d(y[lo : i + 1], f_series[lo : i + 1], ann_f)
+            out[col] = ar_arr
+        return pd.DataFrame(out, index=ex_ret.index)
 
 try:
     from factorlab.research.sota import minimum_track_record_length, probability_of_backtest_overfitting

@@ -50,6 +50,8 @@ class BaseSignal(BaseTransform):
             raise ValueError("Axis must be 'cs' (cross-sectional) or 'ts' (time-series).")
         if self.direction is not None and self.direction not in ['long', 'short']:
             raise ValueError("Direction must be 'long' or 'short'.")
+        if self.lags is not None and int(self.lags) < 0:
+            raise ValueError("lags must be >= 0 (negative lags introduce future lookahead).")
 
     @property
     def inputs(self) -> List[str]:
@@ -67,15 +69,12 @@ class BaseSignal(BaseTransform):
     def _compute_signal(self, df: pd.DataFrame) -> pd.DataFrame:
         """
         Abstract method to be implemented by subclasses.
-
-        This method should contain the unique logic for computing the trend factor,
-        without any normalization or winsorization.
         """
         raise NotImplementedError
 
     def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
         """
-        Public interface for applying the vol factor.
+        Public interface for applying the signal transformation.
         Performs checks and prepares data before calling the internal _transform method.
         """
         if not self._is_fitted:
@@ -100,30 +99,35 @@ class BaseSignal(BaseTransform):
         signal_df = self._apply_direction(signal_df)
         signal_df = self._apply_leverage(signal_df)
 
-        # 3. add final signal column to the original DataFrame
-        X[self.output_col] = signal_df.squeeze()
+        # 3. add final signal column to the original DataFrame without 1-row .squeeze() scalar collapse
+        if isinstance(signal_df, pd.DataFrame):
+            sig_s = signal_df.iloc[:, 0]
+        else:
+            sig_s = signal_df
+        X[self.output_col] = sig_s.reindex(X.index)
 
         return X
 
-    def _apply_lags(self, signal_df: pd.DataFrame) -> pd.DataFrame:
-        """Applies time lags to the signal column."""
-        if self.lags is not None and self.lags > 0:
-            if isinstance(signal_df.index, pd.MultiIndex):
-                # Lag groups by asset (level=1)
-                return signal_df.groupby(level=1).shift(self.lags)
+    def _apply_lags(self, signal_df: Union[pd.Series, pd.DataFrame]) -> Union[pd.Series, pd.DataFrame]:
+        """Applies causal time lags to the signal column after chronological sorting."""
+        if self.lags is not None and int(self.lags) > 0:
+            s_sorted = signal_df.sort_index()
+            if isinstance(s_sorted.index, pd.MultiIndex):
+                shifted = s_sorted.groupby(level=1).shift(int(self.lags))
             else:
-                return signal_df.shift(self.lags)
+                shifted = s_sorted.shift(int(self.lags))
+            return shifted.reindex(signal_df.index)
         return signal_df
 
-    def _apply_direction(self, signal_df: pd.DataFrame) -> pd.DataFrame:
+    def _apply_direction(self, signal_df: Union[pd.Series, pd.DataFrame]) -> Union[pd.Series, pd.DataFrame]:
         """Filters signals based on the 'long' or 'short' direction."""
         if self.direction == 'long':
-            signal_df.clip(lower=0, inplace=True)
+            return signal_df.clip(lower=0)
         elif self.direction == 'short':
-            signal_df.clip(upper=0, inplace=True)
+            return signal_df.clip(upper=0)
         return signal_df
 
-    def _apply_leverage(self, signal_df: pd.DataFrame) -> pd.DataFrame:
+    def _apply_leverage(self, signal_df: Union[pd.Series, pd.DataFrame]) -> Union[pd.Series, pd.DataFrame]:
         """Scales the signals by the leverage factor."""
         if self.leverage is not None:
             return signal_df * self.leverage

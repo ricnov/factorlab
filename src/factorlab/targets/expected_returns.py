@@ -4,6 +4,47 @@ import numpy as np
 from typing import Union, Optional
 
 
+from factorlab.core.utils.utils import infer_freq_str
+
+
+def _infer_ann_factor_int64(idx: pd.DatetimeIndex, freq_str: Optional[str]) -> np.int64:
+    if freq_str is not None:
+        f_up = freq_str.upper()
+        if f_up in {"D", "C"}:
+            return np.int64(365)
+        if f_up.startswith("B"):
+            return np.int64(252)
+        if f_up.startswith("W"):
+            return np.int64(52)
+        if f_up.startswith(("M", "BM", "MS", "BMS")):
+            return np.int64(12)
+        if f_up.startswith(("Q", "BQ", "QS")):
+            return np.int64(4)
+        if f_up.startswith(("Y", "A")):
+            return np.int64(1)
+        if f_up in {"H", "1H"}:
+            return np.int64(365 * 24)
+    if len(idx) >= 2:
+        diffs = idx.to_series().diff().dropna().dt.total_seconds().to_numpy(dtype=float) / 86400.0
+        pos_diffs = diffs[diffs > 0]
+        if len(pos_diffs) > 0:
+            med_days = float(np.median(pos_diffs))
+            if med_days <= 1.1:
+                dow = getattr(idx, "day_of_week", idx.dayofweek)
+                has_weekends = bool((dow >= 5).any())
+                return np.int64(365 if has_weekends else 252)
+            if med_days <= 1.6:
+                return np.int64(252)
+            if 5.0 <= med_days <= 9.0:
+                return np.int64(52)
+            if 25.0 <= med_days <= 35.0:
+                return np.int64(12)
+            if 80.0 <= med_days <= 100.0:
+                return np.int64(4)
+            return np.int64(max(1, int(round(365.25 / med_days))))
+    return np.int64(252)
+
+
 class ReturnEstimators:
     """
     Return estimators class.
@@ -20,27 +61,6 @@ class ReturnEstimators:
                  ann_factor: Optional[int] = None,
                  window_size: Optional[int] = None
                  ):
-        """
-        Constructor
-
-        Parameters
-        ----------
-        returns: pd.DataFrame or pd.Series
-            The returns of the assets or strategies. If not provided, the returns are computed from the prices.
-        method: str, {'historical_mean', 'historical_median', 'rolling_mean', 'rolling_median', 'ewma',
-                      'rolling_sharpe', 'rolling_sortino'}
-            Method to compute the expected returns.
-        as_excess_returns: bool, default False
-            Whether to compute excess returns.
-        risk_free_rate: pd.Series, pd.DataFrame, float, default None
-            Risk-free rate series for net returns computation.
-        as_ann_returns: bool, default False
-            Whether to annualize the expected returns.
-        ann_factor: int, default None
-            Annualization factor.
-        window_size: int, default None
-            Window size.
-        """
         self.returns = returns
         self.method = method
         self.as_excess_returns = as_excess_returns
@@ -56,26 +76,29 @@ class ReturnEstimators:
         """
         Preprocess the data for the return estimation.
         """
-        # returns
-        if not isinstance(self.returns, pd.DataFrame) and not isinstance(self.returns, pd.Series):  # check data type
+        if not isinstance(self.returns, pd.DataFrame) and not isinstance(self.returns, pd.Series):
             raise ValueError('rets must be a pd.DataFrame or pd.Series')
-        # convert data type to float64
-        if isinstance(self.returns, pd.Series):  # convert to df
-            self.returns = self.returns.to_frame().astype('float64')
-        elif isinstance(self.returns, pd.DataFrame):
-            self.returns = self.returns.astype('float64')
-        if isinstance(self.returns.index, pd.MultiIndex):  # convert to single index
-            self.returns = self.returns.unstack()
-        self.returns.index = pd.to_datetime(self.returns.index)  # convert to index to datetime
-        self.returns = self.returns.sort_index().dropna(how='all')  # sort chronologically and drop missing rows
 
-        # method
+        if isinstance(self.returns.index, pd.MultiIndex):
+            if isinstance(self.returns, pd.Series):
+                self.returns = self.returns.astype('float64').unstack()
+            elif self.returns.shape[1] == 1:
+                self.returns = self.returns.iloc[:, 0].astype('float64').unstack()
+            else:
+                self.returns = self.returns.astype('float64').unstack()
+        elif isinstance(self.returns, pd.Series):
+            self.returns = self.returns.to_frame().astype('float64')
+        else:
+            self.returns = self.returns.astype('float64')
+
+        self.returns.index = pd.to_datetime(self.returns.index)
+        self.returns = self.returns.sort_index().dropna(how='all')
+
         if self.method not in ['historical_mean', 'historical_median', 'rolling_mean', 'rolling_median', 'ewma',
                                'rolling_sharpe', 'rolling_sortino']:
             raise ValueError("Method is not supported. Valid methods are: 'historical_mean', 'historical_median', "
-                             "'rolling_mean', 'rolling_median', 'ewma', 'rolling_sharpe', 'rolling_sortino.")
+                             "'rolling_mean', 'rolling_median', 'ewma', 'rolling_sharpe', 'rolling_sortino'.")
 
-        # risk-free rate
         if self.risk_free_rate is None:
             self.risk_free_rate = 0.0
         elif isinstance(self.risk_free_rate, (pd.Series, pd.DataFrame)):
@@ -87,16 +110,17 @@ class ReturnEstimators:
         else:
             self.risk_free_rate = float(self.risk_free_rate)
 
-        # freq
-        self.freq = pd.infer_freq(self.returns.index)
+        self.freq = infer_freq_str(self.returns.index)
 
-        # ann_factor
         if self.ann_factor is None:
-            self.ann_factor = self.returns.groupby(self.returns.index.year).count().max().max()
+            self.ann_factor = _infer_ann_factor_int64(self.returns.index, self.freq)
+        else:
+            self.ann_factor = np.int64(self.ann_factor)
 
-        # window size
         if self.window_size is None:
-            self.window_size = self.ann_factor
+            self.window_size = np.int64(self.ann_factor)
+        else:
+            self.window_size = np.int64(self.window_size)
 
         self._rf_deannualized = False
         self._excess_computed = False

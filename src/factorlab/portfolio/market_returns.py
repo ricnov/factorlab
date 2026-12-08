@@ -129,7 +129,9 @@ class EqualWeightedMarketReturn(BaseTransform):
 
         if not isinstance(df.index, pd.MultiIndex) and self.return_col not in df.columns:
             num_cols = [c for c in df.select_dtypes(include=[np.number]).columns if c != self.output_col]
-            if not num_cols:
+            lower_cols = {str(c).lower() for c in num_cols}
+            ohlcv_markers = {"open", "high", "low", "close", "volume", "vwap", "mkt_cap", "notional_value"}
+            if not num_cols or bool(lower_cols & ohlcv_markers):
                 raise ValueError(
                     f"Missing required columns for feature '{self.name}': {{{self.return_col!r}}}"
                 )

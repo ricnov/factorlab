@@ -53,32 +53,49 @@ def _lw2022_spectrum(
     if not isinstance(returns, pd.DataFrame) or returns.empty:
         raise ValueError("returns must be a non-empty pd.DataFrame.")
     df = returns.astype(float).replace([np.inf, -np.inf], np.nan).dropna(how="all").dropna(how="all", axis=1)
-    if df.isna().any().any():
+    min_col_obs = 1 if assume_centered else 2
+    valid_col_mask = df.notna().sum(axis=0) >= min_col_obs
+    df = df.loc[:, valid_col_mask]
+    if df.shape[0] < 2 or df.shape[1] < 1:
+        raise ValueError("Insufficient valid observations for Ledoit-Wolf 2022 shrinkage.")
+
+    if not df.isna().any().any():
+        x = df.to_numpy(dtype=float)
+        t_obs, p = x.shape
+        if not assume_centered:
+            x = x - x.mean(axis=0, keepdims=True)
+            n = t_obs - 1
+        else:
+            n = t_obs
+    else:
         min_keep = max(2, df.shape[0] // 2)
         row_clean = df.dropna(how="any")
         if row_clean.shape[0] >= min_keep:
             df = row_clean
-        else:
-            col_counts = df.notna().sum(axis=0)
-            dense_cols = col_counts[col_counts >= min_keep].index
-            dense_clean = df[dense_cols].dropna(how="any") if len(dense_cols) >= 1 else pd.DataFrame()
-            if dense_clean.shape[0] >= min_keep:
-                df = dense_clean
-            elif row_clean.shape[0] >= 2:
-                df = row_clean
+            x = df.to_numpy(dtype=float)
+            t_obs, p = x.shape
+            if not assume_centered:
+                x = x - x.mean(axis=0, keepdims=True)
+                n = t_obs - 1
             else:
-                col_clean = df.dropna(axis=1, how="any")
-                df = col_clean if (col_clean.shape[0] >= 2 and col_clean.shape[1] >= 1) else df.fillna(df.mean()).dropna(axis=1, how="any")
-    if df.shape[0] < 2 or df.shape[1] < 1:
-        raise ValueError("Insufficient valid observations for Ledoit-Wolf 2022 shrinkage.")
+                n = t_obs
+        else:
+            # Retain all columns with >= min_col_obs valid observations using variance-preserving PSD Gram centering
+            raw = df.to_numpy(dtype=float)
+            t_obs, p = raw.shape
+            obs_mask = np.isfinite(raw)
+            obs_counts = obs_mask.sum(axis=0).astype(float)
+            if not assume_centered:
+                col_means = np.nanmean(raw, axis=0, keepdims=True)
+                centered = np.where(obs_mask, raw - col_means, 0.0)
+                n = t_obs - 1
+                scale = np.sqrt(float(max(n, 1)) / np.maximum(obs_counts - 1.0, 1.0))
+            else:
+                centered = np.where(obs_mask, raw, 0.0)
+                n = t_obs
+                scale = np.sqrt(float(max(n, 1)) / np.maximum(obs_counts, 1.0))
+            x = centered * scale[None, :]
 
-    x = df.to_numpy(dtype=float)
-    t_obs, p = x.shape
-    if not assume_centered:
-        x = x - x.mean(axis=0, keepdims=True)
-        n = t_obs - 1
-    else:
-        n = t_obs
     sample = (x.T @ x) / float(max(n, 1))
     sample = 0.5 * (sample + sample.T)
     avg_diag = float(np.mean(np.maximum(np.diag(sample), 0.0)))
@@ -255,8 +272,10 @@ def probability_of_backtest_overfitting(returns_matrix: pd.DataFrame, n_splits: 
         corr, _ = spearmanr(is_best_srs, oos_best_srs)
     else:
         corr = np.nan
+    tie_tol = 1e-12
+    pbo_weights = np.where(logits_arr < -tie_tol, 1.0, np.where(logits_arr <= tie_tol, 0.5, 0.0))
     return {
-        "pbo": float(np.mean(logits_arr <= 0.0)),
+        "pbo": float(np.mean(pbo_weights)),
         "logits": logits_arr,
         "n_combinations": len(logits_arr),
         "is_oos_rank_corr": float(corr) if np.isfinite(corr) else np.nan,
@@ -285,10 +304,13 @@ class CryptoC4FactorSuite:
         mom_14 = log_ret.groupby(level=1, group_keys=False).apply(lambda s: s.rolling(14, min_periods=7).sum())
         df["cmom_14"] = cls._cs_zscore(mom_14 / vol_30.replace(0.0, np.nan))
         if "mkt_cap" in df.columns:
-            df["csize"] = cls._cs_zscore(-np.log(df["mkt_cap"].clip(lower=1.0)))
+            pos_mcap = df["mkt_cap"].astype(float).where(df["mkt_cap"].astype(float) > 0.0, np.nan)
+            df["csize"] = cls._cs_zscore(-np.log(pos_mcap))
         addr_col = "add_new" if "add_new" in df.columns else ("add_act" if "add_act" in df.columns else None)
         if addr_col is not None and "mkt_cap" in df.columns:
-            df["cvalue"] = cls._cs_zscore(np.log(df[addr_col].clip(lower=1.0) / df["mkt_cap"].clip(lower=1.0)))
+            pos_addr = df[addr_col].astype(float).where(df[addr_col].astype(float) > 0.0, np.nan)
+            pos_mcap = df["mkt_cap"].astype(float).where(df["mkt_cap"].astype(float) > 0.0, np.nan)
+            df["cvalue"] = cls._cs_zscore(np.log(pos_addr / pos_mcap))
         if "funding_rate" in df.columns:
             smooth_f = g["funding_rate"].apply(lambda s: s.ewm(span=7, min_periods=3).mean())
             # Market-wide per-date dispersion & expanding median (identical across all tickers on date t)

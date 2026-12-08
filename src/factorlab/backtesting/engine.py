@@ -60,18 +60,20 @@ class BacktestEngine:
     @staticmethod
     def _has_stateful_pipeline_steps(pipe) -> bool:
         """Returns True if `pipe` contains fixed-window TS transforms or ML/PCA estimators requiring causal warmup fit."""
-        steps = []
         if hasattr(pipe, "steps") and isinstance(pipe.steps, list):
-            steps = [t for _, t in pipe.steps]
-        else:
-            steps = [pipe]
+            for _, t in pipe.steps:
+                if BacktestEngine._has_stateful_pipeline_steps(t):
+                    return True
+            return False
 
-        for step in steps:
-            cls_name = step.__class__.__name__
-            if cls_name in {"SKLearnWrapper", "R2PCA"}:
-                return True
-            if getattr(step, "window_type", None) == "fixed" and getattr(step, "axis", "ts") == "ts":
-                return True
+        cls_name = pipe.__class__.__name__
+        if cls_name in {"SKLearnWrapper", "R2PCA"}:
+            return True
+        if getattr(pipe, "window_type", None) == "fixed" and getattr(pipe, "axis", "ts") == "ts":
+            return True
+        sub_t = getattr(pipe, "_transformer", None)
+        if sub_t is not None and BacktestEngine._has_stateful_pipeline_steps(sub_t):
+            return True
         return False
 
     @staticmethod
@@ -125,21 +127,24 @@ class BacktestEngine:
             print("--- Computing data pipeline... ---")
         pipe = self.config.data_pipeline
         if hasattr(pipe, "fit") and hasattr(pipe, "transform"):
-            opt_win = int(getattr(self.config.optimizer, "window_size", 1))
-            is_mi = isinstance(self.data.index, pd.MultiIndex)
-            lvl0 = self.data.index.get_level_values(0) if is_mi else self.data.index
-            all_dates = lvl0.unique().sort_values()
-            if len(all_dates) > opt_win >= 2:
-                warmup_df = self.data.loc[lvl0.isin(all_dates[:opt_win])]
-                try:
-                    pipe.fit(warmup_df)
-                    self.pipeline = pipe.transform(self.data)
-                except ValueError:
-                    self.pipeline = self._compute_causal_expanding_pipeline(pipe)
-            elif len(all_dates) >= 2:
-                self.pipeline = self._compute_causal_expanding_pipeline(pipe)
-            else:
+            if not self._has_stateful_pipeline_steps(pipe):
                 self.pipeline = pipe.fit_transform(self.data)
+            else:
+                opt_win = int(getattr(self.config.optimizer, "window_size", 1))
+                is_mi = isinstance(self.data.index, pd.MultiIndex)
+                lvl0 = self.data.index.get_level_values(0) if is_mi else self.data.index
+                all_dates = lvl0.unique().sort_values()
+                if len(all_dates) > opt_win >= 2:
+                    warmup_df = self.data.loc[lvl0.isin(all_dates[:opt_win])]
+                    try:
+                        pipe.fit(warmup_df)
+                        self.pipeline = pipe.transform(self.data)
+                    except ValueError:
+                        self.pipeline = self._compute_causal_expanding_pipeline(pipe)
+                elif len(all_dates) >= 2:
+                    self.pipeline = self._compute_causal_expanding_pipeline(pipe)
+                else:
+                    self.pipeline = pipe.fit_transform(self.data)
         else:
             self.pipeline = pipe.fit_transform(self.data)
         if self.verbose:
@@ -153,15 +158,30 @@ class BacktestEngine:
             raise ValueError(f"Pipeline output is missing required columns: {missing}")
 
     def _extract_features(self) -> None:
-        self.signals = self.pipeline["signal"].unstack().sort_index()
-        self.returns = self.pipeline["ret"].unstack().sort_index()
-        self.prices = self.pipeline["close"].unstack().sort_index()
-        self._has_pipeline_funding = "funding_rate" in self.pipeline.columns
+        is_mi = isinstance(self.pipeline.index, pd.MultiIndex)
+        if is_mi:
+            self.signals = self.pipeline["signal"].unstack().sort_index()
+            self.returns = self.pipeline["ret"].unstack().sort_index()
+            self.prices = self.pipeline["close"].unstack().sort_index()
+        else:
+            asset_col = getattr(self.pipeline, "name", None) or "asset"
+            idx_sorted = self.pipeline.index.sort_values()
+            self.signals = self.pipeline.loc[idx_sorted, ["signal"]].rename(columns={"signal": asset_col})
+            self.returns = self.pipeline.loc[idx_sorted, ["ret"]].rename(columns={"ret": asset_col})
+            self.prices = self.pipeline.loc[idx_sorted, ["close"]].rename(columns={"close": asset_col})
+
+        self._has_pipeline_funding = (
+            "funding_rate" in self.pipeline.columns
+            and bool(self.pipeline["funding_rate"].replace([np.inf, -np.inf], np.nan).notna().any())
+        )
 
         if self._has_pipeline_funding:
-            self.funding_rate = (
-                self.pipeline["funding_rate"].unstack().sort_index().reindex_like(self.returns).fillna(0.0)
+            raw_fund = (
+                self.pipeline["funding_rate"].unstack().sort_index()
+                if is_mi
+                else self.pipeline.loc[self.returns.index, ["funding_rate"]].rename(columns={"funding_rate": self.returns.columns[0]})
             )
+            self.funding_rate = raw_fund.reindex_like(self.returns).fillna(0.0)
         else:
             self.funding_rate = pd.DataFrame(
                 0.0, index=self.returns.index, columns=self.returns.columns, dtype=float
@@ -204,6 +224,12 @@ class BacktestEngine:
         rebalancer = Rebalancer(self.config)
         exec_models, fund_models = self._split_execution_and_funding_models(self.config.cost_model)
 
+        freq_raw = getattr(self.config, "rebal_freq", "daily")
+        is_period_end_freq = (
+            isinstance(freq_raw, str)
+            and freq_raw.strip().lower() in {"month_end", "monthly", "m", "me", "1m", "quarter_end", "quarterly", "q", "qe", "1q"}
+        )
+
         for i, date_t in enumerate(trading_dates, start=min_start_index):
             date_t_minus_1 = self.dates[i - 1]
             signal_series = self.signals.loc[date_t_minus_1]
@@ -230,13 +256,17 @@ class BacktestEngine:
             try:
                 fit_start_index = i - min_start_index
                 lookback_returns = self.returns.loc[self.dates[fit_start_index] : date_t_minus_1]
+                sched_date = date_t_minus_1 if is_period_end_freq else date_t
 
-                if rebalancer.is_rebalance_day(date_t, self.dates):
+                if (i == min_start_index) or rebalancer.is_rebalance_day(sched_date, self.dates):
                     for em in exec_models:
                         if hasattr(em, "update_market_state"):
                             em.update_market_state(date=date_t_minus_1)
 
                     prev_rets = self.returns.loc[date_t_minus_1]
+                    # Freeze held positions that have missing/untradable execution prices on date_t_minus_1
+                    frozen_mask = prev_prices.isna() & (self.current_weights.abs() > 1e-12)
+                    frozen_weights = self.current_weights.loc[frozen_mask]
                     tradable_mask = (
                         prev_prices.notna()
                         & signal_series.notna()
@@ -246,6 +276,8 @@ class BacktestEngine:
 
                     if len(tradable_cols) == 0:
                         target_weights = pd.Series(0.0, index=self.assets, dtype=float)
+                        if frozen_mask.any():
+                            target_weights.loc[frozen_mask] = frozen_weights
                     else:
                         active_lookback = lookback_returns[tradable_cols]
                         active_signals = signal_series.reindex(tradable_cols)
@@ -255,6 +287,11 @@ class BacktestEngine:
                         target_weights = (
                             raw_tw.reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
                         )
+                        if frozen_mask.any():
+                            avail_scale = max(0.0, 1.0 - float(frozen_weights.abs().sum()))
+                            target_weights = target_weights * avail_scale
+                            target_weights.loc[frozen_mask] = frozen_weights
+
                     raw_exec_cost = sum(
                         float(
                             m.compute_cost(
@@ -267,6 +304,7 @@ class BacktestEngine:
                         for m in exec_models
                     )
                     execution_cost = float(raw_exec_cost) if np.isfinite(float(raw_exec_cost)) else 0.0
+                    execution_cost = min(max(execution_cost, 0.0), self.market_value)
                     daily_to = float((target_weights - self.current_weights).abs().sum())
             except Exception as exc:
                 if self.verbose:
@@ -358,5 +396,5 @@ class BacktestEngine:
             "sharpe_ratio": sharpe,
             "max_drawdown": max_dd,
             "total_t_costs": total_costs,
-            "periods": float(len(equity)),
+            "periods": float(len(daily_returns)),
         }

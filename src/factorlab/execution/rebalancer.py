@@ -86,20 +86,35 @@ class Rebalancer:
                 return prev_date.month != date_t.month
 
             if f in {'month_end', 'monthly', 'm', 'me', '1m'}:
-                if current_index >= len(dates) - 1:
-                    has_weekends = any(pd.Timestamp(d).day_of_week >= 5 for d in dates[-min(len(dates), 14):])
-                    next_date = date_t + (pd.Timedelta(days=1) if has_weekends else pd.tseries.offsets.BDay(1))
-                else:
-                    next_date = dates[current_index + 1]
-                return date_t.month != next_date.month
+                trail_start = max(0, current_index - 13)
+                has_weekends = any(pd.Timestamp(d).day_of_week >= 5 for d in dates[trail_start : current_index + 1])
+                step = pd.Timedelta(days=1) if has_weekends else pd.tseries.offsets.BDay(1)
+                expected_next = date_t + step
+                if date_t.month != expected_next.month:
+                    return True
+                # Causal holiday catch-up: if the prior bar belonged to the previous month and did NOT trigger month_end
+                if current_index > 0:
+                    prev_date = dates[current_index - 1]
+                    if prev_date.month != date_t.month and (prev_date + step).month == prev_date.month:
+                        return True
+                return False
 
             if f in {'quarter_end', 'quarterly', 'q', 'qe', '1q'}:
-                if current_index >= len(dates) - 1:
-                    has_weekends = any(pd.Timestamp(d).day_of_week >= 5 for d in dates[-min(len(dates), 14):])
-                    next_date = date_t + (pd.Timedelta(days=1) if has_weekends else pd.tseries.offsets.BDay(1))
-                else:
-                    next_date = dates[current_index + 1]
-                return (date_t.month in (3, 6, 9, 12)) and (date_t.month != next_date.month)
+                trail_start = max(0, current_index - 13)
+                has_weekends = any(pd.Timestamp(d).day_of_week >= 5 for d in dates[trail_start : current_index + 1])
+                step = pd.Timedelta(days=1) if has_weekends else pd.tseries.offsets.BDay(1)
+                expected_next = date_t + step
+                if (date_t.month in (3, 6, 9, 12)) and (date_t.month != expected_next.month):
+                    return True
+                if current_index > 0:
+                    prev_date = dates[current_index - 1]
+                    if (
+                        prev_date.month in (3, 6, 9, 12)
+                        and prev_date.month != date_t.month
+                        and (prev_date + step).month == prev_date.month
+                    ):
+                        return True
+                return False
 
             raise ValueError(f"Unsupported rebalancing frequency: {freq!r}.")
 
@@ -107,8 +122,16 @@ class Rebalancer:
 
     @staticmethod
     def _iter_cost_models(cost_model):
-        if cost_model is None:
+        from factorlab.portfolio.cost_models.funding import FundingCostModel
+        from factorlab.portfolio.cost_models.market_impact import CompositeCostModel
+
+        if cost_model is None or isinstance(cost_model, FundingCostModel):
             return []
+        if isinstance(cost_model, CompositeCostModel):
+            out = []
+            for sub in cost_model.models:
+                out.extend(Rebalancer._iter_cost_models(sub))
+            return out
         if isinstance(cost_model, (list, tuple)):
             out = []
             for sub in cost_model:
@@ -121,7 +144,8 @@ class Rebalancer:
                   signal_series: pd.Series,
                   current_weights: pd.Series,
                   prices: pd.Series,
-                  market_value: float) -> tuple[pd.Series, float]:
+                  market_value: float,
+                  date: pd.Timestamp = None) -> tuple[pd.Series, float]:
         """
         Performs the full rebalancing step: optimization and cost calculation.
         """
@@ -137,19 +161,25 @@ class Rebalancer:
         curr_aligned = current_weights.reindex(all_assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
         px_aligned = prices.reindex(all_assets) if isinstance(prices, pd.Series) else prices
 
-        # 3. Compute Transaction Costs across single, list, or None cost_model configurations
-        transaction_cost = float(
-            sum(
-                float(
-                    m.compute_cost(
-                        current_weights=curr_aligned,
-                        target_weights=target_weights,
-                        prices=px_aligned,
-                        portfolio_value=market_value,
-                    )
-                )
-                for m in self._iter_cost_models(getattr(self.config, 'cost_model', None))
-            )
-        )
+        eff_date = date
+        if eff_date is None and isinstance(prices, pd.Series) and isinstance(prices.name, pd.Timestamp):
+            eff_date = prices.name
 
-        return target_weights, transaction_cost
+        # 3. Compute Execution Transaction Costs (excluding per-bar FundingCostModel)
+        exec_models = self._iter_cost_models(getattr(self.config, 'cost_model', None))
+        transaction_cost = 0.0
+        for m in exec_models:
+            if eff_date is not None and hasattr(m, "update_market_state"):
+                m.update_market_state(date=eff_date)
+            c_val = float(
+                m.compute_cost(
+                    current_weights=curr_aligned,
+                    target_weights=target_weights,
+                    prices=px_aligned,
+                    portfolio_value=market_value,
+                )
+            )
+            if np.isfinite(c_val):
+                transaction_cost += c_val
+
+        return target_weights, float(transaction_cost)

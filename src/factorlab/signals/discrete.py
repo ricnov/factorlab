@@ -69,17 +69,31 @@ class DiscreteQuantileSignal(BaseSignal):
                  input_col: str = 'quantile',
                  output_col: str = 'signal',
                  axis: str = 'ts',
+                 n_bins: int | None = None,
+                 bins: int | None = None,
                  **kwargs):
-
+        eff_bins = bins if bins is not None else n_bins
+        if eff_bins is not None and int(eff_bins) < 2:
+            raise ValueError("n_bins must be >= 2.")
         super().__init__(input_col=input_col, output_col=output_col, axis=axis, **kwargs)
         self.name = "QuantileSignal"
         self.description = "Generates a discrete trading signal from quantile thresholds."
         self.score_col = input_col
         self.output_col = output_col
         self.axis = axis
+        self.n_bins = int(eff_bins) if eff_bins is not None else None
 
     def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.Series:
         s_sorted = X[self.input_col].sort_index().astype("float64")
+
+        if self.n_bins is not None:
+            if self.axis == 'cs' and not isinstance(s_sorted.index, pd.MultiIndex):
+                raise ValueError("Cross-section axis requires a MultiIndex DataFrame.")
+            sig = pd.Series(0.0, index=s_sorted.index, name=self.output_col, dtype="float64")
+            sig.loc[s_sorted >= float(self.n_bins)] = 1.0
+            sig.loc[s_sorted <= 1.0] = -1.0
+            sig.loc[s_sorted.isna()] = np.nan
+            return sig.reindex(X.index)
 
         if self.axis == 'cs':
             if not isinstance(s_sorted.index, pd.MultiIndex):
@@ -125,6 +139,8 @@ class DiscreteRankSignal(BaseSignal):
         self.window_size = int(window_size)
         if self.n_assets < 1:
             raise ValueError("n_assets must be >= 1.")
+        if self.axis == 'ts' and self.window_size < 2 * self.n_assets:
+            raise ValueError(f"window_size ({self.window_size}) must be >= 2 * n_assets ({2 * self.n_assets}) for axis='ts'.")
 
     def _compute_signal(self, X: Union[pd.Series, pd.DataFrame]) -> pd.Series:
         df = to_dataframe(X).copy()

@@ -95,7 +95,7 @@ class Quantize(BaseTransform):
             elif not isinstance(df_s.index, pd.MultiIndex) and isinstance(ref, np.ndarray):
                 pct = pd.Series(_empirical_pct(s.to_numpy(dtype="float64"), ref), index=df_s.index)
             else:
-                pct = s.groupby(level=1).rank(pct=True, method="average") if isinstance(df_s.index, pd.MultiIndex) else s.rank(pct=True, method="average")
+                raise ValueError("Index structure (MultiIndex vs SingleIndex) does not match fitted Quantize parameters.")
         else:
             def _ts_rank(x: pd.Series) -> pd.Series:
                 if self.window_type == "rolling":
@@ -168,7 +168,16 @@ class Discretize(BaseTransform):
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> "Discretize":
         df = to_dataframe(X)
         self.validate_inputs(df)
-        if self.method == "quantile" and self._quantizer is not None:
+        if self.method == "quantile":
+            self._quantizer = Quantize(
+                input_col=self.input_col,
+                output_col=self.output_col,
+                axis=self.axis,
+                bins=self.bins,
+                window_type=self.window_type,
+                window_size=self.window_size,
+                min_periods=self.min_periods,
+            )
             self._quantizer.fit(df, y)
         elif self.method == "uniform" and self.axis == "ts" and self.window_type == "fixed":
             s = df[self.input_col].astype(float)
@@ -213,15 +222,13 @@ class Discretize(BaseTransform):
                         dtype="float64",
                     )
                 else:
-                    vmin = s.groupby(level=1).transform("min")
-                    vmax = s.groupby(level=1).transform("max")
+                    raise ValueError("Index structure (MultiIndex vs SingleIndex) does not match fitted Discretize parameters.")
             else:
                 if isinstance(bounds, tuple):
                     vmin = pd.Series(bounds[0], index=df_s.index, dtype="float64")
                     vmax = pd.Series(bounds[1], index=df_s.index, dtype="float64")
                 else:
-                    vmin = pd.Series(float(s.min()), index=df_s.index, dtype="float64")
-                    vmax = pd.Series(float(s.max()), index=df_s.index, dtype="float64")
+                    raise ValueError("Index structure (MultiIndex vs SingleIndex) does not match fitted Discretize parameters.")
         else:
             def _ts_bounds(x: pd.Series) -> Tuple[pd.Series, pd.Series]:
                 if self.window_type == "rolling":

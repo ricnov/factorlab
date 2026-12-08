@@ -40,24 +40,24 @@ class WindowTransform(BaseTransform):
         self.step = step
         self.show_progress = show_progress
         self._prev_fitted_params = None
+        self._fit_history: Optional[pd.DataFrame] = None
         self._output_collector = output_collector or getattr(base_transform, "window_output_collector", None)
+
+    @staticmethod
+    def _sort_chronological(X: pd.DataFrame) -> pd.DataFrame:
+        if isinstance(X.index, pd.MultiIndex):
+            return X if X.index.is_monotonic_increasing else X.sort_index()
+        return X if X.index.is_monotonic_increasing else X.sort_index()
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y: Any = None) -> 'WindowTransform':
         """
-        Fit the wrapper (no-op for most windowed transforms).
-
-        Parameters
-        ----------
-        X : Union[pd.Series, pd.DataFrame]
-            Input data.
-        y : Any, optional
-            Optional target data.
-
-        Returns
-        -------
-        WindowTransform
-            Self.
+        Persist chronological training context so out-of-sample `transform(X_test)`
+        can causally evaluate windows shorter than `window_size`.
         """
+        df = X.to_frame() if isinstance(X, pd.Series) else X
+        self._fit_history = self._sort_chronological(df).copy()
+        self._prev_fitted_params = None
+        self._train_last_fitted_params = None
         self._is_fitted = True
         return self
 
@@ -72,41 +72,64 @@ class WindowTransform(BaseTransform):
                             window_size: Optional[int] = None) -> pd.DataFrame:
         """
         Applies the windowing logic to fit and transform the data in a point-in-time manner using the base_transform.
-
-        Parameters
-        ----------
-        X: pd.DataFrame
-            The input data to transform.
-        is_rolling: bool
-            If True, applies a rolling window of fixed size; if False, applies an expanding window
-        window_size: Optional[int]
-            The size of the rolling window or min-obs for expanding window.
-
-        Returns
-        -------
-        pd.DataFrame
-            The transformed data with the same index as the input.
-
         """
         if window_size is None:
             raise ValueError("window_size must be provided.")
         if window_size < 1:
             raise ValueError("window_size must be >= 1.")
 
-        is_multi = isinstance(X.index, pd.MultiIndex)
+        X_df = X.to_frame() if isinstance(X, pd.Series) else X
+        was_unsorted = not X_df.index.is_monotonic_increasing
+        X_sorted = self._sort_chronological(X_df)
+
+        is_multi = isinstance(X_sorted.index, pd.MultiIndex)
+        oos_mode = False
+        X_work = X_sorted
+
+        if self._is_fitted and self._fit_history is not None and not self._fit_history.empty and not X_sorted.empty:
+            if is_multi == isinstance(self._fit_history.index, pd.MultiIndex):
+                hist_last = (
+                    self._fit_history.index.get_level_values(0).max()
+                    if is_multi
+                    else self._fit_history.index.max()
+                )
+                curr_first = (
+                    X_sorted.index.get_level_values(0).min()
+                    if is_multi
+                    else X_sorted.index.min()
+                )
+                if curr_first > hist_last:
+                    oos_mode = True
+                    if is_rolling:
+                        if getattr(self, "_train_last_fitted_params", None) is None:
+                            X_work = pd.concat([self._fit_history, X_sorted], axis=0)
+                        elif window_size > 1:
+                            if is_multi:
+                                h_dates = self._fit_history.index.get_level_values(0).unique().sort_values()
+                                tail_dates = h_dates[-(window_size - 1):]
+                                prefix = self._fit_history.loc[self._fit_history.index.get_level_values(0).isin(tail_dates)]
+                            else:
+                                prefix = self._fit_history.iloc[-(window_size - 1):]
+                            X_work = pd.concat([prefix, X_sorted], axis=0)
+                    else:
+                        X_work = pd.concat([self._fit_history, X_sorted], axis=0)
+
         if is_multi:
-            unique_dates = X.index.get_level_values(0).unique().sort_values()
+            unique_dates = X_work.index.get_level_values(0).unique().sort_values()
             n_obs = len(unique_dates)
         else:
             unique_dates = None
-            n_obs = len(X)
+            n_obs = len(X_work)
 
         if window_size > n_obs:
             raise ValueError("window_size exceeds data length.")
 
         results = []
         start_idx = window_size
-        self._prev_fitted_params = None
+        if oos_mode and is_rolling and getattr(self, "_train_last_fitted_params", None) is not None:
+            self._prev_fitted_params = deepcopy(self._train_last_fitted_params)
+        else:
+            self._prev_fitted_params = None
         if self._output_collector is not None:
             self._output_collector.reset()
 
@@ -118,15 +141,15 @@ class WindowTransform(BaseTransform):
             if is_multi:
                 win_dates = unique_dates[i - window_size: i] if is_rolling else unique_dates[:i]
                 tgt_dates = unique_dates[i - 1: fill_until - 1]
-                lvl0 = X.index.get_level_values(0)
-                window = X.loc[lvl0.isin(win_dates)]
-                target_slice = X.loc[lvl0.isin(tgt_dates)]
+                lvl0 = X_work.index.get_level_values(0)
+                window = X_work.loc[lvl0.isin(win_dates)]
+                target_slice = X_work.loc[lvl0.isin(tgt_dates)]
             else:
                 if is_rolling:
-                    window = X.iloc[i - window_size: i]
+                    window = X_work.iloc[i - window_size: i]
                 else:
-                    window = X.iloc[:i]
-                target_slice = X.iloc[i - 1: fill_until - 1]
+                    window = X_work.iloc[:i]
+                target_slice = X_work.iloc[i - 1: fill_until - 1]
 
             self.base_transform.fit(window)
 
@@ -143,7 +166,17 @@ class WindowTransform(BaseTransform):
 
             self._prev_fitted_params = deepcopy(self.base_transform._fitted_params)
 
+        if not oos_mode:
+            self._train_last_fitted_params = deepcopy(self._prev_fitted_params)
+
         output = pd.concat(results)
+        if oos_mode:
+            keep = output.index.isin(X_df.index)
+            output = output.loc[keep]
+
+        if was_unsorted and X_df.index.is_unique:
+            orig_pos = [idx for idx in X_df.index if idx in output.index]
+            output = output.reindex(orig_pos)
 
         if self._output_collector is not None:
             collected = self._output_collector.finalize()

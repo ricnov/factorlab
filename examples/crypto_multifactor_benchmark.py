@@ -60,20 +60,29 @@ def generate_synthetic_crypto_panel(n_days: int = 420, n_assets: int = 24, seed:
     return pd.concat(rows, ignore_index=True).set_index(["date", "ticker"]).sort_index()
 
 
+def _read_panel_csv(path: str) -> pd.DataFrame:
+    df_csv = pd.read_csv(path)
+    date_col = next((c for c in df_csv.columns if c.lower() in {"date", "timestamp", "datetime"}), df_csv.columns[0])
+    ticker_col = next((c for c in df_csv.columns if c.lower() in {"ticker", "symbol", "asset"}), df_csv.columns[1])
+    df_csv[date_col] = pd.to_datetime(df_csv[date_col], format="mixed")
+    df_csv = df_csv.rename(columns={date_col: "date", ticker_col: "ticker"})
+    return df_csv.set_index(["date", "ticker"]).sort_index()
+
+
 def load_crypto_panel(data_dir: Optional[str] = None) -> Tuple[pd.DataFrame, str]:
     if data_dir:
         perp_path = os.path.join(data_dir, "binance_perp_fut_prices.csv")
         mcap_path = os.path.join(data_dir, "crypto_mkt_cap.csv")
         onchain_path = os.path.join(data_dir, "crypto_onchain_data.csv")
         if os.path.exists(perp_path):
-            perp = pd.read_csv(perp_path, parse_dates=["date"]).set_index(["date", "ticker"]).sort_index()
+            perp = _read_panel_csv(perp_path)
             if os.path.exists(mcap_path):
-                mcap = pd.read_csv(mcap_path, parse_dates=["date"]).set_index(["date", "ticker"]).sort_index()
+                mcap = _read_panel_csv(mcap_path)
                 cols = [c for c in ["mkt_cap", "mkt_cap_real"] if c in mcap.columns]
                 if cols:
                     perp = perp.join(mcap[cols], how="left")
             if os.path.exists(onchain_path):
-                oc = pd.read_csv(onchain_path, parse_dates=["date"]).set_index(["date", "ticker"]).sort_index()
+                oc = _read_panel_csv(onchain_path)
                 cols = [c for c in ["add_act", "tfr_val_usd"] if c in oc.columns]
                 if cols:
                     perp = perp.join(oc[cols], how="left")
@@ -83,10 +92,13 @@ def load_crypto_panel(data_dir: Optional[str] = None) -> Tuple[pd.DataFrame, str
 
 def cs_zscore(series: pd.Series, clip_z: float = 3.0) -> pd.Series:
     def _z(x: pd.Series) -> pd.Series:
-        std = x.std(ddof=1)
+        valid = x.dropna()
+        if len(valid) < 2:
+            return pd.Series(np.nan, index=x.index, dtype=float)
+        std = float(valid.std(ddof=1))
         if not np.isfinite(std) or std <= 1e-12:
-            return pd.Series(0.0, index=x.index)
-        return ((x - x.mean()) / std).clip(-clip_z, clip_z)
+            return pd.Series(0.0, index=x.index, dtype=float).where(x.notna(), np.nan)
+        return ((x - float(valid.mean())) / std).clip(-clip_z, clip_z)
     return series.groupby(level=0, group_keys=False).apply(_z)
 
 
@@ -143,9 +155,9 @@ def build_multifactor_signals(panel: pd.DataFrame, edge_cls) -> pd.DataFrame:
         df["sleeve_carry"] = 0.0
 
     if {"add_act", "mkt_cap", "mkt_cap_real"}.issubset(df.columns):
-        metcalfe_val = np.log((df["add_act"].clip(lower=1.0) ** 1.5) / df["mkt_cap"].clip(lower=1.0))
-        inv_mvrv = np.log(df["mkt_cap_real"].clip(lower=1.0) / df["mkt_cap"].clip(lower=1.0))
-        df["sleeve_value"] = 0.5 * cs_zscore(metcalfe_val) + 0.5 * cs_zscore(inv_mvrv)
+        metcalfe_val = np.log((df["add_act"].where(df["add_act"] > 0.0, np.nan) ** 1.5) / df["mkt_cap"].where(df["mkt_cap"] > 0.0, np.nan))
+        inv_mvrv = np.log(df["mkt_cap_real"].where(df["mkt_cap_real"] > 0.0, np.nan) / df["mkt_cap"].where(df["mkt_cap"] > 0.0, np.nan))
+        df["sleeve_value"] = pd.concat([cs_zscore(metcalfe_val), cs_zscore(inv_mvrv)], axis=1).mean(axis=1)
     else:
         df["sleeve_value"] = 0.0
 
@@ -168,15 +180,17 @@ def build_multifactor_signals(panel: pd.DataFrame, edge_cls) -> pd.DataFrame:
     df["skew_30"] = g["ret"].apply(lambda s: s.rolling(30, min_periods=15).skew())
     df["sleeve_low_risk"] = (cs_zscore(-df["yz_vol"]) + cs_zscore(df["max_dd_30"]) + cs_zscore(-df["skew_30"])) / 3.0
 
+    active_asset = df["ret"].notna()
     raw_comp = (
         0.35 * df["sleeve_trend"].fillna(0.0)
         + 0.25 * df["sleeve_carry"].fillna(0.0)
         + 0.20 * df["sleeve_value"].fillna(0.0)
         + 0.20 * df["sleeve_low_risk"].fillna(0.0)
-    )
+    ).where(active_asset, np.nan)
     edge_q90 = df.groupby(level=0)["edge_spread"].transform(lambda s: s.quantile(0.90))
-    liquid_mask = df["edge_spread"].isna() | (df["edge_spread"] <= edge_q90)
-    df["signal"] = cs_zscore(raw_comp.where(liquid_mask, 0.0))
+    liquid_mask = active_asset & (df["edge_spread"].isna() | (df["edge_spread"] <= edge_q90))
+    # Mask illiquid / unlisted coins to NaN BEFORE cross-sectional z-scoring so they receive 0 weight
+    df["signal"] = cs_zscore(raw_comp.where(liquid_mask, np.nan))
     df["fwd_ret_7"] = np.log(pos_c.groupby(level=1).shift(-7) / pos_c)
     df["fwd_ret_7_excess"] = df["fwd_ret_7"] - df.groupby(level=0)["fwd_ret_7"].transform("mean")
     return df
@@ -190,15 +204,20 @@ def run_benchmark(
     metrics_cls=None,
     cv_cls=None,
 ) -> pd.DataFrame:
+    from factorlab.factors.analysis.ic import ic_summary
+
     panel, source_label = load_crypto_panel(data_dir)
     print(f"Loaded dataset: {source_label} | shape={panel.shape}")
     df = build_multifactor_signals(panel, edge_cls=edge_cls)
 
-    print("\n--- Sleeve & Composite 7-Day Forward Rank IC ---")
+    print("\n--- Sleeve & Composite 7-Day Forward Rank IC (Newey-West HAC, horizon=7) ---")
     for col in ["sleeve_trend", "sleeve_carry", "sleeve_value", "sleeve_low_risk", "signal"]:
         ic = compute_rank_ic(df[col], df["fwd_ret_7_excess"])
-        ic_ir = (ic.mean() / ic.std(ddof=1)) * np.sqrt(365 / 7) if len(ic) > 1 and ic.std(ddof=1) > 0 else 0.0
-        print(f"  {col:16s} | Mean IC = {ic.mean():+.4f} | ICIR = {ic_ir:+.2f} | N = {len(ic)}")
+        summ = ic_summary(ic, ann_factor=365, horizon=7)
+        print(
+            f"  {col:16s} | Mean IC = {summ['mean_ic']:+.4f} | ICIR = {summ['icir']:+.2f} "
+            f"| NW t-stat = {summ['t_stat']:+.2f} | N = {int(summ['n_obs'])}"
+        )
 
     if cv_cls is not None:
         valid_df = df[["signal", "fwd_ret_7_excess"]].dropna()
@@ -206,16 +225,20 @@ def run_benchmark(
         fold_ics = [compute_rank_ic(valid_df.iloc[te]["signal"], valid_df.iloc[te]["fwd_ret_7_excess"]).mean() for _, te in pkf.split(valid_df)]
         print(f"  PurgedKFold (5-fold, 2% embargo, h=7) OOS Mean IC = {np.nanmean(fold_ics):+.4f}")
 
-    unstacked_ret = df["ret"].unstack().fillna(0.0)
+    raw_ret_wide = df["ret"].unstack()
+    raw_sig_wide = df["signal"].unstack()
+    raw_price_wide = df["close"].unstack()
+    raw_vol_wide = df["volume"].unstack()
+    unstacked_ret = raw_ret_wide.fillna(0.0)
     unstacked_fund = df["funding_rate"].unstack().fillna(0.0)
-    unstacked_sig = df["signal"].unstack().fillna(0.0)
-    unstacked_price = df["close"].unstack().ffill()
+    unstacked_price = raw_price_wide.ffill()
     unstacked_spread = df["edge_spread"].unstack().ffill().fillna(0.0010)
     unstacked_vol = df["yz_vol"].unstack().ffill().fillna(0.025)
     unstacked_adv = df["adv_30"].unstack().ffill().fillna(1e7)
 
-    dates = unstacked_ret.index
+    dates = raw_ret_wide.index
     lookback = 90
+    min_active_obs = max(20, lookback // 2)
     initial_capital = 1_000_000.0
     equity_curves, summary_rows = {}, []
 
@@ -233,12 +256,26 @@ def run_benchmark(
                 eq_vals[dt] = 0.0
                 continue
             if (i - lookback) % 7 == 0:
-                lb_rets = unstacked_ret.iloc[i - lookback : i]
-                sig_prev = unstacked_sig.loc[dt_prev]
+                lb_raw = raw_ret_wide.iloc[i - lookback : i]
+                sig_row = raw_sig_wide.loc[dt_prev]
+                px_row = raw_price_wide.loc[dt_prev]
+                vol_row = raw_vol_wide.loc[dt_prev]
+                tradable_mask = (
+                    (lb_raw.notna().sum(axis=0) >= min_active_obs)
+                    & (lb_raw.std(axis=0, ddof=1).fillna(0.0) > 1e-12)
+                    & (vol_row.fillna(0.0) > 0.0)
+                    & px_row.notna()
+                    & sig_row.notna()
+                )
+                tradable_cols = lb_raw.columns[tradable_mask]
                 if hasattr(cost_model, "update_market_state"):
                     cost_model.update_market_state(date=dt_prev)
-                optimizer.fit(lb_rets)
-                w_target = optimizer.transform(sig_prev, w_curr).reindex(unstacked_ret.columns).fillna(0.0)
+                if len(tradable_cols) >= 2:
+                    optimizer.fit(lb_raw[tradable_cols])
+                    w_sub = optimizer.transform(sig_row.reindex(tradable_cols), w_curr.reindex(tradable_cols).fillna(0.0))
+                    w_target = w_sub.reindex(unstacked_ret.columns).fillna(0.0)
+                else:
+                    w_target = w_curr.copy()
                 tcost = cost_model.compute_cost(w_curr, w_target, unstacked_price.loc[dt_prev], mv)
                 turnovers.append(float((w_target - w_curr).abs().sum()))
                 mv = max(mv - tcost, 0.0)
@@ -308,7 +345,7 @@ def main():
         "HERC(CVaR)": HERC(risk_measure="cvar", n_clusters="silhouette", vol_target=0.20, risk_estimator="ledoit_wolf"),
         "NCO(Denoised)": NCO(objective="min_var", denoise=True, vol_target=0.20, risk_estimator="ledoit_wolf"),
         "CVaR(95%)": CVaROptimizer(objective="min_cvar", confidence_level=0.95, vol_target=0.20, risk_estimator="ledoit_wolf"),
-        "MVO(L1-TO)": MeanVarianceOptimizer(risk_aversion=2.0, turnover_penalty=0.002, min_weight=-0.25, max_weight=0.25, budget=1.0, dollar_neutral=True, vol_target=0.20, risk_estimator="ledoit_wolf"),
+        "MVO(L1-TO)": MeanVarianceOptimizer(risk_aversion=2.0, turnover_penalty=0.002, min_weight=-0.25, max_weight=0.25, budget=1.0, dollar_neutral=True, ic=0.05, vol_target=0.20, risk_estimator="ledoit_wolf"),
     }
 
     def _cost_factory(spreads, vols, advs):

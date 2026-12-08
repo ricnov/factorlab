@@ -54,7 +54,7 @@ class TripleBarrierLabels(Target):
                 labels[i], realized_rets[i], holdings[i] = 1.0, cum_log_rets[t_up], float(t_up + 1)
             elif t_dn is not None:
                 labels[i], realized_rets[i], holdings[i] = -1.0, cum_log_rets[t_dn], float(t_dn + 1)
-            else:
+            elif i + self.max_holding <= n - 1:
                 final_ret = cum_log_rets[-1]
                 if np.isfinite(final_ret):
                     labels[i] = 0.0 if self.vertical_label_mode == "zero" else float(np.sign(final_ret))

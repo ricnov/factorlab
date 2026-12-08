@@ -1,4 +1,5 @@
 from __future__ import annotations
+import numpy as np
 import pandas as pd
 from typing import List
 from factorlab.factors.library.trend.base import TrendFactor
@@ -48,21 +49,24 @@ class Intensity(TrendFactor):
         """
         Compute the intraday intensity trend factor.
         """
-        # compute true range
-        hilo = df[self.high_col] - df[self.low_col]
-        if isinstance(df.index, pd.MultiIndex):
-            hicl = abs(df[self.high_col].sort_index(level=1) - df[self.close_col].groupby(level=1).shift(1))
-            locl = abs(df[self.low_col].sort_index(level=1) - df[self.close_col].groupby(level=1).shift(1))
-        else:
-            hicl = abs(df[self.high_col] - df[self.close_col].shift(1))
-            locl = abs(df[self.low_col] - df[self.close_col].shift(1))
-        tr = pd.concat([hilo, hicl, locl], axis=1).max(axis=1)
+        df_s = df[[self.open_col, self.high_col, self.low_col, self.close_col]].sort_index().astype("float64")
+        valid_bar = (
+            df_s[self.open_col].notna()
+            & df_s[self.high_col].notna()
+            & df_s[self.low_col].notna()
+            & df_s[self.close_col].notna()
+            & (df_s[self.high_col] >= df_s[self.low_col])
+        )
+        prev_close = (
+            df_s[self.close_col].groupby(level=1).shift(1)
+            if isinstance(df_s.index, pd.MultiIndex)
+            else df_s[self.close_col].shift(1)
+        )
+        hilo = df_s[self.high_col] - df_s[self.low_col]
+        hicl = (df_s[self.high_col] - prev_close).abs()
+        locl = (df_s[self.low_col] - prev_close).abs()
+        tr = pd.concat([hilo, hicl, locl], axis=1).max(axis=1, skipna=True).where(valid_bar, np.nan)
 
-        # normalized chg
-        chg = df[self.close_col] - df[self.open_col]
-        trend_df = chg / tr
-
-        # convert to DataFrame
-        trend_df = trend_df.to_frame('trend')
-
-        return trend_df[['trend']]
+        chg = (df_s[self.close_col] - df_s[self.open_col]).where(valid_bar, np.nan)
+        trend_s = (chg / tr.replace(0.0, np.nan)).replace([np.inf, -np.inf], np.nan).clip(-1.0, 1.0)
+        return trend_s.reindex(df.index).to_frame('trend')

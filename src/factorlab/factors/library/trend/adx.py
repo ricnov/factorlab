@@ -57,9 +57,8 @@ class ADX(TrendFactor):
     def inputs(self) -> List[str]:
         """
         Required input columns.
-        Override in subclasses as needed.
         """
-        return [self.open_col, self.high_col, self.low_col, self.close_col]
+        return [self.high_col, self.low_col, self.close_col]
 
     def _compute_trend(self, df: pd.DataFrame) -> pd.DataFrame:
         """

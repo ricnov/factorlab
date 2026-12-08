@@ -14,10 +14,31 @@ import numpy as np
 import pandas as pd
 from scipy.stats import spearmanr
 
+from factorlab.core.utils.utils import infer_freq_str
+
 try:
     from factorlab.analytics.metrics import Metrics
 except ImportError:
     Metrics = None
+
+
+def _infer_sort_ann_factor(unique_dates: pd.DatetimeIndex) -> int:
+    if not isinstance(unique_dates, pd.DatetimeIndex) or len(unique_dates) <= 1:
+        return 252
+    med_sec = float(np.median((unique_dates[1:] - unique_dates[:-1]).total_seconds()))
+    if med_sec <= 0.0:
+        return 252
+    if med_sec < 86400.0 * 0.9:
+        return max(1, int(round((365.25 * 86400.0) / med_sec)))
+    if med_sec <= 86400.0 * 1.5:
+        return 365 if bool((unique_dates.day_of_week >= 5).any()) else 252
+    if med_sec <= 86400.0 * 10.0:
+        return 52
+    if med_sec <= 86400.0 * 45.0:
+        return 12
+    if med_sec <= 86400.0 * 120.0:
+        return 4
+    return 1
 
 
 class PortfolioSort:
@@ -51,6 +72,8 @@ class PortfolioSort:
             raise ValueError("ret_type must be 'simple' or 'log'.")
         if window_type not in {"expanding", "rolling", "fixed"}:
             raise ValueError("window_type must be 'expanding', 'rolling', or 'fixed'.")
+        if isinstance(lags, bool) or int(lags) < 0:
+            raise ValueError(f"lags must be a non-negative integer, got {lags}.")
 
         self.returns = returns
         self.factors = factors
@@ -113,9 +136,8 @@ class PortfolioSort:
 
         self.index = self.returns.index
         if self.ann_factor is None:
-            counts = pd.Series(1, index=unique_dates).groupby(unique_dates.year).count()
-            self.ann_factor = int(counts.max()) if len(counts) > 0 else 252
-        inferred = pd.infer_freq(unique_dates) if len(unique_dates) >= 3 else None
+            self.ann_factor = _infer_sort_ann_factor(unique_dates)
+        inferred = infer_freq_str(unique_dates) if len(unique_dates) >= 3 else None
         self.freq = inferred or ("D" if self.ann_factor > 52 else "W")
         self.factor_names = list(self.factor_bins.keys())
 
@@ -167,19 +189,25 @@ class PortfolioSort:
 
         f2 = names[1]
         s2, b2 = self.factor_bins[f2]
-        q2_parts = [self._quantize_series(self.factors.loc[q_df[f1] == q1, f2], s2, int(b2)) for q1 in range(1, int(b1) + 1) if (q_df[f1] == q1).any()]
-        q_df[f2] = pd.concat(q2_parts).reindex(self.factors.index) if q2_parts else np.nan
+        if s2 == "ts":
+            q_df[f2] = self._quantize_series(self.factors[f2], s2, int(b2)).where(q_df[f1].notna(), np.nan)
+        else:
+            q2_parts = [self._quantize_series(self.factors.loc[q_df[f1] == q1, f2], s2, int(b2)) for q1 in range(1, int(b1) + 1) if (q_df[f1] == q1).any()]
+            q_df[f2] = pd.concat(q2_parts).reindex(self.factors.index) if q2_parts else np.nan
 
         if len(names) == 3:
             f3 = names[2]
             s3, b3 = self.factor_bins[f3]
-            q3_parts = []
-            for q1 in range(1, int(b1) + 1):
-                for q2 in range(1, int(b2) + 1):
-                    mask = (q_df[f1] == q1) & (q_df[f2] == q2)
-                    if mask.any():
-                        q3_parts.append(self._quantize_series(self.factors.loc[mask, f3], s3, int(b3)))
-            q_df[f3] = pd.concat(q3_parts).reindex(self.factors.index) if q3_parts else np.nan
+            if s3 == "ts":
+                q_df[f3] = self._quantize_series(self.factors[f3], s3, int(b3)).where(q_df[f1].notna() & q_df[f2].notna(), np.nan)
+            else:
+                q3_parts = []
+                for q1 in range(1, int(b1) + 1):
+                    for q2 in range(1, int(b2) + 1):
+                        mask = (q_df[f1] == q1) & (q_df[f2] == q2)
+                        if mask.any():
+                            q3_parts.append(self._quantize_series(self.factors.loc[mask, f3], s3, int(b3)))
+                q_df[f3] = pd.concat(q3_parts).reindex(self.factors.index) if q3_parts else np.nan
 
         self.factor_quantiles = q_df
         return self.factor_quantiles
@@ -212,6 +240,8 @@ class PortfolioSort:
             parts.append(w_lag)
 
         joined = pd.concat(parts, axis=1, join="inner").dropna(subset=self.factor_names + [ret_col]).copy()
+        if self.ret_type == "log":
+            joined[ret_col] = np.expm1(joined[ret_col].astype(float))
         joined["_date"] = joined.index.get_level_values(0) if isinstance(joined.index, pd.MultiIndex) else joined.index
         for fn in self.factor_names:
             joined[fn] = joined[fn].astype(int)
@@ -276,7 +306,8 @@ class PortfolioSort:
         if len(s) < 2:
             return np.nan
         if Metrics is not None:
-            val = getattr(Metrics(s, ret_type=self.ret_type, ann_factor=self.ann_factor), metric)()
+            # `portfolio_rets` and `ls_rets` are already converted to simple portfolio returns when self.ret_type == 'log'
+            val = getattr(Metrics(s, ret_type="simple", ann_factor=self.ann_factor), metric)()
             if isinstance(val, (pd.Series, pd.DataFrame)):
                 val = val.iloc[-1] if metric == "cumulative_returns" else val.iloc[0]
                 if isinstance(val, pd.Series):
@@ -286,7 +317,7 @@ class PortfolioSort:
             sd = float(s.std(ddof=1))
             return round(float((s.mean() / sd) * np.sqrt(self.ann_factor)), 4) if sd > 1e-12 else np.nan
         if metric == "annualized_return":
-            return round(float(np.expm1(s.mean() * self.ann_factor) if self.ret_type == "log" else max(float((1.0 + s).prod()), 0.0) ** (self.ann_factor / len(s)) - 1.0), 4)
+            return round(float(max(float((1.0 + s).prod()), 0.0) ** (self.ann_factor / len(s)) - 1.0), 4)
         return round(float(s.std(ddof=1) * np.sqrt(self.ann_factor)), 4)
 
     def performance(self, metric: str = "sharpe_ratio") -> pd.DataFrame:

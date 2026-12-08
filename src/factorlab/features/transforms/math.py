@@ -22,7 +22,7 @@ class Log(BaseTransform):
     def __init__(self, input_cols: Union[str, List[str]] = 'close'):
         super().__init__(name="Log", description="Computes the natural logarithm of input values.")
 
-        self.input_cols: List[str] = [input_cols] if isinstance(input_cols, str) else input_cols
+        self.input_cols: List[str] = [input_cols] if isinstance(input_cols, str) else list(input_cols)
 
     @property
     def inputs(self) -> List[str]:
@@ -92,7 +92,7 @@ class SquareRoot(BaseTransform):
     def __init__(self, input_cols: Union[str, List[str]] = 'close'):
         super().__init__(name="SquareRoot", description="Computes the square root of the input values.")
 
-        self.input_cols: List[str] = [input_cols] if isinstance(input_cols, str) else input_cols
+        self.input_cols: List[str] = [input_cols] if isinstance(input_cols, str) else list(input_cols)
 
     @property
     def inputs(self) -> List[str]:
@@ -154,7 +154,7 @@ class Square(BaseTransform):
     def __init__(self, input_cols: Union[str, List[str]] = 'close'):
         super().__init__(name="Square", description="Computes the square of the input values.")
 
-        self.input_cols: List[str] = [input_cols] if isinstance(input_cols, str) else input_cols
+        self.input_cols: List[str] = [input_cols] if isinstance(input_cols, str) else list(input_cols)
 
     @property
     def inputs(self) -> List[str]:
@@ -213,12 +213,14 @@ class Power(BaseTransform):
     """
 
     def __init__(self, exponent: Union[int, float] = 2, input_cols: Union[str, List[str]] = 'close'):
-        if not isinstance(exponent, (int, float)):
+        if isinstance(exponent, (bool, np.bool_)) or not isinstance(exponent, (int, float, np.number)):
             raise ValueError("Exponent must be an integer or float.")
+        if not np.isfinite(float(exponent)):
+            raise ValueError("Exponent must be finite.")
         super().__init__(name="Power", description=f"Computes the power of the input values raised to {exponent}.")
 
-        self.exponent = exponent
-        self.input_cols: List[str] = [input_cols] if isinstance(input_cols, str) else input_cols
+        self.exponent = int(exponent) if isinstance(exponent, np.integer) else (float(exponent) if isinstance(exponent, np.floating) else exponent)
+        self.input_cols: List[str] = [input_cols] if isinstance(input_cols, str) else list(input_cols)
 
     @property
     def inputs(self) -> List[str]:
@@ -254,7 +256,7 @@ class Power(BaseTransform):
         # 1. Mask domain-invalid values before np.power (negative bases for fractional exponents, zero for negative exponents)
         df_slice = df_input[self.input_cols]
         is_int_exp = isinstance(self.exponent, (int, np.integer)) or (
-            isinstance(self.exponent, float) and float(self.exponent).is_integer()
+            isinstance(self.exponent, (float, np.floating)) and float(self.exponent).is_integer()
         )
         if not is_int_exp:
             df_slice = df_slice.mask(df_slice < 0)

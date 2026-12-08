@@ -44,36 +44,43 @@ class TripleEWMADifference(TrendFactor):
         """
         is_multi = isinstance(df.index, pd.MultiIndex)
 
-        def span_to_halflife(span):
-            alpha = 2.0 / (span + 1.0)
-            return float(np.ceil(np.log(0.5) / np.log(1.0 - alpha)))
+        def span_to_halflife(span: float) -> float:
+            if float(span) <= 1.0:
+                return 1.0
+            alpha = 2.0 / (float(span) + 1.0)
+            return max(1.0, float(np.ceil(np.log(0.5) / np.log(1.0 - alpha))))
 
-        base_hl = max(1.0, span_to_halflife(self.window_size))
+        base_span = self.kwargs.get("short_window_size", self.window_size)
+        base_hl = max(1.0, span_to_halflife(base_span))
         hl_s = [base_hl, base_hl * 2.0, base_hl * 4.0]
-        hl_l = [h * 3.0 for h in hl_s]
+        if "long_window_size" in self.kwargs and "short_window_size" in self.kwargs:
+            ratio = max(1.5, float(self.kwargs["long_window_size"]) / max(1.0, float(self.kwargs["short_window_size"])))
+        else:
+            ratio = 3.0
+        hl_l = [h * ratio for h in hl_s]
+
+        def _single_series(s: pd.Series) -> pd.Series:
+            valid_mask = s.notna()
+            s_clean = s.dropna()
+            if len(s_clean) < 20:
+                return pd.Series(np.nan, index=s.index, dtype="float64")
+            p_std = s_clean.rolling(63, min_periods=10).std().replace(0.0, np.nan)
+            sigs = []
+            for hs, hl in zip(hl_s, hl_l):
+                x_k = s_clean.ewm(halflife=hs).mean() - s_clean.ewm(halflife=hl).mean()
+                y_k = x_k / p_std
+                y_std = y_k.rolling(252, min_periods=20).std().replace(0.0, np.nan)
+                z_k = y_k / y_std
+                sig_k = (z_k * np.exp(-(z_k ** 2) / 4.0)) / 0.89 if self.signal else z_k
+                sigs.append(sig_k)
+            out_clean = (sum(sigs) / float(len(sigs))).replace([np.inf, -np.inf], np.nan)
+            return out_clean.reindex(s.index).where(valid_mask, np.nan)
 
         s_sorted = df[self.input_col].sort_index().astype("float64")
-        price_wide = s_sorted.unstack() if is_multi else s_sorted.to_frame(self.input_col)
-
-        price_std = price_wide.rolling(63, min_periods=10).std().replace(0.0, np.nan)
-        signals = []
-        for hs, hl in zip(hl_s, hl_l):
-            x_k = price_wide.ewm(halflife=hs).mean() - price_wide.ewm(halflife=hl).mean()
-            y_k = x_k / price_std
-            y_std = y_k.rolling(252, min_periods=20).std().replace(0.0, np.nan)
-            z_k = y_k / y_std
-            if self.signal:
-                sig_k = (z_k * np.exp(-(z_k ** 2) / 4.0)) / 0.89
-            else:
-                sig_k = z_k
-            signals.append(sig_k)
-
-        ewma_wide = sum(signals) / float(len(signals))
-        ewma_wide = ewma_wide.replace([np.inf, -np.inf], np.nan).ffill()
-
         if is_multi:
-            ewma_diff = ewma_wide.stack(future_stack=True).reindex(df.index)
+            parts = [_single_series(grp) for _, grp in s_sorted.groupby(level=1, sort=False)]
+            ewma_diff = pd.concat(parts).reindex(df.index) if parts else pd.Series(dtype="float64", index=df.index)
         else:
-            ewma_diff = ewma_wide.iloc[:, 0].reindex(df.index)
+            ewma_diff = _single_series(s_sorted).reindex(df.index)
 
         return ewma_diff.to_frame('trend')

@@ -206,7 +206,7 @@ class MaxDiversification(PortfolioOptimizerBase):
                 try:
                     if not has_tight_box:
                         y = cp.Variable(n_assets)
-                        prob = cp.Problem(cp.Minimize(cp.quad_form(y, corr_np)), [cp.sum(y) == 1.0, y >= 0.0])
+                        prob = cp.Problem(cp.Minimize(cp.quad_form(y, cp.psd_wrap(0.5 * (corr_np + corr_np.T)))), [cp.sum(y) == 1.0, y >= 0.0])
                         prob.solve(solver=self.solver)
                         if y.value is not None and prob.status in {cp.OPTIMAL, cp.OPTIMAL_INACCURATE}:
                             raw = np.maximum(np.asarray(y.value, dtype=float), 0.0) / sigma
@@ -216,12 +216,12 @@ class MaxDiversification(PortfolioOptimizerBase):
                     else:
                         # Exact convex Charnes-Cooper QP in CVXPY!
                         scale = max(float(np.mean(np.diag(cov_np))), 1e-30)
-                        cov_s = cov_np / scale
+                        cov_s = 0.5 * (cov_np + cov_np.T) / scale
                         sigma_s = np.sqrt(np.maximum(np.diag(cov_s), 1e-16))
                         z = cp.Variable(n_assets, nonneg=True)
                         kappa = cp.Variable(pos=True)
                         prob = cp.Problem(
-                            cp.Minimize(cp.quad_form(z, cov_s)),
+                            cp.Minimize(cp.quad_form(z, cp.psd_wrap(cov_s))),
                             [sigma_s @ z == 1.0, cp.sum(z) == self.budget * kappa, z >= lb * kappa, z <= ub * kappa],
                         )
                         prob.solve(solver=self.solver)

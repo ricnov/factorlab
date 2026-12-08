@@ -112,6 +112,15 @@ class TrendFactor(Factor, ABC):
     def _prepare_scale_input(self, df: pd.DataFrame) -> pd.DataFrame:
         if self.scaling_method == 'atr' or self.return_transformer is None:
             return df
+        ret_col_attr = getattr(self, 'return_col', None)
+        if ret_col_attr and ret_col_attr in df.columns:
+            out = df.copy()
+            out['_trend_ret'] = out[ret_col_attr]
+            return out
+        if self.input_col in {'ret', 'return', 'returns', 'total_ret', 'idio_ret'} and self.input_col in df.columns:
+            out = df.copy()
+            out['_trend_ret'] = out[self.input_col]
+            return out
         price_col = self.input_col
         if price_col not in df.columns:
             for attr in ('close_col', 'target_col'):

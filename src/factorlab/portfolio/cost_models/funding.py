@@ -53,7 +53,7 @@ class FundingCostModel(CostModelBase):
                     prior = self.rates.loc[:lookup_date]
                     source = prior.iloc[-1] if not prior.empty else None
                 else:
-                    source = self.rates.iloc[-1]
+                    source = None
             else:
                 source = self.rates
 

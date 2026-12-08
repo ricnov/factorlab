@@ -30,14 +30,14 @@ class ValueResidual(ValueFactor):
 
     def _compute_value(self, df: pd.DataFrame) -> pd.DataFrame:
         """
-        Computes the value ratio signal.
+        Computes the value residual signal: (fitted fundamental fair value) - price,
+        so undervalued (cheap) assets receive higher scores consistently with ValueRatio.
         """
-        # compute value residuals
         value_df = Residuals(target_col=self.price_col,
                              feature_col=self.fundamental_col,
                              model='linear',
                              window_type=self.window_type,
                              window_size=self.window_size,
                              output_col=self.output_col).compute(df)
-
+        value_df[self.output_col] = -value_df[self.output_col]
         return value_df

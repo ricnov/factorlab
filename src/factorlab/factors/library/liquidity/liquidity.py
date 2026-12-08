@@ -104,6 +104,6 @@ class Liquidity(Factor):
         Delegates the call to the internal factor instance.
         """
         if not self._is_fitted:
-            raise RuntimeError("Value transform must be fitted before calling transform().")
+            raise RuntimeError("Liquidity transform must be fitted before calling transform().")
 
         return self._factor.transform(data)

@@ -18,8 +18,9 @@ class Strategy:
                  name: str,
                  data_pipeline: Pipeline,
                  optimizer: PortfolioOptimizerBase,
-                 cost_model: CostModelBase,
-                 rebal_freq: Union[str, int] = 'd'):
+                 cost_model: CostModelBase = None,
+                 rebal_freq: Union[str, int] = 'd',
+                 verbose: bool = False):
         """
         Parameters
         ----------
@@ -35,15 +36,18 @@ class Strategy:
             The frequency at which the portfolio weights are recalculated.
             Can be a pandas offset alias (e.g., 'd' for daily, 'w' for weekly)
             or an integer representing the number of days between rebalances.
-
+        verbose : bool, default False
+            If True, print a confirmation message when the strategy is created.
         """
         self.name = name
         self.data_pipeline = data_pipeline
         self.optimizer = optimizer
         self.cost_model = cost_model
         self.rebal_freq = rebal_freq
+        self.verbose = bool(verbose)
 
         # add other global constraints here, like max_leverage,
         # max_turnover, etc., as the strategy becomes more complex.
 
-        print(f"Strategy Config '{self.name}' created.")
+        if self.verbose:
+            print(f"Strategy Config '{self.name}' created.")

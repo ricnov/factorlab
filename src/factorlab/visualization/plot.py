@@ -142,7 +142,7 @@ def plot_series(data: Union[pd.Series, pd.DataFrame],
     line_colors = ['black', '#758D99', '#006BA2', '#DB444B', '#3EBCD2', '#379A8B', '#EBB434', '#B4BA39', '#9A607F',
                    '#D1B07C', '#758D99']
     if add_line:
-        lc = line_colors[line_color] if isinstance(line_color, int) else (line_color or line_colors[0])
+        lc = line_colors[line_color % len(line_colors)] if isinstance(line_color, int) else (line_color or line_colors[0])
         ax.plot([0.12, .9], [.98, .98], transform=fig.transFigure, clip_on=False, color=lc, linewidth=.6)
 
     if add_logo:
@@ -196,7 +196,7 @@ def plot_bar(data: Union[pd.Series, pd.DataFrame],
     else:
         colors = ['#006BA2', '#DB444B', '#3EBCD2', '#379A8B', '#EBB434', '#B4BA39', '#9A607F', '#D1B07C', '#758D99']
 
-    bar_color = colors[color] if isinstance(color, int) else (color if color is not None else colors[0])
+    bar_color = colors[color % len(colors)] if isinstance(color, int) else (color if color is not None else colors[0])
 
     has_points = (not data.empty) and (
         bool(data.notna().any().any()) if isinstance(data, pd.DataFrame) else bool(data.notna().any())
@@ -239,7 +239,7 @@ def plot_bar(data: Union[pd.Series, pd.DataFrame],
     line_colors = ['black', '#758D99', '#006BA2', '#DB444B', '#3EBCD2', '#379A8B', '#EBB434', '#B4BA39', '#9A607F',
                    '#D1B07C', '#758D99']
     if add_line:
-        lc = line_colors[line_color] if isinstance(line_color, int) else (line_color or line_colors[0])
+        lc = line_colors[line_color % len(line_colors)] if isinstance(line_color, int) else (line_color or line_colors[0])
         ax.plot([0, 1], [1.05, 1.05], transform=ax.transAxes, clip_on=False, color=lc, linewidth=.6)
 
     t_fd = _resolve_fontdict(title_font)
@@ -294,7 +294,11 @@ def plot_table(data: pd.DataFrame,
 
     body_df = data.reset_index(drop=True).copy()
     work = pd.concat(idx_cols + [body_df], axis=1)
-    work.columns = idx_headers + [str(c) for c in data.columns]
+    if isinstance(data.columns, pd.MultiIndex):
+        col_headers = [" / ".join(str(part) for part in c if str(part) != "") for c in data.columns]
+    else:
+        col_headers = [str(c) for c in data.columns]
+    work.columns = idx_headers + col_headers
     work = work.iloc[::-1].copy()
 
     n_rows, n_disp_cols = work.shape[0], work.shape[1]
@@ -418,7 +422,7 @@ def plot_scatter(data: pd.DataFrame,
     line_colors = ['black', '#758D99', '#006BA2', '#DB444B', '#3EBCD2', '#379A8B', '#EBB434', '#B4BA39', '#9A607F',
                    '#D1B07C', '#758D99']
     if add_line:
-        lc = line_colors[line_color] if isinstance(line_color, int) else (line_color or line_colors[0])
+        lc = line_colors[line_color % len(line_colors)] if isinstance(line_color, int) else (line_color or line_colors[0])
         ax.plot([0.12, .9], [.98, .98], transform=fig.transFigure, clip_on=False, color=lc, linewidth=.6)
 
     if add_logo:
@@ -489,7 +493,8 @@ def monthly_returns_heatmap(
         logo: bool = True
 ):
     """
-    Creates a heatmap of monthly and yearly returns (%).
+    Creates a heatmap of monthly and yearly compounded percentage returns (%).
+    Unelapsed/missing months remain NaN rather than being displayed as 0.0%.
     """
     add_fonts()
     if isinstance(returns, pd.Series):
@@ -533,21 +538,25 @@ def monthly_returns_heatmap(
         m_table.columns = month_abbr
         m_table.columns.name, m_table.index.name = '', ''
         yearly = ret_df.groupby("year")["ret"].apply(_compound_simple).reindex(years)
-        table = (m_table * 100.0).fillna(0.0)
-        table['Year'] = (yearly * 100.0).fillna(0.0)
+        table = m_table * 100.0
+        table['Year'] = yearly * 100.0
     else:
+        def _sum_log(vals: pd.Series) -> float:
+            v = vals.dropna().to_numpy(dtype=float)
+            return float(np.sum(v)) if len(v) > 0 else np.nan
+
         ret_df = pd.DataFrame({
             "log_ret": s_sorted.to_numpy(dtype=float),
             "year": s_sorted.index.year,
             "month_num": s_sorted.index.month,
         })
-        log_table = ret_df.pivot_table(index="year", columns="month_num", values="log_ret", aggfunc="sum", dropna=False)
+        log_table = ret_df.pivot_table(index="year", columns="month_num", values="log_ret", aggfunc=_sum_log, dropna=False)
         log_table = log_table.reindex(index=years, columns=list(range(1, 13)))
         log_table.columns = month_abbr
         log_table.columns.name, log_table.index.name = '', ''
-        yearly_log = log_table.sum(axis=1, min_count=1)
-        table = (log_table * 100.0).fillna(0.0)
-        table['Year'] = (yearly_log * 100.0).fillna(0.0)
+        yearly_log = ret_df.groupby("year")["log_ret"].apply(_sum_log).reindex(years)
+        table = np.expm1(log_table) * 100.0
+        table['Year'] = np.expm1(yearly_log) * 100.0
 
     table = table.round(decimals=2)
 
