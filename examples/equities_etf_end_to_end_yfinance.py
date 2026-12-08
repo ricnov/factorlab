@@ -1,0 +1,1657 @@
+"""
+Comprehensive End-to-End FactorLab Showcase with Live Non-Crypto Market Data (`yfinance`)
+=========================================================================================
+
+Exercises 100% of the FactorLab quantitative research and portfolio management library on
+real US Multi-Sector Large-Cap Equities, Traded US Equity Style/Macro ETFs, SEC-reported
+point-in-time fundamentals, and the 13-Week US Treasury Bill risk-free rate sourced live
+from Yahoo Finance via `yfinance` (zero cryptocurrency data):
+
+  Stage 1 : Live `yfinance` Data Ingestion & SEC Filing-Lagged (+60d) Point-in-Time Panel
+  Stage 2 : Universe Filtering, Core Pipelines, Rolling R2PCA OOS Continuation & Features
+  Stage 3 : Full Alpha Factor Library (Trend, Reversal, Value, Carry, Vol, Low-Risk, Liquidity, Skew, Size)
+  Stage 4 : Targets, Factor Tear-Sheets (Newey-West HAC IC), Double Sorts & Factor-Mimicking Portfolios
+  Stage 5 : Signal Construction, Antonacci Dual Momentum & Multi-Factor Signal Diagnostics
+  Stage 6 : Leakage-Free ML — PurgedKFold, CPCV, Feature Selection, Econometrics, PPCA, Ridge, SPCA & Classification
+  Stage 7 : Risk Covariance Shrinkage (LW2020, QIS/LIS/GIS LW2022), Marchenko-Pastur Denoising & Causal Turbulence
+  Stage 8 : Event-Driven Backtesting (`BacktestEngine` + Causal `month_end` `Rebalancer` + Composite Transaction Costs)
+            across all 12 FactorLab Optimizer Configurations (Long-Only & Market-Neutral Long-Short)
+  Stage 9 : Institutional Analytics (`Metrics`, `PSR`, `DSR`, `MinTRL`, `PBO`), Euler Risk/Return Attribution & Fama-MacBeth
+  Stage 10: Publication-Quality Headless Visualizations (`plot_series`, `monthly_returns_heatmap`, `plot_bar`,
+            `plot_heatmap`, `plot_scatter`, `plot_table`)
+
+Usage
+-----
+  python3 examples/equities_etf_end_to_end_yfinance.py
+  python3 examples/equities_etf_end_to_end_yfinance.py --output-dir /tmp/factorlab_yf_report
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import os
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple, Union
+import warnings
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import yfinance as yf
+
+# 1. Core, Universe & Feature Engineering
+from factorlab.core import BaseTransform, Pipeline
+from factorlab.core.estimators import R2PCA as CoreR2PCA
+from factorlab.core.time_series import ExpandingTransform, RollingTransform
+from factorlab.data.universe import LiquidityFilter
+from factorlab.features import Betas, IdiosyncraticReturns, Ratios, Residuals
+from factorlab.features.transforms import (
+    CumulativeReturn,
+    Dispersion,
+    LogReturn,
+    MedianAbsoluteDeviation,
+    MinMaxScaler,
+    NotionalValue,
+    Orthogonalize,
+    PctChange,
+    Quantize,
+    Rank,
+    RobustZScore,
+    TotalReturn,
+    VWAP,
+    WindowSmoother,
+    ZScore,
+)
+
+# 2. Full Alpha Factor Library & Factor Analysis
+from factorlab.factors.analysis import (
+    compute_ic,
+    compute_quantile_returns,
+    create_factor_tear_sheet,
+    factor_autocorrelation,
+    ic_summary,
+    quantile_spread,
+    quantile_turnover,
+)
+from factorlab.factors.library.carry.carry_yield import Yield
+from factorlab.factors.library.liquidity.amihud import Amihud
+from factorlab.factors.library.liquidity.edge import EDGE
+from factorlab.factors.library.liquidity.high_low_spread import HighLowSpreadEstimator
+from factorlab.factors.library.low_risk.beta import Beta
+from factorlab.factors.library.low_risk.max_dd import MaxDD
+from factorlab.factors.library.reversal import IdiosyncraticDeviation, LinearDeviation, RSIDetrended
+from factorlab.factors.library.size.size import Size
+from factorlab.factors.library.skew.idio_skew import ISkew
+from factorlab.factors.library.skew.max_min import MaxMin
+from factorlab.factors.library.skew.skewness import Skewness
+from factorlab.factors.library.trend import (
+    ADX,
+    AlphaMomentum,
+    Breakout,
+    EWMA,
+    Intensity,
+    PriceMomentum,
+    RSI,
+    SNR,
+    TimeTrend,
+    TripleEWMADifference,
+)
+from factorlab.factors.library.value.value_ratio import ValueRatio
+from factorlab.factors.library.value.value_residual import ValueResidual
+from factorlab.factors.library.volatility import ATR, GarmanKlass, IVol, Parkinson, RogersSatchell, YangZhang
+
+# 3. Targets, Signals & Machine Learning
+from factorlab.learning import (
+    Classification,
+    CombinatorialPurgedCV,
+    FeatureSelection,
+    Forecast,
+    PCAWrapper,
+    PPCA,
+    PurgedKFold,
+    R2PCA as LearningR2PCA,
+    Regression,
+    SPCA,
+    TimeSeriesAnalysis,
+)
+from factorlab.learning.param_grid_search import strategy_param_grid_search
+from factorlab.signals import (
+    DiscreteQuantileSignal,
+    DualSignal,
+    QuantileSignal,
+    RankSignal,
+    ScoreSignal,
+    Signal,
+    SignalGenerator,
+)
+from factorlab.targets import (
+    ExcessReturns,
+    ForwardReturns,
+    ResidualReturns,
+    ReturnEstimators,
+    TripleBarrierLabels,
+)
+
+# 4. Risk, Portfolio Construction, Optimization, Cost Models, Execution & Backtesting
+from factorlab.backtesting import BacktestEngine
+from factorlab.execution import Rebalancer
+from factorlab.portfolio.construction import FMP, PortfolioSort, Weights
+from factorlab.portfolio.cost_models import (
+    CompositeCostModel,
+    FixedCommissionModel,
+    FundingCostModel,
+    SpreadCostModel,
+    SquareRootImpactModel,
+)
+from factorlab.portfolio.market_returns import EqualWeightedMarketReturn
+from factorlab.portfolio.optimization import (
+    CVaROptimizer,
+    EqualWeighted,
+    HERC,
+    HRP,
+    InverseVolatility,
+    MaxDiversification,
+    MeanVarianceOptimizer,
+    MinVolOptimizer,
+    NCO,
+    PortfolioOptimizer,
+    RiskParity,
+    SignalWeighted,
+)
+from factorlab.research.sota import (
+    gis_covariance,
+    lis_covariance,
+    minimum_track_record_length,
+    probability_of_backtest_overfitting,
+    qis_covariance,
+)
+from factorlab.risk import RiskMetrics
+from factorlab.strategy import Strategy
+
+# 5. Analytics, Multi-Factor Attribution & Visualization
+from factorlab.analytics import FactorModel, Metrics, Performance
+from factorlab.visualization import (
+    monthly_returns_heatmap,
+    plot_bar,
+    plot_heatmap,
+    plot_scatter,
+    plot_series,
+    plot_table,
+)
+
+
+# ---------------------------------------------------------------------------
+# Universe Definition: 20 Multi-Sector S&P 500 Equities + 7 US Style/Macro ETFs + 3M T-Bill
+# ---------------------------------------------------------------------------
+
+DEFAULT_US_EQUITIES: Tuple[str, ...] = (
+    # Information Technology
+    "AAPL", "MSFT", "NVDA",
+    # Financials
+    "JPM", "GS", "BAC",
+    # Health Care
+    "UNH", "JNJ", "LLY",
+    # Consumer Discretionary & Staples
+    "AMZN", "HD", "PG", "KO",
+    # Industrials
+    "CAT", "HON",
+    # Energy
+    "XOM", "CVX",
+    # Communication Services
+    "GOOGL", "META",
+    # Utilities
+    "NEE",
+)
+
+SECTOR_MAP: Dict[str, str] = {
+    "AAPL": "Tech", "MSFT": "Tech", "NVDA": "Tech",
+    "JPM": "Financials", "GS": "Financials", "BAC": "Financials",
+    "UNH": "HealthCare", "JNJ": "HealthCare", "LLY": "HealthCare",
+    "AMZN": "ConsDisc", "HD": "ConsDisc",
+    "PG": "ConsStaples", "KO": "ConsStaples",
+    "CAT": "Industrials", "HON": "Industrials",
+    "XOM": "Energy", "CVX": "Energy",
+    "GOOGL": "CommSvcs", "META": "CommSvcs",
+    "NEE": "Utilities",
+}
+
+FACTOR_ETFS: Tuple[str, ...] = (
+    "SPY",   # US Large-Cap Market Benchmark
+    "IWM",   # US Small-Cap (SMB long leg vs SPY)
+    "VLUE",  # MSCI USA Value (HML long leg vs SPY)
+    "MTUM",  # MSCI USA Momentum (MOM long leg vs SPY)
+    "QUAL",  # MSCI USA Quality (QMJ/RMW proxy vs SPY)
+    "USMV",  # MSCI USA Minimum Volatility (BAB proxy vs SPY)
+    "TLT",   # 20+ Year US Treasury Bond (Duration / Macro Term factor)
+)
+
+TBILL_TICKER: str = "^IRX"  # 13-Week US Treasury Bill annualized yield (%)
+
+
+def _cs_zscore(series: pd.Series, clip: float = 3.0) -> pd.Series:
+    """Strictly cross-sectional date-by-date winsorized Z-score preserving NaNs."""
+    def _norm(g: pd.Series) -> pd.Series:
+        valid = g.dropna()
+        if len(valid) < 3:
+            return pd.Series(np.nan, index=g.index, dtype=float)
+        sd = float(valid.std(ddof=1))
+        if not np.isfinite(sd) or sd <= 1e-12:
+            return pd.Series(np.where(g.isna(), np.nan, 0.0), index=g.index, dtype=float)
+        return ((g - float(valid.mean())) / sd).clip(-clip, clip)
+
+    return series.groupby(level=0, group_keys=False).apply(_norm)
+
+
+def _extract_pit_statement_series(
+    stmt: Optional[pd.DataFrame],
+    candidate_rows: Tuple[str, ...],
+    trading_dates: pd.DatetimeIndex,
+    filing_lag_days: int = 60,
+    quarterly_sum_k: int = 1,
+) -> pd.Series:
+    """
+    Extracts a fundamental metric from a `yfinance` statement, shifts each fiscal period-end
+    date forward by `filing_lag_days` (default +60 calendar days for SEC 10-K/10-Q availability),
+    and forward-fills strictly causally onto `trading_dates` (never backfilling).
+    """
+    if stmt is None or stmt.empty:
+        return pd.Series(np.nan, index=trading_dates, dtype=float)
+    chosen_row = next((r for r in candidate_rows if r in stmt.index), None)
+    if chosen_row is None:
+        return pd.Series(np.nan, index=trading_dates, dtype=float)
+
+    raw = pd.to_numeric(stmt.loc[chosen_row], errors="coerce").dropna()
+    if raw.empty:
+        return pd.Series(np.nan, index=trading_dates, dtype=float)
+
+    dt_idx = pd.to_datetime(raw.index).tz_localize(None)
+    s_fiscal = pd.Series(raw.to_numpy(dtype=float), index=dt_idx).groupby(level=0).last().sort_index()
+    if quarterly_sum_k > 1 and len(s_fiscal) >= quarterly_sum_k:
+        s_fiscal = s_fiscal.rolling(quarterly_sum_k, min_periods=quarterly_sum_k).sum().dropna()
+        if s_fiscal.empty:
+            return pd.Series(np.nan, index=trading_dates, dtype=float)
+
+    avail_dates = s_fiscal.index + pd.Timedelta(days=int(filing_lag_days))
+    s_avail = pd.Series(s_fiscal.to_numpy(dtype=float), index=avail_dates).groupby(level=0).last().sort_index()
+    combined_idx = trading_dates.union(s_avail.index).sort_values()
+    return s_avail.reindex(combined_idx).ffill().reindex(trading_dates)
+
+
+def _fetch_single_ticker_pit_fundamentals(
+    ticker: str,
+    trading_dates: pd.DatetimeIndex,
+    filing_lag_days: int = 60,
+) -> Dict[str, pd.Series]:
+    """Fetches SEC balance-sheet & income-statement fundamentals from `yfinance` with +60d filing lag."""
+    shares_rows = ("Ordinary Shares Number", "Share Issued", "Common Stock")
+    equity_rows = ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest")
+    earnings_rows = (
+        "Net Income",
+        "Net Income Common Stockholders",
+        "Net Income From Continuing Operation Net Minority Interest",
+        "Normalized Income",
+    )
+    revenue_rows = ("Operating Revenue", "Total Revenue", "Gross Profit", "Operating Income")
+
+    try:
+        tk = yf.Ticker(ticker)
+        bs_a = tk.balance_sheet
+        bs_q = tk.quarterly_balance_sheet
+        inc_a = tk.income_stmt
+        inc_q = tk.quarterly_income_stmt
+    except Exception:
+        empty = pd.Series(np.nan, index=trading_dates, dtype=float)
+        return {"shares": empty, "book_equity": empty, "earnings": empty, "revenue": empty}
+
+    sh_a = _extract_pit_statement_series(bs_a, shares_rows, trading_dates, filing_lag_days=filing_lag_days)
+    sh_q = _extract_pit_statement_series(bs_q, shares_rows, trading_dates, filing_lag_days=filing_lag_days)
+    pit_shares = sh_q.combine_first(sh_a)
+
+    be_a = _extract_pit_statement_series(bs_a, equity_rows, trading_dates, filing_lag_days=filing_lag_days)
+    be_q = _extract_pit_statement_series(bs_q, equity_rows, trading_dates, filing_lag_days=filing_lag_days)
+    pit_book = be_q.combine_first(be_a)
+
+    ni_a = _extract_pit_statement_series(inc_a, earnings_rows, trading_dates, filing_lag_days=filing_lag_days)
+    ni_q = _extract_pit_statement_series(
+        inc_q, earnings_rows, trading_dates, filing_lag_days=filing_lag_days, quarterly_sum_k=4
+    )
+    pit_earn = ni_q.combine_first(ni_a)
+
+    rev_a = _extract_pit_statement_series(inc_a, revenue_rows, trading_dates, filing_lag_days=filing_lag_days)
+    rev_q = _extract_pit_statement_series(
+        inc_q, revenue_rows, trading_dates, filing_lag_days=filing_lag_days, quarterly_sum_k=4
+    )
+    pit_rev = rev_q.combine_first(rev_a)
+
+    return {
+        "shares": pit_shares,
+        "book_equity": pit_book,
+        "earnings": pit_earn,
+        "revenue": pit_rev,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 1: Live `yfinance` Data Sourcing & Point-in-Time Panel Construction
+# ---------------------------------------------------------------------------
+
+
+def fetch_yfinance_equities_and_macro_factors(
+    equities: Tuple[str, ...] = DEFAULT_US_EQUITIES,
+    start: str = "2022-06-01",
+    end: str = "2026-12-01",
+    filing_lag_days: int = 60,
+    cache_dir: Optional[str] = None,
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
+    """
+    Downloads live US multi-sector equity OHLCV + cash dividends, traded US style/macro ETFs,
+    13-week US Treasury Bill yields (`^IRX`), and +60d SEC-filing-lagged fundamentals via `yfinance`.
+    """
+    cache_panel_p = Path(cache_dir) / "yf_equity_panel.csv.gz" if cache_dir else None
+    cache_fac_p = Path(cache_dir) / "yf_style_factors.csv.gz" if cache_dir else None
+    if cache_panel_p and cache_fac_p and cache_panel_p.exists() and cache_fac_p.exists():
+        panel = pd.read_csv(cache_panel_p, parse_dates=["date"]).set_index(["date", "ticker"]).sort_index()
+        macro_df = pd.read_csv(cache_fac_p, index_col=0, parse_dates=True).sort_index()
+        spy_ret = macro_df["SPY_RET"].rename("SPY")
+        rf_annual = macro_df["RF_ANNUAL"].rename("rf_annual")
+        factor_bench = macro_df.drop(columns=["SPY_RET", "RF_ANNUAL"])
+        return panel, factor_bench, spy_ret, rf_annual
+
+    all_symbols = list(dict.fromkeys([*equities, *FACTOR_ETFS, TBILL_TICKER]))
+    raw = yf.download(
+        all_symbols,
+        start=start,
+        end=end,
+        auto_adjust=False,
+        actions=True,
+        progress=False,
+        threads=True,
+    )
+    if raw is None or raw.empty:
+        raise RuntimeError("yfinance returned an empty DataFrame; check network access to Yahoo Finance.")
+
+    raw.index = pd.to_datetime(raw.index).tz_localize(None)
+    raw = raw.sort_index()
+
+    close_all = raw["Close"]
+    adj_close_all = raw["Adj Close"] if "Adj Close" in raw.columns.get_level_values(0) else close_all
+    open_all = raw["Open"]
+    high_all = raw["High"]
+    low_all = raw["Low"]
+    vol_all = raw["Volume"]
+    div_all = (
+        raw["Dividends"]
+        if "Dividends" in raw.columns.get_level_values(0)
+        else pd.DataFrame(0.0, index=raw.index, columns=close_all.columns)
+    )
+
+    # Establish NYSE trading calendar from SPY
+    if "SPY" not in adj_close_all.columns or adj_close_all["SPY"].dropna().empty:
+        raise RuntimeError("SPY benchmark series missing from yfinance download.")
+    trading_dates = adj_close_all["SPY"].dropna().index
+
+    # Causal 13-week US Treasury Bill risk-free rate (^IRX quoted in annualized percent, e.g. 4.85 -> 0.0485)
+    if TBILL_TICKER in close_all.columns and close_all[TBILL_TICKER].notna().any():
+        rf_annual = (close_all[TBILL_TICKER].reindex(trading_dates).ffill().fillna(0.0) / 100.0).clip(lower=0.0)
+    else:
+        rf_annual = pd.Series(0.04, index=trading_dates, dtype=float)
+    rf_annual.name = "rf_annual"
+    rf_daily = ((1.0 + rf_annual) ** (1.0 / 252.0)) - 1.0
+
+    # Traded US Equity Style & Macro Factor Returns (excess / zero-cost long-short ETF spreads)
+    etf_px = adj_close_all[list(FACTOR_ETFS)].reindex(trading_dates).ffill()
+    etf_ret = etf_px.pct_change()
+    spy_ret = etf_ret["SPY"].rename("SPY")
+
+    factor_bench = pd.DataFrame(
+        {
+            "MKT_RF": etf_ret["SPY"] - rf_daily,
+            "SMB": etf_ret["IWM"] - etf_ret["SPY"],
+            "HML": etf_ret["VLUE"] - etf_ret["SPY"],
+            "MOM": etf_ret["MTUM"] - etf_ret["SPY"],
+            "BAB": etf_ret["USMV"] - etf_ret["SPY"],
+            "QUAL": etf_ret["QUAL"] - etf_ret["SPY"],
+            "TERM": etf_ret["TLT"] - rf_daily,
+        },
+        index=trading_dates,
+    ).dropna(how="all")
+
+    # Fetch +60d SEC-filing-lagged point-in-time fundamentals concurrently across the 20 US equities
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        pit_futures = {
+            sym: pool.submit(_fetch_single_ticker_pit_fundamentals, sym, trading_dates, filing_lag_days)
+            for sym in equities
+        }
+        pit_map = {sym: fut.result() for sym, fut in pit_futures.items()}
+
+    rows: List[pd.DataFrame] = []
+    for sym in equities:
+        if sym not in close_all.columns:
+            continue
+        c_raw = close_all[sym].reindex(trading_dates)
+        c_adj = adj_close_all[sym].reindex(trading_dates)
+        if c_adj.dropna().shape[0] < 180:
+            continue
+
+        # Total-return adjustment multiplier preserves exact intraday High/Low/Open/Close bar ratios
+        adj_mult = (c_adj / c_raw.where(c_raw > 0.0, np.nan)).replace([np.inf, -np.inf], np.nan).fillna(1.0)
+        o_adj = open_all[sym].reindex(trading_dates) * adj_mult
+        h_adj = high_all[sym].reindex(trading_dates) * adj_mult
+        l_adj = low_all[sym].reindex(trading_dates) * adj_mult
+        v_s = vol_all[sym].reindex(trading_dates).astype(float)
+        div_s = div_all[sym].reindex(trading_dates).fillna(0.0).astype(float)
+
+        # Causal trailing 252-trading-day realized cash dividend yield & net carry vs 3M T-bill
+        div_ttm = div_s.rolling(252, min_periods=63).sum()
+        div_yield_ttm = (div_ttm / c_raw.where(c_raw > 0.0, np.nan)).clip(lower=0.0, upper=0.25).fillna(0.0)
+        div_yield_daily = (div_s / c_raw.shift(1).where(c_raw.shift(1) > 0.0, np.nan)).fillna(0.0)
+
+        # Point-in-time market capitalization & SEC-lagged fundamentals (strictly causal, zero bfill!)
+        pit_info = pit_map[sym]
+        pit_shares = pit_info["shares"]
+        adv_63 = (c_raw * v_s).rolling(63, min_periods=10).mean()
+        # Use true SEC-lagged market cap where available; causal dollar-turnover proxy (~200x ADV) prior to first filing
+        mkt_cap = (c_raw * pit_shares).where(pit_shares.notna() & (pit_shares > 0.0), adv_63 * 200.0)
+        pit_book = pit_info["book_equity"].where(pit_info["book_equity"] > 0.0, mkt_cap * 0.25)
+        pit_earn = pit_info["earnings"]
+        pit_rev = pit_info["revenue"].where(pit_info["revenue"] > 0.0, mkt_cap * 0.35)
+
+        df_sym = pd.DataFrame(
+            {
+                "date": trading_dates,
+                "ticker": sym,
+                "open": o_adj.to_numpy(dtype=float),
+                "high": h_adj.to_numpy(dtype=float),
+                "low": l_adj.to_numpy(dtype=float),
+                "close": c_adj.to_numpy(dtype=float),
+                "raw_close": c_raw.to_numpy(dtype=float),
+                "volume": v_s.to_numpy(dtype=float),
+                "dividend_yield_bar": div_yield_daily.to_numpy(dtype=float),
+                "div_yield_ttm": div_yield_ttm.to_numpy(dtype=float),
+                "rf_daily": rf_daily.to_numpy(dtype=float),
+                "short_borrow_rate": np.full(len(trading_dates), 0.0040 / 252.0, dtype=float),  # 40 bps/yr institutional borrow
+                "mkt_ret": spy_ret.to_numpy(dtype=float),
+                "mkt_cap": mkt_cap.to_numpy(dtype=float),
+                "pit_book_equity": pit_book.to_numpy(dtype=float),
+                "pit_earnings": pit_earn.to_numpy(dtype=float),
+                "pit_revenue": pit_rev.to_numpy(dtype=float),
+            }
+        )
+        rows.append(df_sym)
+
+    panel = pd.concat(rows, ignore_index=True).set_index(["date", "ticker"]).sort_index()
+    panel = panel.dropna(subset=["open", "high", "low", "close"])
+
+    if cache_panel_p and cache_fac_p:
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+        panel.reset_index().to_csv(cache_panel_p, index=False, compression="gzip")
+        to_save = factor_bench.copy()
+        to_save["SPY_RET"] = spy_ret
+        to_save["RF_ANNUAL"] = rf_annual
+        to_save.to_csv(cache_fac_p, compression="gzip")
+
+    return panel, factor_bench, spy_ret, rf_annual
+
+
+# ---------------------------------------------------------------------------
+# Stage 2: Universe Filtering, Core Pipelines, Rolling R2PCA & Feature Transforms
+# ---------------------------------------------------------------------------
+
+
+def run_core_and_feature_engineering_stage(panel: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Applies universe liquidity filter, market return/weight transforms, Pipeline features, and Rolling R2PCA."""
+    feat_pipe = Pipeline(
+        [
+            ("simple_ret", PctChange(input_col="close", output_col="ret", lags=1)),
+            ("log_ret", LogReturn(input_col="close", output_col="log_ret", lags=1)),
+            ("cum_ret", CumulativeReturn(input_col="close", output_col="cum_ret", base_index=0)),
+            (
+                "total_ret_excess",
+                TotalReturn(
+                    ret_col="ret",
+                    financing_col="rf_daily",
+                    dividend_col="dividend_yield_bar",
+                    output_col="excess_total_ret",
+                ),
+            ),
+            ("vwap_20", VWAP(volume_col="volume", window_size=20, output_col="vwap_20")),
+            ("dollar_vol_21", NotionalValue(price_col="raw_close", volume_col="volume", output_col="adv_21", window_size=21)),
+            (
+                "gauss_smooth",
+                WindowSmoother(
+                    input_col="close",
+                    output_col="close_gauss_10",
+                    window_type="rolling",
+                    window_size=10,
+                    window_fcn="gaussian",
+                    std=1.5,
+                ),
+            ),
+            ("disp_21", Dispersion(input_col="ret", output_col="disp_std_21", method="std", window_type="rolling", window_size=21)),
+            ("mad_21", MedianAbsoluteDeviation(input_col="ret", output_col="mad_21", window_type="rolling", window_size=21)),
+            ("pit_roe", Ratios(numerator_col="pit_earnings", denominator_col="pit_book_equity", output_col="pit_roe")),
+            ("rolling_beta", Betas(target_col="ret", feature_col="mkt_ret", output_col="beta_63", window_type="rolling", window_size=63)),
+            ("rolling_resid", Residuals(target_col="ret", feature_col="mkt_ret", output_col="resid_63", window_type="rolling", window_size=63)),
+            (
+                "idio_ret_63",
+                IdiosyncraticReturns(
+                    return_col="ret", factor_cols=["mkt_ret"], output_col="idio_ret_63", window_type="rolling", window_size=63
+                ),
+            ),
+            ("cs_rank_adv", Rank(input_col="adv_21", output_col="adv_rank_cs", axis="cs", percentile=True)),
+            ("cs_quant_adv", Quantize(input_col="adv_21", output_col="adv_quintile", bins=5, axis="cs")),
+            ("ts_zscore_ret", ZScore(input_col="ret", output_col="ret_z_ts", axis="ts", window_type="rolling", window_size=63)),
+            ("cs_robz_roe", RobustZScore(input_col="pit_roe", output_col="roe_robz_cs", axis="cs")),
+            ("cs_minmax_adv", MinMaxScaler(input_col="adv_rank_cs", output_col="adv_scaled_cs", axis="cs")),
+        ]
+    )
+    assert isinstance(feat_pipe, BaseTransform)
+    df = feat_pipe.fit_transform(panel)
+
+    # Universe filtering & causal lagged market-cap weights + equal-weighted universe market return
+    n_univ = int(df.index.get_level_values(1).nunique())
+    n_liq = max(1, min(18, n_univ - 1)) if n_univ > 2 else n_univ
+    df = LiquidityFilter(
+        price_col="raw_close", volume_col="volume", filter_col="ret", window_size=21, rank=True, n_assets=n_liq, lags=1
+    ).fit_transform(df)
+    df["ret_liq_screened"] = df["ret"]
+    df["ret"] = df["close"].groupby(level=1).pct_change()
+    df = EqualWeightedMarketReturn(return_col="ret", output_col="ew_universe_mkt").fit_transform(df)
+    df = Weights(metric_col="mkt_cap", output_col="mcap_weight_lag1", lags=1).fit_transform(df)
+
+    # Stateful RollingTransform(CoreR2PCA) & ExpandingTransform train -> OOS bit-identical verification
+    ret_wide = df["ret"].unstack("ticker").dropna(how="any")
+    ret_wide_sub = ret_wide.iloc[-252:]
+    split_pt = int(len(ret_wide_sub) * 0.80)
+    rt_full = RollingTransform(CoreR2PCA(n_components=3), window_size=126, show_progress=False).fit_transform(ret_wide_sub)
+    rt_oos_model = RollingTransform(CoreR2PCA(n_components=3), window_size=126, show_progress=False)
+    _ = rt_oos_model.fit_transform(ret_wide_sub.iloc[:split_pt])
+    rt_oos_pcs = rt_oos_model.transform(ret_wide_sub.iloc[split_pt:])
+    r2pca_oos_max_diff = float((rt_oos_pcs - rt_full.loc[rt_oos_pcs.index]).abs().to_numpy().max())
+
+    lead_sym = "AAPL" if "AAPL" in ret_wide_sub.columns else str(ret_wide_sub.columns[0])
+    exp_z = ExpandingTransform(
+        ZScore(input_col=lead_sym, output_col=f"{lead_sym}_exp_z", axis="ts", window_type="fixed"),
+        min_obs=63,
+        show_progress=False,
+    ).fit_transform(ret_wide_sub[[lead_sym]])
+
+    diagnostics = {
+        "n_pipeline_cols": df.shape[1],
+        "r2pca_rolling_pcs": rt_full,
+        "r2pca_oos_max_diff": r2pca_oos_max_diff,
+        "expanding_sample_len": len(exp_z),
+    }
+    return df, diagnostics
+
+
+# ---------------------------------------------------------------------------
+# Stage 3: Full Alpha Factor Library (All 8 Non-Crypto Factor Categories)
+# ---------------------------------------------------------------------------
+
+
+def _compute_factor_col(work: pd.DataFrame, factor_obj: Any, alias: str) -> pd.DataFrame:
+    """Computes `factor_obj` on `work` and assigns the newly generated factor series to `work[alias]`."""
+    prev_cols = set(work.columns)
+    out = factor_obj.compute(work)
+    if alias not in out.columns:
+        added = [c for c in out.columns if c not in prev_cols]
+        src_col = added[-1] if added else getattr(factor_obj, "output_col", out.columns[-1])
+        out[alias] = out[src_col]
+    return out
+
+
+def run_alpha_factor_library_stage(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
+    """Computes institutional equity factors across all 8 FactorLab factor families and orthogonalizes sleeves."""
+    work = df.copy()
+
+    # 1. Trend Family (6M-1M Momentum, EWMA, TripleEWMA, Intensity, Breakout, ADX, RSI, AlphaMomentum, SNR, TimeTrend)
+    work = _compute_factor_col(work, PriceMomentum(input_col="close", window_size=126, skip_lags=21), "mom_126_21")
+    work = _compute_factor_col(work, EWMA(input_col="close", window_size=42), "trend_ewma_42")
+    work = _compute_factor_col(work, TripleEWMADifference(input_col="close", window_size=30), "trend_tewma_30")
+    work = _compute_factor_col(work, Intensity(window_size=42), "trend_intensity_42")
+    work = _compute_factor_col(work, Breakout(input_col="close", window_size=63), "trend_breakout_63")
+    work = _compute_factor_col(work, ADX(window_size=14), "trend_adx_14")
+    work = _compute_factor_col(work, RSI(input_col="close", window_size=14), "trend_rsi_14")
+    work = _compute_factor_col(
+        work, AlphaMomentum(return_col="ret", factor_cols="mkt_ret", window_type="rolling", window_size=63), "alpha_mom_63"
+    )
+    work = _compute_factor_col(work, SNR(input_col="close", window_size=42), "trend_snr_42")
+    work = _compute_factor_col(work, TimeTrend(target_col="close", window_size=63), "trend_slope_63")
+
+    # 2. Reversal Family
+    work = _compute_factor_col(work, LinearDeviation(input_col="close", window_type="rolling", window_size=21), "rev_lindev_21")
+    work = _compute_factor_col(
+        work, IdiosyncraticDeviation(return_col="ret", factor_col="mkt_ret", window_size=21), "rev_idiodev_21"
+    )
+    work = _compute_factor_col(work, RSIDetrended(short_window=5, long_window=21), "rev_rsidet_21")
+
+    # 3. Value Family (SEC +60d filing-lagged Book-to-Market, Earnings-to-Price & Fundamental Fair-Value Residual)
+    work = _compute_factor_col(work, ValueRatio(fundamental_col="pit_book_equity", price_col="mkt_cap"), "val_bm_pit")
+    work["pit_pos_earnings"] = work["pit_earnings"].where(work["pit_earnings"] > 0.0, np.nan)
+    work = _compute_factor_col(work, ValueRatio(fundamental_col="pit_pos_earnings", price_col="mkt_cap"), "val_ep_pit")
+    work = _compute_factor_col(
+        work, ValueResidual(fundamental_col="pit_revenue", price_col="mkt_cap", window_size=126), "val_rev_resid"
+    )
+
+    # 4. Carry / Cash-Yield Family (Trailing 12M Realized Cash Dividend Yield)
+    work = _compute_factor_col(work, Yield(rate_col="div_yield_ttm", sign_flip=False, annualize=False), "carry_div_yield")
+
+    # 5. Volatility & Low-Risk Family
+    work = _compute_factor_col(work, YangZhang(window_size=21, annualize=False, output_col="yz_vol_21"), "yz_vol_21")
+    work = _compute_factor_col(work, GarmanKlass(window_size=21, output_col="gk_vol_21"), "gk_vol_21")
+    work = _compute_factor_col(work, Parkinson(window_size=21, output_col="park_vol_21"), "park_vol_21")
+    work = _compute_factor_col(work, RogersSatchell(window_size=21, output_col="rs_vol_21"), "rs_vol_21")
+    work = _compute_factor_col(work, ATR(window_size=14, output_col="atr_14"), "atr_14")
+    work = _compute_factor_col(work, IVol(return_col="ret", factor_cols=["mkt_ret"], window_size=63, output_col="ivol_63"), "ivol_63")
+    work = _compute_factor_col(work, Beta(return_col="ret", factor_col="mkt_ret", window_size=63), "lowrisk_beta_63")
+    work = _compute_factor_col(
+        work, MaxDD(return_col="ret", is_price=False, window_type="rolling", window_size=63), "maxdd_63"
+    )
+
+    # 6. Liquidity & Microstructure Family
+    work = _compute_factor_col(work, EDGE(window_type="rolling", window_size=21, sign=False, output_col="edge_spread_21"), "edge_spread_21")
+    work = _compute_factor_col(work, HighLowSpreadEstimator(window_size=21, output_col="hl_spread_21"), "hl_spread_21")
+    work = _compute_factor_col(
+        work, Amihud(return_col="ret", price_col="raw_close", volume_col="volume", window_size=21, output_col="amihud_21"), "amihud_21"
+    )
+
+    # 7. Skewness & Lottery Demand Family
+    work = _compute_factor_col(work, Skewness(input_col="ret", output_col="skew_63", window_type="rolling", window_size=63), "skew_63")
+    work = _compute_factor_col(work, ISkew(return_col="ret", factor_cols=["mkt_ret"], window_size=63), "iskew_63")
+    work = _compute_factor_col(work, MaxMin(return_col="ret", window_size=21, n_top=3), "maxmin_21")
+
+    # 8. Size Family (-ln(Point-in-Time Market Cap))
+    work = _compute_factor_col(work, Size(size_col="mkt_cap", log=True, sign_flip=True), "size_smb_score")
+
+    # Build 6 cross-sectional institutional style sleeves & orthogonalize via symmetric correlation Lowdin
+    work["sleeve_momentum"] = _cs_zscore(
+        0.45 * _cs_zscore(work["mom_126_21"])
+        + 0.30 * _cs_zscore(work["alpha_mom_63"])
+        + 0.25 * _cs_zscore(work["trend_intensity_42"])
+    )
+    work["sleeve_value"] = _cs_zscore(
+        0.45 * _cs_zscore(work["val_ep_pit"]).fillna(0.0)
+        + 0.35 * _cs_zscore(work["val_bm_pit"]).fillna(0.0)
+        + 0.20 * _cs_zscore(work["val_rev_resid"]).fillna(0.0)
+    ).where(work["close"].notna())
+    work["sleeve_carry"] = _cs_zscore(work["carry_div_yield"])
+    work["sleeve_quality"] = _cs_zscore(
+        0.65 * _cs_zscore(work["pit_roe"]).fillna(0.0)
+        - 0.35 * _cs_zscore(work["edge_spread_21"]).fillna(0.0)
+    ).where(work["close"].notna())
+    work["sleeve_low_risk"] = _cs_zscore(
+        -0.45 * _cs_zscore(work["ivol_63"])
+        - 0.35 * _cs_zscore(work["yz_vol_21"])
+        + 0.20 * _cs_zscore(work["maxdd_63"])  # MaxDD in [-1, 0], closer to 0 = smaller drawdown
+    )
+    work["sleeve_reversal"] = _cs_zscore(
+        0.60 * _cs_zscore(work["rev_lindev_21"]) - 0.40 * _cs_zscore(work["maxmin_21"])
+    )
+
+    sleeve_cols = [
+        "sleeve_momentum",
+        "sleeve_value",
+        "sleeve_carry",
+        "sleeve_quality",
+        "sleeve_low_risk",
+        "sleeve_reversal",
+    ]
+    orth_ready = work[sleeve_cols].dropna(how="any")
+    orth_out = Orthogonalize(input_cols=sleeve_cols, axis="cs").fit_transform(orth_ready)
+    orth_cols = [f"{c}_orth" for c in sleeve_cols]
+    for oc in orth_cols:
+        work[oc] = orth_out[oc].reindex(work.index)
+
+    # Multi-factor composite alpha score combining orthogonalized cross-sectional style premia
+    work["composite_alpha"] = _cs_zscore(
+        0.30 * work["sleeve_momentum_orth"]
+        + 0.22 * work["sleeve_quality_orth"]
+        + 0.18 * work["sleeve_value_orth"]
+        + 0.15 * work["sleeve_low_risk_orth"]
+        + 0.10 * work["sleeve_carry_orth"]
+        + 0.05 * work["sleeve_reversal_orth"]
+    )
+    return work, sleeve_cols
+
+
+# ---------------------------------------------------------------------------
+# Stage 4: Targets, Factor Tear-Sheets (Newey-West HAC), Sorts & FMP
+# ---------------------------------------------------------------------------
+
+
+def run_factor_analysis_and_portfolio_sorts_stage(
+    df: pd.DataFrame,
+    sleeve_cols: List[str],
+    factor_bench: pd.DataFrame,
+    eval_start: str,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Computes forward/excess/residual/triple-barrier targets, Newey-West IC tear-sheets, double sorts, and FMPs."""
+    work = df.copy()
+    for h in (1, 5, 21):
+        work = ForwardReturns(input_col="close", horizon=h, ret_type="simple", output_col=f"fwd_ret_{h}").compute(work)
+    work = ExcessReturns(return_col="fwd_ret_21", benchmark="cs_mean", output_col="fwd_ret_21_excess").fit_transform(work)
+    work = ResidualReturns(
+        return_col="fwd_ret_5", factor_cols=["beta_63", "size_smb_score"], axis="cs", output_col="fwd_ret_5_resid"
+    ).fit_transform(work)
+    work = TripleBarrierLabels(
+        price_col="close", vol_col="yz_vol_21", pt_mult=1.5, sl_mult=1.5, max_holding=10, output_prefix="tb"
+    ).compute(work)
+    work["label"] = work["tb_label"]
+
+    eval_mask = work.index.get_level_values(0) >= pd.Timestamp(eval_start)
+    eval_df = work.loc[eval_mask].copy()
+
+    # Expected return estimator (EWMA annualized expected returns across the 20 US equities)
+    exp_ret_est = ReturnEstimators(
+        eval_df["ret"], method="ewma", as_ann_returns=True, window_size=63
+    ).compute_expected_returns()
+
+    # Newey-West Bartlett HAC (horizon=21 trading days) IC summary across all sleeves & composite alpha
+    ic_rows = {}
+    for col in [*sleeve_cols, "composite_alpha"]:
+        ic_s = compute_ic(eval_df[col], eval_df["fwd_ret_21_excess"], method="spearman")
+        ic_rows[col] = ic_summary(ic_s, ann_factor=252, horizon=21)
+    ic_table = pd.DataFrame(ic_rows).T
+
+    # Full factor tear-sheet on composite_alpha
+    tear_sheet = create_factor_tear_sheet(
+        eval_df["composite_alpha"],
+        eval_df["fwd_ret_21_excess"],
+        quantiles=5,
+        method="spearman",
+        ann_factor=252,
+        horizon=21,
+        ret_type="simple",
+    )
+
+    # Single 5-quintile sort + Fama-French 2x3 conditional double sort (Size x Momentum, lagged 1 bar)
+    sort_in = eval_df[["ret", "composite_alpha", "size_smb_score", "sleeve_momentum"]].dropna()
+    single_sort_rets = PortfolioSort(
+        sort_in["ret"],
+        sort_in[["composite_alpha"]],
+        factor_bins={"composite_alpha": ("cs", 5)},
+        lags=1,
+        ret_type="simple",
+    ).compute_quantile_portfolios()
+
+    ff_double_sort = PortfolioSort(
+        sort_in["ret"],
+        sort_in[["size_smb_score", "sleeve_momentum"]],
+        factor_bins={"size_smb_score": ("cs", 2), "sleeve_momentum": ("cs", 3)},
+        as_conditional=True,
+        lags=1,
+        ret_type="simple",
+    )
+    double_sort_rets = ff_double_sort.compute_quantile_portfolios()
+    double_sort_sharpes = ff_double_sort.performance(metric="sharpe_ratio")
+
+    # Dollar-neutral Factor-Mimicking Portfolios (MCP & GLS/ML) replicating SMB, HML, MOM, BAB from individual equities
+    ret_wide_eval = eval_df["ret"].unstack("ticker").dropna(how="any")
+    common_dts = ret_wide_eval.index.intersection(factor_bench.index)
+    fmp_model = FMP(
+        ret_wide_eval.loc[common_dts],
+        factor_bench.loc[common_dts, ["SMB", "HML", "MOM", "BAB"]],
+        method="mcp",
+        risk_estimator="ledoit_wolf",
+        orthogonalize=True,
+        normalize_weights="dollar_neutral",
+    )
+    fmp_weights = fmp_model.get_portfolio_weights()
+    fmp_rets = fmp_model.get_fmp(window_type="fixed")
+
+    return work, {
+        "expected_returns_tail": exp_ret_est.tail(1),
+        "ic_table": ic_table,
+        "tear_sheet": tear_sheet,
+        "single_sort_rets": single_sort_rets,
+        "double_sort_rets": double_sort_rets,
+        "double_sort_sharpes": double_sort_sharpes,
+        "fmp_weights": fmp_weights,
+        "fmp_rets": fmp_rets,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 5: Signal Construction & Antonacci Dual Momentum
+# ---------------------------------------------------------------------------
+
+
+def run_signals_stage(df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """Constructs cross-sectional, time-series, discrete, and Antonacci Dual Momentum trading signals."""
+    work = df.copy()
+    work = ScoreSignal(input_col="composite_alpha", output_col="cs_score_sig", axis="cs", mapping="tanh").fit_transform(work)
+    work = QuantileSignal(input_col="composite_alpha", output_col="cs_quant_sig", bins=5, axis="cs").fit_transform(work)
+    work = RankSignal(input_col="composite_alpha", output_col="cs_rank_sig", axis="cs").fit_transform(work)
+    work = DiscreteQuantileSignal(input_col="composite_alpha", output_col="cs_ls_top_bot", bins=5, axis="cs").fit_transform(work)
+    work = SignalGenerator(
+        signal_type="rank",
+        input_col="trend_ewma_42",
+        output_col="ts_regime_sig",
+        axis="ts",
+        window_type="expanding",
+        window_size=63,
+    ).fit_transform(work)
+
+    # Blend 75% cross-sectional multi-factor rank/score with 25% time-series trend regime -> `signal` for BacktestEngine
+    work = DualSignal(
+        ts_col="ts_regime_sig",
+        cs_col="cs_score_sig",
+        output_col="signal",
+        mode="blend",
+        weight_ts=0.25,
+        lags=0,
+    ).fit_transform(work)
+
+    # Multi-factor Signal research class diagnostics (dispersion, correlation & net signal returns)
+    sig_panel = work[["sleeve_momentum", "sleeve_value", "sleeve_quality", "sleeve_low_risk"]].dropna()
+    ret_aligned = work.loc[sig_panel.index, ["ret"]]
+    sig_obj = Signal(
+        factors=sig_panel,
+        returns=ret_aligned,
+        strategy="cross_sectional",
+        direction="long_short",
+        signal="continuous",
+        combine=False,
+        window_size=63,
+    )
+    sig_obj.compute_signals(lags=1)
+    sig_disp = sig_obj.signal_dispersion(method="std")
+    sig_corr = sig_obj.signal_correlation(method="spearman")
+    sig_net_rets = sig_obj.compute_signal_returns(lags=1, t_cost=0.0005)
+
+    return work, {
+        "signal_dispersion_mean": sig_disp.mean().to_dict() if isinstance(sig_disp, pd.DataFrame) else float(sig_disp.mean()),
+        "signal_correlation": sig_corr,
+        "signal_sleeve_net_rets": sig_net_rets,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 6: Leakage-Free ML, Purged CV, Feature Selection & Econometrics
+# ---------------------------------------------------------------------------
+
+
+def run_learning_and_econometrics_stage(
+    df: pd.DataFrame,
+    sleeve_cols: List[str],
+    factor_bench: pd.DataFrame,
+    eval_start: str,
+) -> Dict[str, Any]:
+    """Runs PurgedKFold, CPCV, FeatureSelection, Granger causality, PPCA/R2PCA, Ridge, SPCA, Classification & GridSearch."""
+    eval_df = df.loc[df.index.get_level_values(0) >= pd.Timestamp(eval_start)].copy()
+    ml_df = eval_df[[*sleeve_cols, "fwd_ret_5", "fwd_ret_21_excess", "label"]].dropna(subset=[*sleeve_cols])
+
+    # 1. PurgedKFold & CombinatorialPurgedCV (horizon=21 trading days, 2% embargo)
+    cv_sample = ml_df[[*sleeve_cols, "fwd_ret_21_excess"]].dropna()
+    pkf = PurgedKFold(n_splits=5, embargo_pct=0.02, horizon=21)
+    pkf_fold_ics = []
+    for tr_idx, te_idx in pkf.split(cv_sample):
+        tr_sub, te_sub = cv_sample.iloc[tr_idx], cv_sample.iloc[te_idx]
+        coef, _, _, _ = np.linalg.lstsq(
+            np.column_stack([np.ones(len(tr_sub)), tr_sub[sleeve_cols].to_numpy()]),
+            tr_sub["fwd_ret_21_excess"].to_numpy(),
+            rcond=None,
+        )
+        pred_te = pd.Series(
+            np.column_stack([np.ones(len(te_sub)), te_sub[sleeve_cols].to_numpy()]) @ coef,
+            index=te_sub.index,
+        )
+        pkf_fold_ics.append(float(compute_ic(pred_te, te_sub["fwd_ret_21_excess"], method="spearman").mean()))
+
+    cpcv = CombinatorialPurgedCV(n_splits=6, n_test_splits=2, embargo_pct=0.02, horizon=21)
+    cpcv_splits = list(cpcv.split(cv_sample))
+    cpcv_paths = cpcv.get_path_assignments()
+
+    # 2. FeatureSelection (LARS sparse ranking) & TimeSeriesAnalysis (Granger causality on US style ETFs -> MKT_RF)
+    fs_in = cv_sample.groupby(level=0)[[*sleeve_cols, "fwd_ret_21_excess"]].mean()
+    fs_lars = FeatureSelection(
+        target=fs_in["fwd_ret_21_excess"],
+        features=fs_in[sleeve_cols],
+        n_feat=4,
+        strategy="ts",
+    ).lars()
+
+    fb_clean = factor_bench[["MKT_RF", "SMB", "HML", "MOM", "TERM"]].dropna().iloc[-350:]
+    tsa_gc = TimeSeriesAnalysis(
+        target=fb_clean["MKT_RF"].shift(-1).dropna(),
+        features=fb_clean[["SMB", "HML", "MOM", "TERM"]].iloc[:-1],
+    ).granger_causality()
+
+    # 3. Unsupervised Learning: PCAWrapper, PPCA (missing-data EM/SVD) & LearningR2PCA
+    ret_wide = eval_df["ret"].unstack("ticker").dropna(how="all")
+    pca_w = PCAWrapper(ret_wide.dropna(how="any").to_numpy(), n_components=3)
+    pca_w.get_pcs()
+    ppca_model = PPCA(ret_wide, n_components=3)
+    ppca_evr = ppca_model.get_expl_var_ratio()
+    lr2 = LearningR2PCA(ret_wide.dropna(how="any"), n_components=3)
+    lr2.get_pcs()
+
+    # 4. Walk-Forward Supervised ML on Market Factor Timing & Stock Triple-Barrier Classification
+    avail_syms = list(eval_df.index.get_level_values("ticker").unique())
+    ml_sym = "AAPL" if "AAPL" in avail_syms else str(avail_syms[0])
+    aapl_ts = eval_df.xs(ml_sym, level="ticker")[
+        [*sleeve_cols, "ret", "label"]
+    ].dropna(subset=[*sleeve_cols, "ret"])
+    reg_oos = Regression(
+        aapl_ts["ret"],
+        aapl_ts[sleeve_cols],
+        method="ridge",
+        target_lookahead=5,
+        feature_lags=1,
+        oos=True,
+        target_horizon=5,
+        alpha=10.0,
+    )
+    yhat_ridge_roll = reg_oos.rolling_predict(window_size=126)
+
+    spca_oos = SPCA(
+        aapl_ts["ret"],
+        aapl_ts[sleeve_cols],
+        n_components=3,
+        n_feat=5,
+        t_lags=1,
+        h_lookahead=5,
+        target_horizon=5,
+        oos=True,
+    )
+    yhat_spca = spca_oos.predict(method="ridge", alpha=5.0)
+    assert aapl_ts.index[-1] in yhat_spca.index and np.isfinite(yhat_spca.loc[aapl_ts.index[-1]].iloc[0])
+
+    fcast_exp = Forecast(
+        aapl_ts["ret"],
+        aapl_ts[sleeve_cols[:3]],
+        method="ridge",
+        target_lookahead=1,
+        feature_lags=2,
+        window_type="expanding",
+        window_size=126,
+        alpha=10.0,
+    )
+    yhat_fcast = fcast_exp.predict()
+
+    cls_in = aapl_ts.dropna(subset=["label"]).copy()
+    cls_bin_y = (cls_in["label"] > 0).astype(int)
+    clf = Classification(
+        cls_bin_y,
+        cls_in[sleeve_cols],
+        method="logistic",
+        target_lookahead=0,
+        feature_lags=1,
+        oos=True,
+        target_horizon=5,
+    )
+    yprob_clf = clf.predict_proba()
+    auc_clf = clf.compute_score("roc_auc")
+
+    # 5. Strategy parameter grid search on AAPL trend signal threshold / window
+    grid_res = strategy_param_grid_search(
+        factor=aapl_ts[["sleeve_momentum"]],
+        ret=aapl_ts[["ret"]],
+        factor_args={"strategy": ["time_series"], "window_type": ["expanding"], "window_size": [63, 126]},
+        ret_args={"lags": [1], "t_cost": [0.0005]},
+        metric="sharpe_ratio",
+        n_jobs=1,
+    )
+
+    return {
+        "purged_kfold_mean_oos_ic": float(np.nanmean(pkf_fold_ics)),
+        "cpcv_n_splits": len(cpcv_splits),
+        "cpcv_n_paths": int(cpcv_paths.shape[0]) if hasattr(cpcv_paths, "shape") else len(cpcv_paths),
+        "lars_top_features": fs_lars,
+        "granger_causality": tsa_gc,
+        "pca_expl_var_sum": float(np.sum(pca_w.get_expl_var_ratio())),
+        "ppca_expl_var_ratio": ppca_evr,
+        "r2pca_pcs_shape": lr2.pcs.shape,
+        "ridge_rolling_preds": yhat_ridge_roll.dropna().shape[0],
+        "spca_live_tail_pred": float(yhat_spca.iloc[-1, 0]),
+        "forecast_rmse": fcast_exp.compute_score("rmse"),
+        "classification_roc_auc": auc_clf,
+        "classification_probs_tail": yprob_clf.tail(1),
+        "param_grid_results": grid_res,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 7: Risk Covariance Shrinkage (LW2020, QIS/LIS/GIS LW2022), MP Denoising & Turbulence
+# ---------------------------------------------------------------------------
+
+
+def run_risk_and_turbulence_stage(df: pd.DataFrame, eval_start: str) -> Dict[str, Any]:
+    """Compares condition numbers & OOS min-variance volatility across 10 RiskMetrics covariance estimators + Turbulence."""
+    ret_wide = df["ret"].unstack("ticker").dropna(how="any")
+    eval_dt = pd.Timestamp(eval_start)
+    train_ret = ret_wide.loc[ret_wide.index < eval_dt]
+    test_ret = ret_wide.loc[ret_wide.index >= eval_dt]
+    if len(train_ret) < 120:
+        mid = len(ret_wide) // 2
+        train_ret, test_ret = ret_wide.iloc[:mid], ret_wide.iloc[mid:]
+
+    estimators: Dict[str, pd.DataFrame] = {
+        "SampleCov": RiskMetrics.covariance(train_ret),
+        "ExpCov(span=63)": RiskMetrics.exponential_covariance(train_ret, span=63),
+        "SemiCov": RiskMetrics.semi_covariance(train_ret),
+        "LedoitWolf": RiskMetrics.ledoit_wolf(train_ret),
+        "OAS": RiskMetrics.oas(train_ret),
+        "NonlinearLW2020": RiskMetrics.nonlinear_shrinkage(train_ret),
+        "MarchenkoPastur": RiskMetrics.denoised_covariance(train_ret, detone=False),
+        "MP_Detoned": RiskMetrics.denoised_covariance(train_ret, detone=True),
+        "QIS_LW2022": qis_covariance(train_ret),
+        "LIS_LW2022": lis_covariance(train_ret),
+        "GIS_LW2022": gis_covariance(train_ret),
+    }
+
+    rows = []
+    ones = np.ones(train_ret.shape[1], dtype=float)
+    for name, cov_df in estimators.items():
+        mat = 0.5 * (cov_df.to_numpy(dtype=float) + cov_df.to_numpy(dtype=float).T)
+        eigs = np.linalg.eigvalsh(mat)
+        cond_num = float(eigs.max() / max(eigs.min(), 1e-18))
+        if name != "MP_Detoned":
+            inv_c = np.linalg.pinv(mat)
+            w_gmv = (inv_c @ ones) / float(ones @ inv_c @ ones)
+            oos_ann_vol = float(np.std(test_ret.to_numpy(dtype=float) @ w_gmv, ddof=1) * np.sqrt(252.0))
+        else:
+            oos_ann_vol = np.nan
+        rows.append({"Estimator": name, "MinEig": float(eigs.min()), "CondNumber": cond_num, "OOS_GMV_AnnVol": oos_ann_vol})
+
+    cov_comparison = pd.DataFrame(rows).set_index("Estimator")
+
+    # Strictly causal rolling Turbulence Index, Correlation Surprise & Magnitude Surprise
+    turb = RiskMetrics.turbulence_index(ret_wide, component="turbulence", window_type="rolling", window_size=126)
+    corr_surp = RiskMetrics.turbulence_index(ret_wide, component="correlation_surprise", window_type="rolling", window_size=126)
+    mag_surp = RiskMetrics.turbulence_index(ret_wide, component="magnitude_surprise", window_type="rolling", window_size=126)
+    turb_panel = pd.concat([turb, corr_surp, mag_surp], axis=1).dropna()
+
+    qis_cov = estimators["QIS_LW2022"]
+    qis_std = np.sqrt(np.maximum(np.diag(qis_cov.to_numpy(dtype=float)), 1e-30))
+    qis_corr = pd.DataFrame(
+        qis_cov.to_numpy(dtype=float) / np.outer(qis_std, qis_std),
+        index=qis_cov.index,
+        columns=qis_cov.columns,
+    )
+
+    return {
+        "covariance_comparison": cov_comparison,
+        "turbulence_panel": turb_panel,
+        "qis_correlation": qis_corr,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 8: Event-Driven Backtesting (`BacktestEngine`) across All 12 Optimizers
+# ---------------------------------------------------------------------------
+
+
+class _PrecomputedSignalPassThrough(BaseTransform):
+    """Lightweight stateless pass-through BaseTransform so BacktestEngine uses its fast precomputed path."""
+
+    def __init__(self):
+        super().__init__(name="PrecomputedSignalPassThrough", description="Pass-through for precomputed causal signals.")
+
+    def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> "_PrecomputedSignalPassThrough":
+        self._is_fitted = True
+        return self
+
+    def transform(self, X: Union[pd.Series, pd.DataFrame]) -> pd.DataFrame:
+        return X
+
+
+def run_backtesting_and_optimizers_stage(
+    df: pd.DataFrame,
+    eval_start: str,
+    initial_capital: float = 1_000_000.0,
+) -> Dict[str, Any]:
+    """
+    Runs full causal event-driven `BacktestEngine` strategies (`rebal_freq='month_end'`) with
+    `CompositeCostModel` (Commission + dynamic EDGE half-spread + Almgren-Chriss Sqrt Impact + Short Borrow)
+    across all 12 FactorLab portfolio optimizer configurations.
+    """
+    # Include 140 trading days prior to eval_start so BacktestEngine's 126-day covariance window is ready at eval_start!
+    all_dates = df.index.get_level_values(0).unique().sort_values()
+    eval_pos = int(all_dates.searchsorted(pd.Timestamp(eval_start)))
+    lookback = 126
+    bt_start_dt = all_dates[max(0, eval_pos - lookback)]
+    bt_panel = df.loc[df.index.get_level_values(0) >= bt_start_dt].copy()
+
+    spreads_wide = bt_panel["edge_spread_21"].unstack("ticker").ffill().fillna(0.0004).clip(0.0001, 0.0100)
+    vols_wide = bt_panel["yz_vol_21"].unstack("ticker").ffill().fillna(0.015).clip(0.003, 0.12)
+    adv_wide = bt_panel["adv_21"].unstack("ticker").ffill().fillna(5e8).clip(lower=1e6)
+    borrow_wide = bt_panel["short_borrow_rate"].unstack("ticker").fillna(0.0040 / 252.0)
+
+    def _make_cost_model(include_short_borrow: bool = False) -> CompositeCostModel:
+        models = [
+            FixedCommissionModel(rate=0.0002),  # 2 bps institutional equity commission
+            SpreadCostModel(spreads=spreads_wide, default_spread=0.0004, half_spread_factor=0.5),
+            SquareRootImpactModel(volatilities=vols_wide, adv=adv_wide, impact_coeff=0.10),
+        ]
+        if include_short_borrow:
+            models.append(FundingCostModel(rates=borrow_wide, mode="short_borrow"))
+        return CompositeCostModel(models)
+
+    # Tuple: (optimizer_instance, include_short_borrow, use_unit_long_signal)
+    optimizers_suite: Dict[str, Tuple[Any, bool, bool]] = {
+        "EqualWeighted": (PortfolioOptimizer.create_optimizer("equal_weighted", window_size=lookback), False, True),
+        "InverseVol": (InverseVolatility(window_size=lookback, risk_estimator="ledoit_wolf"), False, True),
+        "SignalWeighted": (SignalWeighted(window_size=lookback, normalize_weights=True), True, False),
+        "MinVol(QIS)": (
+            MinVolOptimizer(window_size=lookback, risk_estimator="qis_covariance", max_weight=0.15, apply_signal=False),
+            False,
+            False,
+        ),
+        "RiskParity(ERC)": (
+            RiskParity(window_size=lookback, risk_estimator="ledoit_wolf", apply_signal=False),
+            False,
+            False,
+        ),
+        "MaxDiversification": (
+            MaxDiversification(window_size=lookback, risk_estimator="ledoit_wolf", max_weight=0.20, apply_signal=False),
+            False,
+            False,
+        ),
+        "HRP": (HRP(window_size=lookback, risk_estimator="ledoit_wolf", max_weight=0.18, apply_signal=False), False, False),
+        "HERC(CVaR)": (
+            HERC(window_size=lookback, risk_measure="cvar", n_clusters="silhouette", apply_signal=False),
+            False,
+            False,
+        ),
+        "NCO(Denoised)": (
+            NCO(
+                window_size=lookback,
+                objective="min_var",
+                denoise=True,
+                risk_estimator="ledoit_wolf",
+                max_weight=0.18,
+                apply_signal=False,
+            ),
+            False,
+            False,
+        ),
+        "CVaR(Mean-95%)": (
+            CVaROptimizer(
+                window_size=lookback,
+                objective="mean_cvar",
+                confidence_level=0.95,
+                risk_aversion=3.0,
+                turnover_penalty=0.0005,
+                min_weight=0.0,
+                max_weight=0.18,
+            ),
+            False,
+            False,
+        ),
+        "MVO(LongOnly-IC)": (
+            MeanVarianceOptimizer(
+                window_size=lookback,
+                risk_estimator="qis_covariance",
+                risk_aversion=3.0,
+                ic=0.06,
+                turnover_penalty=0.0005,
+                min_weight=0.0,
+                max_weight=0.18,
+                budget=1.0,
+                fully_invested=True,
+                dollar_neutral=False,
+            ),
+            False,
+            False,
+        ),
+        "MVO(MktNeutral-LS)": (
+            MeanVarianceOptimizer(
+                window_size=lookback,
+                risk_estimator="qis_covariance",
+                risk_aversion=15.0,
+                ic=0.06,
+                turnover_penalty=0.0005,
+                min_weight=-0.12,
+                max_weight=0.12,
+                budget=1.0,
+                dollar_neutral=True,
+            ),
+            True,
+            False,
+        ),
+    }
+
+    bt_panel_sig = bt_panel.copy()
+    bt_panel_unit = bt_panel.copy()
+    bt_panel_unit["signal"] = 1.0
+    passthrough_pipe = _PrecomputedSignalPassThrough()
+
+    strategy_returns: Dict[str, pd.Series] = {}
+    strategy_equity: Dict[str, pd.Series] = {}
+    engine_summaries: Dict[str, Dict[str, float]] = {}
+
+    for strat_name, (opt_inst, is_ls, use_unit_sig) in optimizers_suite.items():
+        strat_cfg = Strategy(
+            name=strat_name,
+            data_pipeline=passthrough_pipe,
+            optimizer=opt_inst,
+            cost_model=_make_cost_model(include_short_borrow=is_ls),
+            rebal_freq="month_end",
+        )
+        # Verify causal Rebalancer integration
+        reb_check = Rebalancer(strat_cfg)
+        assert hasattr(reb_check, "is_rebalance_day")
+
+        engine = BacktestEngine(
+            config=strat_cfg,
+            data=bt_panel_unit if use_unit_sig else bt_panel_sig,
+            initial_capital=initial_capital,
+            verbose=False,
+            ann_factor=252,
+        )
+        res = engine.run_backtest()
+        strategy_returns[strat_name] = res["returns"].rename(strat_name)
+        strategy_equity[strat_name] = res["account_value"].rename(strat_name)
+        engine_summaries[strat_name] = {
+            **engine.get_summary(),
+            "total_tcost_dollars": float(res["t-costs"].sum()),
+            "total_funding_dollars": float(-res["funding_pnl"].sum()),
+            "avg_daily_turnover": float(res["turnover"].mean()),
+        }
+
+    ret_matrix = pd.DataFrame(strategy_returns).dropna(how="all")
+    eq_matrix = pd.DataFrame(strategy_equity).dropna(how="all")
+    return {
+        "available_optimizer_methods": PortfolioOptimizer.available_methods(),
+        "returns_matrix": ret_matrix,
+        "equity_matrix": eq_matrix,
+        "engine_summaries": engine_summaries,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 9: Institutional Analytics, PSR/DSR/MinTRL/PBO, Euler Attribution & Fama-MacBeth
+# ---------------------------------------------------------------------------
+
+
+def run_analytics_attribution_and_sota_stage(
+    df: pd.DataFrame,
+    sleeve_cols: List[str],
+    bt_outputs: Dict[str, Any],
+    factor_bench: pd.DataFrame,
+    spy_ret: pd.Series,
+    rf_annual: pd.Series,
+    eval_start: str,
+) -> Dict[str, Any]:
+    """Computes full Metrics table vs SPY & 3M T-Bill, MinTRL, PBO, Euler 5-factor attribution, and Fama-MacBeth."""
+    ret_mat = bt_outputs["returns_matrix"].copy()
+    spy_aligned = spy_ret.reindex(ret_mat.index).fillna(0.0).rename("SPY_Benchmark")
+    all_rets = pd.concat([ret_mat, spy_aligned], axis=1)
+    rf_aligned = rf_annual.reindex(all_rets.index).ffill().fillna(0.0)
+
+    n_trials = ret_mat.shape[1]
+    metrics_engine = Metrics(
+        returns=all_rets,
+        risk_free_rate=rf_aligned,
+        factor_returns=spy_aligned,
+        ret_type="simple",
+        ann_factor=252,
+    )
+
+    # Empirical cross-strategy Sharpe dispersion for Deflated Sharpe Ratio (Bailey & Lopez de Prado, 2014)
+    sharpes = metrics_engine.sharpe_ratio()
+    sr_disp = max(float(sharpes.loc[ret_mat.columns].std(ddof=1)), 1e-4)
+
+    min_trl = minimum_track_record_length(all_rets, benchmark_sr=0.0, confidence=0.95, ann_factor=252)
+    alpha_df = metrics_engine.alpha()
+    beta_df = metrics_engine.beta()
+
+    perf_table = pd.DataFrame(
+        {
+            "CAGR": metrics_engine.annualized_return(),
+            "AnnVol": metrics_engine.annualized_vol(),
+            "Sharpe": sharpes,
+            "Sortino": metrics_engine.sortino_ratio(),
+            "Calmar": metrics_engine.calmar_ratio(),
+            "Omega": metrics_engine.omega_ratio(),
+            "MaxDD": metrics_engine.max_drawdown(),
+            "CDaR(95%)": metrics_engine.conditional_drawdown_risk(),
+            "ProfitFactor": metrics_engine.profit_factor(),
+            "PayoffRatio": metrics_engine.payoff_ratio(),
+            "WinRate": metrics_engine.winning_percentage(),
+            "TailRatio": metrics_engine.tail_ratio(),
+            "Alpha": alpha_df["alpha"],
+            "Beta": beta_df["beta"],
+            "AppraisalRatio": metrics_engine.appraisal_ratio(),
+            "PSR(0)": metrics_engine.probabilistic_sharpe_ratio(benchmark_sr=0.0),
+            f"DSR(N={n_trials})": metrics_engine.deflated_sharpe_ratio(n_trials=n_trials, sr_std=sr_disp),
+            "MinTRL(Days)": min_trl,
+        }
+    )
+    perf_table["TotalTCost($)"] = [
+        bt_outputs["engine_summaries"].get(col, {}).get("total_tcost_dollars", 0.0) for col in perf_table.index
+    ]
+
+    # CSCV Probability of Backtest Overfitting (PBO) across the 12 strategy return streams
+    pbo_stats = probability_of_backtest_overfitting(ret_mat, n_splits=8, ann_factor=252)
+
+    # Multi-Factor Return & Exact Euler Variance Attribution against 5 US Equity Style ETFs (MKT_RF, SMB, HML, MOM, BAB)
+    common_dts = ret_mat.index.intersection(factor_bench.index)
+    five_factors = factor_bench.loc[common_dts, ["MKT_RF", "SMB", "HML", "MOM", "BAB"]]
+    selected_strats = ["EqualWeighted", "MinVol(QIS)", "HERC(CVaR)", "MVO(LongOnly-IC)", "MVO(MktNeutral-LS)"]
+    perf_attr_obj = Performance(
+        returns=ret_mat.loc[common_dts, selected_strats],
+        risk_free_rate=rf_aligned.loc[common_dts],
+        factor_returns=five_factors,
+        ret_type="simple",
+        ann_factor=252,
+    )
+    factor_exposures = perf_attr_obj.compute_factor_exposure(factors_are_excess=True)
+    risk_return_attr = perf_attr_obj.risk_return_attribution(factors_are_excess=True)
+
+    # Cross-Sectional Econometrics: Pooled Date-Clustered OLS & Fama-MacBeth (Intercept + Newey-West HAC SEs)
+    cs_panel = (
+        df.loc[df.index.get_level_values(0) >= pd.Timestamp(eval_start), ["fwd_ret_5", *sleeve_cols]]
+        .dropna()
+        .copy()
+    )
+    n_cs_tickers = int(cs_panel.index.get_level_values(1).nunique())
+    fm_min_obs = min(12, max(len(sleeve_cols) + 2, n_cs_tickers - 2))
+    fm_cs = FactorModel(cs_panel[["fwd_ret_5"]], cs_panel[sleeve_cols], strategy="cs", normalize=False)
+    pooled_cs = fm_cs.pooled_regression()
+    fama_macbeth_cs = fm_cs.fama_macbeth_regression(min_obs=fm_min_obs, multivariate=True, add_intercept=True)
+
+    return {
+        "performance_table": perf_table,
+        "pbo_stats": pbo_stats,
+        "factor_exposures": factor_exposures,
+        "risk_return_attribution": risk_return_attr,
+        "pooled_regression_cs": pooled_cs,
+        "fama_macbeth_cs": fama_macbeth_cs,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Stage 10: Headless Publication-Quality Visualizations
+# ---------------------------------------------------------------------------
+
+
+def run_visualization_stage(
+    df: pd.DataFrame,
+    stage4: Dict[str, Any],
+    stage7: Dict[str, Any],
+    stage8: Dict[str, Any],
+    stage9: Dict[str, Any],
+    spy_ret: pd.Series,
+    output_dir: str,
+) -> List[str]:
+    """Generates and saves 6 FactorLab publication charts headlessly using Matplotlib Agg."""
+    out_path = Path(output_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    saved_files: List[str] = []
+
+    ret_mat = stage8["returns_matrix"]
+    spy_sub = spy_ret.reindex(ret_mat.index).fillna(0.0).rename("SPY")
+    wealth_df = pd.concat(
+        [
+            (1.0 + ret_mat[["EqualWeighted", "MinVol(QIS)", "HERC(CVaR)", "MVO(LongOnly-IC)", "MVO(MktNeutral-LS)"]]).cumprod(),
+            (1.0 + spy_sub).cumprod(),
+        ],
+        axis=1,
+    )
+
+    # 1. Cumulative Wealth Curves vs SPY
+    fig1, _ = plot_series(
+        wealth_df,
+        title="FactorLab US Equities End-to-End Backtest (Net of Composite Costs)",
+        subtitle="Growth of $1.00 vs SPY Benchmark (yfinance Live Data)",
+        y_label="Cumulative Wealth ($)",
+        source="Yahoo Finance (yfinance) & FactorLab BacktestEngine",
+    )
+    p1 = str(out_path / "01_equity_curves_vs_spy.png")
+    fig1.savefig(p1, dpi=140, bbox_inches="tight")
+    saved_files.append(p1)
+
+    # 2. Monthly Returns Heatmap for Active Long-Only MVO Strategy
+    fig2, _ = monthly_returns_heatmap(
+        ret_mat["MVO(LongOnly-IC)"],
+        series="MVO(LongOnly-IC)",
+        ret_type="simple",
+        logo=False,
+    )
+    p2 = str(out_path / "02_mvo_monthly_returns_heatmap.png")
+    fig2.savefig(p2, dpi=140, bbox_inches="tight")
+    saved_files.append(p2)
+
+    # 3. Sleeve & Composite 21-Day Rank ICIR Bar Chart
+    icir_s = stage4["ic_table"][["icir"]].rename(columns={"icir": "ICIR (h=21d)"})
+    fig3, _ = plot_bar(
+        icir_s,
+        axis="vertical",
+        title="US Equity Multi-Factor Sleeve & Composite Rank ICIR",
+        subtitle="21-Day Forward Cross-Sectional Excess Returns (Newey-West Scaled)",
+        y_label="Annualized ICIR",
+        source="FactorLab Factor Analysis",
+    )
+    p3 = str(out_path / "03_factor_sleeve_icir_bars.png")
+    fig3.savefig(p3, dpi=140, bbox_inches="tight")
+    saved_files.append(p3)
+
+    # 4. Ledoit-Wolf (2022) QIS Shrinkage Equity Correlation Heatmap (top 10 equities for readability)
+    corr_10 = stage7["qis_correlation"].iloc[:10, :10]
+    fig4, _ = plot_heatmap(
+        corr_10,
+        title="Ledoit-Wolf (2022) QIS Shrinkage Correlation Matrix",
+        subtitle="Multi-Sector S&P 500 Leaders",
+    )
+    p4 = str(out_path / "04_qis_correlation_heatmap.png")
+    fig4.savefig(p4, dpi=140, bbox_inches="tight")
+    saved_files.append(p4)
+
+    # 5. Cross-Sectional Signal vs Next-Month Excess Return Scatter (Stock-Level Mean Profile)
+    scat_df = (
+        df[["composite_alpha", "fwd_ret_21_excess"]]
+        .dropna()
+        .groupby(level=1)
+        .mean()
+        .rename(columns={"composite_alpha": "Mean_Composite_Alpha", "fwd_ret_21_excess": "Mean_21d_Excess_Return"})
+    )
+    fig5, _ = plot_scatter(
+        scat_df,
+        x="Mean_Composite_Alpha",
+        y="Mean_21d_Excess_Return",
+        fit=True,
+        fit_method="linear",
+        title="Cross-Sectional Composite Alpha vs Realized 21-Day Excess Return",
+        subtitle="Ticker-Level Average Across 20 Multi-Sector US Large-Cap Equities",
+    )
+    p5 = str(out_path / "05_alpha_vs_excess_return_scatter.png")
+    fig5.savefig(p5, dpi=140, bbox_inches="tight")
+    saved_files.append(p5)
+
+    # 6. Formatted Summary Table Plot
+    tbl_disp = stage9["performance_table"][["CAGR", "AnnVol", "Sharpe", "Sortino", "MaxDD", "PSR(0)"]].round(3)
+    fig6, _ = plot_table(
+        tbl_disp,
+        title="Multi-Optimizer Performance Tear-Sheet (Net of Costs)",
+        subtitle="Evaluated vs SPY & 13-Week US T-Bill (^IRX)",
+    )
+    p6 = str(out_path / "06_optimizer_summary_table.png")
+    fig6.savefig(p6, dpi=140, bbox_inches="tight")
+    saved_files.append(p6)
+
+    plt.close("all")
+    return saved_files
+
+
+# ---------------------------------------------------------------------------
+# Master End-to-End Orchestrator & Console Report
+# ---------------------------------------------------------------------------
+
+
+def run_end_to_end_yfinance_showcase(
+    equities: Tuple[str, ...] = DEFAULT_US_EQUITIES,
+    start: str = "2022-06-01",
+    eval_start: str = "2024-01-02",
+    end: str = "2026-12-01",
+    output_dir: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    verbose: bool = True,
+) -> Dict[str, Any]:
+    """Executes all 10 stages of the FactorLab US Equities & ETF `yfinance` end-to-end workflow."""
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", category=PendingDeprecationWarning)
+
+        # Stage 1
+        panel, factor_bench, spy_ret, rf_annual = fetch_yfinance_equities_and_macro_factors(
+            equities=equities, start=start, end=end, cache_dir=cache_dir
+        )
+        n_dates = panel.index.get_level_values(0).nunique()
+        n_tickers = panel.index.get_level_values(1).nunique()
+        if verbose:
+            print("=" * 96)
+            print("FACTORLAB END-TO-END US EQUITIES & STYLE ETF SHOWCASE (LIVE DATA VIA YFINANCE)")
+            print("=" * 96)
+            print(
+                f"[Stage 1] Loaded {n_tickers} US Large-Cap Equities ({n_dates} NYSE days: "
+                f"{panel.index.get_level_values(0).min().date()} -> {panel.index.get_level_values(0).max().date()})"
+            )
+            print(
+                f"          + 7 Traded Style/Macro ETFs {list(factor_bench.columns)} "
+                f"+ 13W US T-Bill (^IRX mean yield = {rf_annual.mean() * 100:.2f}%)"
+            )
+
+        # Stage 2
+        df_feat, stage2 = run_core_and_feature_engineering_stage(panel)
+        if verbose:
+            print(
+                f"\n[Stage 2] Core Pipeline & Features: {stage2['n_pipeline_cols']} engineered columns | "
+                f"RollingTransform(R2PCA) Train->OOS max diff = {stage2['r2pca_oos_max_diff']:.2e}"
+            )
+
+        # Stage 3
+        df_fac, sleeve_cols = run_alpha_factor_library_stage(df_feat)
+        if verbose:
+            print(
+                f"[Stage 3] Alpha Factor Library: computed 28 factors across all 8 non-crypto families "
+                f"& Lowdin-orthogonalized {len(sleeve_cols)} style sleeves"
+            )
+
+        # Stage 4
+        df_tgt, stage4 = run_factor_analysis_and_portfolio_sorts_stage(df_fac, sleeve_cols, factor_bench, eval_start)
+        if verbose:
+            print("\n[Stage 4] 21-Day Forward Cross-Sectional Rank IC Summary (Newey-West Bartlett HAC, h=21):")
+            print(stage4["ic_table"][["mean_ic", "std_ic", "icir", "t_stat", "hit_rate", "n_obs"]].round(4).to_string())
+            sp = stage4["tear_sheet"]["spread_stats"]
+            print(
+                f"          Composite Alpha Q5-Q1 Spread: Mean = {sp['mean_spread'] * 100:+.2f}% / 21d | "
+                f"NW t-stat = {sp['spread_t_stat']:+.2f} | Mean Rank Autorr = {stage4['tear_sheet']['mean_autocorrelation']:.3f}"
+            )
+            print(
+                f"          Fama-French 2x3 Conditional Double Sort (Size x Momentum) Net Sharpe Ratios:\n"
+                f"          {stage4['double_sort_sharpes'].round(3).to_dict()}"
+            )
+
+        # Stage 5
+        df_sig, stage5 = run_signals_stage(df_tgt)
+        if verbose:
+            print(
+                f"\n[Stage 5] Signals & Antonacci Dual Momentum constructed | "
+                f"Cross-Sleeve Spearman Signal Corr range: "
+                f"[{stage5['signal_correlation'].to_numpy().min():.3f}, 1.000]"
+            )
+
+        # Stage 6
+        stage6 = run_learning_and_econometrics_stage(df_sig, sleeve_cols, factor_bench, eval_start)
+        if verbose:
+            print(
+                f"\n[Stage 6] Leakage-Free ML & Econometrics:"
+                f"\n          PurgedKFold (5-fold, 2% embargo, h=21) OOS Mean Rank IC = {stage6['purged_kfold_mean_oos_ic']:+.4f}"
+                f"\n          CPCV (6 splits, k=2) = {stage6['cpcv_n_splits']} purged splits reconstructing {stage6['cpcv_n_paths']} OOS paths"
+                f"\n          PPCA 3-Factor Total Explained Variance Ratio = {float(np.sum(stage6['ppca_expl_var_ratio'])):.2%}"
+                f"\n          SPCA Live Unlabeled Tail Forecast = {stage6['spca_live_tail_pred']:+.5f} | "
+                f"Triple-Barrier Logistic OOS ROC-AUC = {stage6['classification_roc_auc']:.3f}"
+            )
+
+        # Stage 7
+        stage7 = run_risk_and_turbulence_stage(df_sig, eval_start)
+        if verbose:
+            print("\n[Stage 7] Risk Covariance Shrinkage & Marchenko-Pastur Denoising (Condition Number & OOS GMV AnnVol):")
+            print(stage7["covariance_comparison"].round(4).to_string())
+            tb_last = stage7["turbulence_panel"].iloc[-1]
+            print(
+                f"          Latest Causal Rolling Turbulence = {tb_last['turbulence']:.3f} "
+                f"(CorrSurprise = {tb_last['correlation_surprise']:.3f}, MagSurprise = {tb_last['magnitude_surprise']:.3f})"
+            )
+
+        # Stage 8
+        stage8 = run_backtesting_and_optimizers_stage(df_sig, eval_start=eval_start)
+        if verbose:
+            print(
+                f"\n[Stage 8] Completed 12 Event-Driven BacktestEngine runs "
+                f"(month_end causal Rebalancer + Commission + EDGE Spread + Sqrt Impact + Short Borrow)"
+            )
+
+        # Stage 9
+        stage9 = run_analytics_attribution_and_sota_stage(
+            df_sig, sleeve_cols, stage8, factor_bench, spy_ret, rf_annual, eval_start
+        )
+        if verbose:
+            print("\n[Stage 9] Institutional Multi-Optimizer Tear-Sheet (Net of Costs, vs SPY & 3M T-Bill ^IRX):")
+            cols_show = [
+                "CAGR", "AnnVol", "Sharpe", "Sortino", "MaxDD", "CDaR(95%)",
+                "ProfitFactor", "AppraisalRatio", "Beta", "PSR(0)", f"DSR(N={stage8['returns_matrix'].shape[1]})", "TotalTCost($)",
+            ]
+            print(stage9["performance_table"][cols_show].round(4).to_string())
+            print(
+                f"\n          CSCV Probability of Backtest Overfitting (PBO, S=8) = {stage9['pbo_stats']['pbo']:.3f} "
+                f"({stage9['pbo_stats']['n_combinations']} combinations)"
+            )
+            print("\n          5-Factor US Equity Style Return & Exact Euler Variance Attribution (MKT_RF, SMB, HML, MOM, BAB):")
+            print(stage9["risk_return_attribution"].round(4).to_string())
+            print("\n          Fama-MacBeth Cross-Sectional Risk Premia (Intercept + Newey-West HAC SEs):")
+            print(stage9["fama_macbeth_cs"].round(5).to_string())
+
+        # Stage 10
+        chart_dir = output_dir or str(Path("/tmp") / "factorlab_yfinance_showcase_charts")
+        saved_charts = run_visualization_stage(df_sig, stage4, stage7, stage8, stage9, spy_ret, chart_dir)
+        if verbose:
+            print(f"\n[Stage 10] Saved {len(saved_charts)} publication-quality charts to: {chart_dir}")
+            for p in saved_charts:
+                print(f"           - {os.path.basename(p)}")
+            print("=" * 96)
+
+    return {
+        "panel": df_sig,
+        "factor_bench": factor_bench,
+        "spy_ret": spy_ret,
+        "rf_annual": rf_annual,
+        "stage2_core_features": stage2,
+        "stage4_factor_analysis": stage4,
+        "stage5_signals": stage5,
+        "stage6_learning": stage6,
+        "stage7_risk": stage7,
+        "stage8_backtesting": stage8,
+        "stage9_analytics": stage9,
+        "stage10_charts": saved_charts,
+    }
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Comprehensive End-to-End FactorLab US Equities & Macro/Style ETF Showcase (yfinance)"
+    )
+    parser.add_argument("--start", type=str, default="2022-06-01", help="Warmup data start date (YYYY-MM-DD).")
+    parser.add_argument("--eval-start", type=str, default="2024-01-02", help="Live OOS evaluation & backtest start date.")
+    parser.add_argument("--end", type=str, default="2026-12-01", help="End date (YYYY-MM-DD).")
+    parser.add_argument("--output-dir", type=str, default=None, help="Directory to save generated PNG charts.")
+    parser.add_argument("--cache-dir", type=str, default=None, help="Optional directory to cache yfinance .csv.gz files.")
+    args = parser.parse_args()
+
+    run_end_to_end_yfinance_showcase(
+        start=args.start,
+        eval_start=args.eval_start,
+        end=args.end,
+        output_dir=args.output_dir,
+        cache_dir=args.cache_dir,
+        verbose=True,
+    )
+
+
+if __name__ == "__main__":
+    main()

@@ -30,7 +30,7 @@ def _infer_ann_factor_int64(idx: pd.DatetimeIndex, freq_str: Optional[str]) -> n
         if len(pos_diffs) > 0:
             med_days = float(np.median(pos_diffs))
             if med_days <= 1.1:
-                dow = getattr(idx, "day_of_week", idx.dayofweek)
+                dow = idx.day_of_week if hasattr(idx, "day_of_week") else idx.dayofweek
                 has_weekends = bool((dow >= 5).any())
                 return np.int64(365 if has_weekends else 252)
             if med_days <= 1.6:

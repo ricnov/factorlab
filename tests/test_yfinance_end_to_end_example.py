@@ -1,0 +1,279 @@
+"""
+Automated End-to-End Integration Test for `examples/equities_etf_end_to_end_yfinance.py`
+========================================================================================
+
+Verifies all 10 stages of the FactorLab US Multi-Sector Equities, US Style/Macro ETFs,
+SEC +60d filing-lagged fundamentals, and 13-Week US Treasury Bill (`^IRX`) end-to-end
+pipeline sourced live from Yahoo Finance via `yfinance` (strictly zero crypto assets).
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import os
+from pathlib import Path
+import sys
+
+import numpy as np
+import pandas as pd
+import pytest
+
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+EXAMPLE_FILE = REPO_ROOT / "examples" / "equities_etf_end_to_end_yfinance.py"
+
+TEST_US_EQUITIES = (
+    "AAPL",
+    "MSFT",
+    "JPM",
+    "UNH",
+    "AMZN",
+    "PG",
+    "CAT",
+    "XOM",
+    "GOOGL",
+    "NEE",
+)
+
+
+def _load_yfinance_example_module():
+    spec = importlib.util.spec_from_file_location("equities_etf_end_to_end_yfinance", EXAMPLE_FILE)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["equities_etf_end_to_end_yfinance"] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
+    """Runs all 10 stages of `run_end_to_end_yfinance_showcase` on live non-crypto `yfinance` US equities & ETFs."""
+    mod = _load_yfinance_example_module()
+
+    cache_dir = tmp_path / "yf_cache"
+    chart_dir = tmp_path / "yf_charts"
+
+    # Execute live yfinance download first so genuine offline network sandboxes skip cleanly,
+    # whereas any FactorLab pipeline / optimizer / analytics defect fails loudly.
+    try:
+        panel_raw, fb_raw, spy_raw, rf_raw = mod.fetch_yfinance_equities_and_macro_factors(
+            equities=TEST_US_EQUITIES,
+            start="2023-01-01",
+            end="2026-12-01",
+            cache_dir=str(cache_dir),
+        )
+    except Exception as exc:
+        if any(tok in str(exc).lower() for tok in ("yfinance", "yahoo", "connection", "network", "dns", "timeout")):
+            pytest.skip(f"Yahoo Finance network endpoint unreachable in current environment: {exc}")
+        raise
+
+    # Verify dependency-free .csv.gz cache round-trip equivalence
+    assert (cache_dir / "yf_equity_panel.csv.gz").is_file()
+    assert (cache_dir / "yf_style_factors.csv.gz").is_file()
+    panel_cached, fb_cached, _, _ = mod.fetch_yfinance_equities_and_macro_factors(
+        equities=TEST_US_EQUITIES,
+        start="2023-01-01",
+        end="2026-12-01",
+        cache_dir=str(cache_dir),
+    )
+    assert panel_cached.index.equals(panel_raw.index)
+    assert np.allclose(panel_cached["close"].to_numpy(), panel_raw["close"].to_numpy(), rtol=1e-10, atol=1e-10)
+    assert np.allclose(
+        fb_cached.dropna().to_numpy(),
+        fb_raw.dropna().to_numpy(),
+        rtol=1e-10,
+        atol=1e-10,
+    )
+
+    # Run full 10-stage FactorLab showcase end-to-end
+    out = mod.run_end_to_end_yfinance_showcase(
+        equities=TEST_US_EQUITIES,
+        start="2023-01-01",
+        eval_start="2025-01-02",
+        end="2026-12-01",
+        output_dir=str(chart_dir),
+        cache_dir=str(cache_dir),
+        verbose=False,
+    )
+
+    # ------------------------------------------------------------------
+    # Stage 1: Live Non-Crypto US Equities, Style ETFs, ^IRX & PIT SEC Data
+    # ------------------------------------------------------------------
+    panel = out["panel"]
+    factor_bench = out["factor_bench"]
+    spy_ret = out["spy_ret"]
+    rf_annual = out["rf_annual"]
+
+    assert isinstance(panel.index, pd.MultiIndex)
+    assert list(panel.index.names) == ["date", "ticker"]
+    tickers = set(panel.index.get_level_values("ticker").unique())
+    assert tickers == set(TEST_US_EQUITIES)
+    forbidden_crypto = {"BTC", "ETH", "SOL", "BNB", "XRP", "ADA", "DOGE"}
+    assert tickers.isdisjoint(forbidden_crypto)
+    assert all(not t.endswith(("-USD", "USDT")) for t in tickers)
+
+    assert (panel["close"] > 0.0).all()
+    assert (panel["raw_close"] > 0.0).all()
+    assert (panel["high"] + 1e-8 >= panel["low"]).all()
+    assert (panel["high"] + 1e-8 >= panel["close"]).all()
+    assert (panel["close"] + 1e-8 >= panel["low"]).all()
+    assert (panel["mkt_cap"].dropna() > 0.0).all()
+    assert (panel["pit_book_equity"].dropna() > 0.0).all()
+    assert (panel["pit_revenue"].dropna() > 0.0).all()
+
+    assert list(factor_bench.columns) == ["MKT_RF", "SMB", "HML", "MOM", "BAB", "QUAL", "TERM"]
+    assert factor_bench.dropna().shape[0] > 400
+    assert spy_ret.dropna().shape[0] > 400
+    assert (rf_annual >= 0.0).all() and (rf_annual < 0.20).all()
+
+    # ------------------------------------------------------------------
+    # Stage 2: Core Pipeline, Universe Filter & Rolling R2PCA OOS Continuity
+    # ------------------------------------------------------------------
+    stage2 = out["stage2_core_features"]
+    assert stage2["n_pipeline_cols"] >= 35
+    assert stage2["r2pca_oos_max_diff"] < 1e-12
+    w_sums = panel["mcap_weight_lag1"].dropna().groupby(level=0).sum()
+    assert len(w_sums) > 400
+    assert np.allclose(w_sums.to_numpy(), 1.0, atol=1e-10)
+
+    # ------------------------------------------------------------------
+    # Stage 3: All 8 Non-Crypto Factor Families & Symmetric Lowdin Orthogonalization
+    # ------------------------------------------------------------------
+    expected_factors = [
+        "mom_126_21", "trend_ewma_42", "trend_tewma_30", "trend_intensity_42", "trend_breakout_63",
+        "trend_adx_14", "trend_rsi_14", "alpha_mom_63", "trend_snr_42", "trend_slope_63",
+        "rev_lindev_21", "rev_idiodev_21", "rev_rsidet_21",
+        "val_bm_pit", "val_ep_pit", "val_rev_resid",
+        "carry_div_yield",
+        "yz_vol_21", "gk_vol_21", "park_vol_21", "rs_vol_21", "atr_14", "ivol_63", "lowrisk_beta_63", "maxdd_63",
+        "edge_spread_21", "hl_spread_21", "amihud_21",
+        "skew_63", "iskew_63", "maxmin_21",
+        "size_smb_score",
+    ]
+    for f_col in expected_factors:
+        assert f_col in panel.columns, f"Missing factor column: {f_col}"
+        assert panel[f_col].dropna().shape[0] > 100
+
+    orth_cols = [
+        "sleeve_momentum_orth",
+        "sleeve_value_orth",
+        "sleeve_carry_orth",
+        "sleeve_quality_orth",
+        "sleeve_low_risk_orth",
+        "sleeve_reversal_orth",
+    ]
+    sample_dt = panel[orth_cols].dropna().index.get_level_values(0)[-1]
+    cs_corr = panel.xs(sample_dt, level=0)[orth_cols].corr().to_numpy()
+    off_diag = cs_corr - np.eye(len(orth_cols))
+    assert np.max(np.abs(off_diag)) < 1e-10
+
+    # ------------------------------------------------------------------
+    # Stage 4: Targets, Newey-West HAC IC Tear-Sheet, Double Sorts & Dollar-Neutral FMP
+    # ------------------------------------------------------------------
+    stage4 = out["stage4_factor_analysis"]
+    assert set(panel["tb_label"].dropna().unique()).issubset({-1.0, 0.0, 1.0})
+    ic_tbl = stage4["ic_table"]
+    assert ic_tbl.shape[0] == 7
+    assert np.isfinite(ic_tbl[["mean_ic", "std_ic", "icir", "t_stat", "hit_rate"]].to_numpy(dtype=float)).all()
+    assert list(stage4["single_sort_rets"].columns) == [1, 2, 3, 4, 5, "HML"]
+    assert np.allclose(
+        stage4["single_sort_rets"]["HML"].dropna().to_numpy(),
+        (stage4["single_sort_rets"][5] - stage4["single_sort_rets"][1]).dropna().to_numpy(),
+        atol=1e-12,
+    )
+    assert stage4["double_sort_rets"].shape[1] == 6
+
+    fmp_w = stage4["fmp_weights"]
+    assert list(fmp_w.columns) == ["SMB", "HML", "MOM", "BAB"]
+    assert np.allclose(fmp_w.sum(axis=0).to_numpy(), 0.0, atol=1e-10)
+    assert (fmp_w.abs().sum(axis=0).to_numpy() > 0.05).all()
+
+    # ------------------------------------------------------------------
+    # Stage 5 & Stage 6: Bounded Signals & Leakage-Free ML / Purged CV
+    # ------------------------------------------------------------------
+    sig_vals = panel["signal"].dropna()
+    assert len(sig_vals) > 1000
+    assert (sig_vals >= -1.0 - 1e-12).all() and (sig_vals <= 1.0 + 1e-12).all()
+
+    stage6 = out["stage6_learning"]
+    assert -1.0 <= stage6["purged_kfold_mean_oos_ic"] <= 1.0
+    assert stage6["cpcv_n_splits"] == 15
+    assert stage6["cpcv_n_paths"] == 5
+    ppca_sum = float(np.sum(stage6["ppca_expl_var_ratio"]))
+    assert 0.0 < ppca_sum <= 1.0
+    assert np.isfinite(stage6["spca_live_tail_pred"])
+    assert 0.0 <= float(stage6["classification_roc_auc"]) <= 1.0
+
+    # ------------------------------------------------------------------
+    # Stage 7: Risk Covariance Shrinkage (LW2020, LW2022 QIS/LIS/GIS), MP & Causal Turbulence
+    # ------------------------------------------------------------------
+    stage7 = out["stage7_risk"]
+    cov_cmp = stage7["covariance_comparison"]
+    full_rank_covs = cov_cmp.drop(index="MP_Detoned")
+    assert (full_rank_covs["MinEig"] > 0.0).all()
+    assert np.isfinite(full_rank_covs["OOS_GMV_AnnVol"].to_numpy()).all()
+    assert (full_rank_covs["OOS_GMV_AnnVol"] > 0.0).all()
+    assert cov_cmp.loc["MP_Detoned", "MinEig"] >= -1e-10
+
+    turb = stage7["turbulence_panel"]
+    assert list(turb.columns) == ["turbulence", "correlation_surprise", "magnitude_surprise"]
+    assert np.isfinite(turb.to_numpy()).all()
+    pos_mag = turb["magnitude_surprise"] > 1e-12
+    assert np.allclose(
+        turb.loc[pos_mag, "turbulence"],
+        turb.loc[pos_mag, "correlation_surprise"] * turb.loc[pos_mag, "magnitude_surprise"],
+        rtol=1e-6,
+        atol=1e-8,
+    )
+
+    # ------------------------------------------------------------------
+    # Stage 8: Event-Driven BacktestEngine Across All 12 Optimizer Configs
+    # ------------------------------------------------------------------
+    stage8 = out["stage8_backtesting"]
+    ret_mat = stage8["returns_matrix"]
+    eq_mat = stage8["equity_matrix"]
+    assert ret_mat.shape[1] == 12
+    assert eq_mat.shape[1] == 12
+    assert (eq_mat.dropna(how="any") > 0.0).all().all()
+    assert not np.allclose(ret_mat["EqualWeighted"].to_numpy(), ret_mat["SignalWeighted"].to_numpy())
+    assert stage8["engine_summaries"]["MVO(LongOnly-IC)"]["total_tcost_dollars"] > 0.0
+    assert stage8["engine_summaries"]["MVO(LongOnly-IC)"]["total_funding_dollars"] == 0.0
+    assert stage8["engine_summaries"]["SignalWeighted"]["total_funding_dollars"] > 0.0
+    assert stage8["engine_summaries"]["MVO(MktNeutral-LS)"]["total_tcost_dollars"] > 0.0
+    assert stage8["engine_summaries"]["MVO(MktNeutral-LS)"]["total_funding_dollars"] > 0.0
+
+    # ------------------------------------------------------------------
+    # Stage 9: Metrics, PSR/DSR/PBO, Exact Euler 5-Factor Attribution & Fama-MacBeth
+    # ------------------------------------------------------------------
+    stage9 = out["stage9_analytics"]
+    perf_tbl = stage9["performance_table"]
+    assert perf_tbl.shape[0] == 13
+    assert "SPY_Benchmark" in perf_tbl.index
+    assert np.isclose(perf_tbl.loc["SPY_Benchmark", "Beta"], 1.0, atol=1e-6)
+    assert np.isclose(perf_tbl.loc["SPY_Benchmark", "Alpha"], 0.0, atol=1e-6)
+    assert ((perf_tbl["PSR(0)"] >= 0.0) & (perf_tbl["PSR(0)"] <= 1.0)).all()
+    assert ((perf_tbl["DSR(N=12)"] >= 0.0) & (perf_tbl["DSR(N=12)"] <= 1.0)).all()
+
+    pbo_stats = stage9["pbo_stats"]
+    assert 0.0 <= float(pbo_stats["pbo"]) <= 1.0
+    assert int(pbo_stats["n_combinations"]) == 70
+
+    attr = stage9["risk_return_attribution"]
+    risk_share_cols = ["risk_MKT_RF", "risk_SMB", "risk_HML", "risk_MOM", "risk_BAB", "risk_idiosyncratic"]
+    assert np.allclose(attr[risk_share_cols].sum(axis=1).to_numpy(), 1.0, atol=1e-10)
+    ret_part_cols = ["ret_MKT_RF", "ret_SMB", "ret_HML", "ret_MOM", "ret_BAB", "ret_alpha"]
+    assert np.allclose(attr[ret_part_cols].sum(axis=1).to_numpy(), attr["ret_total_return"].to_numpy(), atol=1e-10)
+
+    fm_cs = stage9["fama_macbeth_cs"]
+    assert fm_cs.shape == (6, 3)
+    assert np.isfinite(fm_cs[["beta", "std_error", "t-stat"]].to_numpy()).all()
+
+    # ------------------------------------------------------------------
+    # Stage 10: Headless Publication-Quality PNG Charts
+    # ------------------------------------------------------------------
+    charts = out["stage10_charts"]
+    assert len(charts) == 6
+    for chart_path in charts:
+        assert os.path.isfile(chart_path)
+        assert os.path.getsize(chart_path) > 4096
+        with open(chart_path, "rb") as fh:
+            assert fh.read(8) == b"\x89PNG\r\n\x1a\n"

@@ -86,6 +86,16 @@ engine = BacktestEngine(config=strategy, data=df, initial_capital=1_000_000.0)
 results = engine.run_backtest()
 ```
 
+### 3. Comprehensive End-to-End US Equities & Style/Macro ETF Showcase (`yfinance`)
+
+Run the 10-stage end-to-end FactorLab workflow on live non-crypto market data sourced via `yfinance` (20 multi-sector S&P 500 US equities, 7 traded US style/macro ETFs `SPY, IWM, VLUE, MTUM, QUAL, USMV, TLT`, 13-week US Treasury Bill yields `^IRX`, corporate cash dividends, and `+60`-day SEC-filing-lagged point-in-time fundamentals):
+
+```bash
+python3 examples/equities_etf_end_to_end_yfinance.py --output-dir ./factorlab_yf_report
+```
+
+This script exercises every FactorLab subsystem end-to-end: causal `Pipeline` & `RollingTransform(R2PCA)`, all 8 non-crypto alpha factor families with symmetric Löwdin cross-sectional orthogonalization, Newey-West HAC IC tear-sheets, Fama-French `2x3` conditional double sorts, dollar-neutral Factor-Mimicking Portfolios (`FMP`), Antonacci `DualSignal`, `PurgedKFold` / `CombinatorialPurgedCV` / `SPCA` / `TripleBarrierLabels` ML, `RiskMetrics` shrinkage (`LW2020`, `QIS/LIS/GIS LW2022`), `Marchenko-Pastur` denoising & causal rolling `Turbulence`, 12 `BacktestEngine` optimizer runs with composite equity transaction & short-borrow costs, `PSR`/`DSR`/`MinTRL`/`PBO`, exact Euler 5-factor risk/return attribution, Fama-MacBeth regressions, and 6 publication-quality PNG charts.
+
 ---
 
 ## Contributing & License
