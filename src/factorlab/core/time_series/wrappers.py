@@ -136,6 +136,31 @@ class WindowTransform(BaseTransform):
         total_steps = range(start_idx, n_obs + 1, self.step)
         pbar = tqdm(total_steps, desc="Window Computation", disable=not self.show_progress)
 
+        # Collect any forward target columns whose h-step labels are not yet realized at the end of `window`
+        target_horizons = {}
+        def _collect_th(node):
+            if node is None:
+                return
+            if hasattr(node, "steps") and isinstance(node.steps, list):
+                for _, st in node.steps:
+                    _collect_th(st)
+                return
+            if node.__class__.__name__ in {"RollingTransform", "ExpandingTransform"}:
+                return
+            sub_t = getattr(node, "_transformer", None)
+            if sub_t is not None:
+                _collect_th(sub_t)
+            t_col = getattr(node, "target_col", None)
+            if isinstance(t_col, str) and t_col:
+                if node.__class__.__name__ == "OptimalICFactorCombiner" and getattr(node, "window_type", None) != "fixed":
+                    return
+                raw_h = getattr(node, "horizon", 0)
+                h = int(raw_h) if raw_h is not None else 0
+                if h > 0:
+                    target_horizons[t_col] = max(target_horizons.get(t_col, 0), h)
+
+        _collect_th(self.base_transform)
+
         for i in pbar:
             fill_until = min(i + self.step, n_obs + 1)
             if is_multi:
@@ -144,14 +169,35 @@ class WindowTransform(BaseTransform):
                 lvl0 = X_work.index.get_level_values(0)
                 window = X_work.loc[lvl0.isin(win_dates)]
                 target_slice = X_work.loc[lvl0.isin(tgt_dates)]
+                fit_window = window
+                if target_horizons:
+                    cols_to_purge = [tc for tc, h in target_horizons.items() if h > 0 and tc in window.columns]
+                    if cols_to_purge:
+                        import numpy as np
+                        fit_window = window.copy()
+                        w_lvl0 = fit_window.index.get_level_values(0)
+                        for tc in cols_to_purge:
+                            h = target_horizons[tc]
+                            purge_dates = win_dates[max(0, len(win_dates) - h):]
+                            fit_window.loc[w_lvl0.isin(purge_dates), tc] = np.nan
             else:
                 if is_rolling:
                     window = X_work.iloc[i - window_size: i]
                 else:
                     window = X_work.iloc[:i]
                 target_slice = X_work.iloc[i - 1: fill_until - 1]
+                fit_window = window
+                if target_horizons:
+                    cols_to_purge = [tc for tc, h in target_horizons.items() if h > 0 and tc in window.columns]
+                    if cols_to_purge:
+                        import numpy as np
+                        fit_window = window.copy()
+                        for tc in cols_to_purge:
+                            h = target_horizons[tc]
+                            col_loc = fit_window.columns.get_loc(tc)
+                            fit_window.iloc[max(0, len(fit_window) - h):, col_loc] = np.nan
 
-            self.base_transform.fit(window)
+            self.base_transform.fit(fit_window)
 
             if self._prev_fitted_params is not None:
                 self.base_transform.align(self._prev_fitted_params)

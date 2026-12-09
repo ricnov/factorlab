@@ -18,9 +18,12 @@ class SKLearnWrapper(BaseTransform):
                  target_col: str,
                  output_col: str = 'forecast_score',
                  prediction_method: str = 'predict',
-                 proba_mode: str = 'auto'):
+                 proba_mode: str = 'auto',
+                 horizon: int = 1):
         if proba_mode not in {'auto', 'positive', 'expected_sign', 'max'}:
             raise ValueError("proba_mode must be 'auto', 'positive', 'expected_sign', or 'max'.")
+        if int(horizon) < 1:
+            raise ValueError(f"horizon must be >= 1, got {horizon}.")
         super().__init__(
             name=f"SKLearnWrapper({model.__class__.__name__})",
             description=f"Trains and applies {model.__class__.__name__} to generate a forecast score."
@@ -32,6 +35,7 @@ class SKLearnWrapper(BaseTransform):
         self.output_col = output_col
         self.prediction_method = prediction_method
         self.proba_mode = proba_mode
+        self.horizon = int(horizon)
 
         if not hasattr(self.model, 'fit') or not hasattr(self.model, prediction_method):
             raise ValueError(f"Model must have 'fit' and '{prediction_method}' methods.")

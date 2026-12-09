@@ -12,5 +12,7 @@ from factorlab.portfolio.optimization.hrp import HRP
 from factorlab.portfolio.optimization.herc import HERC
 from factorlab.portfolio.optimization.nco import NCO
 from factorlab.portfolio.optimization.cvar import CVaROptimizer
+from factorlab.portfolio.optimization.cdar import CDaROptimizer
+from factorlab.portfolio.optimization.black_litterman import BlackLittermanOptimizer
 
-__all__ = ['PortfolioOptimizerBase', 'PortfolioOptimizer', 'EqualWeighted', 'InverseVolatility', 'InverseVariance', 'SignalWeighted', 'MinVolOptimizer', 'RiskParity', 'MaxDiversification', 'MeanVarianceOptimizer', 'HRP', 'HERC', 'NCO', 'CVaROptimizer']
+__all__ = ['PortfolioOptimizerBase', 'PortfolioOptimizer', 'EqualWeighted', 'InverseVolatility', 'InverseVariance', 'SignalWeighted', 'MinVolOptimizer', 'RiskParity', 'MaxDiversification', 'MeanVarianceOptimizer', 'BlackLittermanOptimizer', 'HRP', 'HERC', 'NCO', 'CVaROptimizer', 'CDaROptimizer']

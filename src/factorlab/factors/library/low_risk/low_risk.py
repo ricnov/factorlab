@@ -4,6 +4,7 @@ from typing import Optional, Union, Dict, Type, ClassVar
 from factorlab.core.base_transform import BaseTransform
 from factorlab.factors.base import Factor
 from factorlab.factors.library.low_risk.beta import Beta
+from factorlab.factors.library.low_risk.downside_beta import DownsideBeta
 from factorlab.factors.library.low_risk.max_dd import MaxDD
 
 
@@ -16,7 +17,7 @@ class LowRisk(Factor):
 
     Parameters
     ----------
-    method: str, {'beta', 'max_dd'}, default 'beta'
+    method: str, {'beta', 'downside_beta', 'max_dd'}, default 'beta'
         The low risk factor method to compute.
     **kwargs:
         Additional keyword arguments to pass to the specific low risk factor class.
@@ -25,6 +26,7 @@ class LowRisk(Factor):
     # Map method names to their corresponding factor classes
     _METHOD_MAP: ClassVar[Dict[str, Type[BaseTransform]]] = {
         'beta': Beta,
+        'downside_beta': DownsideBeta,
         'max_dd': MaxDD
     }
 
@@ -70,7 +72,7 @@ class LowRisk(Factor):
         self.kwargs = kwargs
 
         if self.method not in self._METHOD_MAP:
-            raise ValueError(f"Invalid value factor method. "
+            raise ValueError(f"Invalid low risk factor method. "
                              f"Method must be one of: {list(self._METHOD_MAP.keys())}")
 
         lr_class = self._METHOD_MAP[self.method]
@@ -100,6 +102,6 @@ class LowRisk(Factor):
         Delegates the call to the internal factor instance.
         """
         if not self._is_fitted:
-            raise RuntimeError("Value transform must be fitted before calling transform().")
+            raise RuntimeError("LowRisk transform must be fitted before calling transform().")
 
         return self._factor.transform(data)

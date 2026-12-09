@@ -136,17 +136,19 @@ def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
     assert np.allclose(w_sums.to_numpy(), 1.0, atol=1e-10)
 
     # ------------------------------------------------------------------
-    # Stage 3: All 8 Non-Crypto Factor Families & Symmetric Lowdin Orthogonalization
+    # Stage 3: All 40 Non-Crypto Equity Factors (9 Families) & Symmetric Lowdin Orthogonalization
     # ------------------------------------------------------------------
     expected_factors = [
         "mom_126_21", "trend_ewma_42", "trend_tewma_30", "trend_intensity_42", "trend_breakout_63",
         "trend_adx_14", "trend_rsi_14", "alpha_mom_63", "trend_snr_42", "trend_slope_63",
+        "overnight_intraday_63", "fip_mom_126_21", "high_52w_252",
         "rev_lindev_21", "rev_idiodev_21", "rev_rsidet_21",
         "val_bm_pit", "val_ep_pit", "val_rev_resid",
         "carry_div_yield",
-        "yz_vol_21", "gk_vol_21", "park_vol_21", "rs_vol_21", "atr_14", "ivol_63", "lowrisk_beta_63", "maxdd_63",
-        "edge_spread_21", "hl_spread_21", "amihud_21",
-        "skew_63", "iskew_63", "maxmin_21",
+        "yz_vol_21", "gk_vol_21", "park_vol_21", "rs_vol_21", "atr_14", "ivol_63",
+        "lowrisk_beta_63", "downside_beta_63", "maxdd_63",
+        "edge_spread_21", "hl_spread_21", "amihud_21", "ps_liquidity_63", "roll_spread_21",
+        "skew_63", "iskew_63", "maxmin_21", "salience_21", "coskewness_63",
         "size_smb_score",
     ]
     for f_col in expected_factors:
@@ -188,31 +190,46 @@ def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
     assert (fmp_w.abs().sum(axis=0).to_numpy() > 0.05).all()
 
     # ------------------------------------------------------------------
-    # Stage 5 & Stage 6: Bounded Signals & Leakage-Free ML / Purged CV
+    # Stage 5 & Stage 6: Bounded Signals, OptimalICFactorCombiner & Leakage-Free ML (IPCA, RFF)
     # ------------------------------------------------------------------
     sig_vals = panel["signal"].dropna()
     assert len(sig_vals) > 1000
     assert (sig_vals >= -1.0 - 1e-12).all() and (sig_vals <= 1.0 + 1e-12).all()
+    assert "ic_optimal_alpha" in panel.columns and panel["ic_optimal_alpha"].notna().sum() > 500
+    stage5 = out["stage5_signals"]
+    assert not stage5["ic_combiner_weights_tail"].empty
 
     stage6 = out["stage6_learning"]
     assert -1.0 <= stage6["purged_kfold_mean_oos_ic"] <= 1.0
     assert stage6["cpcv_n_splits"] == 15
     assert stage6["cpcv_n_paths"] == 5
+    assert np.isfinite(stage6["ipca_total_r2"]) and stage6["ipca_rolling_preds"] > 100
+    assert stage6["rff_complexity_ratio"] > 0.0 and stage6["rff_rolling_preds"] > 100
     ppca_sum = float(np.sum(stage6["ppca_expl_var_ratio"]))
     assert 0.0 < ppca_sum <= 1.0
     assert np.isfinite(stage6["spca_live_tail_pred"])
     assert 0.0 <= float(stage6["classification_roc_auc"]) <= 1.0
 
     # ------------------------------------------------------------------
-    # Stage 7: Risk Covariance Shrinkage (LW2020, LW2022 QIS/LIS/GIS), MP & Causal Turbulence
+    # Stage 7: Risk Shrinkage (LW2020, LW2022 QIS/LIS/GIS, Gerber GS2), Tail Dep, Turbulence & SJM
     # ------------------------------------------------------------------
     stage7 = out["stage7_risk"]
     cov_cmp = stage7["covariance_comparison"]
+    assert "Gerber_GS2" in cov_cmp.index
     full_rank_covs = cov_cmp.drop(index="MP_Detoned")
     assert (full_rank_covs["MinEig"] > 0.0).all()
     assert np.isfinite(full_rank_covs["OOS_GMV_AnnVol"].to_numpy()).all()
     assert (full_rank_covs["OOS_GMV_AnnVol"] > 0.0).all()
     assert cov_cmp.loc["MP_Detoned", "MinEig"] >= -1e-10
+
+    lt_dep = stage7["lower_tail_dependence"]
+    assert np.allclose(lt_dep.to_numpy(), lt_dep.to_numpy().T, atol=1e-12)
+    assert float(np.min(np.linalg.eigvalsh(lt_dep.to_numpy()))) >= -1e-10
+
+    sjm_reg = stage7["sjm_online_regimes"]
+    assert not sjm_reg.empty
+    assert set(sjm_reg.columns) == {"regime_state", "bull_prob", "regime_exposure"}
+    assert sjm_reg["bull_prob"].between(0.0, 1.0).all()
 
     turb = stage7["turbulence_panel"]
     assert list(turb.columns) == ["turbulence", "correlation_surprise", "magnitude_surprise"]
@@ -226,36 +243,44 @@ def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
     )
 
     # ------------------------------------------------------------------
-    # Stage 8: Event-Driven BacktestEngine Across All 12 Optimizer Configs
+    # Stage 8: Event-Driven BacktestEngine Across All 15 Optimizer Configs
     # ------------------------------------------------------------------
     stage8 = out["stage8_backtesting"]
     ret_mat = stage8["returns_matrix"]
     eq_mat = stage8["equity_matrix"]
-    assert ret_mat.shape[1] == 12
-    assert eq_mat.shape[1] == 12
+    assert ret_mat.shape[1] == 15
+    assert eq_mat.shape[1] == 15
+    assert {"MinVol(Gerber)", "CDaR(Mean-95%)", "BlackLitterman(IC)"}.issubset(set(ret_mat.columns))
     assert (eq_mat.dropna(how="any") > 0.0).all().all()
     assert not np.allclose(ret_mat["EqualWeighted"].to_numpy(), ret_mat["SignalWeighted"].to_numpy())
     assert stage8["engine_summaries"]["MVO(LongOnly-IC)"]["total_tcost_dollars"] > 0.0
     assert stage8["engine_summaries"]["MVO(LongOnly-IC)"]["total_funding_dollars"] == 0.0
+    assert stage8["engine_summaries"]["BlackLitterman(IC)"]["total_tcost_dollars"] > 0.0
+    assert stage8["engine_summaries"]["CDaR(Mean-95%)"]["total_tcost_dollars"] > 0.0
     assert stage8["engine_summaries"]["SignalWeighted"]["total_funding_dollars"] > 0.0
     assert stage8["engine_summaries"]["MVO(MktNeutral-LS)"]["total_tcost_dollars"] > 0.0
     assert stage8["engine_summaries"]["MVO(MktNeutral-LS)"]["total_funding_dollars"] > 0.0
 
     # ------------------------------------------------------------------
-    # Stage 9: Metrics, PSR/DSR/PBO, Exact Euler 5-Factor Attribution & Fama-MacBeth
+    # Stage 9: Metrics, PSR/DSR/PBO, Romano-Wolf FWER/FDR, Euler 5-Factor Attribution & Fama-MacBeth
     # ------------------------------------------------------------------
     stage9 = out["stage9_analytics"]
     perf_tbl = stage9["performance_table"]
-    assert perf_tbl.shape[0] == 13
+    assert perf_tbl.shape[0] == 16
     assert "SPY_Benchmark" in perf_tbl.index
     assert np.isclose(perf_tbl.loc["SPY_Benchmark", "Beta"], 1.0, atol=1e-6)
     assert np.isclose(perf_tbl.loc["SPY_Benchmark", "Alpha"], 0.0, atol=1e-6)
     assert ((perf_tbl["PSR(0)"] >= 0.0) & (perf_tbl["PSR(0)"] <= 1.0)).all()
-    assert ((perf_tbl["DSR(N=12)"] >= 0.0) & (perf_tbl["DSR(N=12)"] <= 1.0)).all()
+    assert ((perf_tbl["DSR(N=15)"] >= 0.0) & (perf_tbl["DSR(N=15)"] <= 1.0)).all()
 
     pbo_stats = stage9["pbo_stats"]
     assert 0.0 <= float(pbo_stats["pbo"]) <= 1.0
     assert int(pbo_stats["n_combinations"]) == 70
+
+    rw_tbl = stage9["romano_wolf_table"]
+    assert rw_tbl.shape[0] == 15
+    assert (rw_tbl["p_val_romano_wolf"] >= rw_tbl["p_val_naive"] - 1e-12).all()
+    assert rw_tbl["q_val_bhy_hlz"].between(0.0, 1.0).all()
 
     attr = stage9["risk_return_attribution"]
     risk_share_cols = ["risk_MKT_RF", "risk_SMB", "risk_HML", "risk_MOM", "risk_BAB", "risk_idiosyncratic"]

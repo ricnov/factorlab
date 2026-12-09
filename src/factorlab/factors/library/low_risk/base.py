@@ -9,52 +9,18 @@ class LowRiskFactor(Factor, ABC):
     """
     Abstract base class for low risk factors in FactorLab.
 
-    Provides a common framework for low risk factor calculation, handling tasks
-    like normalization, winsorization, and common pre-processing steps.
-
     Parameters
     ----------
     return_col : str, default 'ret'
         Column name for return data.
-    central_tendency : {'mean', 'median'}, default 'mean'
-        Central tendency measure for smoothing.
-    window_type : {'rolling', 'ewm'}, default 'ewm'
-        Type of rolling window to use.
+    window_type : {'rolling', 'ewm', 'expanding'}, default 'ewm'
+        Type of time-series window to use.
     window_size : int, default 30
-        Rolling window size for calculations.
-    min_periods : int, optional
-        Minimum periods required for rolling calculations. Defaults to window_size if None.
+        Window size for calculations.
     sign_flip : bool, default True
-        Whether to flip the sign of the computed reversal values.
-    scale : bool, default True
-        Whether to scale the trend values.
-    scale_method : {'std', 'variance', 'iqr', 'mad', 'range', 'atr'}, default 'std'
-        Method to use for scaling.
-    scaling_window : int, default 365
-        Window size for scaling calculations.
-    smooth : bool, default False
-        Whether to apply smoothing to the price series.
-    vwap : bool, default True
-        Whether to apply VWAP transformation.
-    log : bool, default True
-        Whether to apply log transformation.
-    winsorize : float, optional
-        Winsorization threshold if set.
+        Whether to flip the sign of the computed risk metric so higher values correspond to lower risk.
     **kwargs :
-        Additional keyword arguments for specific trend factor implementations.
-
-    Notes
-    -----
-    Instance variables match the parameters. Use the class constructor to set
-    them, and access them directly via attributes if needed.
-
-    Examples
-    --------
-    >>> factor = Beta(window_size=20, scale=True)
-    >>> factor.window_size
-    20
-    >>> factor.scale
-    True
+        Additional keyword arguments for specific low risk factor implementations.
     """
 
     def __init__(self,

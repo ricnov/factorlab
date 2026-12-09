@@ -67,7 +67,9 @@ class BacktestEngine:
             return False
 
         cls_name = pipe.__class__.__name__
-        if cls_name in {"SKLearnWrapper", "R2PCA"}:
+        if cls_name in {"RollingTransform", "ExpandingTransform"}:
+            return False
+        if cls_name in {"SKLearnWrapper", "R2PCA", "IPCA", "RandomFourierFeaturesRidge", "StatisticalJumpModel"}:
             return True
         if getattr(pipe, "window_type", None) == "fixed" and getattr(pipe, "axis", "ts") == "ts":
             return True
@@ -75,6 +77,38 @@ class BacktestEngine:
         if sub_t is not None and BacktestEngine._has_stateful_pipeline_steps(sub_t):
             return True
         return False
+
+    @staticmethod
+    def _collect_target_horizons(pipe) -> Dict[str, int]:
+        """Collects `{target_col: max_forward_horizon}` across supervised/fixed-IC steps whose `fit()` consumes `target_col`."""
+        horizons: Dict[str, int] = {}
+
+        def _visit(node) -> None:
+            if node is None:
+                return
+            if hasattr(node, "steps") and isinstance(node.steps, list):
+                for _, step_t in node.steps:
+                    _visit(step_t)
+                return
+            # Rolling/Expanding wrappers handle window slicing themselves
+            if node.__class__.__name__ in {"RollingTransform", "ExpandingTransform"}:
+                return
+            sub_t = getattr(node, "_transformer", None)
+            if sub_t is not None:
+                _visit(sub_t)
+
+            t_col = getattr(node, "target_col", None)
+            if isinstance(t_col, str) and t_col:
+                cls_name = node.__class__.__name__
+                if cls_name == "OptimalICFactorCombiner" and getattr(node, "window_type", None) != "fixed":
+                    return
+                raw_h = getattr(node, "horizon", 0)
+                h = int(raw_h) if raw_h is not None else 0
+                if h > 0:
+                    horizons[t_col] = max(horizons.get(t_col, 0), h)
+
+        _visit(pipe)
+        return horizons
 
     @staticmethod
     def _split_execution_and_funding_models(cost_model):
@@ -107,15 +141,32 @@ class BacktestEngine:
         is_mi = isinstance(self.data.index, pd.MultiIndex)
         lvl0 = self.data.index.get_level_values(0) if is_mi else self.data.index
         all_dates = lvl0.unique().sort_values()
+        target_horizons = self._collect_target_horizons(pipe)
         causal_slices = []
         for idx_d, dt in enumerate(all_dates):
             prefix_mask = lvl0 <= dt
-            curr_mask_local = lvl0[prefix_mask] == dt
-            prefix_df = self.data.loc[prefix_mask]
+            raw_prefix_df = self.data.loc[prefix_mask]
+            fit_prefix_df = raw_prefix_df
+            if target_horizons:
+                cols_to_purge = [tc for tc, h in target_horizons.items() if h > 0 and tc in raw_prefix_df.columns]
+                if cols_to_purge:
+                    fit_prefix_df = raw_prefix_df.copy()
+                    p_lvl0 = fit_prefix_df.index.get_level_values(0) if is_mi else fit_prefix_df.index
+                    for tc in cols_to_purge:
+                        h = target_horizons[tc]
+                        purge_dates = all_dates[max(0, idx_d + 1 - h) : idx_d + 1]
+                        fit_prefix_df.loc[p_lvl0.isin(purge_dates), tc] = np.nan
             try:
-                pipe.fit(prefix_df)
-                out_prefix = pipe.transform(prefix_df)
-                causal_slices.append(out_prefix.loc[curr_mask_local])
+                pipe.fit(fit_prefix_df)
+                out_prefix = pipe.transform(raw_prefix_df)
+                out_lvl0 = out_prefix.index.get_level_values(0) if is_mi else out_prefix.index
+                out_curr = out_prefix.loc[out_lvl0 == dt]
+                if out_curr.empty:
+                    curr_raw = self.data.loc[lvl0 == dt].copy()
+                    curr_raw["signal"] = np.nan
+                    causal_slices.append(curr_raw)
+                else:
+                    causal_slices.append(out_curr)
             except ValueError:
                 curr_raw = self.data.loc[lvl0 == dt].copy()
                 curr_raw["signal"] = np.nan
@@ -134,8 +185,18 @@ class BacktestEngine:
                 is_mi = isinstance(self.data.index, pd.MultiIndex)
                 lvl0 = self.data.index.get_level_values(0) if is_mi else self.data.index
                 all_dates = lvl0.unique().sort_values()
+                target_horizons = self._collect_target_horizons(pipe)
                 if len(all_dates) > opt_win >= 2:
                     warmup_df = self.data.loc[lvl0.isin(all_dates[:opt_win])]
+                    if target_horizons:
+                        cols_to_purge = [tc for tc, h in target_horizons.items() if h > 0 and tc in warmup_df.columns]
+                        if cols_to_purge:
+                            warmup_df = warmup_df.copy()
+                            w_lvl0 = warmup_df.index.get_level_values(0) if is_mi else warmup_df.index
+                            for tc in cols_to_purge:
+                                h = target_horizons[tc]
+                                purge_dates = all_dates[max(0, opt_win - h) : opt_win]
+                                warmup_df.loc[w_lvl0.isin(purge_dates), tc] = np.nan
                     try:
                         pipe.fit(warmup_df)
                         self.pipeline = pipe.transform(self.data)

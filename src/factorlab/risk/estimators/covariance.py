@@ -488,9 +488,19 @@ class RiskMetrics:
         return res_df.reindex(orig_index)
 
 try:
-    from factorlab.research.sota import gis_covariance, lis_covariance, qis_covariance
+    from factorlab.research.sota import (
+        gerber_covariance,
+        gerber_statistic,
+        gis_covariance,
+        lis_covariance,
+        qis_covariance,
+        tail_dependence_matrix,
+    )
     RiskMetrics.qis_covariance = staticmethod(qis_covariance)
     RiskMetrics.lis_covariance = staticmethod(lis_covariance)
     RiskMetrics.gis_covariance = staticmethod(gis_covariance)
+    RiskMetrics.gerber_covariance = staticmethod(gerber_covariance)
+    RiskMetrics.gerber_statistic = staticmethod(gerber_statistic)
+    RiskMetrics.tail_dependence = staticmethod(tail_dependence_matrix)
 except ImportError:
     pass

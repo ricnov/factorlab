@@ -640,8 +640,13 @@ class Metrics:
         return pd.DataFrame(out, index=ex_ret.index)
 
 try:
-    from factorlab.research.sota import minimum_track_record_length, probability_of_backtest_overfitting
+    from factorlab.research.sota import (
+        minimum_track_record_length,
+        probability_of_backtest_overfitting,
+        romano_wolf_stepdown,
+    )
     Metrics.minimum_track_record_length = lambda self, benchmark_sr=0.0, confidence=0.95: minimum_track_record_length(self._get_excess_returns(), benchmark_sr=benchmark_sr, confidence=confidence, ann_factor=self.ann_factor)
-    Metrics.probability_of_backtest_overfitting = lambda self, n_splits=8: probability_of_backtest_overfitting(self._get_excess_returns(), n_splits=n_splits, ann_factor=self.ann_factor)
+    Metrics.probability_of_backtest_overfitting = lambda self, n_splits=8, max_combinations=20_000, random_state=42: probability_of_backtest_overfitting(self._get_excess_returns(), n_splits=n_splits, ann_factor=self.ann_factor, max_combinations=max_combinations, random_state=random_state)
+    Metrics.romano_wolf_stepdown = lambda self, benchmark_sr=0.0, n_boot=500, block_mean_len=10, random_state=42: romano_wolf_stepdown(self._get_excess_returns(), benchmark_sr=benchmark_sr, n_boot=n_boot, block_mean_len=block_mean_len, ann_factor=self.ann_factor, random_state=random_state)
 except ImportError:
     pass

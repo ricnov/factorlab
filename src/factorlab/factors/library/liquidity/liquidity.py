@@ -7,21 +7,23 @@ from factorlab.factors.library.liquidity.amihud import Amihud
 from factorlab.factors.library.liquidity.edge import EDGE
 from factorlab.factors.library.liquidity.high_low_spread import HighLowSpreadEstimator
 from factorlab.factors.library.liquidity.notional_value import NotionalValue
+from factorlab.factors.library.liquidity.pastor_stambaugh import PastorStambaughLiquidity
+from factorlab.factors.library.liquidity.roll_spread import RollSpread
 
 
 class Liquidity(Factor):
     """
-    A factory class for creating and computing various low risk factors.
+    A factory class for creating and computing various liquidity factors.
 
     This class acts as a facade, providing a simple and consistent interface
-    for all low risk factor construction.
+    for all liquidity factor construction.
 
     Parameters
     ----------
-    method: str, {'beta', 'max_dd'}, default 'beta'
-        The low risk factor method to compute.
+    method: str, {'amihud', 'edge', 'high_low_spread', 'notional_value', 'pastor_stambaugh', 'roll_spread'}, default 'amihud'
+        The liquidity factor method to compute.
     **kwargs:
-        Additional keyword arguments to pass to the specific low risk factor class.
+        Additional keyword arguments to pass to the specific liquidity factor class.
     """
 
     # Map method names to their corresponding factor classes
@@ -29,7 +31,9 @@ class Liquidity(Factor):
         'amihud': Amihud,
         'edge': EDGE,
         'high_low_spread': HighLowSpreadEstimator,
-        'notional_value': NotionalValue
+        'notional_value': NotionalValue,
+        'pastor_stambaugh': PastorStambaughLiquidity,
+        'roll_spread': RollSpread,
     }
 
     @classmethod

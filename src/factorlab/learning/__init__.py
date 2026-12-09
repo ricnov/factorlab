@@ -10,6 +10,8 @@ from factorlab.learning.supervised_learning import (
     SupervisedLearning,
     add_lags,
 )
+from factorlab.learning.ipca import IPCA
+from factorlab.learning.rff import RandomFourierFeaturesRidge
 from factorlab.learning.time_series_analysis import TimeSeriesAnalysis, expanding_window, rolling_window
 from factorlab.learning.unsupervised.unsupervised_learning import PCAWrapper, PPCA, R2PCA
 
@@ -25,6 +27,8 @@ __all__ = [
     "Classification",
     "Forecast",
     "add_lags",
+    "IPCA",
+    "RandomFourierFeaturesRidge",
     "TimeSeriesAnalysis",
     "rolling_window",
     "expanding_window",

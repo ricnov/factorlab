@@ -65,7 +65,7 @@ class TrendFactor(Factor, ABC):
         self.window_type = window_type
         self.window_size = window_size
         self.scale = scale
-        self.scaling_method = scaling_method
+        self.scaling_method = 'min_max' if scaling_method == 'range' else scaling_method
         self.scaling_window = scaling_window
         self.smooth = smooth
         self.winsorize = winsorize
@@ -101,13 +101,21 @@ class TrendFactor(Factor, ABC):
                 window_size=self.window_size
             )
 
+    def _with_scale_inputs(self, base_inputs: List[str]) -> List[str]:
+        cols = list(dict.fromkeys(base_inputs))
+        if self.scale and self.scaler is not None and self.scaling_method == 'atr':
+            for c in self.scaler.inputs:
+                if c not in cols:
+                    cols.append(c)
+        return cols
+
     @property
     def inputs(self) -> List[str]:
         """
         Required input columns.
         Override in subclasses as needed.
         """
-        return [self.input_col]
+        return self._with_scale_inputs([self.input_col])
 
     def _prepare_scale_input(self, df: pd.DataFrame) -> pd.DataFrame:
         if self.scaling_method == 'atr' or self.return_transformer is None:

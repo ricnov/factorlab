@@ -42,7 +42,7 @@ Quantitative backtests most commonly fail in production due to subtle look-ahead
 - **Strict `BaseTransform` (`fit` / `transform`) Contract:** Every feature, normalizer, orthogonalizer, signal generator, PCA estimator, and portfolio optimizer inherits from `factorlab.core.BaseTransform`. Calling `transform()` before `fit()` raises a `RuntimeError`.
 - **Stateful Train $\to$ Out-of-Sample Continuation:** `RollingTransform` and `ExpandingTransform` retain trailing in-sample history buffers during `fit()` so subsequent out-of-sample `transform(X_oos)` calls produce bit-identical values to a full-sample causal rolling pass (`0.0` boundary discontinuity), while `R2PCA` enforces deterministic sign-anchored eigenvector alignment across rolling windows.
 - **Cross-Sectional (`axis="cs"`) vs. Time-Series (`axis="ts"`) Panel Safety:** Operations automatically group by timestamp (`level=0`) for cross-sectional ranking/normalization/orthogonalization or by asset (`level=1`) for rolling/expanding time-series windows without cross-asset contamination.
-- **Overlapping-Horizon & Multiple-Testing Rigor:** Multi-day forward return IC summaries use **Newey-West Bartlett HAC** standard errors; ML cross-validation uses **Purged K-Fold** and **Combinatorial Purged Cross-Validation (CPCV)** with explicit label-horizon purging and embargoing; strategy selection reports **Probabilistic Sharpe Ratio (PSR)**, **Deflated Sharpe Ratio (DSR)**, **Minimum Track Record Length (MinTRL)**, and **CSCV Probability of Backtest Overfitting (PBO)**.
+- **Overlapping-Horizon & Multiple-Testing Rigor:** Multi-day forward return IC summaries use **Newey-West Bartlett HAC** standard errors; stateful pipelines and wrappers automatically purge unrealized $h$-step forward labels; ML cross-validation uses **Purged K-Fold** and **Combinatorial Purged Cross-Validation (CPCV)** with explicit label-horizon purging and embargoing; strategy selection reports **Probabilistic Sharpe Ratio (PSR)**, **Deflated Sharpe Ratio (DSR)**, **Minimum Track Record Length (MinTRL)**, **CSCV Probability of Backtest Overfitting (PBO)**, and **Romano & Wolf (2005, 2016) Stationary Block-Bootstrap Stepdown FWER** + **Harvey-Liu-Zhu (2016) BHY FDR** $q$-values.
 - **Realistic Market Microstructure & Portfolio Accounting:** `BacktestEngine` separates pre-trade execution costs (commissions + dynamic **Ardia et al. 2024 `EDGE`** half-spreads + **Almgren-Chriss** square-root market impact) from per-bar cash holding/financing costs (equity `short_borrow` or perpetual futures `perp_funding`), freezes positions on halted/missing-price bars, and prevents post-wipeout leverage sign flips.
 
 ---
@@ -54,12 +54,12 @@ flowchart LR
     A["Raw Market & Fundamental Data<br/>(OHLCV, Dividends, SEC PIT, ETFs, Rates)"] --> B["Universe & Feature Pipeline<br/>(LiquidityFilter, Pipeline, Rolling R2PCA)"]
     B --> C["Alpha Factor Library<br/>(9 Families + Symmetric Lowdin Orthogonalize)"]
     C --> D["Targets & Factor Tear-Sheets<br/>(Forward/Excess/Residual, Triple-Barrier, HAC IC)"]
-    D --> E["Signals & Leakage-Free ML<br/>(DualSignal, PurgedKFold, CPCV, Ridge, SPCA)"]
-    E --> F["Risk & Regime Estimators<br/>(LW2020, QIS/LIS/GIS LW2022, MP Denoise, Turbulence)"]
-    F --> G["Portfolio Construction & 12 Optimizers<br/>(Sorts, FMP, MinVol, ERC, HRP, HERC, NCO, CVaR, MVO)"]
+    D --> E["Signals & Asset-Pricing ML<br/>(IC Combiner, DualSignal, IPCA, RFF Ridge, SPCA)"]
+    E --> F["Risk, Tail & Jump Regimes<br/>(QIS/LIS/GIS, Gerber GS2, Tail Dep, Turbulence, SJM)"]
+    F --> G["Portfolio Construction & 14 Optimizers<br/>(Sorts, FMP, MinVol, ERC, HRP, HERC, NCO, CVaR, CDaR, BL, MVO)"]
     G --> H["Composite Cost & Financing Models<br/>(Commission, EDGE Spread, Sqrt Impact, Short Borrow)"]
-    H --> I["Causal Event-Driven BacktestEngine<br/>(Holiday-Aware Rebalancer, Drift & Halt Accounting)"]
-    I --> J["Institutional Analytics & Charts<br/>(PSR/DSR/MinTRL/PBO, Euler Attribution, Fama-MacBeth)"]
+    H --> I["Causal Event-Driven BacktestEngine<br/>(Horizon Purging, Holiday Rebalancer, Drift Accounting)"]
+    I --> J["Institutional Analytics & Charts<br/>(PSR/DSR/MinTRL/PBO, Romano-Wolf FWER, Euler, Fama-MacBeth)"]
 ```
 
 ---
@@ -102,7 +102,7 @@ FactorLab operates natively on standard `pandas.DataFrame` structures:
    - Standard market columns: `open`, `high`, `low`, `close`, `volume` (plus optional `mkt_cap`, point-in-time fundamentals, `rf_daily`, `funding_rate`, or `short_borrow_rate`).
 2. **Single-Asset or Wide Return Matrix (`DatetimeIndex`):**
    - Index: sorted `pd.DatetimeIndex`.
-   - Wide return matrices (`dates x tickers`) are consumed directly by `RiskMetrics`, `PortfolioOptimizer`, `FMP`, `Metrics`, `Performance`, and `probability_of_backtest_overfitting`.
+   - Wide return matrices (`dates x tickers`) are consumed directly by `RiskMetrics`, `PortfolioOptimizer`, `FMP`, `Metrics`, `Performance`, `romano_wolf_stepdown`, and `probability_of_backtest_overfitting`.
 3. **Annualization Conventions (`ann_factor`):**
    - US/Global Equities & ETFs: `ann_factor = 252` (daily), `52` (weekly), `12` (monthly).
    - 24/7 Digital Assets: `ann_factor = 365` (daily). When omitted, FactorLab infers `ann_factor` automatically from index frequency and weekend bar presence.
@@ -118,8 +118,8 @@ FactorLab operates natively on standard `pandas.DataFrame` structures:
 | `BaseTransform` | `factorlab.core` | Abstract base class enforcing `inputs` validation and stateful `fit()` $\to$ `transform()` execution. |
 | `Pipeline` | `factorlab.core` | Sequential single-pass `fit_transform()` and OOS `transform()` compositor for arbitrary `BaseTransform` steps. |
 | `R2PCA` | `factorlab.core.estimators` | Sign-anchored Rust-inspired Rolling/Regularized PCA estimator with deterministic eigenvector orientation. |
-| `RollingTransform` | `factorlab.core.time_series` | Wraps any `BaseTransform` over sliding windows of length `window_size`, preserving trailing state across OOS splits. |
-| `ExpandingTransform` | `factorlab.core.time_series` | Wraps any `BaseTransform` over causal expanding windows (`min_obs`), supporting seamless OOS continuation. |
+| `RollingTransform` | `factorlab.core.time_series` | Wraps any `BaseTransform` over sliding windows of length `window_size`, preserving trailing state across OOS splits and automatically purging unrealized $h$-period forward target rows during `fit()`. |
+| `ExpandingTransform` | `factorlab.core.time_series` | Wraps any `BaseTransform` over causal expanding windows (`min_obs`), supporting seamless OOS continuation and forward-target horizon purging. |
 | `LiquidityFilter` | `factorlab.data.universe` | Screens panel assets by rolling/smoothed dollar `NotionalValue` threshold (`thresh`) or top-$N$ cross-sectional liquidity rank (`rank=True, n_assets=N, lags=1`), excluding halted/zero-volume bars prior to ranking. |
 
 ---
@@ -147,14 +147,14 @@ FactorLab ships **9 factor families** under `factorlab.factors.library` (plus `C
 
 | Family | Facade & Estimators | Methodology Highlights |
 | :--- | :--- | :--- |
-| **Trend & Momentum** | `Trend`, `PriceMomentum`, `EWMA`, `IdioEWMA`, `TripleEWMADifference`, `MWDifference`, `Breakout`, `TimeTrend`, `PriceAcceleration`, `AlphaMomentum`, `Intensity`, `ADX`, `RSI`, `Stochastic`, `SNR`, `Energy`, `Divergence` | Classical $12\text{M}-1\text{M}$ / $6\text{M}-1\text{M}$ `PriceMomentum(window_size=126, skip_lags=21)`, regression-alpha momentum (`AlphaMomentum`), path-efficiency `Intensity` & `SNR`, `TimeTrend` OLS slope, and multi-horizon EWMA crossovers. |
+| **Trend & Momentum** | `Trend`, `PriceMomentum`, `OvernightMomentum`, `InformationDiscreteness`, `High52Week`, `EWMA`, `IdiosyncraticEWMA`, `TripleEWMADifference`, `MWDifference`, `Breakout`, `TimeTrend`, `PriceAcceleration`, `AlphaMomentum`, `Intensity`, `ADX`, `RSI`, `Stochastic`, `SNR`, `Energy`, `Divergence` | Classical $12\text{M}-1\text{M}$ / $6\text{M}-1\text{M}$ `PriceMomentum`, **Lou, Polk & Skouras (2019)** overnight vs. intraday clientele `OvernightMomentum` (`overnight`, `intraday`, `tug_of_war`), **Da, Gurun & Warachka (2014)** Frog-in-the-Pan continuous-information `InformationDiscreteness`, **George & Hwang (2004)** 52-week high proximity anchoring (`High52Week`), `AlphaMomentum`, `Intensity`, `SNR`, and `TimeTrend`. |
 | **Reversal** | `Reversal`, `LinearDeviation`, `MWDeviation`, `IdiosyncraticDeviation`, `RSIDetrended` | Short-horizon mean-reversion from rolling linear trendlines, moving-window averages, factor-neutralized idiosyncratic deviations, and detrended RSI oscillators. |
 | **Value** | `Value`, `ValueRatio`, `ValueResidual` | Point-in-time fundamental-to-market ratios ($B/M$, $E/P$, $S/P$) and log-linear cross-sectional/time-series fair-value regression residuals (`ValueResidual`). |
 | **Carry** | `Carry`, `Yield`, `CarryVol` | Realized equity dividend carry, FX/rates yield spreads, perpetual funding rate carry, and volatility-adjusted carry ratios. |
 | **Volatility** | `Vol`, `YangZhang`, `GarmanKlass`, `Parkinson`, `RogersSatchell`, `ATR`, `IVol`, `STD`, `IQR`, `MAD` | **Yang & Zhang (2000)** minimum-variance drift- and opening-jump-independent OHLC volatility, **Garman-Klass**, **Parkinson**, **Rogers-Satchell**, and multi-factor OLS idiosyncratic volatility (`IVol`). |
-| **Low-Risk** | `LowRisk`, `Beta`, `MaxDD` | **Frazzini & Pedersen (2014)** Betting-Against-Beta (`Beta`) and vectorized window-local rolling maximum drawdown (`MaxDD`). |
-| **Liquidity & Microstructure** | `Liquidity`, `EDGE`, `HighLowSpreadEstimator`, `Amihud`, `NotionalValue` | Vectorized $O(T)$ **Ardia, Guidotti & Kroencke (2024)** `EDGE` effective bid-ask spread estimator from OHLC prices, **Corwin & Schultz (2012)** high-low spread, and **Amihud (2002)** illiquidity ($\lvert r_t \rvert / \text{DollarVol}_t$). |
-| **Skewness & Lottery** | `Skew`, `Skewness`, `ISkew`, `MaxMin`, `Max`, `Min` | Return skewness, factor-residual idiosyncratic skewness (`ISkew`), and **Bali, Cakici & Whitelaw (2011)** top-$k$ minus bottom-$k$ daily return spread (`MaxMin`). |
+| **Low-Risk** | `LowRisk`, `Beta`, `DownsideBeta`, `MaxDD` | **Frazzini & Pedersen (2014)** Betting-Against-Beta (`Beta`), **Ang, Chen & Xing (2006)** conditional market-crash `DownsideBeta`, and vectorized window-local rolling maximum drawdown (`MaxDD`). |
+| **Liquidity & Microstructure** | `Liquidity`, `EDGE`, `HighLowSpreadEstimator`, `Amihud`, `PastorStambaughLiquidity`, `RollSpread`, `NotionalValue` | Vectorized $O(T)$ **Ardia, Guidotti & Kroencke (2024)** `EDGE` OHLC spread, **Pástor & Stambaugh (2003)** signed-dollar-volume return-reversal liquidity ($\gamma_{i,t}$), **Roll (1984)** serial-covariance effective spread, **Corwin & Schultz (2012)** high-low spread, and **Amihud (2002)** illiquidity. |
+| **Skewness, Salience & Lottery** | `Skew`, `SkewnessFactor`, `ISkew`, `Salience`, `Coskewness`, `MaxMin`, `Max`, `Min` | **Cosemans & Frehen (2021)** Bordalo-Gennaioli-Shleifer Salience Theory value (`Salience`), **Harvey & Siddique (2000)** standardized systematic `Coskewness`, idiosyncratic skewness (`ISkew`), and **Bali, Cakici & Whitelaw (2011)** `MaxMin`. |
 | **Size** | `Size` | Log market capitalization (`log=True, sign_flip=True` for Small-Minus-Big $-\ln(\text{MktCap})$ scoring). |
 | **Digital Assets (C-4)** | `CryptoC4FactorSuite` (`factorlab.research.sota`) | Academic 4-factor crypto suite (`cmom_14`, `csize`, on-chain `cvalue`, and market-dispersion regime-scaled `ccarry_adaptive`). |
 
@@ -182,6 +182,7 @@ Located in `factorlab.targets`:
 
 Located in `factorlab.signals`:
 
+- `OptimalICFactorCombiner(factor_cols=[...], target_col="fwd_ret_21", horizon=21, window_type="rolling" | "expanding" | "fixed", shrinkage=0.35, long_only_factors=False)`: **Qian, Hua & Sorensen (2007)** shrunk IC-covariance optimal alpha combiner ($\mathbf{w}_t^* \propto \tilde{\boldsymbol{\Sigma}}_{\text{IC}}^{-1}\boldsymbol{\mu}_{\text{IC}}$ with exact KKT non-negative QP solver when `long_only_factors=True`), strictly purging the trailing $h$ unrealized dates before estimating $(\boldsymbol{\mu}_{\text{IC}}, \boldsymbol{\Sigma}_{\text{IC}})$.
 - `ScoreSignal(input_col=..., axis="cs" | "ts", mapping="tanh" | "norm" | "logistic" | "adj_norm")`: Smoothly maps unbounded z-scores into bounded $[-1, +1]$ (long-short) or $[0, 1]$ (long-only) conviction weights.
 - `RankSignal` & `QuantileSignal`: Continuous cross-sectional or rolling time-series rank and quantile signals.
 - `DiscreteQuantileSignal`: Long top-quantile / short bottom-quantile discrete portfolio indicators (`{-1, 0, +1}`).
@@ -195,6 +196,9 @@ Located in `factorlab.signals`:
 
 Located in `factorlab.learning` and `factorlab.learning.param_grid_search`:
 
+- **Panel Asset-Pricing & High-Complexity ML:**
+  - `IPCA`: **Kelly, Pruitt & Su (2019, *JFE*)** Instrumented Principal Component Analysis ($r_{i, t \to t+h} = \mathbf{z}_{i,t}^{\top}\boldsymbol{\Gamma}_{\alpha} + \mathbf{z}_{i,t}^{\top}\boldsymbol{\Gamma}_{\beta}\mathbf{f}_{t \to t+h} + \varepsilon_{i,t \to t+h}$) via Alternating Least Squares in managed-portfolio space with orthonormal $\boldsymbol{\Gamma}_{\beta}^{\top}\boldsymbol{\Gamma}_{\beta} = \mathbf{I}_K$, $\boldsymbol{\Gamma}_{\beta}^{\top}\boldsymbol{\Gamma}_{\alpha} = \mathbf{0}$, dimensionless trace-scaled regularization, `total_r2()`, `predictive_r2()`, and `horizon`-purged walk-forward `rolling_predict()`.
+  - `RandomFourierFeaturesRidge`: **Kelly, Malamud & Zhou (2024, *JF*)** multi-bandwidth trigonometric Random Fourier Features Ridge predictor ($\boldsymbol{\Phi}(\mathbf{x}) = M^{-1/2}[\cos(\mathbf{W}\mathbf{x}), \sin(\mathbf{W}\mathbf{x})]$) with exact primal ($P \le N$) and Woodbury dual ($P > N$) linear algebra for deep overparameterized $P / T \gg 1$ ("virtue of complexity") regimes and `horizon`-purged `rolling_predict()`.
 - **Leakage-Free Cross-Validation:**
   - `PurgedKFold(n_splits=5, embargo_pct=0.02, horizon=21)`: Purges training observations whose $h$-bar forward label intervals overlap test fold timestamps and applies a post-test embargo buffer.
   - `CombinatorialPurgedCV(n_splits=6, n_test_splits=2, embargo_pct=0.02, horizon=21)`: Generates all $\binom{N}{k}$ purged train/test combinations and reconstructs $\varphi = \frac{k}{N}\binom{N}{k}$ complete leak-free out-of-sample backtest paths (`get_path_assignments()`).
@@ -202,7 +206,7 @@ Located in `factorlab.learning` and `factorlab.learning.param_grid_search`:
   - `Regression`: Unified walk-forward panel/time-series regressor (`ols`, `ridge`, `lasso`, `elastic_net`, `huber`, `quantile`, `rf`, `extra_trees`, `gbr`, `xgboost`, `mlp`) with explicit `target_lookahead`, `target_horizon` purging under `oos=True`, `expanding_predict()`, and `rolling_predict()`.
   - `SPCA`: **Huang, Jiang, Tong, Tu & Zhou (2022)** Supervised Principal Component Analysis screening features by univariate target correlation before extracting latent factors—retaining live out-of-sample forecasts on the unlabeled tail timestamp.
   - `Forecast` & `Classification`: Expanding/rolling multi-lag forecasting (`rmse`, `mae`, `r2`) and probabilistic regime/triple-barrier classification (`predict_proba()`, `roc_auc`, `log_loss`, `f1`, `accuracy`).
-  - `SKLearnWrapper` & `strategy_param_grid_search`: Embeds any scikit-learn estimator inside a FactorLab `Pipeline` and evaluates multi-parameter signal/cost grids.
+  - `SKLearnWrapper` & `strategy_param_grid_search`: Embeds any scikit-learn estimator inside a FactorLab `Pipeline` (with `horizon`-aware warmup purging) and evaluates multi-parameter signal/cost grids.
 - **Unsupervised Learning, Feature Selection & Time-Series Econometrics:**
   - `PCAWrapper`, **Tipping & Bishop (1999)** EM/SVD missing-data Probabilistic PCA (`PPCA`), and `R2PCA`.
   - `FeatureSelection`: LARS (`lars()`), Lasso path, Mutual Information, and Random Forest feature ranking.
@@ -212,17 +216,20 @@ Located in `factorlab.learning` and `factorlab.learning.param_grid_search`:
 
 ### 5.7 Risk Covariance Shrinkage, RMT Denoising & Causal Turbulence
 
-Located in `factorlab.risk.RiskMetrics` and `factorlab.research.sota`:
+Located in `factorlab.risk.RiskMetrics` and `factorlab.research`:
 
 | Estimator | Call Signature | Methodology |
 | :--- | :--- | :--- |
 | **Sample & EWMA** | `RiskMetrics.covariance(R)`, `RiskMetrics.exponential_covariance(R, span=63)` | Classical sample covariance and exponentially weighted moving covariance. |
-| **Downside Semi-Covariance** | `RiskMetrics.semi_covariance(R, return_threshold=0.0)` | Lower-partial-moment downside co-movement matrix $\frac{1}{T-1}\mathbf{R}_{-}^{\top}\mathbf{R}_{-}$. |
+| **Downside Semi-Covariance** | `RiskMetrics.semi_covariance(R, return_thresh=0.0, ddof=0)` | Lower-partial-moment downside co-movement matrix $\frac{1}{T-\text{ddof}}\mathbf{R}_{-}^{\top}\mathbf{R}_{-}$. |
 | **Linear Shrinkage** | `RiskMetrics.ledoit_wolf(R)`, `RiskMetrics.oas(R)` | **Ledoit & Wolf (2004)** and **Chen et al. (2010)** Oracle Approximating Shrinkage. |
 | **Analytical Nonlinear Shrinkage** | `RiskMetrics.nonlinear_shrinkage(R)` | **Ledoit & Wolf (2020)** Hilbert-transform analytical nonlinear eigenvalue shrinkage. |
-| **QIS / LIS / GIS (2022)** | `qis_covariance(R)`, `lis_covariance(R)`, `gis_covariance(R)` | **Ledoit & Wolf (2022, *Bernoulli*)** Quadratic-, Linear-, and Geometric-Inverse Shrinkage with Pool-Adjacent-Violators (PAVA) isotonic smoothing and exact scale equivariance. Also available directly as `risk_estimator="qis_covariance"` inside optimizers. |
+| **QIS / LIS / GIS (2022)** | `qis_covariance(R)`, `lis_covariance(R)`, `gis_covariance(R)` | **Ledoit & Wolf (2022, *Bernoulli*)** Quadratic-, Linear-, and Geometric-Inverse Shrinkage with Pool-Adjacent-Violators (PAVA) isotonic smoothing and exact scale equivariance (`risk_estimator="qis_covariance"`). |
+| **PSD Gerber Co-Movement (2022)** | `gerber_statistic(R, threshold=0.5, variant="gs2")`, `gerber_covariance(R)` | **Gerber, Markowitz, Ernst et al. (2022 *JPM* & 2023)** thresholded concordance/discordance co-movement (`gs2`, `gs1`, `gs0`) filtering small return noise while preserving provable positive semi-definiteness and machine-precision scale equivariance (`risk_estimator="gerber_covariance"`). |
+| **Tail Co-Exceedance Contagion** | `tail_dependence_matrix(R, quantile=0.10, tail="lower")` | **Sibuya (1960) / Schmidt & Stadtmüller (2006)** PSD Gram-normalized pairwise crash (`lower`) and boom (`upper`) tail co-exceedance probabilities (`RiskMetrics.tail_dependence`). |
 | **Marchenko-Pastur RMT Denoising** | `RiskMetrics.denoised_covariance(R, detone=False)` | **López de Prado (2020)** Random Matrix Theory Marchenko-Pastur noise-bulk eigenvalue clipping with trace preservation and optional market-eigenmode detoning (`detone=True`). |
-| **Causal Turbulence Decomposition** | `RiskMetrics.turbulence_index(R, component=..., window_type="rolling", window_size=126)` | **Kritzman & Li (2010)** & **Kinlaw & Turkington (2013)** Mahalanobis `turbulence`, `correlation_surprise`, and `magnitude_surprise` ($\text{Turbulence}_t = \text{CorrSurprise}_t \times \text{MagSurprise}_t$) with per-step active-universe filtering free of future delisting lookahead. |
+| **Causal Turbulence Decomposition** | `RiskMetrics.turbulence_index(R, component=..., window_type="rolling", window_size=126)` | **Kritzman & Li (2010)** & **Kinlaw & Turkington (2013)** Mahalanobis `turbulence`, `correlation_surprise`, and `magnitude_surprise` ($\text{Turbulence}_t = \text{CorrSurprise}_t \times \text{MagSurprise}_t$) free of future delisting lookahead. |
+| **Statistical Jump Model Regimes** | `StatisticalJumpModel(n_states=2, jump_penalty=25.0)` | **Bemporad et al. (2018)**, **Nystrup et al. (2020)** & **Shu, Yu & Mulvey (2024)** $O(TK)$ Viterbi jump-penalized temporal clustering with deterministic Bull (`0`) $\to$ Bear (`K-1`) ordering, causal forward-filtered `transform()` / `predict_online()`, and `MultiIndex` `Pipeline` compatibility. |
 
 ---
 
@@ -236,12 +243,12 @@ Located in `factorlab.risk.RiskMetrics` and `factorlab.research.sota`:
 
 #### Portfolio Optimization Suite (`factorlab.portfolio.optimization`)
 
-All 12 optimizers inherit from `PortfolioOptimizerBase` (supporting `window_size`, `risk_estimator`, `vol_target`, `leverage`, and exact Euclidean capped-simplex box-bound projection) and can be instantiated directly or via `PortfolioOptimizer.create_optimizer(method, **kwargs)`:
+All **14** registered optimizers inherit from `PortfolioOptimizerBase` (supporting `window_size`, `risk_estimator` including `"qis_covariance"` and `"gerber_covariance"`, `vol_target`, `leverage`, and exact Euclidean capped-simplex box-bound projection) and can be instantiated directly or via `PortfolioOptimizer.create_optimizer(method, **kwargs)`:
 
 | Optimizer Class | Factory Key | Formulation & Features |
 | :--- | :--- | :--- |
 | `EqualWeighted` | `"equal_weighted"` | $1/N$ benchmark (when `signal=1`) or equal-risk-budget signal scaling ($s_i / N$). |
-| `InverseVolatility` | `"inverse_vol"` | Diagonal inverse standard deviation ($w_i \propto 1/\sigma_i$). |
+| `InverseVolatility` | `"inverse_volatility"` | Diagonal inverse standard deviation ($w_i \propto 1/\sigma_i$). |
 | `InverseVariance` | `"inverse_variance"` | Diagonal inverse variance ($w_i \propto 1/\sigma_i^2$). |
 | `SignalWeighted` | `"signal_weighted"` | Cross-sectional conviction-proportional long-short / long-only weights ($w_i = s_i / \sum_j \lvert s_j \rvert$). |
 | `MinVolOptimizer` | `"min_vol"` | Global Minimum Variance ($\min_{\mathbf{w}} \mathbf{w}^{\top}\boldsymbol{\Sigma}\mathbf{w}$) with box bounds (`min_weight`, `max_weight`) and dual CVXPY/SLSQP solvers. |
@@ -251,7 +258,9 @@ All 12 optimizers inherit from `PortfolioOptimizerBase` (supporting `window_size
 | `HERC` | `"herc"` | **Raffinot (2018)** Hierarchical Equal Risk Contribution supporting silhouette optimal gap clustering and `variance`, `std`, `cvar`, or `cdar` cluster risk measures. |
 | `NCO` | `"nco"` | **López de Prado (2019)** Nested Clustered Optimization (`min_var` or `max_sharpe` intra-/inter-cluster optimization with Marchenko-Pastur `denoise=True`). |
 | `CVaROptimizer` | `"cvar"` | **Rockafellar & Uryasev (2000)** linear/conic Conditional Value-at-Risk (`objective="min_cvar"` or `"mean_cvar"`, `confidence_level=0.95`, $L_1$ `turnover_penalty`). |
-| `MeanVarianceOptimizer` | `"mvo"` | Institutional MVO ($\max_{\mathbf{w}} \mathbf{w}^{\top}\boldsymbol{\mu} - \frac{\lambda}{2}\mathbf{w}^{\top}\boldsymbol{\Sigma}\mathbf{w} - \tau \lVert \mathbf{w} - \mathbf{w}_{t-1} \rVert_1$) with **Grinold-Kahn** implied return scaling ($\boldsymbol{\mu} = \text{IC} \cdot \boldsymbol{\sigma} \circ \mathbf{s}$), `fully_invested=True`, `dollar_neutral=True`, and O(1)-preconditioned analytical-Jacobian fallback. |
+| `CDaROptimizer` | `"cdar"` | **Chekhlov, Uryasev & Zabarankin (2005)** exact convex path-dependent Conditional Drawdown-at-Risk & Max-Drawdown LP (`objective="min_cdar"`, `"mean_cdar"`, or `"min_max_dd"`, `dollar_neutral`, $L_1$ `turnover_penalty`, dual `CLARABEL` + SciPy `HiGHS` solvers). |
+| `BlackLittermanOptimizer` | `"black_litterman"` | **Black & Litterman (1992)** / **He & Litterman (1999)** / **Idzorek (2005)** Bayesian factor-views optimizer combining equilibrium prior $\boldsymbol{\Pi} = \delta\boldsymbol{\Sigma}\mathbf{w}_{\text{eq}}$ with `"absolute"` or `"factor_characteristic"` views via singularity-free Woodbury/Kalman posterior $(\boldsymbol{\mu}_{\text{BL}}, \boldsymbol{\Sigma}_{\text{BL}})$. |
+| `MeanVarianceOptimizer` | `"mean_variance"` | Institutional MVO ($\max_{\mathbf{w}} \mathbf{w}^{\top}\boldsymbol{\mu} - \frac{\lambda}{2}\mathbf{w}^{\top}\boldsymbol{\Sigma}\mathbf{w} - \tau \lVert \mathbf{w} - \mathbf{w}_{t-1} \rVert_1$) with **Grinold-Kahn** implied return scaling ($\boldsymbol{\mu} = \text{IC} \cdot \boldsymbol{\sigma} \circ \mathbf{s}$), `fully_invested=True`, and `dollar_neutral=True`. |
 
 ---
 
@@ -260,7 +269,7 @@ All 12 optimizers inherit from `PortfolioOptimizerBase` (supporting `window_size
 Located in `factorlab.portfolio.cost_models`:
 
 - `FixedCommissionModel(rate=0.0002)`: Proportional brokerage/exchange fee on dollar traded notional ($\sum_i \lvert \Delta w_i \rvert \cdot V_t$).
-- `SpreadCostModel(spreads=..., default_spread=0.0004, half_spread_factor=0.5)`: Dynamic per-date, per-asset half-spread crossing cost driven directly by rolling `EDGE` or `HighLowSpreadEstimator` panels.
+- `SpreadCostModel(spreads=..., default_spread=0.0004, half_spread_factor=0.5)`: Dynamic per-date, per-asset half-spread crossing cost driven directly by rolling `EDGE`, `RollSpread`, or `HighLowSpreadEstimator` panels.
 - `SquareRootImpactModel(volatilities=..., adv=..., impact_coeff=0.10)`: **Almgren-Chriss** nonlinear market impact ($\eta \cdot \sigma_{i,t} \cdot \sqrt{Q_{i,t} / \text{ADV}_{i,t}} \cdot Q_{i,t}$, using unannualized daily volatility $\sigma_{i,t}$ and daily dollar ADV).
 - `FundingCostModel(rates=..., mode="short_borrow" | "perp_funding")`: Accrues daily short-stock borrow fees on short weights ($\sum_{w_i < 0} \lvert w_i \rvert r_{i,t}^{\text{borrow}} V_t$) or bilateral perpetual futures funding payments per bar inside `BacktestEngine`.
 - `CompositeCostModel([...])`: Combines arbitrary execution and holding cost models; `BacktestEngine` automatically splits trade-time execution models from per-bar holding/funding models.
@@ -272,7 +281,7 @@ Located in `factorlab.portfolio.cost_models`:
 - `Strategy(name, data_pipeline, optimizer, cost_model, rebal_freq)` (`factorlab.strategy`): Declarative blueprint decoupling research definitions from simulation mechanics.
 - `Rebalancer(config)` (`factorlab.execution`): Causal calendar & bar-cadence scheduler supporting `"daily"`, `"weekly"`, `"monday"`..`"sunday"` (with automatic market-holiday fallback), `"15th"`, `"month_start"`, `"month_end"` (strictly causal NYSE/24x7 business-day detection without peeking at future index timestamps), `"quarterly"`, `"yearly"`, or integer $k$-bar intervals.
 - `BacktestEngine(config, data, initial_capital=1_000_000.0, ann_factor=252)` (`factorlab.backtesting`):
-  - Fits stateful pipelines causally on the pre-evaluation warmup slice and calls `optimizer.fit(rolling_returns)` strictly on trailing $[t - W, t - 1]$ data.
+  - Fits stateful pipelines causally on the pre-evaluation warmup slice (automatically purging trailing unrealized $h$-period forward target rows for `IPCA`, `RandomFourierFeaturesRidge`, `SKLearnWrapper`, and fixed-window `OptimalICFactorCombiner`) and calls `optimizer.fit(rolling_returns)` strictly on trailing $[t - W, t - 1]$ data.
   - Freezes weights on halted/missing-price assets (`close` is `NaN`), deducts execution costs prior to return accrual, settles funding/short-borrow in cash equity without distorting share-notional weight drift, and guards against $\ge 100\%$ wipeout sign flips.
   - `run_backtest()` returns a dictionary containing `"account_value"`, `"returns"` (exact net return), `"gross_returns"`, `"pnl"`, `"funding_pnl"`, `"weights"` (post-drift held weights), `"target_weights"`, `"t-costs"`, and `"turnover"`.
 
@@ -290,6 +299,7 @@ Located in `factorlab.analytics` and `factorlab.research.sota`:
     - `deflated_sharpe_ratio(n_trials=M, sr_std=...)` (**DSR**, adjusting benchmark SR for expected maximum across $M$ trials via Euler-Mascheroni false-strategy theorem).
     - `minimum_track_record_length(returns, benchmark_sr=0.0, confidence=0.95)` (**MinTRL** in observations).
     - `probability_of_backtest_overfitting(returns_matrix, n_splits=8)` (**CSCV PBO**, computing exact rank-logit distribution across $\binom{S}{S/2}$ combinatorially symmetric partitions).
+    - `romano_wolf_stepdown(returns_matrix, benchmark_sr=0.0, n_boot=500, block_mean_len=10)` (**Romano & Wolf 2005, 2016** studentized **Politis-Romano** stationary block-bootstrap stepdown FWER $p$-values, Holm-Bonferroni FWER $p$-values, and **Harvey, Liu & Zhu 2016** BHY FDR $q$-values across correlated strategies).
 - **`Performance` (Multi-Factor Exposure & Exact Euler Attribution):**
   - `get_table(metrics="all" | "key_metrics" | "ratios" | "risks", rank_on="Sharpe ratio")`: Formatted summary tear-sheet table.
   - `compute_factor_exposure(factors_are_excess=True)`: Multivariate OLS factor betas, annualized alpha, and $R^2$.
@@ -433,13 +443,13 @@ FactorLab includes two full-featured, production-tested CLI research & backtesti
 - **10 Stages Covered:**
   1. Live `yfinance` ingestion & `+60d` SEC point-in-time panel construction (with optional `.csv.gz` `--cache-dir`).
   2. `Pipeline` feature engineering, `LiquidityFilter`, `Weights(lags=1)`, and bit-identical `RollingTransform(R2PCA)` train $\to$ OOS verification.
-  3. 28 alpha factors across all 8 non-crypto families + symmetric Löwdin cross-sectional `Orthogonalize` across 6 style sleeves (`Momentum`, `Value`, `Carry`, `Quality`, `Low-Risk`, `Reversal`).
+  3. **40** alpha factors across all 9 non-crypto families (including `OvernightMomentum`, `InformationDiscreteness`, `High52Week`, `DownsideBeta`, `PastorStambaughLiquidity`, `RollSpread`, `Salience`, and `Coskewness`) + symmetric Löwdin cross-sectional `Orthogonalize` across 6 style sleeves (`Momentum`, `Value`, `Carry`, `Quality`, `Low-Risk`, `Reversal`).
   4. Multi-horizon targets, `TripleBarrierLabels`, Newey-West Bartlett HAC IC tear-sheets (`h=21`), 5-quintile & Fama-French `2x3` (`Size x Momentum`) conditional double sorts, and dollar-neutral `FMP` replication.
-  5. Cross-sectional/time-series signals & Antonacci `DualSignal` blending.
-  6. `PurgedKFold`, `CombinatorialPurgedCV`, LARS `FeatureSelection`, ETF `granger_causality`, `PPCA`, walk-forward `Regression`, `SPCA` live tail forecasting, `Forecast`, `Classification`, and `strategy_param_grid_search`.
-  7. 11 covariance estimators (`Sample`, `EWMA`, `SemiCov`, `LedoitWolf`, `OAS`, `NonlinearLW2020`, `MarchenkoPastur`, `MP_Detoned`, `QIS/LIS/GIS LW2022`) benchmarked on OOS GMV volatility + causal rolling `turbulence_index`.
-  8. 12 `BacktestEngine` runs (`EqualWeighted`, `InverseVol`, `SignalWeighted`, `MinVol(QIS)`, `RiskParity(ERC)`, `MaxDiversification`, `HRP`, `HERC(CVaR)`, `NCO(Denoised)`, `CVaR(Mean-95%)`, `MVO(LongOnly-IC)`, `MVO(MktNeutral-LS)`) with `month_end` `Rebalancer` and `CompositeCostModel` (commission + dynamic `EDGE` spread + square-root impact + equity `short_borrow`).
-  9. Full `Metrics` tear-sheet vs. `SPY` & `^IRX` (`PSR`, `DSR`, `MinTRL`, `CSCV PBO`), 5-factor `Performance.risk_return_attribution`, and `FactorModel.fama_macbeth_regression`.
+  5. Cross-sectional/time-series signals, horizon-purged `OptimalICFactorCombiner`, and Antonacci `DualSignal` blending.
+  6. `PurgedKFold`, `CombinatorialPurgedCV`, **Kelly-Pruitt-Su (2019)** `IPCA`, **Kelly-Malamud-Zhou (2024)** `RandomFourierFeaturesRidge`, LARS `FeatureSelection`, ETF `granger_causality`, `PPCA`, walk-forward `Regression`, `SPCA` live tail forecasting, `Forecast`, `Classification`, and `strategy_param_grid_search`.
+  7. **12** covariance estimators (`Sample`, `EWMA`, `SemiCov`, `LedoitWolf`, `OAS`, `NonlinearLW2020`, `MarchenkoPastur`, `MP_Detoned`, `QIS/LIS/GIS LW2022`, `Gerber_GS2`) benchmarked on OOS GMV volatility + `tail_dependence_matrix`, causal rolling `turbulence_index`, and online `StatisticalJumpModel` SPY regimes.
+  8. **15** `BacktestEngine` runs (`EqualWeighted`, `InverseVol`, `SignalWeighted`, `MinVol(QIS)`, `MinVol(Gerber)`, `RiskParity(ERC)`, `MaxDiversification`, `HRP`, `HERC(CVaR)`, `NCO(Denoised)`, `CVaR(Mean-95%)`, `CDaR(Mean-95%)`, `BlackLitterman(IC)`, `MVO(LongOnly-IC)`, `MVO(MktNeutral-LS)`) with `month_end` `Rebalancer` and `CompositeCostModel` (commission + dynamic `EDGE` spread + square-root impact + equity `short_borrow`).
+  9. Full `Metrics` tear-sheet vs. `SPY` & `^IRX` (`PSR`, `DSR`, `MinTRL`, `CSCV PBO`, and **Romano-Wolf** stepdown FWER / **Harvey-Liu-Zhu** BHY FDR table), 5-factor `Performance.risk_return_attribution`, and `FactorModel.fama_macbeth_regression`.
   10. 6 publication-quality PNG charts saved to `--output-dir`.
 
 ```bash
@@ -453,14 +463,14 @@ python3 examples/equities_etf_end_to_end_yfinance.py \
 
 ### 7.2 Multi-Factor Digital-Asset Perpetuals & On-Chain Benchmark
 
-`examples/crypto_multifactor_benchmark.py` runs an end-to-end digital-asset perpetual futures and on-chain factor benchmark (`CryptoC4FactorSuite`, `EDGE` spread costs, perpetual funding settlement, `NCO`/`HRP`/`MVO`, and `PBO`/`DSR` evaluation) on local CSV panels or deterministic synthetic panels:
+`examples/crypto_multifactor_benchmark.py` runs an end-to-end digital-asset perpetual futures and on-chain factor benchmark (`CryptoC4FactorSuite`, `EDGE` spread costs, perpetual funding settlement, `NCO`/`HRP`/`MVO`, and `PBO`/`DSR` evaluation) on deterministic synthetic panels or local CSV panels:
 
 ```bash
-# Run on bundled Binance spot/perpetual datasets
+# Run on deterministic 24-asset synthetic perpetuals + on-chain panel
 python3 examples/crypto_multifactor_benchmark.py
 
-# Run on deterministic 24-asset synthetic perpetuals + on-chain panel
-python3 examples/crypto_multifactor_benchmark.py --synthetic
+# Run on bundled Binance spot/perpetual CSV datasets
+python3 examples/crypto_multifactor_benchmark.py --data-dir tests/datasets/data
 ```
 
 ---
@@ -473,8 +483,8 @@ factorlab/
 │   ├── equities_etf_end_to_end_yfinance.py   # 10-stage live yfinance US Equities & Style ETF showcase
 │   └── crypto_multifactor_benchmark.py       # Digital-asset perpetuals & C-4 multi-factor benchmark
 ├── src/factorlab/
-│   ├── analytics/                            # Metrics (PSR/DSR), Performance (Euler attribution), FactorModel (Fama-MacBeth)
-│   ├── backtesting/                          # Event-driven causal BacktestEngine
+│   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
+│   ├── backtesting/                          # Event-driven causal BacktestEngine (with forward-target horizon purging)
 │   ├── core/                                 # BaseTransform, Pipeline, Rolling/ExpandingTransform, R2PCA
 │   ├── data/universe/                        # LiquidityFilter
 │   ├── execution/                            # Causal holiday-aware Rebalancer
@@ -482,14 +492,14 @@ factorlab/
 │   │   ├── analysis/                         # Newey-West HAC IC, quantile returns/spreads, turnover, tearsheets
 │   │   └── library/                          # carry, liquidity, low_risk, reversal, size, skew, trend, value, volatility
 │   ├── features/                             # Betas, Residuals, Ratios + transforms/ (normalization, Lowdin orth, etc.)
-│   ├── learning/                             # PurgedKFold, CPCV, Regression, SPCA, Forecast, Classification, PPCA, TSA
+│   ├── learning/                             # IPCA, RandomFourierFeaturesRidge, PurgedKFold, CPCV, Regression, SPCA, PPCA, TSA
 │   ├── portfolio/
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, Composite
-│   │   └── optimization/                     # 12 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, MVO, ...)
-│   ├── research/sota.py                      # Ledoit-Wolf (2022) QIS/LIS/GIS, MinTRL, CSCV PBO, CryptoC4FactorSuite
-│   ├── risk/estimators/                      # RiskMetrics covariance shrinkage, MP denoising & causal Turbulence
-│   ├── signals/                              # ScoreSignal, Rank/QuantileSignal, DiscreteQuantileSignal, DualSignal
+│   │   └── optimization/                     # 14 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, ...)
+│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO) & regime.py (SJM)
+│   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
+│   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
 │   ├── strategy/                             # Declarative Strategy configuration
 │   ├── targets/                              # ForwardReturns, ExcessReturns, ResidualReturns, TripleBarrierLabels
 │   └── visualization/                        # Bundled fonts + plot_series, monthly_returns_heatmap, plot_bar/table/etc.
@@ -499,6 +509,7 @@ factorlab/
 │   ├── test_factorlab_v2_suite.py            # V2 optimizer, cost model, signal & target verification suite
 │   ├── test_factorlab_audit_fixes.py         # Multi-pass numerical, edge-case & invariance regression suite
 │   ├── test_factorlab_methodology_v3.py      # Causal rolling OOS, Euler attribution, HERC & HAC methodology suite
+│   ├── test_factorlab_sota_2026_extensions.py # 2026 SOTA factors, Gerber, SJM, CDaR, BL, IPCA, RFF & IC combiner suite
 │   └── test_yfinance_end_to_end_example.py   # Live yfinance 10-stage end-to-end integration test
 └── pyproject.toml
 ```
@@ -506,11 +517,13 @@ factorlab/
 ### Running the Verification Suite
 
 ```bash
-# Run the complete 273-test verification suite (including live yfinance integration)
+# Run the complete 279-test verification suite (including live yfinance integration)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
-# Run only the live yfinance US Equities & ETF end-to-end integration test
-OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests/test_yfinance_end_to_end_example.py -v
+# Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites
+OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest \
+    tests/test_factorlab_sota_2026_extensions.py \
+    tests/test_yfinance_end_to_end_example.py -v
 
 # Run core quantitative methodology & invariance suites
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest \
@@ -526,16 +539,28 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest \
 FactorLab's estimators, optimizers, and statistical tests implement peer-reviewed formulations from the quantitative finance literature:
 
 - **Amihud, Y. (2002).** *Illiquidity and stock returns: cross-section and time-series effects.* Journal of Financial Markets, 5(1), 31–56.
+- **Ang, A., Chen, J., & Xing, Y. (2006).** *Downside Risk (`DownsideBeta`).* Review of Financial Studies, 19(4), 1191–1239.
 - **Antonacci, G. (2014).** *Dual Momentum Investing: An Innovative Strategy for Higher Returns with Lower Risk.* McGraw-Hill.
 - **Ardia, D., Guidotti, E., & Kroencke, T. A. (2024).** *Efficient Estimation of Bid-Ask Spreads from Open, High, Low, and Close Prices (`EDGE`).* Journal of Financial Economics, 161, 103916.
 - **Bailey, D. H., & López de Prado, M. (2012).** *The Sharpe Ratio Efficient Frontier (`PSR` & `MinTRL`).* Journal of Risk, 15(2), 3–44.
 - **Bailey, D. H., & López de Prado, M. (2014).** *The Deflated Sharpe Ratio: Correcting for Selection Bias, Backtest Overfitting, and Non-Normality (`DSR`).* Journal of Portfolio Management, 40(5), 94–107.
 - **Bailey, D. H., Borwein, J., López de Prado, M., & Zhu, Q. J. (2017).** *The Probability of Backtest Overfitting (`CSCV PBO`).* Journal of Computational Finance, 20(4), 39–69.
 - **Bali, T. G., Cakici, N., & Whitelaw, R. F. (2011).** *Maxing out: Stocks as lotteries and the cross-section of expected returns.* Journal of Financial Economics, 99(2), 427–446.
+- **Black, F., & Litterman, R. (1992).** *Global Portfolio Optimization (`BlackLittermanOptimizer`).* Financial Analysts Journal, 48(5), 28–43.
+- **Chekhlov, A., Uryasev, S., & Zabarankin, M. (2005).** *Drawdown Measure in Portfolio Optimization (`CDaROptimizer`).* International Journal of Theoretical and Applied Finance, 8(1), 13–58.
 - **Choueifaty, Y., & Coignard, Y. (2008).** *Toward Maximum Diversification.* Journal of Portfolio Management, 35(1), 40–51.
 - **Corwin, S. A., & Schultz, P. (2012).** *A Simple Way to Estimate Bid-Ask Spreads from Daily High and Low Prices.* Journal of Finance, 67(2), 719–760.
+- **Cosemans, M., & Frehen, R. (2021).** *Salience theory and stock prices (`Salience`).* Journal of Financial Economics, 140(2), 460–483.
+- **Da, Z., Gurun, U. G., & Warachka, M. (2014).** *Frog in the Pan: Continuous Information and Momentum (`InformationDiscreteness`).* Review of Financial Studies, 27(7), 2171–2218.
 - **Fama, E. F., & MacBeth, J. D. (1973).** *Risk, Return, and Equilibrium: Empirical Tests.* Journal of Political Economy, 81(3), 607–636.
+- **George, T. J., & Hwang, C.-Y. (2004).** *The 52-Week High and Momentum Investing (`High52Week`).* Journal of Finance, 59(5), 2145–2176.
+- **Gerber, S., Markowitz, H., Ernst, P. A., Miao, Y., Javid, B., & Sargen, P. (2022).** *The Gerber Statistic: A Robust Co-Movement Measure for Portfolio Optimization (`gerber_statistic`, `gerber_covariance`).* Journal of Portfolio Management, 48(3), 87–102.
+- **Harvey, C. R., Liu, Y., & Zhu, H. (2016).** *... and the Cross-Section of Expected Returns (Multiple Testing & BHY FDR).* Review of Financial Studies, 29(1), 5–68.
+- **Harvey, C. R., & Siddique, A. (2000).** *Conditional Skewness in Asset Pricing Tests (`Coskewness`).* Journal of Finance, 55(3), 1263–1295.
 - **Huang, D., Jiang, F., Tong, G., Tu, J., & Zhou, G. (2022).** *Scaled PCA: A New Approach to Dimension Reduction (`SPCA`).* Management Science, 68(3), 1678–1695.
+- **Idzorek, T. M. (2005).** *A Step-by-Step Guide to the Black-Litterman Model: Incorporating User-Specified Confidence Levels.* Zephyr Associates.
+- **Kelly, B. T., Malamud, S., & Zhou, K. (2024).** *The Virtue of Complexity in Return Prediction (`RandomFourierFeaturesRidge`).* Journal of Finance, 79(1), 459–503.
+- **Kelly, B. T., Pruitt, S., & Su, Y. (2019).** *Characteristics are covariances: A unified model of risk and return (`IPCA`).* Journal of Financial Economics, 134(3), 501–524.
 - **Kinlaw, W., & Turkington, D. (2013).** *Correlation Surprise.* Journal of Asset Management, 14(6), 385–399.
 - **Klein, R. F., & Chow, V. (2013).** *Orthogonalized Factors and Systematic Risk Decompositions (Symmetric Löwdin Orthogonalization).* Quarterly Review of Economics and Finance, 53(2), 175–187.
 - **Kritzman, M., & Li, Y. (2010).** *Skulls, Financial Turbulence, and Risk Management.* Financial Analysts Journal, 66(5), 30–41.
@@ -546,8 +571,14 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **López de Prado, M. (2018).** *Advances in Financial Machine Learning* (Triple-Barrier Method, Purged K-Fold, CPCV). Wiley.
 - **López de Prado, M. (2019).** *A Robust Estimator of the Efficient Frontier (`NCO`).* SSRN Working Paper 3469961.
 - **López de Prado, M. (2020).** *Machine Learning for Asset Managers* (Marchenko-Pastur RMT Denoising & Detoning). Cambridge University Press.
+- **Lou, D., Polk, C., & Skouras, S. (2019).** *A Tug of War: Overnight Versus Intraday Expected Returns (`OvernightMomentum`).* Journal of Financial Economics, 134(1), 192–213.
+- **Pástor, L., & Stambaugh, R. F. (2003).** *Liquidity Risk and Expected Stock Returns (`PastorStambaughLiquidity`).* Journal of Political Economy, 111(3), 642–685.
+- **Qian, E. E., Hua, R. H., & Sorensen, E. H. (2007).** *Quantitative Equity Portfolio Management: Modern Techniques and Applications* (`OptimalICFactorCombiner`). Chapman & Hall/CRC.
 - **Raffinot, T. (2018).** *The Hierarchical Equal Risk Contribution Portfolio (`HERC`).* SSRN Working Paper 3237540.
 - **Rockafellar, R. T., & Uryasev, S. (2000).** *Optimization of Conditional Value-at-Risk (`CVaR`).* Journal of Risk, 2(3), 21–41.
+- **Roll, R. (1984).** *A Simple Implicit Measure of the Effective Bid-Ask Spread in an Efficient Market (`RollSpread`).* Journal of Finance, 39(4), 1127–1139.
+- **Romano, J. P., & Wolf, M. (2005, 2016).** *Exact and Approximate Stepdown Methods for Multiple Hypothesis Testing (`romano_wolf_stepdown`).* Journal of the American Statistical Association, 100(469), 94–108; Statistics & Probability Letters, 113, 38–40.
+- **Shu, Y., Yu, C., & Mulvey, J. M. (2024).** *Downside Risk Reduction Using Regime-Switching Signals: A Statistical Jump Model Approach (`StatisticalJumpModel`).* Journal of Asset Management, 25, 493–507.
 - **Spinu, F. (2013).** *An Algorithm for Computing Risk Parity Weights.* SSRN Working Paper 2297383.
 - **Tipping, M. E., & Bishop, C. M. (1999).** *Probabilistic Principal Component Analysis (`PPCA`).* Journal of the Royal Statistical Society: Series B, 61(3), 611–622.
 - **Treynor, J. L., & Black, F. (1973).** *How to Use Security Analysis to Improve Portfolio Selection (Appraisal Ratio).* Journal of Business, 46(1), 66–86.

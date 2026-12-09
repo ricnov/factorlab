@@ -387,8 +387,8 @@ def run_all_tests():
     outer_c.update_market_state(date=dts_c[1])
     assert np.isclose(outer_c.compute_cost(pd.Series({"A": 0.0}), pd.Series({"A": 1.0}), pd.Series({"A": 100.0}), 1000.0), 2.0, atol=1e-9)
     assert np.isnan(PortfolioSort.newey_west_tstat(pd.Series([0.01] * 50)))
-    assert len(PortfolioOptimizer.available_methods()) == 12
-    print("[PASS 20/22] Pass 9 Oracle B (nested CompositeCostModel, NW constant guard, 12-method PortfolioOptimizer factory)")
+    assert len(PortfolioOptimizer.available_methods()) == 14
+    print("[PASS 20/22] Pass 9 Oracle B (nested CompositeCostModel, NW constant guard, 14-method PortfolioOptimizer factory)")
     # 21. Pass 10 Combinatorial Suite: NaN/inf signals in MVO, HERC 1e-5 scale invariance, Metrics -100% rolling wipeout & inf rf, unsorted Regression/Classification, PurgedKFold(h=0,e=0) ~False fix, PSD detone_corr
     sig_ni = pd.Series({R_cl.columns[0]: np.nan, R_cl.columns[1]: 0.01, R_cl.columns[2]: -0.01, R_cl.columns[3]: np.inf, R_cl.columns[4]: -np.inf, R_cl.columns[5]: 0.005})
     w_mvo_ni = MeanVarianceOptimizer(risk_aversion=2.0, turnover_penalty=0.005, min_weight=-0.3, max_weight=0.3, dollar_neutral=True).fit(R_cl.iloc[:, :6]).transform(sig_ni, pd.Series(np.nan, index=R_cl.columns[:6]))

@@ -1,11 +1,14 @@
 import pandas as pd
-from typing import Optional, Union
+from typing import Optional, Union, Dict, Type, ClassVar
+from factorlab.core.base_transform import BaseTransform
 from factorlab.factors.base import Factor
 from factorlab.factors.library.skew.skewness import Skew as SkewnessFactor
 from factorlab.factors.library.skew._max import Max
 from factorlab.factors.library.skew._min import Min
 from factorlab.factors.library.skew.max_min import MaxMin
 from factorlab.factors.library.skew.idio_skew import ISkew
+from factorlab.factors.library.skew.salience import Salience
+from factorlab.factors.library.skew.coskewness import Coskewness
 
 
 class Skew(Factor):
@@ -17,11 +20,40 @@ class Skew(Factor):
 
     Parameters
     ----------
-    method: str, {'skew', 'max', 'min', 'max_min'}, default 'skew'
+    method: str, {'skew', 'max', 'min', 'max_min', 'idio_skew', 'salience', 'coskewness'}, default 'skew'
         The skew factor method to compute.
     **kwargs:
         Additional keyword arguments to pass to the specific skew factor class.
     """
+
+    _METHOD_MAP: ClassVar[Dict[str, Type[BaseTransform]]] = {
+        'skew': SkewnessFactor,
+        'max': Max,
+        'min': Min,
+        'max_min': MaxMin,
+        'idio_skew': ISkew,
+        'salience': Salience,
+        'coskewness': Coskewness,
+    }
+
+    @classmethod
+    def get_factor_metadata(cls) -> pd.DataFrame:
+        data = []
+        for alias, factor_class in cls._METHOD_MAP.items():
+            try:
+                factor_instance = factor_class()
+                data.append({
+                    'Alias': alias,
+                    'Class': factor_class.__name__,
+                    'Description': factor_instance.description,
+                })
+            except Exception as e:
+                data.append({
+                    'Alias': alias,
+                    'Class': factor_class.__name__,
+                    'Description': f'Instantiation Failed: {e}',
+                })
+        return pd.DataFrame(data).set_index('Alias')
 
     def __init__(self,
                  method: str = 'skew',
@@ -29,21 +61,13 @@ class Skew(Factor):
         super().__init__(name='Skew', description='A factory for various skew factors.', category='Skew')
         self.method = method
         self.kwargs = kwargs
+        self._method_map = self._METHOD_MAP
 
-        # Map method names to their corresponding factor classes
-        self._method_map = {
-            'skew': SkewnessFactor,
-            'max': Max,
-            'min': Min,
-            'max_min': MaxMin,
-            'idio_skew': ISkew
-        }
-
-        if self.method not in self._method_map:
+        if self.method not in self._METHOD_MAP:
             raise ValueError(f"Invalid skew factor method. "
-                             f"Method must be one of: {list(self._method_map.keys())}")
+                             f"Method must be one of: {list(self._METHOD_MAP.keys())}")
 
-        skew_class = self._method_map[self.method]
+        skew_class = self._METHOD_MAP[self.method]
         self._factor: Factor = skew_class(**self.kwargs)
 
     @property

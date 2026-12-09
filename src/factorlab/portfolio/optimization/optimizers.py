@@ -8,6 +8,8 @@ Registers HRP, HERC, NCO, and CVaROptimizer alongside the existing V2 optimizers
 from typing import Dict, List, Type
 
 from factorlab.portfolio.optimization.base import PortfolioOptimizerBase
+from factorlab.portfolio.optimization.black_litterman import BlackLittermanOptimizer
+from factorlab.portfolio.optimization.cdar import CDaROptimizer
 from factorlab.portfolio.optimization.cvar import CVaROptimizer
 from factorlab.portfolio.optimization.equal_weighted import EqualWeighted
 from factorlab.portfolio.optimization.herc import HERC
@@ -34,10 +36,12 @@ class PortfolioOptimizer:
         "risk_parity": RiskParity,
         "max_diversification": MaxDiversification,
         "mean_variance": MeanVarianceOptimizer,
+        "black_litterman": BlackLittermanOptimizer,
         "hrp": HRP,
         "herc": HERC,
         "nco": NCO,
         "cvar": CVaROptimizer,
+        "cdar": CDaROptimizer,
     }
 
     @classmethod

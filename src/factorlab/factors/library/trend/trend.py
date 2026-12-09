@@ -19,6 +19,9 @@ from factorlab.factors.library.trend.triple_ewma_diff import TripleEWMADifferenc
 from factorlab.factors.library.trend.energy import Energy
 from factorlab.factors.library.trend.snr import SNR
 from factorlab.factors.library.trend.adx import ADX
+from factorlab.factors.library.trend.overnight_momentum import OvernightMomentum
+from factorlab.factors.library.trend.fip import InformationDiscreteness
+from factorlab.factors.library.trend.high_52w import High52Week
 
 
 class Trend(Factor):
@@ -30,8 +33,11 @@ class Trend(Factor):
 
     Parameters
     ----------
-    method: str, {'breakout', 'price_mom', 'ewma'}, default 'breakout'
-        The trend factor method to compute.
+    method: str, default 'price_momentum'
+        The trend factor method to compute (e.g., `'price_momentum'`, `'breakout'`, `'ewma'`,
+        `'divergence'`, `'time_trend'`, `'price_acceleration'`, `'alpha_momentum'`, `'idio_ewma'`,
+        `'rsi'`, `'stochastic'`, `'intensity'`, `'mw_difference'`, `'triple_ewma_diff'`,
+        `'energy'`, `'snr'`, `'adx'`, `'overnight_momentum'`, `'fip'`, `'high_52w'`).
     **kwargs:
         Additional keyword arguments to pass to the specific trend factor class.
 
@@ -54,7 +60,11 @@ class Trend(Factor):
         'triple_ewma_diff': TripleEWMADifference,
         'energy': Energy,
         'snr': SNR,
-        'adx': ADX
+        'adx': ADX,
+        'overnight_momentum': OvernightMomentum,
+        'fip': InformationDiscreteness,
+        'information_discreteness': InformationDiscreteness,
+        'high_52w': High52Week,
     }
 
     @classmethod
