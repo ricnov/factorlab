@@ -1,6 +1,6 @@
 import numpy as np
 import pandas as pd
-from factorlab.portfolio.cost_models.base import CostModelBase
+from factorlab.portfolio.cost_models.base import CostModelBase, aligned_weight_arrays, skipna_sum, values_on
 
 
 class FixedCommissionModel(CostModelBase):
@@ -45,13 +45,12 @@ class FixedCommissionModel(CostModelBase):
         """
 
         # 1. Align weights (union of all assets present in either series)
-        aligned_weights = pd.concat([current_weights, target_weights], axis=1).fillna(0)
-        old_w = aligned_weights.iloc[:, 0]
-        new_w = aligned_weights.iloc[:, 1]
+        _, old_w, new_w = aligned_weight_arrays(current_weights, target_weights, drop_inf=False)
 
         # 2. Turnover is the absolute change in weights (buys and sells)
         # Turnover is dimensionless (a fraction of the portfolio)
-        turnover_fraction = (new_w - old_w).abs().sum()
+        with np.errstate(all="ignore"):
+            turnover_fraction = np.float64(skipna_sum(np.abs(new_w - old_w)))
 
         # 3. Cost as a fraction of portfolio value
         fractional_cost = turnover_fraction * self.rate
@@ -94,17 +93,19 @@ class PerTradeCommissionModel(CostModelBase):
     def compute_cost(self, current_weights: pd.Series, target_weights: pd.Series, prices: pd.Series, portfolio_value: float) -> float:
         if portfolio_value <= 0.0:
             return 0.0
-        aligned = pd.concat([current_weights, target_weights], axis=1).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-        notional = (aligned.iloc[:, 1] - aligned.iloc[:, 0]).abs() * float(portfolio_value)
+        index, old_w, new_w = aligned_weight_arrays(current_weights, target_weights)
+        notional = np.abs(new_w - old_w) * float(portfolio_value)
         traded = notional > self.min_trade_notional
         if not traded.any():
             return 0.0
         fee = self.rate * notional
         if self.per_share > 0.0 and isinstance(prices, pd.Series):
-            px = prices.reindex(notional.index).astype(float)
-            shares = (notional / px.where(px > 0.0)).fillna(0.0)
+            px = values_on(prices, index)
+            with np.errstate(all="ignore"):
+                shares = notional / np.where(px > 0.0, px, np.nan)
+            shares = np.where(np.isnan(shares), 0.0, shares)
             fee = np.maximum(fee, self.per_share * shares)
         fee = np.maximum(fee, self.min_fee)
         if self.max_fee_rate is not None:
             fee = np.minimum(fee, self.max_fee_rate * notional)
-        return float(fee[traded].sum())
+        return skipna_sum(fee[traded])

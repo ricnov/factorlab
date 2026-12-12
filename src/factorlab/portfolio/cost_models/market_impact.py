@@ -21,7 +21,13 @@ from warnings import warn
 import numpy as np
 import pandas as pd
 
-from factorlab.portfolio.cost_models.base import CostModelBase
+from factorlab.portfolio.cost_models.base import (
+    CostModelBase,
+    aligned_weight_arrays,
+    clip_values,
+    skipna_sum,
+    values_on,
+)
 
 
 class SquareRootImpactModel(CostModelBase):
@@ -109,15 +115,15 @@ class SquareRootImpactModel(CostModelBase):
             self._current_adv = prior.iloc[-1] if not prior.empty else pd.Series(dtype=float)
 
     @staticmethod
-    def _resolve_vector(
+    def _resolve_values(
         assets: pd.Index,
         override: Optional[Union[float, pd.Series]],
         current_state: Optional[Union[float, pd.Series]],
         stored: Optional[Union[float, pd.Series, pd.DataFrame]],
-        default_val: float,
         prices: Optional[pd.Series],
         date: Optional[pd.Timestamp],
-    ) -> pd.Series:
+    ) -> np.ndarray:
+        """Market state aligned to `assets` as a float array, NaN where no finite value is available."""
         source = override if override is not None else current_state
         if source is None:
             if isinstance(stored, pd.DataFrame):
@@ -133,32 +139,26 @@ class SquareRootImpactModel(CostModelBase):
                 source = stored
 
         if source is None:
-            return pd.Series(default_val, index=assets, dtype=float)
+            return np.full(len(assets), np.nan, dtype=float)
         if np.isscalar(source):
-            val = float(source) if np.isfinite(source) else default_val
-            return pd.Series(val, index=assets, dtype=float)
+            return np.full(len(assets), float(source) if np.isfinite(source) else np.nan, dtype=float)
         if isinstance(source, pd.Series):
-            return source.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(default_val)
+            raw = values_on(source, assets)
+            return np.where(np.isfinite(raw), raw, np.nan)
         raise TypeError(f"Unsupported market state type: {type(source)}")
 
-    def _warn_missing_inputs(self, traded: pd.Series, volatilities, adv, prices, date) -> None:
-        """Warns once when traded assets fall back to default volatility/ADV although data was supplied."""
-        if self._warned_default:
-            return
-        msgs = []
-        for label, override, state, stored, dflt in (
-            ("volatility", volatilities, self._current_vol, self.volatilities, self.default_volatility),
-            ("ADV", adv, self._current_adv, self.adv, self.default_adv),
-        ):
-            if override is None and state is None and stored is None:
-                continue
-            raw = self._resolve_vector(traded.index, override, state, stored, np.nan, prices, date)
-            n_miss = int((raw.isna() & (traded > 0.0)).sum())
-            if n_miss > 0:
-                msgs.append(f"{n_miss} traded asset(s) have no {label} data (default {dflt:g} used)")
-        if msgs:
-            self._warned_default = True
-            warn("SquareRootImpactModel: " + "; ".join(msgs) + ". This warning is shown once.", RuntimeWarning)
+    @staticmethod
+    def _resolve_vector(
+        assets: pd.Index,
+        override: Optional[Union[float, pd.Series]],
+        current_state: Optional[Union[float, pd.Series]],
+        stored: Optional[Union[float, pd.Series, pd.DataFrame]],
+        default_val: float,
+        prices: Optional[pd.Series],
+        date: Optional[pd.Timestamp],
+    ) -> pd.Series:
+        raw = SquareRootImpactModel._resolve_values(assets, override, current_state, stored, prices, date)
+        return pd.Series(np.where(np.isnan(raw), default_val, raw), index=assets, dtype=float)
 
     def compute_cost(
         self,
@@ -173,32 +173,46 @@ class SquareRootImpactModel(CostModelBase):
         if portfolio_value <= 0.0:
             return 0.0
 
-        aligned = pd.concat([current_weights, target_weights], axis=1).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-        trade_notional = (aligned.iloc[:, 1] - aligned.iloc[:, 0]).abs() * float(portfolio_value)
-        if not (trade_notional > 0.0).any():
+        index, old_w, new_w = aligned_weight_arrays(current_weights, target_weights)
+        trade_notional = np.abs(new_w - old_w) * float(portfolio_value)
+        traded = trade_notional > 0.0
+        if not traded.any():
             return 0.0
 
-        self._warn_missing_inputs(trade_notional, volatilities, adv, prices, date)
-        vol_vec = self._resolve_vector(
-            trade_notional.index, volatilities, self._current_vol, self.volatilities,
-            self.default_volatility, prices, date,
-        ).clip(lower=0.0)
-        adv_vec = self._resolve_vector(
-            trade_notional.index, adv, self._current_adv, self.adv,
-            self.default_adv, prices, date,
-        ).clip(lower=self.min_adv)
+        raw_vol = self._resolve_values(index, volatilities, self._current_vol, self.volatilities, prices, date)
+        raw_adv = self._resolve_values(index, adv, self._current_adv, self.adv, prices, date)
 
-        participation = trade_notional / adv_vec
-        if self.max_participation is not None:
-            exceeded = participation > self.max_participation
-            if exceeded.any():
-                warn(f"SquareRootImpactModel: {int(exceeded.sum())} asset(s) exceeded max_participation={self.max_participation:.2%}; capping.")
-            participation = participation.clip(upper=self.max_participation)
+        # Warn once when traded assets fall back to default volatility/ADV although data was supplied
+        if not self._warned_default:
+            msgs = []
+            for label, raw, override, state, stored, dflt in (
+                ("volatility", raw_vol, volatilities, self._current_vol, self.volatilities, self.default_volatility),
+                ("ADV", raw_adv, adv, self._current_adv, self.adv, self.default_adv),
+            ):
+                if override is None and state is None and stored is None:
+                    continue
+                n_miss = int((np.isnan(raw) & traded).sum())
+                if n_miss > 0:
+                    msgs.append(f"{n_miss} traded asset(s) have no {label} data (default {dflt:g} used)")
+            if msgs:
+                self._warned_default = True
+                warn("SquareRootImpactModel: " + "; ".join(msgs) + ". This warning is shown once.", RuntimeWarning)
 
-        temp_impact = self.impact_coeff * vol_vec * np.power(participation, self.exponent)
-        # Almgren-Chriss (2001) linear permanent impact average execution shortfall = 0.5 * gamma * sigma * pi
-        perm_impact = 0.5 * self.permanent_impact_coeff * vol_vec * participation
-        return float((trade_notional * (temp_impact + perm_impact)).sum())
+        vol_vec = clip_values(np.where(np.isnan(raw_vol), self.default_volatility, raw_vol), lower=0.0)
+        adv_vec = clip_values(np.where(np.isnan(raw_adv), self.default_adv, raw_adv), lower=self.min_adv)
+
+        with np.errstate(all="ignore"):
+            participation = trade_notional / adv_vec
+            if self.max_participation is not None:
+                exceeded = participation > self.max_participation
+                if exceeded.any():
+                    warn(f"SquareRootImpactModel: {int(exceeded.sum())} asset(s) exceeded max_participation={self.max_participation:.2%}; capping.")
+                participation = clip_values(participation, upper=self.max_participation)
+
+            temp_impact = self.impact_coeff * vol_vec * np.power(participation, self.exponent)
+            # Almgren-Chriss (2001) linear permanent impact average execution shortfall = 0.5 * gamma * sigma * pi
+            perm_impact = 0.5 * self.permanent_impact_coeff * vol_vec * participation
+            return skipna_sum(trade_notional * (temp_impact + perm_impact))
 
 
 class CompositeCostModel(CostModelBase):

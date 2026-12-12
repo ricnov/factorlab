@@ -15,7 +15,13 @@ from warnings import warn
 import numpy as np
 import pandas as pd
 
-from factorlab.portfolio.cost_models.base import CostModelBase
+from factorlab.portfolio.cost_models.base import (
+    CostModelBase,
+    aligned_weight_arrays,
+    clip_values,
+    skipna_sum,
+    values_on,
+)
 
 
 class SpreadCostModel(CostModelBase):
@@ -70,13 +76,14 @@ class SpreadCostModel(CostModelBase):
                 prior = self.spreads.loc[:date]
                 self._current_spreads = prior.iloc[-1] if not prior.empty else pd.Series(dtype=float)
 
-    def _resolve_spreads(
+    def _resolve_spread_values(
         self,
         assets: pd.Index,
         prices: Optional[pd.Series],
         spreads_override: Optional[Union[float, pd.Series]] = None,
         date: Optional[pd.Timestamp] = None,
-    ) -> pd.Series:
+    ):
+        """Returns `(spreads, missing)` as arrays aligned to `assets`; `missing` is None unless per-asset data was used."""
         source = spreads_override if spreads_override is not None else self._current_spreads
         if source is None:
             if isinstance(self.spreads, pd.DataFrame):
@@ -91,19 +98,32 @@ class SpreadCostModel(CostModelBase):
             else:
                 source = self.spreads
 
+        missing = None
         if source is None:
-            resolved = pd.Series(self.default_spread, index=assets, dtype=float)
+            resolved = np.full(len(assets), self.default_spread, dtype=float)
         elif np.isscalar(source):
             val = float(source) if np.isfinite(source) else self.default_spread
-            resolved = pd.Series(val, index=assets, dtype=float)
+            resolved = np.full(len(assets), val, dtype=float)
         elif isinstance(source, pd.Series):
-            raw = source.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan)
-            self._last_missing = raw.isna()
-            resolved = raw.fillna(self.default_spread)
+            raw = values_on(source, assets)
+            missing = ~np.isfinite(raw)
+            resolved = np.where(missing, self.default_spread, raw)
         else:
             raise TypeError(f"Unsupported spreads type: {type(source)}")
 
-        return resolved.clip(lower=self.min_spread, upper=self.max_spread)
+        return clip_values(resolved, lower=self.min_spread, upper=self.max_spread), missing
+
+    def _resolve_spreads(
+        self,
+        assets: pd.Index,
+        prices: Optional[pd.Series],
+        spreads_override: Optional[Union[float, pd.Series]] = None,
+        date: Optional[pd.Timestamp] = None,
+    ) -> pd.Series:
+        resolved, missing = self._resolve_spread_values(assets, prices, spreads_override, date)
+        if missing is not None:
+            self._last_missing = pd.Series(missing, index=assets)
+        return pd.Series(resolved, index=assets, dtype=float)
 
     def compute_cost(
         self,
@@ -116,18 +136,20 @@ class SpreadCostModel(CostModelBase):
     ) -> float:
         if portfolio_value <= 0.0:
             return 0.0
-        aligned = pd.concat([current_weights, target_weights], axis=1).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-        turnover = (aligned.iloc[:, 1] - aligned.iloc[:, 0]).abs()
+        index, old_w, new_w = aligned_weight_arrays(current_weights, target_weights)
+        turnover = np.abs(new_w - old_w)
         self._last_missing = None
-        spread_vec = self._resolve_spreads(assets=turnover.index, prices=prices, spreads_override=spreads, date=date)
-        if self._last_missing is not None and not self._warned_default:
-            n_miss = int((self._last_missing & (turnover > 0.0)).sum())
-            if n_miss > 0:
-                self._warned_default = True
-                warn(
-                    f"SpreadCostModel: {n_miss} traded asset(s) have no spread data; using "
-                    f"default_spread={self.default_spread}. This warning is shown once.",
-                    RuntimeWarning,
-                )
+        spread_vec, missing = self._resolve_spread_values(index, prices, spreads_override=spreads, date=date)
+        if missing is not None:
+            self._last_missing = pd.Series(missing, index=index)
+            if not self._warned_default:
+                n_miss = int((missing & (turnover > 0.0)).sum())
+                if n_miss > 0:
+                    self._warned_default = True
+                    warn(
+                        f"SpreadCostModel: {n_miss} traded asset(s) have no spread data; using "
+                        f"default_spread={self.default_spread}. This warning is shown once.",
+                        RuntimeWarning,
+                    )
         effective_rate = self.half_spread_factor * spread_vec + self.commission_rate
-        return float((turnover * effective_rate).sum() * float(portfolio_value))
+        return float(skipna_sum(turnover * effective_rate) * float(portfolio_value))

@@ -173,6 +173,19 @@ class PortfolioOptimizerBase(BaseTransform):
                     )
                     self.cvar_ = float(tot / max(k_tail, 1e-12))
 
+    @staticmethod
+    def _finite_or_zero(weights: pd.Series) -> pd.Series:
+        """Float copy of `weights` with NaN and +/-inf set to 0, i.e. astype(float) -> replace(inf) -> fillna(0) in one pass."""
+        values = weights.to_numpy(dtype=float, na_value=np.nan)
+        return pd.Series(np.where(np.isfinite(values), values, 0.0), index=weights.index, name=weights.name)
+
+    @classmethod
+    def _signals_on(cls, signals: pd.Series, assets) -> pd.Series:
+        """Signals aligned to `assets` as floats with NaN and +/-inf set to 0 (no reindex when already aligned)."""
+        if signals.index.tolist() != list(assets):
+            signals = signals.reindex(assets)
+        return cls._finite_or_zero(signals)
+
     def transform(
         self,
         signals: Optional[pd.Series] = None,
@@ -182,7 +195,10 @@ class PortfolioOptimizerBase(BaseTransform):
             raise RuntimeError(f"{self.name} must be fitted before transformation.")
 
         raw_weights = self._compute_weights(self.estimators, signals, current_weights)
-        target_weights = raw_weights.astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        if isinstance(raw_weights, pd.Series):
+            target_weights = self._finite_or_zero(raw_weights)
+        else:
+            target_weights = raw_weights.astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
 
         gross = float(target_weights.abs().sum())
         if gross <= 1e-12:
