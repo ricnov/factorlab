@@ -1,0 +1,227 @@
+"""
+Small dependency-free HTTP layer shared by the free data sources.
+
+It adds the three things every public data endpoint needs and none of them
+provide: an on-disk cache (so a research run does not re-download the same
+file), a polite rate limit (SEC EDGAR allows at most 10 requests per second),
+and retries with backoff on transient failures.
+
+Only the standard library is used, so the data layer adds no dependency.
+"""
+from __future__ import annotations
+
+import gzip
+import hashlib
+import json
+import os
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from typing import Any, Callable, Dict, Mapping, Optional, Union
+
+__all__ = [
+    "DataSourceError",
+    "DataNotFoundError",
+    "HttpClient",
+    "default_cache_dir",
+]
+
+CACHE_DIR_ENV = "FACTORLAB_CACHE_DIR"
+
+#: ``transport(url, headers, timeout) -> bytes``. Tests inject one to run offline.
+Transport = Callable[[str, Mapping[str, str], float], bytes]
+
+
+class DataSourceError(RuntimeError):
+    """A free data source could not be reached or returned something unusable."""
+
+
+class DataNotFoundError(DataSourceError):
+    """The source answered, but has nothing at this address (HTTP 404)."""
+
+
+def default_cache_dir() -> Path:
+    """``$FACTORLAB_CACHE_DIR`` if set, otherwise ``~/.cache/factorlab``."""
+    env = os.environ.get(CACHE_DIR_ENV)
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".cache" / "factorlab"
+
+
+def _urllib_transport(url: str, headers: Mapping[str, str], timeout: float) -> bytes:
+    request = urllib.request.Request(url, headers=dict(headers))
+    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 (https only, see HttpClient.get)
+        payload = response.read()
+        if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
+            payload = gzip.decompress(payload)
+    return payload
+
+
+class HttpClient:
+    """
+    Cached, rate-limited, retrying HTTP GET client.
+
+    Parameters
+    ----------
+    user_agent : str, optional
+        Sent as the ``User-Agent`` header. Some sources (SEC EDGAR) refuse
+        requests without one that identifies the caller.
+    cache_dir : str, Path, False or None
+        Where responses are stored. ``None`` uses :func:`default_cache_dir`;
+        ``False`` disables the cache.
+    min_interval : float
+        Minimum number of seconds between two network requests.
+    timeout : float
+        Per-request timeout in seconds.
+    max_retries : int
+        Attempts made on transient failures (HTTP 429/5xx, connection errors).
+    backoff : float
+        Base of the exponential backoff between attempts, in seconds.
+    transport : callable, optional
+        ``transport(url, headers, timeout) -> bytes``. Replaces the network,
+        which is how the test-suite runs offline.
+    """
+
+    _RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
+
+    def __init__(
+        self,
+        user_agent: Optional[str] = None,
+        cache_dir: Union[str, Path, bool, None] = None,
+        min_interval: float = 0.0,
+        timeout: float = 60.0,
+        max_retries: int = 4,
+        backoff: float = 1.0,
+        transport: Optional[Transport] = None,
+    ):
+        if max_retries < 1:
+            raise ValueError("max_retries must be >= 1.")
+        if min_interval < 0:
+            raise ValueError("min_interval must be >= 0.")
+        self.user_agent = user_agent
+        if cache_dir is False:
+            self.cache_dir: Optional[Path] = None
+        elif cache_dir is None or cache_dir is True:
+            self.cache_dir = default_cache_dir()
+        else:
+            self.cache_dir = Path(cache_dir).expanduser()
+        self.min_interval = float(min_interval)
+        self.timeout = float(timeout)
+        self.max_retries = int(max_retries)
+        self.backoff = float(backoff)
+        self._transport: Transport = transport or _urllib_transport
+        self._lock = threading.Lock()
+        self._last_request = 0.0
+        self.n_requests = 0  # network requests actually made (cache hits excluded)
+
+    # ------------------------------------------------------------------ cache
+    def cache_path(self, url: str) -> Optional[Path]:
+        """File a response for ``url`` is cached in, or ``None`` when caching is off."""
+        if self.cache_dir is None:
+            return None
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.netloc.replace(":", "_") or "local"
+        stem = Path(parsed.path).name or "index"
+        stem = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in stem)[:80]
+        digest = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+        return self.cache_dir / host / f"{digest}_{stem}"
+
+    @staticmethod
+    def _is_fresh(path: Path, max_age: Optional[float]) -> bool:
+        if not path.is_file():
+            return False
+        if max_age is None:
+            return True
+        return (time.time() - path.stat().st_mtime) <= float(max_age)
+
+    # ---------------------------------------------------------------- network
+    def _throttle(self) -> None:
+        with self._lock:
+            wait = self.min_interval - (time.monotonic() - self._last_request)
+            if wait > 0:
+                time.sleep(wait)
+            self._last_request = time.monotonic()
+            self.n_requests += 1
+
+    def _fetch(self, url: str, headers: Mapping[str, str]) -> bytes:
+        last_error: Optional[BaseException] = None
+        for attempt in range(self.max_retries):
+            self._throttle()
+            try:
+                return self._transport(url, headers, self.timeout)
+            except urllib.error.HTTPError as exc:
+                if exc.code == 404:
+                    raise DataNotFoundError(f"Nothing found at {url} (HTTP 404).") from exc
+                if exc.code == 403:
+                    raise DataSourceError(
+                        f"{url} refused the request (HTTP 403). The host may be blocked by your network, "
+                        "or the source wants an identifying User-Agent (SEC EDGAR does: set SEC_USER_AGENT)."
+                    ) from exc
+                if exc.code not in self._RETRY_STATUS:
+                    raise DataSourceError(f"{url} answered HTTP {exc.code}.") from exc
+                last_error = exc
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                last_error = exc
+            if attempt < self.max_retries - 1 and self.backoff > 0:
+                time.sleep(self.backoff * (2 ** attempt))
+        raise DataSourceError(f"Could not reach {url} after {self.max_retries} attempts: {last_error!r}") from last_error
+
+    # ----------------------------------------------------------------- public
+    def get(
+        self,
+        url: str,
+        headers: Optional[Mapping[str, str]] = None,
+        max_age: Optional[float] = None,
+        refresh: bool = False,
+        cache: bool = True,
+    ) -> bytes:
+        """
+        GET ``url`` and return the body as bytes.
+
+        Parameters
+        ----------
+        max_age : float, optional
+            Seconds a cached copy stays valid. ``None`` means it never expires,
+            which is right for files that cannot change (a finished quarter's
+            filing index); pass a value for anything that is still updated.
+        refresh : bool
+            Force a download and overwrite the cached copy.
+        cache : bool
+            ``False`` bypasses the cache for this call, both ways. Used for
+            large raw files the caller stores in a smaller, parsed form.
+        """
+        if not url.lower().startswith("https://"):
+            raise ValueError(f"Only https:// URLs are fetched, got {url!r}.")
+        path = self.cache_path(url) if cache else None
+        if not refresh and path is not None and self._is_fresh(path, max_age):
+            return path.read_bytes()
+
+        request_headers: Dict[str, str] = {"Accept-Encoding": "gzip"}
+        if self.user_agent:
+            request_headers["User-Agent"] = self.user_agent
+        if headers:
+            request_headers.update(headers)
+        payload = self._fetch(url, request_headers)
+
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+            tmp.write_bytes(payload)
+            os.replace(tmp, path)  # atomic, so a crash never leaves a half-written cache file
+        return payload
+
+    def get_text(self, url: str, encoding: str = "utf-8", errors: str = "replace", **kwargs: Any) -> str:
+        return self.get(url, **kwargs).decode(encoding, errors=errors)
+
+    def get_json(self, url: str, **kwargs: Any) -> Any:
+        payload = self.get(url, **kwargs)
+        try:
+            return json.loads(payload.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            path = self.cache_path(url)
+            if path is not None and path.is_file():
+                path.unlink()  # do not keep serving a corrupt cached body
+            raise DataSourceError(f"{url} did not return valid JSON.") from exc
