@@ -19,12 +19,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from pathlib import Path
-from typing import Any, Callable, Dict, Mapping, Optional, Union
+from typing import Any, Callable, Deque, Dict, Mapping, Optional, Tuple, Union
 
 __all__ = [
     "DataSourceError",
     "DataNotFoundError",
+    "DataQuotaError",
     "HttpClient",
     "default_cache_dir",
 ]
@@ -38,9 +40,21 @@ Transport = Callable[[str, Mapping[str, str], float], bytes]
 class DataSourceError(RuntimeError):
     """A free data source could not be reached or returned something unusable."""
 
+    #: HTTP status the source answered with, when the failure was an HTTP error (429: over the rate limit).
+    status: Optional[int] = None
+
 
 class DataNotFoundError(DataSourceError):
     """The source answered, but has nothing at this address (HTTP 404)."""
+
+
+class DataQuotaError(DataSourceError):
+    """A provider's allowance (requests per minute, hour, day or month) is used up. Try again later."""
+
+
+def _with_status(error: DataSourceError, status: Optional[int]) -> DataSourceError:
+    error.status = status
+    return error
 
 
 def default_cache_dir() -> Path:
@@ -80,6 +94,11 @@ class HttpClient:
         Attempts made on transient failures (HTTP 429/5xx, connection errors).
     backoff : float
         Base of the exponential backoff between attempts, in seconds.
+    rate_limit : (int, float), optional
+        ``(n, seconds)``: at most ``n`` network requests in any window of
+        ``seconds``. The client sleeps until the oldest request leaves the
+        window. Suits allowances stated per minute, where a fixed
+        ``min_interval`` would slow down the first few requests for nothing.
     transport : callable, optional
         ``transport(url, headers, timeout) -> bytes``. Replaces the network,
         which is how the test-suite runs offline.
@@ -96,11 +115,14 @@ class HttpClient:
         max_retries: int = 4,
         backoff: float = 1.0,
         transport: Optional[Transport] = None,
+        rate_limit: Optional[Tuple[int, float]] = None,
     ):
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1.")
         if min_interval < 0:
             raise ValueError("min_interval must be >= 0.")
+        if rate_limit is not None and (int(rate_limit[0]) < 1 or float(rate_limit[1]) <= 0):
+            raise ValueError("rate_limit must be (requests >= 1, seconds > 0).")
         self.user_agent = user_agent
         if cache_dir is False:
             self.cache_dir: Optional[Path] = None
@@ -112,9 +134,11 @@ class HttpClient:
         self.timeout = float(timeout)
         self.max_retries = int(max_retries)
         self.backoff = float(backoff)
+        self.rate_limit = (int(rate_limit[0]), float(rate_limit[1])) if rate_limit is not None else None
         self._transport: Transport = transport or _urllib_transport
         self._lock = threading.Lock()
         self._last_request = 0.0
+        self._recent: Deque[float] = deque()  # times of the requests inside the rate-limit window
         self.n_requests = 0  # network requests actually made (cache hits excluded)
 
     # ------------------------------------------------------------------ cache
@@ -143,6 +167,15 @@ class HttpClient:
             wait = self.min_interval - (time.monotonic() - self._last_request)
             if wait > 0:
                 time.sleep(wait)
+            if self.rate_limit is not None:
+                limit, window = self.rate_limit
+                now = time.monotonic()
+                while self._recent and now - self._recent[0] >= window:
+                    self._recent.popleft()
+                if len(self._recent) >= limit:
+                    time.sleep(max(window - (now - self._recent[0]), 0.0))
+                    self._recent.popleft()
+                self._recent.append(time.monotonic())
             self._last_request = time.monotonic()
             self.n_requests += 1
 
@@ -154,20 +187,23 @@ class HttpClient:
                 return self._transport(url, headers, self.timeout)
             except urllib.error.HTTPError as exc:
                 if exc.code == 404:
-                    raise DataNotFoundError(f"Nothing found at {url} (HTTP 404).") from exc
+                    raise _with_status(DataNotFoundError(f"Nothing found at {url} (HTTP 404)."), 404) from exc
                 if exc.code == 403:
-                    raise DataSourceError(
+                    raise _with_status(DataSourceError(
                         f"{url} refused the request (HTTP 403). The host may be blocked by your network, "
                         "or the source wants an identifying User-Agent (SEC EDGAR does: set SEC_USER_AGENT)."
-                    ) from exc
+                    ), 403) from exc
                 if exc.code not in self._RETRY_STATUS:
-                    raise DataSourceError(f"{url} answered HTTP {exc.code}.") from exc
+                    raise _with_status(DataSourceError(f"{url} answered HTTP {exc.code}."), exc.code) from exc
                 last_error = exc
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
                 last_error = exc
             if attempt < self.max_retries - 1 and self.backoff > 0:
                 time.sleep(self.backoff * (2 ** attempt))
-        raise DataSourceError(f"Could not reach {url} after {self.max_retries} attempts: {last_error!r}") from last_error
+        raise _with_status(
+            DataSourceError(f"Could not reach {url} after {self.max_retries} attempts: {last_error!r}"),
+            getattr(last_error, "code", None),
+        ) from last_error
 
     # ----------------------------------------------------------------- public
     def get(

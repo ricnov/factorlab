@@ -28,6 +28,10 @@
 - `evaluate_risk_model` scores eigenfactor portfolios for factor models (rows `eigenfactors_low` and `eigenfactors_high`, switch `eigenfactors`): the pure factor portfolios combined along the eigenvectors of the factor covariance, in thirds by predicted factor risk.
 - Fixed: a factor that starts later than the others (a new industry label, a style that needs a year of prices) could distort every factor volatility of `FactorRiskModel`. Its first return was taken as its variance; when that return was small, the next one looked like a huge rise in volatility and the regime adjustment rescaled all factors for months (variance multiplier above 2 on 4 of 100 simulated markets, up to 242). Such a factor is now phased in: from the day assets load on it, it has the median variance of the established factors of its group and no correlation; its own estimates take over linearly over its first `min_history` returns, and until then it stays out of the regime adjustment and of the eigenfactor adjustment. Before, the factor had no variance at all on the day before its first return. Forecasts are unchanged when every factor starts with the panel.
 
+- Prices for delisted stocks: `TiingoClient` and `MassiveClient` (free API keys in `TIINGO_API_KEY` and `MASSIVE_API_KEY`), and `fetch_delisting_aware_prices` / `delisting_aware_price_loader`, which ask Yahoo first and the other two only for the stocks Yahoo no longer has. A ticker that was later reused by another company is detected from the membership dates and left without prices rather than filled with the wrong company. Measured on the S&P 500 since 2010: Yahoo alone has no price for 212 of 322 departed members; Tiingo lists 141 of those. See `docs/free_data_layer.md`.
+- `HttpClient`: `rate_limit=(n, seconds)` for allowances stated per minute; `DataSourceError.status` carries the HTTP status; new `DataQuotaError`.
+- Fixed: `fetch_sp500_universe` kept stray characters that Wikipedia leaves on some symbols (`"ITT |"`), producing ids no price source knows.
+
 ## v0.1.0 (05/10/2022)
 
 - First release of `factorlab`!
