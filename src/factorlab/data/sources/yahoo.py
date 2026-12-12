@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 
 from factorlab.data.sources._http import DataSourceError
+from factorlab.data.sources._meta import SharedList
 from factorlab.data.universe.point_in_time import PointInTimeUniverse, _ns_index, _ts
 from factorlab.data.universe.survivorship import audit_survivorship
 
@@ -214,12 +215,13 @@ def fetch_yfinance_prices(
     panel = panel[(dates >= first) & (dates <= last)]
     panel = panel.reindex(columns=PRICE_COLUMNS)
     # Plain tuples rather than a DataFrame: pandas compares attrs with == when panels are combined.
-    panel.attrs["split_events"] = [
+    # A SharedList because pandas deep-copies attrs on every operation (see SharedList).
+    panel.attrs["split_events"] = SharedList(
         (d.strftime("%Y-%m-%d"), t, float(r)) for d, t, r in split_events.itertuples(index=False, name=None)
-    ]
+    )
 
     found = set(panel.index.get_level_values(1))
-    panel.attrs["missing_tickers"] = [s for s in symbols if s not in found]
+    panel.attrs["missing_tickers"] = SharedList(s for s in symbols if s not in found)
     if panel.empty:
         raise DataSourceError(
             "Yahoo Finance returned no prices for any requested ticker. Check the network and the symbols."

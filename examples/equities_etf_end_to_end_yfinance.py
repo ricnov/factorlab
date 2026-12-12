@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Union
@@ -51,7 +52,8 @@ import yfinance as yf
 from factorlab.core import BaseTransform, Pipeline
 from factorlab.core.estimators import R2PCA as CoreR2PCA
 from factorlab.core.time_series import ExpandingTransform, RollingTransform
-from factorlab.data.universe import LiquidityFilter
+from factorlab.data.sources import SEC_USER_AGENT_ENV, EdgarClient, SyntheticYahoo, market_cap
+from factorlab.data.universe import LiquidityFilter, PointInTimeUniverse, audit_survivorship
 from factorlab.features import Betas, IdiosyncraticReturns, Ratios, Residuals
 from factorlab.features.transforms import (
     CumulativeReturn,
@@ -248,19 +250,62 @@ FACTOR_ETFS: Tuple[str, ...] = (
 
 TBILL_TICKER: str = "^IRX"  # 13-Week US Treasury Bill annualized yield (%)
 
+FUNDAMENTALS_LABEL: Dict[str, str] = {
+    "edgar": "SEC EDGAR, keyed on filing date (point-in-time)",
+    "yfinance": "Yahoo statements +60d lag (last four years only, as restated today; set SEC_USER_AGENT for EDGAR)",
+}
+
 
 def _cs_zscore(series: pd.Series, clip: float = 3.0) -> pd.Series:
-    """Strictly cross-sectional date-by-date winsorized Z-score preserving NaNs."""
-    def _norm(g: pd.Series) -> pd.Series:
-        valid = g.dropna()
-        if len(valid) < 3:
-            return pd.Series(np.nan, index=g.index, dtype=float)
-        sd = float(valid.std(ddof=1))
-        if not np.isfinite(sd) or sd <= 1e-12:
-            return pd.Series(np.where(g.isna(), np.nan, 0.0), index=g.index, dtype=float)
-        return ((g - float(valid.mean())) / sd).clip(-clip, clip)
+    """
+    Strictly cross-sectional date-by-date winsorized Z-score preserving NaNs.
 
-    return series.groupby(level=0, group_keys=False).apply(_norm)
+    A date with fewer than three values is all NaN, and a date whose values are all equal scores 0.
+    Vectorised: one grouped mean, standard deviation and count instead of a Python call per date.
+    """
+    grouped = series.groupby(level=0)
+    count = grouped.transform("count")
+    mean = grouped.transform("mean")
+    sd = grouped.transform("std")
+    flat = ~np.isfinite(sd) | (sd <= 1e-12)
+    z = ((series - mean) / sd.where(~flat)).clip(-clip, clip)
+    z = z.where(~flat, 0.0).where(series.notna())
+    return z.where(count >= 3).astype(float)
+
+
+def _exclusive_end(end: Optional[str], as_of: Optional[str] = None) -> str:
+    """
+    Yahoo's `end` is exclusive. `None` means "up to and including today", which is what a daily run
+    wants: the day after `as_of` (default: the current date).
+    """
+    if end is not None:
+        return pd.Timestamp(end).strftime("%Y-%m-%d")
+    today = pd.Timestamp(as_of).normalize() if as_of is not None else pd.Timestamp.today().normalize()
+    return (today + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+
+
+def _shares_on_current_split_basis(shares: pd.Series, splits: Optional[pd.Series]) -> pd.Series:
+    """
+    Puts a share-count history (indexed by fiscal period end) on the same split basis as Yahoo's
+    `Close`, which is restated for every split up to the download.
+
+    A data vendor may serve share counts as each report stated them, or already restated. The two are
+    told apart from the data: if the count jumps by about the split ratio between the last statement
+    before a split and the first one after it, the earlier counts are as reported and are multiplied by
+    the ratio. A split with no statement on both sides cannot be checked and is left alone.
+    """
+    if splits is None or shares.empty:
+        return shares
+    out = shares.sort_index().astype(float).copy()
+    events = splits[splits > 0.0].dropna()
+    for day, ratio in events.items():
+        before, after = out[out.index < day], out[out.index >= day]
+        if before.empty or after.empty or ratio <= 0.0 or ratio == 1.0:
+            continue
+        jump = float(after.iloc[0]) / float(before.iloc[-1]) if before.iloc[-1] else np.nan
+        if np.isfinite(jump) and abs(np.log(jump / ratio)) < abs(np.log(jump)):
+            out.loc[before.index] = before * float(ratio)
+    return out
 
 
 def _extract_pit_statement_series(
@@ -269,11 +314,15 @@ def _extract_pit_statement_series(
     trading_dates: pd.DatetimeIndex,
     filing_lag_days: int = 60,
     quarterly_sum_k: int = 1,
+    splits: Optional[pd.Series] = None,
 ) -> pd.Series:
     """
     Extracts a fundamental metric from a `yfinance` statement, shifts each fiscal period-end
     date forward by `filing_lag_days` (default +60 calendar days for SEC 10-K/10-Q availability),
     and forward-fills strictly causally onto `trading_dates` (never backfilling).
+
+    Pass `splits` (Yahoo's "Stock Splits" column) for share counts only; see
+    `_shares_on_current_split_basis`.
     """
     if stmt is None or stmt.empty:
         return pd.Series(np.nan, index=trading_dates, dtype=float)
@@ -287,6 +336,7 @@ def _extract_pit_statement_series(
 
     dt_idx = pd.to_datetime(raw.index).tz_localize(None)
     s_fiscal = pd.Series(raw.to_numpy(dtype=float), index=dt_idx).groupby(level=0).last().sort_index()
+    s_fiscal = _shares_on_current_split_basis(s_fiscal, splits)
     if quarterly_sum_k > 1 and len(s_fiscal) >= quarterly_sum_k:
         s_fiscal = s_fiscal.rolling(quarterly_sum_k, min_periods=quarterly_sum_k).sum().dropna()
         if s_fiscal.empty:
@@ -302,8 +352,16 @@ def _fetch_single_ticker_pit_fundamentals(
     ticker: str,
     trading_dates: pd.DatetimeIndex,
     filing_lag_days: int = 60,
+    splits: Optional[pd.Series] = None,
+    yf_module: Any = None,
 ) -> Dict[str, pd.Series]:
-    """Fetches SEC balance-sheet & income-statement fundamentals from `yfinance` with +60d filing lag."""
+    """
+    Fetches balance-sheet & income-statement fundamentals from `yfinance` with a +60d filing lag.
+
+    This is the fallback used when SEC EDGAR is not configured. Two limits apply and both are
+    reported by the caller: Yahoo serves only the last four fiscal years and five quarters, and
+    the figures are as restated today, not as first filed.
+    """
     shares_rows = ("Ordinary Shares Number", "Share Issued", "Common Stock")
     equity_rows = ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest")
     earnings_rows = (
@@ -315,7 +373,7 @@ def _fetch_single_ticker_pit_fundamentals(
     revenue_rows = ("Operating Revenue", "Total Revenue", "Gross Profit", "Operating Income")
 
     try:
-        tk = yf.Ticker(ticker)
+        tk = (yf_module or yf).Ticker(ticker)
         bs_a = tk.balance_sheet
         bs_q = tk.quarterly_balance_sheet
         inc_a = tk.income_stmt
@@ -324,24 +382,21 @@ def _fetch_single_ticker_pit_fundamentals(
         empty = pd.Series(np.nan, index=trading_dates, dtype=float)
         return {"shares": empty, "book_equity": empty, "earnings": empty, "revenue": empty}
 
-    sh_a = _extract_pit_statement_series(bs_a, shares_rows, trading_dates, filing_lag_days=filing_lag_days)
-    sh_q = _extract_pit_statement_series(bs_q, shares_rows, trading_dates, filing_lag_days=filing_lag_days)
+    lag = {"filing_lag_days": filing_lag_days}
+    sh_a = _extract_pit_statement_series(bs_a, shares_rows, trading_dates, splits=splits, **lag)
+    sh_q = _extract_pit_statement_series(bs_q, shares_rows, trading_dates, splits=splits, **lag)
     pit_shares = sh_q.combine_first(sh_a)
 
-    be_a = _extract_pit_statement_series(bs_a, equity_rows, trading_dates, filing_lag_days=filing_lag_days)
-    be_q = _extract_pit_statement_series(bs_q, equity_rows, trading_dates, filing_lag_days=filing_lag_days)
+    be_a = _extract_pit_statement_series(bs_a, equity_rows, trading_dates, **lag)
+    be_q = _extract_pit_statement_series(bs_q, equity_rows, trading_dates, **lag)
     pit_book = be_q.combine_first(be_a)
 
-    ni_a = _extract_pit_statement_series(inc_a, earnings_rows, trading_dates, filing_lag_days=filing_lag_days)
-    ni_q = _extract_pit_statement_series(
-        inc_q, earnings_rows, trading_dates, filing_lag_days=filing_lag_days, quarterly_sum_k=4
-    )
+    ni_a = _extract_pit_statement_series(inc_a, earnings_rows, trading_dates, **lag)
+    ni_q = _extract_pit_statement_series(inc_q, earnings_rows, trading_dates, quarterly_sum_k=4, **lag)
     pit_earn = ni_q.combine_first(ni_a)
 
-    rev_a = _extract_pit_statement_series(inc_a, revenue_rows, trading_dates, filing_lag_days=filing_lag_days)
-    rev_q = _extract_pit_statement_series(
-        inc_q, revenue_rows, trading_dates, filing_lag_days=filing_lag_days, quarterly_sum_k=4
-    )
+    rev_a = _extract_pit_statement_series(inc_a, revenue_rows, trading_dates, **lag)
+    rev_q = _extract_pit_statement_series(inc_q, revenue_rows, trading_dates, quarterly_sum_k=4, **lag)
     pit_rev = rev_q.combine_first(rev_a)
 
     return {
@@ -352,12 +407,57 @@ def _fetch_single_ticker_pit_fundamentals(
     }
 
 
+def _edgar_pit_fundamentals(
+    equities: Tuple[str, ...],
+    trading_dates: pd.DatetimeIndex,
+    close_raw: pd.DataFrame,
+    splits: pd.DataFrame,
+    edgar: EdgarClient,
+) -> Dict[str, Dict[str, pd.Series]]:
+    """
+    SEC EDGAR fundamentals as they stood on each date: every figure becomes known on its filing date
+    (plus one business day) and a restatement only takes effect when it is filed.
+
+    Market capitalisation is the traded price times the share count of the latest filing, with the
+    share count restated only for splits that happened after its own date.
+    """
+    fields = ["shares_outstanding", "weighted_shares", "book_equity", "net_income", "revenue"]
+    fund = edgar.fundamentals(
+        list(equities), trading_dates, fields=fields, period_end_for=("shares_outstanding", "weighted_shares")
+    )
+    out: Dict[str, Dict[str, pd.Series]] = {}
+    if fund.empty:
+        return out
+    px = close_raw.reindex(trading_dates)[[c for c in close_raw.columns if c in set(equities)]]
+    base = px.rename_axis(index="date", columns="ticker").T.stack(future_stack=True).rename("close").to_frame()
+    base = base.swaplevel().sort_index().join(fund, how="left")
+    events = [
+        (day, sym, float(ratio))
+        for sym in splits.columns if sym in set(equities)
+        for day, ratio in splits[sym][splits[sym] > 0.0].dropna().items()
+    ]
+    base["mkt_cap"] = market_cap(base, split_events=pd.DataFrame(events, columns=["date", "ticker", "ratio"]))
+    for sym in equities:
+        if sym not in base.index.get_level_values(1):
+            continue
+        one = base.xs(sym, level=1).reindex(trading_dates)
+        out[sym] = {
+            "mkt_cap": one["mkt_cap"],
+            "book_equity": one["book_equity"],
+            "earnings": one["net_income"],
+            "revenue": one["revenue"],
+        }
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Stage 1: Live `yfinance` Data Sourcing & Point-in-Time Panel Construction
 # ---------------------------------------------------------------------------
 
 
-def _retry_failed_downloads(raw: pd.DataFrame, symbols: List[str], start: str, end: str) -> List[str]:
+def _retry_failed_downloads(
+    raw: pd.DataFrame, symbols: List[str], start: str, end: str, yf_module: Any = None
+) -> List[str]:
     """
     `yf.download` reports a symbol that failed (a rate limit, or its cache database locked by another
     download thread) only in the log and returns all-NaN columns for it. This retries such symbols one
@@ -370,7 +470,9 @@ def _retry_failed_downloads(raw: pd.DataFrame, symbols: List[str], start: str, e
 
     for sym in _without_prices():
         try:
-            one = yf.download(sym, start=start, end=end, auto_adjust=False, actions=True, progress=False, threads=False)
+            one = (yf_module or yf).download(
+                sym, start=start, end=end, auto_adjust=False, actions=True, progress=False, threads=False
+            )
         except Exception:
             continue
         if one is None or one.empty:
@@ -384,29 +486,111 @@ def _retry_failed_downloads(raw: pd.DataFrame, symbols: List[str], start: str, e
     return _without_prices()
 
 
+def _cache_is_current(meta_path: Path, request: Dict[str, Any], today: pd.Timestamp) -> bool:
+    """
+    A cached download is reused when it answers the same request and cannot have gone stale: either
+    its window ended before the day it was made (those bars are final), or it was made today.
+    """
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (OSError, ValueError):
+        return False
+    if any(meta.get(key) != value for key, value in request.items()):
+        return False
+    created = pd.Timestamp(meta.get("created", "1900-01-01")).normalize()
+    return pd.Timestamp(request["end"]) <= created or created == today
+
+
 def fetch_yfinance_equities_and_macro_factors(
     equities: Tuple[str, ...] = DEFAULT_US_EQUITIES,
     start: str = "2022-06-01",
-    end: str = "2026-12-01",
+    end: Optional[str] = None,
     filing_lag_days: int = 60,
     cache_dir: Optional[str] = None,
+    fundamentals: str = "auto",
+    edgar: Optional[EdgarClient] = None,
+    yf_module: Any = None,
+    as_of: Optional[str] = None,
+    refresh: bool = False,
+    on_bias: str = "warn",
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
     """
-    Downloads live US multi-sector equity OHLCV + cash dividends, traded US style/macro ETFs,
-    13-week US Treasury Bill yields (`^IRX`), and +60d SEC-filing-lagged fundamentals via `yfinance`.
+    Downloads US multi-sector equity OHLCV + cash dividends, traded US style/macro ETFs,
+    13-week US Treasury Bill yields (`^IRX`) and point-in-time fundamentals.
+
+    Parameters
+    ----------
+    end : str, optional
+        Exclusive end date. `None` (default) runs up to and including today, so the script can be
+        run every day without editing a date.
+    cache_dir : str, optional
+        Directory for the downloaded panel. A cached download is reused only if it answers the same
+        request and was made today (or its window was already closed when it was made), so a run on
+        the next day downloads fresh prices. `refresh=True` forces a new download.
+    fundamentals : {"auto", "edgar", "yfinance"}
+        `"edgar"` uses SEC EDGAR filings keyed on their filing date (point-in-time, full history).
+        `"yfinance"` uses Yahoo's statements with a +`filing_lag_days` lag: only the last four years,
+        and as restated today. `"auto"` uses EDGAR when `edgar` is passed or the `SEC_USER_AGENT`
+        environment variable is set, and Yahoo otherwise.
+    yf_module : object, optional
+        A stand-in for the `yfinance` module, e.g. `SyntheticYahoo()` for an offline run on simulated
+        data.
+    as_of : str, optional
+        The date to treat as "today" (default: the current date). Used for the default `end` and for
+        deciding whether a cache is still current.
+    on_bias : {"warn", "raise", "ignore"}
+        What to do about survivorship bias in the universe. A fixed ticker list is always survivor-only.
+
+    Returns
+    -------
+    panel, factor_bench, spy_ret, rf_annual
+        `panel.attrs` records the data source, the fundamentals source and the survivorship audit.
+        No fundamental figure is ever made up: where shares, book equity, earnings or revenue are
+        unknown on a date they are NaN, and the factors built on them are NaN too.
     """
+    if fundamentals not in ("auto", "edgar", "yfinance"):
+        raise ValueError("fundamentals must be 'auto', 'edgar' or 'yfinance'.")
+    source = yf_module or yf
+    simulated = isinstance(source, SyntheticYahoo)
+    if fundamentals == "auto":
+        use_edgar = edgar is not None or (not simulated and bool(os.environ.get(SEC_USER_AGENT_ENV, "").strip()))
+    else:
+        use_edgar = fundamentals == "edgar"
+    if use_edgar and simulated and edgar is None:
+        raise ValueError("fundamentals='edgar' needs real companies; the simulated market has no SEC filings.")
+    fundamentals_source = "edgar" if use_edgar else "yfinance"
+    today = pd.Timestamp(as_of).normalize() if as_of is not None else pd.Timestamp.today().normalize()
+    end = _exclusive_end(end, as_of=as_of)
+    request = {
+        "equities": list(equities), "start": pd.Timestamp(start).strftime("%Y-%m-%d"), "end": end,
+        "filing_lag_days": int(filing_lag_days), "fundamentals": fundamentals_source,
+        "source": f"simulated(seed={source.seed})" if simulated else "yahoo",
+    }
+
+    def _finish(panel: pd.DataFrame) -> pd.DataFrame:
+        panel.attrs["data_source"] = request["source"]
+        panel.attrs["simulated"] = simulated
+        panel.attrs["fundamentals_source"] = fundamentals_source
+        universe = PointInTimeUniverse.static(list(equities), name="fixed ticker list")
+        panel.attrs["survivorship"] = audit_survivorship(panel, universe=universe, price_col="close", on_bias=on_bias)
+        return panel
+
     cache_panel_p = Path(cache_dir) / "yf_equity_panel.csv.gz" if cache_dir else None
     cache_fac_p = Path(cache_dir) / "yf_style_factors.csv.gz" if cache_dir else None
-    if cache_panel_p and cache_fac_p and cache_panel_p.exists() and cache_fac_p.exists():
+    cache_meta_p = Path(cache_dir) / "yf_cache_meta.json" if cache_dir else None
+    if (
+        cache_panel_p and cache_fac_p and cache_meta_p and not refresh
+        and cache_panel_p.exists() and cache_fac_p.exists() and _cache_is_current(cache_meta_p, request, today)
+    ):
         panel = pd.read_csv(cache_panel_p, parse_dates=["date"]).set_index(["date", "ticker"]).sort_index()
         macro_df = pd.read_csv(cache_fac_p, index_col=0, parse_dates=True).sort_index()
         spy_ret = macro_df["SPY_RET"].rename("SPY")
         rf_annual = macro_df["RF_ANNUAL"].rename("rf_annual")
         factor_bench = macro_df.drop(columns=["SPY_RET", "RF_ANNUAL"])
-        return panel, factor_bench, spy_ret, rf_annual
+        return _finish(panel), factor_bench, spy_ret, rf_annual
 
     all_symbols = list(dict.fromkeys([*equities, *FACTOR_ETFS, TBILL_TICKER]))
-    raw = yf.download(
+    raw = source.download(
         all_symbols,
         start=start,
         end=end,
@@ -421,22 +605,30 @@ def fetch_yfinance_equities_and_macro_factors(
     raw.index = pd.to_datetime(raw.index).tz_localize(None)
     raw = raw.sort_index()
 
-    no_data = _retry_failed_downloads(raw, all_symbols, start, end)
+    no_data = _retry_failed_downloads(raw, all_symbols, start, end, yf_module=source)
     missing_etfs = [s for s in no_data if s in FACTOR_ETFS]
     if missing_etfs:
         # Without this check the style factors built from these ETFs would be silently all-NaN
         raise RuntimeError(f"yfinance returned no data for {missing_etfs}; the style-factor benchmarks need them.")
+    missing_equities = [s for s in no_data if s in equities]
+    if missing_equities:
+        warnings.warn(
+            f"No prices for {missing_equities}: they are left out of the panel. A ticker Yahoo no longer "
+            f"serves is usually a delisted company, so leaving it out biases the results upwards.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
+    fields = raw.columns.get_level_values(0)
     close_all = raw["Close"]
-    adj_close_all = raw["Adj Close"] if "Adj Close" in raw.columns.get_level_values(0) else close_all
+    adj_close_all = raw["Adj Close"] if "Adj Close" in fields else close_all
     open_all = raw["Open"]
     high_all = raw["High"]
     low_all = raw["Low"]
     vol_all = raw["Volume"]
-    div_all = (
-        raw["Dividends"]
-        if "Dividends" in raw.columns.get_level_values(0)
-        else pd.DataFrame(0.0, index=raw.index, columns=close_all.columns)
+    div_all = raw["Dividends"] if "Dividends" in fields else pd.DataFrame(0.0, index=raw.index, columns=close_all.columns)
+    split_all = (
+        raw["Stock Splits"] if "Stock Splits" in fields else pd.DataFrame(0.0, index=raw.index, columns=close_all.columns)
     )
 
     # Establish NYSE trading calendar from SPY
@@ -448,6 +640,7 @@ def fetch_yfinance_equities_and_macro_factors(
     if TBILL_TICKER in close_all.columns and close_all[TBILL_TICKER].notna().any():
         rf_annual = (close_all[TBILL_TICKER].reindex(trading_dates).ffill().fillna(0.0) / 100.0).clip(lower=0.0)
     else:
+        warnings.warn("No ^IRX data: the risk-free rate is set to a flat 4% a year.", RuntimeWarning, stacklevel=2)
         rf_annual = pd.Series(0.04, index=trading_dates, dtype=float)
     rf_annual.name = "rf_annual"
     rf_daily = ((1.0 + rf_annual) ** (1.0 / 252.0)) - 1.0
@@ -470,18 +663,25 @@ def fetch_yfinance_equities_and_macro_factors(
         index=trading_dates,
     ).dropna(how="all")
 
-    # Fetch +60d SEC-filing-lagged point-in-time fundamentals concurrently across the 20 US equities
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        pit_futures = {
-            sym: pool.submit(_fetch_single_ticker_pit_fundamentals, sym, trading_dates, filing_lag_days)
-            for sym in equities
-        }
-        pit_map = {sym: fut.result() for sym, fut in pit_futures.items()}
+    # Point-in-time fundamentals: SEC EDGAR when configured, Yahoo statements (+60d lag) otherwise
+    held = [sym for sym in equities if sym in close_all.columns]
+    if use_edgar:
+        pit_map = _edgar_pit_fundamentals(tuple(held), trading_dates, close_all, split_all, edgar or EdgarClient())
+    else:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            pit_futures = {
+                sym: pool.submit(
+                    _fetch_single_ticker_pit_fundamentals, sym, trading_dates, filing_lag_days,
+                    split_all[sym] if sym in split_all.columns else None, source,
+                )
+                for sym in held
+            }
+            pit_map = {sym: fut.result() for sym, fut in pit_futures.items()}
 
     rows: List[pd.DataFrame] = []
-    for sym in equities:
-        if sym not in close_all.columns:
-            continue
+    no_fundamentals: List[str] = []
+    nan_series = pd.Series(np.nan, index=trading_dates, dtype=float)
+    for sym in held:
         c_raw = close_all[sym].reindex(trading_dates)
         c_adj = adj_close_all[sym].reindex(trading_dates)
         if c_adj.dropna().shape[0] < 180:
@@ -500,15 +700,21 @@ def fetch_yfinance_equities_and_macro_factors(
         div_yield_ttm = (div_ttm / c_raw.where(c_raw > 0.0, np.nan)).clip(lower=0.0, upper=0.25).fillna(0.0)
         div_yield_daily = (div_s / c_raw.shift(1).where(c_raw.shift(1) > 0.0, np.nan)).fillna(0.0)
 
-        # Point-in-time market capitalization & SEC-lagged fundamentals (strictly causal, zero bfill!)
-        pit_info = pit_map[sym]
-        pit_shares = pit_info["shares"]
-        adv_63 = (c_raw * v_s).rolling(63, min_periods=10).mean()
-        # Use true SEC-lagged market cap where available; causal dollar-turnover proxy (~200x ADV) prior to first filing
-        mkt_cap = (c_raw * pit_shares).where(pit_shares.notna() & (pit_shares > 0.0), adv_63 * 200.0)
-        pit_book = pit_info["book_equity"].where(pit_info["book_equity"] > 0.0, mkt_cap * 0.25)
-        pit_earn = pit_info["earnings"]
-        pit_rev = pit_info["revenue"].where(pit_info["revenue"] > 0.0, mkt_cap * 0.35)
+        # Point-in-time market capitalisation & fundamentals. Strictly causal, never back-filled, and
+        # never replaced by a guess: a figure that was not known on a date stays NaN.
+        pit_info = pit_map.get(sym, {})
+        if "mkt_cap" in pit_info:
+            mkt_cap = pit_info["mkt_cap"]
+        else:
+            pit_shares = pit_info.get("shares", nan_series)
+            mkt_cap = (c_raw * pit_shares).where(pit_shares > 0.0)
+        pit_book = pit_info.get("book_equity", nan_series)
+        pit_book = pit_book.where(pit_book > 0.0)
+        pit_earn = pit_info.get("earnings", nan_series)
+        pit_rev = pit_info.get("revenue", nan_series)
+        pit_rev = pit_rev.where(pit_rev > 0.0)
+        if not mkt_cap.notna().any():
+            no_fundamentals.append(sym)
 
         df_sym = pd.DataFrame(
             {
@@ -525,26 +731,36 @@ def fetch_yfinance_equities_and_macro_factors(
                 "rf_daily": rf_daily.to_numpy(dtype=float),
                 "short_borrow_rate": np.full(len(trading_dates), 0.0040 / 252.0, dtype=float),  # 40 bps/yr institutional borrow
                 "mkt_ret": spy_ret.to_numpy(dtype=float),
-                "mkt_cap": mkt_cap.to_numpy(dtype=float),
-                "pit_book_equity": pit_book.to_numpy(dtype=float),
-                "pit_earnings": pit_earn.to_numpy(dtype=float),
-                "pit_revenue": pit_rev.to_numpy(dtype=float),
+                "mkt_cap": np.asarray(mkt_cap, dtype=float),
+                "pit_book_equity": np.asarray(pit_book, dtype=float),
+                "pit_earnings": np.asarray(pit_earn, dtype=float),
+                "pit_revenue": np.asarray(pit_rev, dtype=float),
             }
         )
         rows.append(df_sym)
 
+    if not rows:
+        raise RuntimeError("No equity in the request has at least 180 days of prices.")
     panel = pd.concat(rows, ignore_index=True).set_index(["date", "ticker"]).sort_index()
     panel = panel.dropna(subset=["open", "high", "low", "close"])
+    if no_fundamentals:
+        warnings.warn(
+            f"No share count from {fundamentals_source} for {no_fundamentals}: their market cap, value and size "
+            f"factors are NaN (nothing is substituted).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
-    if cache_panel_p and cache_fac_p:
+    if cache_panel_p and cache_fac_p and cache_meta_p:
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         panel.reset_index().to_csv(cache_panel_p, index=False, compression="gzip")
         to_save = factor_bench.copy()
         to_save["SPY_RET"] = spy_ret
         to_save["RF_ANNUAL"] = rf_annual
         to_save.to_csv(cache_fac_p, compression="gzip")
+        cache_meta_p.write_text(json.dumps({**request, "created": today.strftime("%Y-%m-%d")}, indent=2))
 
-    return panel, factor_bench, spy_ret, rf_annual
+    return _finish(panel), factor_bench, spy_ret, rf_annual
 
 
 # ---------------------------------------------------------------------------
@@ -1708,24 +1924,42 @@ def run_end_to_end_yfinance_showcase(
     equities: Tuple[str, ...] = DEFAULT_US_EQUITIES,
     start: str = "2022-06-01",
     eval_start: str = "2024-01-02",
-    end: str = "2026-12-01",
+    end: Optional[str] = None,
     output_dir: Optional[str] = None,
     cache_dir: Optional[str] = None,
     verbose: bool = True,
+    fundamentals: str = "auto",
+    edgar: Optional[EdgarClient] = None,
+    yf_module: Any = None,
+    as_of: Optional[str] = None,
+    refresh: bool = False,
+    on_bias: str = "warn",
 ) -> Dict[str, Any]:
-    """Executes all 10 stages of the FactorLab US Equities & ETF `yfinance` end-to-end workflow."""
+    """
+    Executes all 10 stages of the FactorLab US Equities & ETF `yfinance` end-to-end workflow.
+
+    `end=None` (default) runs up to and including today. See `fetch_yfinance_equities_and_macro_factors`
+    for `fundamentals`, `edgar`, `yf_module` (pass `SyntheticYahoo()` to run offline on simulated data),
+    `as_of`, `refresh` and `on_bias`.
+    """
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=PendingDeprecationWarning)
 
         # Stage 1
         panel, factor_bench, spy_ret, rf_annual = fetch_yfinance_equities_and_macro_factors(
-            equities=equities, start=start, end=end, cache_dir=cache_dir
+            equities=equities, start=start, end=end, cache_dir=cache_dir, fundamentals=fundamentals,
+            edgar=edgar, yf_module=yf_module, as_of=as_of, refresh=refresh, on_bias=on_bias,
         )
+        data_notes = dict(panel.attrs)
         n_dates = panel.index.get_level_values(0).nunique()
         n_tickers = panel.index.get_level_values(1).nunique()
         if verbose:
+            simulated = bool(data_notes.get("simulated"))
             print("=" * 96)
-            print("FACTORLAB END-TO-END US EQUITIES & STYLE ETF SHOWCASE (LIVE DATA VIA YFINANCE)")
+            print(
+                "FACTORLAB END-TO-END US EQUITIES & STYLE ETF SHOWCASE "
+                + ("(SIMULATED DATA - NOT MARKET PRICES)" if simulated else "(LIVE DATA VIA YFINANCE)")
+            )
             print("=" * 96)
             print(
                 f"[Stage 1] Loaded {n_tickers} US Large-Cap Equities ({n_dates} NYSE days: "
@@ -1735,6 +1969,15 @@ def run_end_to_end_yfinance_showcase(
                 f"          + 7 Traded Style/Macro ETFs {list(factor_bench.columns)} "
                 f"+ 13W US T-Bill (^IRX mean yield = {rf_annual.mean() * 100:.2f}%)"
             )
+            cap_cover = float(panel["mkt_cap"].notna().mean())
+            print(
+                f"          Fundamentals: {FUNDAMENTALS_LABEL[data_notes.get('fundamentals_source', 'yfinance')]} "
+                f"(market cap known on {cap_cover:.0%} of rows; unknown values stay NaN)"
+            )
+            audit = data_notes.get("survivorship")
+            if audit is not None and audit.severity != "none":
+                print(f"          Survivorship audit: {audit.severity.upper()} - the universe is a fixed list of "
+                      f"companies chosen today, so results flatter the strategy. Treat them as a demonstration.")
 
         # Stage 2
         df_feat, stage2 = run_core_and_feature_engineering_stage(panel)
@@ -1849,6 +2092,7 @@ def run_end_to_end_yfinance_showcase(
 
     return {
         "panel": df_sig,
+        "data_notes": data_notes,
         "factor_bench": factor_bench,
         "spy_ret": spy_ret,
         "rf_annual": rf_annual,
@@ -1869,18 +2113,34 @@ def main() -> None:
     )
     parser.add_argument("--start", type=str, default="2022-06-01", help="Warmup data start date (YYYY-MM-DD).")
     parser.add_argument("--eval-start", type=str, default="2024-01-02", help="Live OOS evaluation & backtest start date.")
-    parser.add_argument("--end", type=str, default="2026-12-01", help="End date (YYYY-MM-DD).")
+    parser.add_argument("--end", type=str, default=None, help="Exclusive end date (YYYY-MM-DD). Default: through today.")
+    parser.add_argument("--tickers", type=str, default=None, help="Comma-separated tickers replacing the default 20.")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory to save generated PNG charts.")
     parser.add_argument("--cache-dir", type=str, default=None, help="Optional directory to cache yfinance .csv.gz files.")
+    parser.add_argument("--refresh", action="store_true", help="Ignore the cache and download again.")
+    parser.add_argument(
+        "--fundamentals", choices=("auto", "edgar", "yfinance"), default="auto",
+        help="Fundamentals source. auto = SEC EDGAR when SEC_USER_AGENT is set, Yahoo statements otherwise.",
+    )
+    parser.add_argument(
+        "--offline", action="store_true",
+        help="Run on a simulated market (no network). The numbers are not market data.",
+    )
+    parser.add_argument("--seed", type=int, default=0, help="Seed of the simulated market used by --offline.")
     args = parser.parse_args()
 
+    equities = tuple(t.strip().upper() for t in args.tickers.split(",") if t.strip()) if args.tickers else DEFAULT_US_EQUITIES
     run_end_to_end_yfinance_showcase(
+        equities=equities,
         start=args.start,
         eval_start=args.eval_start,
         end=args.end,
         output_dir=args.output_dir,
         cache_dir=args.cache_dir,
         verbose=True,
+        fundamentals=args.fundamentals,
+        yf_module=SyntheticYahoo(seed=args.seed, sectors=SECTOR_MAP) if args.offline else None,
+        refresh=args.refresh,
     )
 
 
