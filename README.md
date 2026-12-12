@@ -161,6 +161,19 @@ FactorLab ships **9 factor families** under `factorlab.factors.library` (plus `C
 - `compute_ic(factor, forward_returns, method="spearman" | "pearson")`: Per-date cross-sectional Information Coefficient series.
 - `ic_summary(ic_series, ann_factor=252, horizon=21)`: Mean IC, IC volatility, annualized ICIR, hit rate, and **Newey-West Bartlett HAC $t$-statistics** accounting for $(h - 1)$-lag serial correlation in overlapping forward returns.
 - `compute_quantile_returns`, `quantile_spread`, `quantile_turnover`, `factor_autocorrelation`, and one-call `create_factor_tear_sheet(...)`.
+- `ic_decay(factor, returns, horizons=(1, 5, 10, 21, 63))`: IC by forecast horizon, both against cumulative $h$-bar returns (HAC $t$-statistics) and against the single bar $t+h$ (`marginal_ic`, the decay profile of the signal).
+- `net_factor_returns(factor, returns, cost_bps=10, holding_period=1, lag=0, long_only=False)`: Simulates the top-minus-bottom (or long-only, or rank-weighted) factor portfolio bar by bar, measures turnover against drifted weights exactly as `BacktestEngine` does, and reports gross and net returns, Sharpe ratios, HAC $t$-statistics, annual turnover and the **breakeven one-way cost** in basis points. `holding_period=h` uses **Jegadeesh & Titman (1993)** overlapping cohorts; `cost_bps` may be a per-asset panel (for example an `EDGE` half-spread).
+- `cost_sensitivity(factor, returns, cost_grid_bps=(0, 5, 10, 20, 50), holding_periods=(1, 5, 21))`: Net annualized return and Sharpe across trading costs and holding periods (**Novy-Marx & Velikov 2016**), showing which rebalancing speed survives the costs you pay.
+
+```python
+from factorlab.factors.analysis import cost_sensitivity, ic_decay, net_factor_returns
+
+# `factor` and `ret` are (date, ticker) Series; ret at date t is the return earned over (t-1, t]
+print(ic_decay(factor, ret, horizons=(1, 5, 21)))
+stats = net_factor_returns(factor, ret, cost_bps=15, holding_period=5, lag=1)
+print(stats["ann_gross"], stats["ann_net"], stats["ann_turnover"], stats["breakeven_cost_bps"])
+print(cost_sensitivity(factor, ret)["ann_net_return"])   # rows: holding period, columns: cost in bps
+```
 
 ---
 
@@ -326,6 +339,32 @@ Located in `factorlab.analytics` and `factorlab.research.sota`:
 - **`FactorModel` (Panel & Cross-Sectional Econometrics):**
   - `pooled_regression(multivariate=True)`: Pooled OLS with date-clustered standard errors on `(date, ticker)` panels and HAC standard errors on single time series.
   - `fama_macbeth_regression(min_obs=12, multivariate=True, add_intercept=True)`: Two-pass **Fama & MacBeth (1973)** cross-sectional risk-premia estimation with **Newey-West Bartlett HAC** standard errors and $t$-statistics.
+
+#### Trial Registry & Selection-Bias Control (`factorlab.research`)
+
+The best of many backtests looks good even when none has skill. `TrialRegistry` records every variant you run so the corrections use the real trial set instead of a guessed `n_trials`.
+
+| Component | Description |
+| :--- | :--- |
+| `TrialRegistry(path=None, ann_factor=252)` | Logs each trial's returns and configuration (in memory, or on disk as `trials.json` plus one CSV per trial). A trial is identified by its name and parameters, so re-running a configuration (also on a longer sample) does not count twice; if the same name and parameters come back with different returns, the run is kept as a separate trial and a warning says the parameters do not tell them apart. `BacktestEngine(..., registry=reg)` logs every run automatically with a fingerprint of the strategy, optimizer, cost models, pipeline and execution options, and `factor_param_grid_search(..., registry=reg)` / `strategy_param_grid_search(..., registry=reg)` log every grid point. |
+| `registry.summary()` | One row per trial: Sharpe, **PSR**, **DSR**, Romano-Wolf $p$-value and BHY $q$-value, with the effective number of trials, the expected maximum Sharpe of unskilled trials and **PBO** in `.attrs`. |
+| `effective_n_trials(returns_matrix, method="mc")` | Independent trials among correlated ones. Default `"mc"`: the number of independent trials with the same expected best Sharpe ratio, simulated from the correlation between trials. Also `"onc"` (cluster count, **López de Prado & Lewis 2019**), `"avg_corr"` (**Bailey & López de Prado 2014**) and `"raw"`. |
+| `deflated_sharpe_table`, `expected_max_sharpe` | Deflated Sharpe Ratio of every trial. The benchmark is the best Sharpe ratio expected from these trials if none had skill: simulated from their correlation by default, or the False Strategy Theorem formula with one of the trial counts above. `examples/trial_count_calibration.py` measures how close each choice is to the truth. |
+| `sharpe_difference_test(returns_a, returns_b, method="hac" \| "bootstrap")` | **Ledoit & Wolf (2008)** test of equal Sharpe ratios, robust to fat tails, serial correlation and correlation between the two strategies. |
+
+```python
+from factorlab.research import TrialRegistry, sharpe_difference_test
+
+reg = TrialRegistry("research/momentum_study", ann_factor=252)
+for lookback in (63, 126, 252):
+    engine = BacktestEngine(make_strategy(lookback), data, verbose=False, ann_factor=252,
+                            registry=reg, trial_params={"lookback": lookback})
+    engine.run_backtest()
+
+table = reg.summary()               # best Sharpe first, with PSR / DSR / Romano-Wolf / BHY
+print(table.attrs["n_effective"], table.attrs["expected_max_sharpe"], table.attrs["pbo"])
+print(sharpe_difference_test(reg.returns_matrix()[table.index[0]], reg.returns_matrix()[table.index[1]]))
+```
 
 ---
 
@@ -500,7 +539,8 @@ python3 examples/crypto_multifactor_benchmark.py --data-dir tests/datasets/data
 factorlab/
 ├── examples/
 │   ├── equities_etf_end_to_end_yfinance.py   # 10-stage live yfinance US Equities & Style ETF showcase
-│   └── crypto_multifactor_benchmark.py       # Digital-asset perpetuals & C-4 multi-factor benchmark
+│   ├── crypto_multifactor_benchmark.py       # Digital-asset perpetuals & C-4 multi-factor benchmark
+│   └── trial_count_calibration.py            # Deflated Sharpe benchmark vs the realised best Sharpe of unskilled trials
 ├── src/factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
 │   ├── backtesting/                          # Event-driven causal BacktestEngine (with forward-target horizon purging)
@@ -508,7 +548,7 @@ factorlab/
 │   ├── data/universe/                        # LiquidityFilter
 │   ├── execution/                            # Causal holiday-aware Rebalancer
 │   ├── factors/
-│   │   ├── analysis/                         # Newey-West HAC IC, quantile returns/spreads, turnover, tearsheets
+│   │   ├── analysis/                         # Newey-West HAC IC, IC decay, quantile spreads, turnover, net-of-cost returns, tearsheets
 │   │   └── library/                          # carry, liquidity, low_risk, reversal, size, skew, trend, value, volatility
 │   ├── features/                             # Betas, Residuals, Ratios + transforms/ (normalization, Lowdin orth, etc.)
 │   ├── learning/                             # IPCA, RandomFourierFeaturesRidge, PurgedKFold, CPCV, Regression, SPCA, PPCA, TSA
@@ -516,7 +556,7 @@ factorlab/
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, Composite
 │   │   └── optimization/                     # 14 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, ...)
-│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO) & regime.py (SJM)
+│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR) & regime.py (SJM)
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
 │   ├── strategy/                             # Declarative Strategy configuration
@@ -529,6 +569,10 @@ factorlab/
 │   ├── test_factorlab_audit_fixes.py         # Multi-pass numerical, edge-case & invariance regression suite
 │   ├── test_factorlab_methodology_v3.py      # Causal rolling OOS, Euler attribution, HERC & HAC methodology suite
 │   ├── test_factorlab_sota_2026_extensions.py # 2026 SOTA factors, Gerber, SJM, CDaR, BL, IPCA, RFF & IC combiner suite
+│   ├── test_engine_realism.py                # Delisting, universe, execution lag, fills, trade limits, failures, walk-forward refits
+│   ├── test_no_lookahead_factor_library.py   # Generic future-data perturbation test across the whole factor library
+│   ├── test_net_of_cost_factor_analysis.py   # IC decay, net-of-cost factor portfolios, cost sensitivity
+│   ├── test_overfitting_controls.py          # Effective trials, Deflated Sharpe, Sharpe difference test, TrialRegistry
 │   └── test_yfinance_end_to_end_example.py   # Live yfinance 10-stage end-to-end integration test
 └── pyproject.toml
 ```
@@ -536,7 +580,7 @@ factorlab/
 ### Running the Verification Suite
 
 ```bash
-# Run the complete 279-test verification suite (including live yfinance integration)
+# Run the complete verification suite (including live yfinance integration)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
 # Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites
@@ -571,6 +615,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Corwin, S. A., & Schultz, P. (2012).** *A Simple Way to Estimate Bid-Ask Spreads from Daily High and Low Prices.* Journal of Finance, 67(2), 719–760.
 - **Cosemans, M., & Frehen, R. (2021).** *Salience theory and stock prices (`Salience`).* Journal of Financial Economics, 140(2), 460–483.
 - **Da, Z., Gurun, U. G., & Warachka, M. (2014).** *Frog in the Pan: Continuous Information and Momentum (`InformationDiscreteness`).* Review of Financial Studies, 27(7), 2171–2218.
+- **DeMiguel, V., Martín-Utrera, A., Nogales, F. J., & Uppal, R. (2020).** *A Transaction-Cost Perspective on the Multitude of Firm Characteristics.* Review of Financial Studies, 33(5).
 - **Fama, E. F., & MacBeth, J. D. (1973).** *Risk, Return, and Equilibrium: Empirical Tests.* Journal of Political Economy, 81(3), 607–636.
 - **George, T. J., & Hwang, C.-Y. (2004).** *The 52-Week High and Momentum Investing (`High52Week`).* Journal of Finance, 59(5), 2145–2176.
 - **Gerber, S., Markowitz, H., Ernst, P. A., Miao, Y., Javid, B., & Sargen, P. (2022).** *The Gerber Statistic: A Robust Co-Movement Measure for Portfolio Optimization (`gerber_statistic`, `gerber_covariance`).* Journal of Portfolio Management, 48(3), 87–102.
@@ -578,25 +623,30 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Harvey, C. R., & Siddique, A. (2000).** *Conditional Skewness in Asset Pricing Tests (`Coskewness`).* Journal of Finance, 55(3), 1263–1295.
 - **Huang, D., Jiang, F., Tong, G., Tu, J., & Zhou, G. (2022).** *Scaled PCA: A New Approach to Dimension Reduction (`SPCA`).* Management Science, 68(3), 1678–1695.
 - **Idzorek, T. M. (2005).** *A Step-by-Step Guide to the Black-Litterman Model: Incorporating User-Specified Confidence Levels.* Zephyr Associates.
+- **Jegadeesh, N., & Titman, S. (1993).** *Returns to Buying Winners and Selling Losers: Implications for Stock Market Efficiency (overlapping holding-period cohorts in `net_factor_returns`).* Journal of Finance, 48(1), 65–91.
 - **Kelly, B. T., Malamud, S., & Zhou, K. (2024).** *The Virtue of Complexity in Return Prediction (`RandomFourierFeaturesRidge`).* Journal of Finance, 79(1), 459–503.
 - **Kelly, B. T., Pruitt, S., & Su, Y. (2019).** *Characteristics are covariances: A unified model of risk and return (`IPCA`).* Journal of Financial Economics, 134(3), 501–524.
 - **Kinlaw, W., & Turkington, D. (2013).** *Correlation Surprise.* Journal of Asset Management, 14(6), 385–399.
 - **Klein, R. F., & Chow, V. (2013).** *Orthogonalized Factors and Systematic Risk Decompositions (Symmetric Löwdin Orthogonalization).* Quarterly Review of Economics and Finance, 53(2), 175–187.
 - **Kritzman, M., & Li, Y. (2010).** *Skulls, Financial Turbulence, and Risk Management.* Financial Analysts Journal, 66(5), 30–41.
 - **Ledoit, O., & Wolf, M. (2004).** *A well-conditioned estimator for large-dimensional covariance matrices.* Journal of Multivariate Analysis, 88(2), 365–411.
+- **Ledoit, O., & Wolf, M. (2008).** *Robust Performance Hypothesis Testing with the Sharpe Ratio (`sharpe_difference_test`).* Journal of Empirical Finance, 15(5), 850–859.
 - **Ledoit, O., & Wolf, M. (2020).** *Analytical nonlinear shrinkage of large-dimensional covariance matrices.* Annals of Statistics, 48(5), 3043–3065.
 - **Ledoit, O., & Wolf, M. (2022).** *Quadratic shrinkage for large covariance matrices (`QIS`, `LIS`, `GIS`).* Bernoulli, 28(3), 1519–1547.
 - **López de Prado, M. (2016).** *Building Diversified Portfolios that Outperform Out-of-Sample (`HRP`).* Journal of Portfolio Management, 42(4), 59–69.
 - **López de Prado, M. (2018).** *Advances in Financial Machine Learning* (Triple-Barrier Method, Purged K-Fold, CPCV). Wiley.
 - **López de Prado, M. (2019).** *A Robust Estimator of the Efficient Frontier (`NCO`).* SSRN Working Paper 3469961.
 - **López de Prado, M. (2020).** *Machine Learning for Asset Managers* (Marchenko-Pastur RMT Denoising & Detoning). Cambridge University Press.
+- **López de Prado, M., & Lewis, M. J. (2019).** *Detection of False Investment Strategies Using Unsupervised Learning Methods (`effective_n_trials`, ONC).* Quantitative Finance, 19(9), 1555–1565.
 - **Lou, D., Polk, C., & Skouras, S. (2019).** *A Tug of War: Overnight Versus Intraday Expected Returns (`OvernightMomentum`).* Journal of Financial Economics, 134(1), 192–213.
+- **Novy-Marx, R., & Velikov, M. (2016).** *A Taxonomy of Anomalies and Their Trading Costs (`net_factor_returns`, `cost_sensitivity`).* Review of Financial Studies, 29(1), 104–147.
 - **Pástor, L., & Stambaugh, R. F. (2003).** *Liquidity Risk and Expected Stock Returns (`PastorStambaughLiquidity`).* Journal of Political Economy, 111(3), 642–685.
 - **Qian, E. E., Hua, R. H., & Sorensen, E. H. (2007).** *Quantitative Equity Portfolio Management: Modern Techniques and Applications* (`OptimalICFactorCombiner`). Chapman & Hall/CRC.
 - **Raffinot, T. (2018).** *The Hierarchical Equal Risk Contribution Portfolio (`HERC`).* SSRN Working Paper 3237540.
 - **Rockafellar, R. T., & Uryasev, S. (2000).** *Optimization of Conditional Value-at-Risk (`CVaR`).* Journal of Risk, 2(3), 21–41.
 - **Roll, R. (1984).** *A Simple Implicit Measure of the Effective Bid-Ask Spread in an Efficient Market (`RollSpread`).* Journal of Finance, 39(4), 1127–1139.
 - **Romano, J. P., & Wolf, M. (2005, 2016).** *Exact and Approximate Stepdown Methods for Multiple Hypothesis Testing (`romano_wolf_stepdown`).* Journal of the American Statistical Association, 100(469), 94–108; Statistics & Probability Letters, 113, 38–40.
+- **Shumway, T. (1997).** *The Delisting Bias in CRSP Data (`BacktestEngine(delisting_return=...)`).* Journal of Finance, 52(1), 327–340.
 - **Shu, Y., Yu, C., & Mulvey, J. M. (2024).** *Downside Risk Reduction Using Regime-Switching Signals: A Statistical Jump Model Approach (`StatisticalJumpModel`).* Journal of Asset Management, 25, 493–507.
 - **Spinu, F. (2013).** *An Algorithm for Computing Risk Parity Weights.* SSRN Working Paper 2297383.
 - **Tipping, M. E., & Bishop, C. M. (1999).** *Probabilistic Principal Component Analysis (`PPCA`).* Journal of the Royal Statistical Society: Series B, 61(3), 611–622.

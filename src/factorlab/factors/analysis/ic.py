@@ -102,3 +102,64 @@ def ic_summary(
     if isinstance(ic, pd.Series):
         return _summarize_1d(ic)
     return pd.DataFrame({col: _summarize_1d(ic[col]) for col in ic.columns}).T
+
+
+def ic_decay(
+    factor: Union[pd.Series, pd.DataFrame],
+    returns: Union[pd.Series, pd.DataFrame],
+    horizons=(1, 5, 10, 21, 63),
+    method: str = "spearman",
+    ann_factor: int = 252,
+) -> pd.DataFrame:
+    """
+    Information Coefficient by forecast horizon.
+
+    Parameters
+    ----------
+    factor : pd.Series or pd.DataFrame
+        Factor values on a MultiIndex (date, ticker) panel. The value at date t must use data <= t.
+    returns : pd.Series or pd.DataFrame
+        One-period simple returns on the same panel; the value at date t is the return earned over (t-1, t].
+    horizons : iterable of int
+        Forecast horizons in bars.
+
+    Returns
+    -------
+    pd.DataFrame indexed by horizon with columns:
+        mean_ic, icir, t_stat, hit_rate, n_obs : IC of the factor at t against the cumulative return over
+            (t, t+h], with Newey-West HAC t-statistics using h-1 lags (overlapping horizons).
+        marginal_ic, marginal_t_stat : IC against the single-period return of bar t+h only. This is the
+            decay profile of the signal: how much information is left for a trade delayed by h-1 bars.
+    """
+    from factorlab.targets.forward_returns import ForwardReturns
+
+    hs = sorted({int(h) for h in horizons})
+    if not hs or hs[0] < 1:
+        raise ValueError("horizons must be positive integers.")
+    f_s = factor.iloc[:, 0] if isinstance(factor, pd.DataFrame) else factor.copy()
+    r_s = returns.iloc[:, 0] if isinstance(returns, pd.DataFrame) else returns.copy()
+    if not isinstance(f_s.index, pd.MultiIndex) or not isinstance(r_s.index, pd.MultiIndex):
+        raise ValueError("ic_decay requires MultiIndex (date, ticker) inputs.")
+
+    r_df = r_s.astype("float64").replace([np.inf, -np.inf], np.nan).sort_index().to_frame("ret")
+    r_df = r_df.loc[~r_df.index.duplicated(keep="last")]
+    wide_r = r_df["ret"].unstack(level=1).sort_index()
+
+    rows = {}
+    for h in hs:
+        fwd = ForwardReturns(input_col="ret", horizon=h, ret_type="simple", is_price=False).fit_transform(r_df)[f"fwd_ret_{h}"]
+        cum_stats = ic_summary(compute_ic(f_s, fwd, method=method), ann_factor=ann_factor, horizon=h)
+        marg = wide_r.shift(-h).stack(future_stack=True)
+        marg_stats = ic_summary(compute_ic(f_s, marg, method=method), ann_factor=ann_factor, horizon=1)
+        rows[h] = {
+            "mean_ic": cum_stats["mean_ic"],
+            "icir": cum_stats["icir"],
+            "t_stat": cum_stats["t_stat"],
+            "hit_rate": cum_stats["hit_rate"],
+            "n_obs": cum_stats["n_obs"],
+            "marginal_ic": marg_stats["mean_ic"],
+            "marginal_t_stat": marg_stats["t_stat"],
+        }
+    out = pd.DataFrame.from_dict(rows, orient="index")
+    out.index.name = "horizon"
+    return out

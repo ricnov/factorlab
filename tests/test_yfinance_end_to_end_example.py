@@ -45,6 +45,52 @@ def _load_yfinance_example_module():
     return mod
 
 
+def _fake_yahoo_frame(symbols, dates, lost=()):
+    fields = ["Adj Close", "Close", "Dividends", "High", "Low", "Open", "Volume"]
+    frame = pd.DataFrame(1.0, index=dates, columns=pd.MultiIndex.from_product([fields, list(symbols)]))
+    for sym in lost:
+        frame.loc[:, (slice(None), sym)] = np.nan
+    return frame
+
+
+def test_symbols_that_fail_in_the_batch_download_are_retried_one_at_a_time(monkeypatch) -> None:
+    """Offline: a symbol Yahoo dropped from the batch is fetched again alone; one that stays missing is reported."""
+    mod = _load_yfinance_example_module()
+    dates = pd.bdate_range("2024-01-01", periods=30)
+    calls = []
+
+    def fake_download(tickers, **kwargs):
+        calls.append((tickers, kwargs.get("threads")))
+        if tickers == "USMV":
+            return _fake_yahoo_frame(["USMV"], dates) * 2.0
+        if tickers == "QUAL":
+            return _fake_yahoo_frame(["QUAL"], dates).droplevel(1, axis=1) * 3.0  # older yfinance: flat columns
+        return pd.DataFrame()
+
+    monkeypatch.setattr(mod.yf, "download", fake_download)
+    raw = _fake_yahoo_frame(["SPY", "USMV", "QUAL", "GONE"], dates, lost=("USMV", "QUAL", "GONE"))
+    still_missing = mod._retry_failed_downloads(raw, ["SPY", "USMV", "QUAL", "GONE"], "2024-01-01", "2024-03-01")
+    assert still_missing == ["GONE"]
+    assert (raw["Close"]["USMV"] == 2.0).all() and (raw["Volume"]["QUAL"] == 3.0).all()
+    assert (raw["Close"]["SPY"] == 1.0).all() and raw["Close"]["GONE"].isna().all()
+    assert calls == [("USMV", False), ("QUAL", False), ("GONE", False)]
+
+
+def test_a_style_etf_without_data_stops_the_example_with_a_clear_error(monkeypatch) -> None:
+    """Offline: the style factors must not be built from an all-NaN ETF series."""
+    mod = _load_yfinance_example_module()
+    dates = pd.bdate_range("2024-01-01", periods=30)
+
+    def fake_download(tickers, **kwargs):
+        if isinstance(tickers, str):
+            return pd.DataFrame()  # the retry finds nothing either
+        return _fake_yahoo_frame(tickers, dates, lost=("USMV",))
+
+    monkeypatch.setattr(mod.yf, "download", fake_download)
+    with pytest.raises(RuntimeError, match="yfinance returned no data for .*USMV"):
+        mod.fetch_yfinance_equities_and_macro_factors(equities=("AAPL", "MSFT"), start="2024-01-01", end="2024-03-01")
+
+
 def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
     """Runs all 10 stages of `run_end_to_end_yfinance_showcase` on live non-crypto `yfinance` US equities & ETFs."""
     mod = _load_yfinance_example_module()

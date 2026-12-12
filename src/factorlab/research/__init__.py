@@ -1,3 +1,11 @@
+from factorlab.research.overfitting import (
+    TrialRegistry,
+    deflated_sharpe_table,
+    describe_backtest,
+    effective_n_trials,
+    expected_max_sharpe,
+    sharpe_difference_test,
+)
 from factorlab.research.regime import StatisticalJumpModel
 from factorlab.research.sota import (
     CryptoC4FactorSuite,
@@ -24,4 +32,10 @@ __all__ = [
     "romano_wolf_stepdown",
     "CryptoC4FactorSuite",
     "StatisticalJumpModel",
+    "TrialRegistry",
+    "effective_n_trials",
+    "expected_max_sharpe",
+    "deflated_sharpe_table",
+    "sharpe_difference_test",
+    "describe_backtest",
 ]

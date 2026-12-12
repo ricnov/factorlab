@@ -2,6 +2,14 @@
 
 <!--next-version-placeholder-->
 
+## Unreleased
+
+- `BacktestEngine`: delisting write-offs (`max_stale_bars`, `delisting_return`), point-in-time `tradable` column, `signal_lag`, `fill="next_open"`, ADV participation cap, minimum trade size, walk-forward refits (`refit_every`, `fit_window`), `strict` mode, recorded rebalance failures and optimizer warnings, optional `registry` logging. All options default to the previous behaviour.
+- `BaseTransform.is_stateful` declaration; `PerTradeCommissionModel`; one-time warnings when cost models fall back to default inputs; `max_leverage` cap for volatility-targeted optimizers.
+- `factorlab.factors.analysis`: `ic_decay`, `factor_portfolio_weights`, `net_factor_returns`, `cost_sensitivity`; `create_factor_tear_sheet` gains optional net-of-cost sections.
+- `factorlab.research`: `TrialRegistry`, `effective_n_trials`, `expected_max_sharpe`, `deflated_sharpe_table`, `sharpe_difference_test`, `describe_backtest`. The Deflated Sharpe benchmark is simulated from the correlation between trials by default; the ONC, average-correlation and raw trial counts remain available (`examples/trial_count_calibration.py` compares them). `factor_param_grid_search` and `strategy_param_grid_search` accept a `registry` and log the return series of every grid point.
+- Tests: engine realism, generic look-ahead test for the factor library, net-of-cost analysis, overfitting controls. GitHub Actions workflow.
+
 ## v0.1.0 (05/10/2022)
 
 - First release of `factorlab`!

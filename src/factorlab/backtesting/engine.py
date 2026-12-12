@@ -46,6 +46,8 @@ class BacktestEngine:
         refit_every: Optional[int] = None,
         fit_window: Optional[int] = None,
         strict: bool = False,
+        registry=None,
+        trial_params: Optional[dict] = None,
     ):
         """
         Parameters (execution realism; all defaults reproduce the original engine behaviour)
@@ -78,6 +80,12 @@ class BacktestEngine:
             Rolling fit window in bars for walk-forward refits. None uses an expanding window.
         strict : bool, default False
             If True, any rebalance error raises instead of carrying weights forward.
+        registry : factorlab.research.TrialRegistry, optional
+            If given, every `run_backtest()` is logged as a trial (id stored in `trial_id_`), so
+            Deflated Sharpe, PBO and Romano-Wolf statistics see every configuration you ran.
+        trial_params : dict, optional
+            Research choices to record with the trial that the engine configuration does not show
+            (for example the factor definition or the universe).
         """
         if int(signal_lag) < 0:
             raise ValueError("signal_lag must be >= 0.")
@@ -106,6 +114,9 @@ class BacktestEngine:
         self.refit_every = None if refit_every is None else int(refit_every)
         self.fit_window = None if fit_window is None else int(fit_window)
         self.strict = bool(strict)
+        self.registry = registry
+        self.trial_params = dict(trial_params) if trial_params else None
+        self.trial_id_: Optional[str] = None
         if float(initial_capital) <= 0.0 or not np.isfinite(float(initial_capital)):
             raise ValueError(f"initial_capital must be finite and > 0, got {initial_capital}.")
         self.config = config
@@ -696,6 +707,8 @@ class BacktestEngine:
 
         self.gross_exposure = self.results["weights"].abs().sum(axis=1)
         self.net_exposure = self.results["weights"].sum(axis=1)
+        if self.registry is not None:
+            self.trial_id_ = self.registry.log_backtest(self, params=self.trial_params)
         return self.results
 
     def get_summary(self) -> Dict[str, float]:
