@@ -195,19 +195,24 @@ def test_live_yfinance_prices_warn_and_carry_split_factors():
 def test_live_tiingo_keeps_delisted_stocks_and_follows_a_bankruptcy(tmp_path):
     if not os.environ.get("TIINGO_API_KEY", "").strip():
         pytest.skip("TIINGO_API_KEY is not set (a free Tiingo account gives one)")
-    # Twitter was taken private in October 2022, Silicon Valley Bank failed in March 2023, and Monsanto's
-    # ticker went to a blank-cheque company after Bayer bought it in June 2018.
+    # Twitter was taken private in October 2022, Silicon Valley Bank failed in March 2023, Monsanto's ticker
+    # went to a blank-cheque company after Bayer bought it in June 2018, and LSI's went to Life Storage, a
+    # company with a price history of its own, after Avago bought LSI in May 2014.
+    ids = ["TWTR", "SIVB", "MON", "LSI"]
     universe = PointInTimeUniverse(
-        pd.DataFrame({"id": ["TWTR", "SIVB", "MON"], "start": ["2018-06-07", "2018-03-19", "2002-01-01"],
-                      "end": ["2022-11-01", "2023-03-15", "2018-06-07"]}),
-        name="three departures",
+        pd.DataFrame({"id": ids, "start": ["2018-06-07", "2018-03-19", "2002-01-01", "2002-01-01"],
+                      "end": ["2022-11-01", "2023-03-15", "2018-06-07", "2014-05-08"]}),
+        name="four departures",
+        metadata=pd.DataFrame({"name": ["Twitter", "SVB Financial Group", "Monsanto", "LSI Corporation"]}, index=ids),
     )
     tiingo = TiingoClient(cache_dir=tmp_path)
-    panel = _live(lambda: tiingo.fetch_prices(["TWTR", "SIVB", "MON"], "2018-01-02", "2023-06-30", universe=universe,
-                                              on_bias="ignore"))
-    assert list(panel.columns) == PRICE_COLUMNS and tiingo.http.n_requests == 3       # the public list and two tickers
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)                    # the dropped ticker is asserted below
+        panel = _live(lambda: tiingo.fetch_prices(ids, "2012-01-03", "2023-06-30", universe=universe, on_bias="ignore"))
+    # The public list, three price histories, and two company descriptions (SIVBQ and LSI: the doubtful ones).
+    assert list(panel.columns) == PRICE_COLUMNS and tiingo.http.n_requests == 6
     twitter = panel.xs("TWTR", level=1)
-    assert pd.Timestamp("2022-10-27") <= twitter.index.max() <= pd.Timestamp("2022-10-31")
+    assert twitter.index.max() == pd.Timestamp("2022-10-27")           # its last trade; a later row without volume is cut
     assert twitter.loc["2022-10-27", "close"] == pytest.approx(53.70, abs=0.05)       # Musk paid 54.20 a share
     # The bank's history sits under its bankruptcy ticker, and the prices run on through the collapse.
     assert dict(panel.attrs["ticker_aliases"]) == {"SIVB": "SIVBQ"}
@@ -215,7 +220,9 @@ def test_live_tiingo_keeps_delisted_stocks_and_follows_a_bankruptcy(tmp_path):
     assert bank.loc["2023-03-08"] == pytest.approx(267.83, abs=0.05) and bank.loc["2023-03-09"] == pytest.approx(106.04, abs=0.05)
     assert bank.loc["2023-04-03":].max() < 2.0                                        # reopened off-exchange at pennies
     # Monsanto cannot be served: by ticker Tiingo answers with the later company, and no request is spent on it.
-    assert list(panel.attrs["recycled_tickers"]) == ["MON"] and list(panel.attrs["missing_tickers"]) == ["MON"]
+    # LSI is served, without a pause through LSI's own years, but it is Life Storage: the name gives it away.
+    assert list(panel.attrs["recycled_tickers"]) == ["LSI", "MON"] and list(panel.attrs["missing_tickers"]) == ["MON", "LSI"]
+    assert list(panel.attrs["name_mismatches"]) == ["LSI"] and "Storage" in panel.attrs["name_mismatches"]["LSI"][1]
     assert (panel["close"] > 0).all() and np.isfinite(panel["adj_close"]).all()
 
 

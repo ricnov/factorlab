@@ -25,7 +25,7 @@ from __future__ import annotations
 import datetime as _dt
 import io
 import re
-from typing import Any, List, Mapping, Optional, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Tuple
 
 import pandas as pd
 
@@ -58,6 +58,14 @@ def _clean_symbol(value: Any) -> Optional[str]:
     if match is None:
         return None
     return match.group(0).replace(".", "-")  # BRK.B -> BRK-B, the form Yahoo and the SEC use
+
+
+def _clean_name(value: Any) -> Optional[str]:
+    """A company name from the page, without footnote markers; ``None`` for an empty cell."""
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return None
+    text = re.sub(r"\[[^\]]*\]", "", str(value)).strip()
+    return text or None
 
 
 def _clean_dates(values: pd.Series) -> pd.Series:
@@ -116,12 +124,16 @@ def _find_changes(tables: List[pd.DataFrame]) -> Optional[pd.DataFrame]:
         frame.columns = names
         date_col = next((n for n in names if "date" in n), names[0])
         reason = next((n for n in names if "reason" in n), None)
+        added_name = next((n for n in names if "added" in n and "security" in n), None)
+        removed_name = next((n for n in names if "removed" in n and "security" in n), None)
         return pd.DataFrame(
             {
                 "date": _clean_dates(frame[date_col]),
                 "added": frame[added].map(_clean_symbol),
                 "removed": frame[removed].map(_clean_symbol),
                 "reason": frame[reason] if reason else None,
+                "added_name": frame[added_name].map(_clean_name) if added_name else None,
+                "removed_name": frame[removed_name].map(_clean_name) if removed_name else None,
             }
         ).dropna(subset=["date"]).reset_index(drop=True)
     return None
@@ -146,7 +158,8 @@ def read_sp500_tables(html: str, changes_html: Optional[str] = None) -> Tuple[pd
     constituents : pd.DataFrame
         ``ticker``, ``name``, ``date_added``, ``cik``, ``gics_sector`` (today's).
     changes : pd.DataFrame
-        ``date``, ``added``, ``removed``, ``reason``.
+        ``date``, ``added``, ``removed``, ``reason``, ``added_name``, ``removed_name``
+        (the company names the log gives beside each ticker).
     """
     tables = _html_tables(html)
     constituents = _find_constituents(tables)
@@ -208,7 +221,16 @@ def sp500_universe(
     meta = constituents.drop_duplicates("ticker").set_index("ticker")[["name", "cik", "gics_sector"]]
     removed_reason = changes.dropna(subset=["removed"]).sort_values("date").drop_duplicates("removed", keep="last")
     reasons = removed_reason.set_index("removed")["reason"].rename("removal_reason")
-    universe.metadata = meta.join(reasons, how="outer")
+    meta = meta.join(reasons, how="outer")
+    # Former members are not in today's table: their name is the one the change log gives beside the ticker.
+    logged: Dict[str, str] = {}
+    for ticker_col, name_col in (("added", "added_name"), ("removed", "removed_name")):
+        if name_col in changes.columns:
+            rows = changes.dropna(subset=[ticker_col, name_col]).sort_values("date")
+            logged.update(dict(zip(rows[ticker_col], rows[name_col])))
+    if logged:
+        meta["name"] = meta["name"].where(meta["name"].notna(), pd.Series(meta.index.map(logged.get), index=meta.index))
+    universe.metadata = meta
     universe.notes.insert(0, "Tickers are as used at the time; gics_sector is today's sector, not a historical one.")
     return universe
 
