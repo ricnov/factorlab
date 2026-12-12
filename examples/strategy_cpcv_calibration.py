@@ -19,6 +19,21 @@ characteristics (AR(1) with coefficient 0.98, like value or 12-month momentum). 
 rebalanced daily without costs.
 
 Run:  python examples/strategy_cpcv_calibration.py [n_seeds] [n_jobs]
+
+Result of a run with 40 samples per case (about 10 minutes on 4 cores); the standard error of each mean
+is about 0.1:
+
+                        no skill (truth 0)        skill (truth 1.22, s.e. 0.08)
+                        mean estimate   RMSE      mean estimate   RMSE
+    in sample                   15.33  15.34              15.99  14.78
+    walk-forward                -0.16   0.65               1.08   0.71
+    CPCV, no purging             0.33   0.70               1.54   0.75
+    CPCV                         0.03   0.62               1.26   0.66
+
+Purging lowers the CPCV estimate by 0.30 (s.e. 0.03) without skill and by 0.28 (s.e. 0.04) with skill, on
+the same samples: without it the overlapping labels next to each test group leak. With the default purge
+CPCV is unbiased within the simulation noise, and so is walk-forward. CPCV is not much more precise than
+walk-forward here, because the sampling error of a Sharpe ratio over 2.5 years (about 0.65) dominates both.
 """
 
 import sys

@@ -354,7 +354,16 @@ How to read it:
 - A pipeline without fitted steps has nothing to cross-validate; `run_cpcv()` then returns the single `run_backtest()` path with a warning.
 - Features of later training rows can still contain test-period prices when a feature window is longer than the purge plus the embargo. Raise `embargo_pct` if your model could exploit that.
 
-`examples/strategy_cpcv_calibration.py` checks the estimates on simulated panels where the true out-of-sample Sharpe ratio is known.
+`examples/strategy_cpcv_calibration.py` checks the estimates on simulated panels where the true out-of-sample Sharpe ratio is known (10 assets, 750 bars, a 5-nearest-neighbour model on persistent characteristics and 5-day labels, daily rebalancing, no costs; 40 samples per case, standard error of each mean about 0.1):
+
+| Sharpe estimate | No skill (truth 0) | Skill (truth 1.22) | RMSE, no skill / skill |
+| :--- | :---: | :---: | :---: |
+| In sample | 15.33 | 15.99 | 15.34 / 14.78 |
+| Walk-forward, `refit_every=21` | -0.16 | 1.08 | 0.65 / 0.71 |
+| `run_cpcv(purge_bars=0, embargo_pct=0)` | 0.33 | 1.54 | 0.70 / 0.75 |
+| `run_cpcv()` | 0.03 | 1.26 | 0.62 / 0.66 |
+
+Without purging, CPCV is biased upward by about 0.3 Sharpe (paired difference 0.30, standard error 0.03); with the default purge it is unbiased within the simulation noise. Walk-forward is also unbiased within noise. CPCV does not make the estimate much more precise here: with 2.5 years of data the Sharpe ratio has a sampling error of about 0.65 whichever way it is measured. What it adds is an out-of-sample test over the whole sample and the spread across paths (0.41 on average).
 
 ---
 
