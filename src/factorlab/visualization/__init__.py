@@ -7,6 +7,22 @@ from factorlab.visualization.plot import (
     plot_series,
     plot_table,
 )
+from factorlab.visualization.research import (
+    plot_correlation_matrix,
+    plot_drawdown,
+    plot_factor_evidence,
+    plot_ic_decay,
+    plot_ic_series,
+    plot_quantile_returns,
+    plot_regime_timeline,
+    plot_return_distribution,
+    plot_risk_contributions,
+    plot_rolling_sharpe,
+    plot_signal_changes,
+    plot_signal_heatmap,
+    plot_strategy_tearsheet,
+    plot_weights_history,
+)
 
 __all__ = [
     "add_fonts",
@@ -16,4 +32,18 @@ __all__ = [
     "plot_scatter",
     "plot_heatmap",
     "monthly_returns_heatmap",
+    "plot_drawdown",
+    "plot_rolling_sharpe",
+    "plot_return_distribution",
+    "plot_ic_series",
+    "plot_ic_decay",
+    "plot_quantile_returns",
+    "plot_factor_evidence",
+    "plot_signal_heatmap",
+    "plot_signal_changes",
+    "plot_weights_history",
+    "plot_risk_contributions",
+    "plot_correlation_matrix",
+    "plot_regime_timeline",
+    "plot_strategy_tearsheet",
 ]

@@ -26,6 +26,7 @@ Built around a strict scikit-learn-style `fit()` / `transform()` pipeline contra
    - [5.11 Institutional Performance Analytics, Euler Attribution & Fama-MacBeth](#511-institutional-performance-analytics-euler-attribution--fama-macbeth)
    - [5.12 Publication-Quality Visualization](#512-publication-quality-visualization)
    - [5.13 Free Equity Data Layer & Survivorship-Bias Controls](#513-free-equity-data-layer--survivorship-bias-controls)
+   - [5.14 Signal Monitor & Daily Report](#514-signal-monitor--daily-report)
 6. [Quickstart Walkthroughs](#6-quickstart-walkthroughs)
 7. [Comprehensive End-to-End Showcases (`examples/`)](#7-comprehensive-end-to-end-showcases-examples)
 8. [Repository Structure & Test Suite](#8-repository-structure--test-suite)
@@ -428,6 +429,17 @@ Located in `factorlab.visualization` (bundled with `Lato`, `Roboto`, `NotoSans`,
 - `plot_scatter`: Cross-sectional alpha vs. realized forward return scatter plots (`linear`, `robust`, `lowess`, or `logistic` regression fits).
 - `plot_table`: Publication-styled performance tear-sheet figure renderer supporting both `Index` and `MultiIndex` headers.
 
+Research charts (`factorlab.visualization.research`, each returns `(fig, ax)` or `(fig, axes)`):
+
+- `plot_drawdown`, `plot_rolling_sharpe`, `plot_return_distribution` (value-at-risk and expected shortfall against a normal curve), `plot_strategy_tearsheet` (one page: headline numbers, growth against a benchmark, drawdown, rolling Sharpe, calendar-month returns).
+- `plot_ic_series` (daily IC, rolling mean and cumulative IC), `plot_ic_decay`, `plot_quantile_returns`, `plot_factor_evidence` (t-statistic per factor, the ones passing a multiple-testing correction picked out).
+- `plot_signal_heatmap`, `plot_signal_changes` (the assets whose signal moved most between two dates).
+- `plot_weights_history` (stacked weights, small holdings summed into "Other"), `plot_risk_contributions`, `plot_correlation_matrix` (optionally clustered), `plot_regime_timeline` (a price with stress periods shaded and the indicator behind the flag).
+
+The research charts share one colour system: a fixed categorical order of at most eight series, one hue for magnitude, red-grey-blue for signed values, one y-axis per panel, and a legend or direct labels so that identity never depends on colour alone.
+
+`HtmlReport` builds a self-contained HTML page (headings, status lists, key figures, tables, figures embedded as PNG) that can be emailed or archived as one file.
+
 ---
 
 ### 5.13 Free Equity Data Layer & Survivorship-Bias Controls
@@ -483,6 +495,29 @@ book_to_market = investable["book_equity"] / investable["mkt_cap"]
 - SIC codes are the codes on file today, not a history. XBRL fundamentals start in 2009-2011.
 - The Wikipedia change log is reliable from about 2000 and uses the tickers of the time.
 - FRED's CSV endpoint serves the latest vintage: fine for market rates, not for revised macro series.
+
+---
+
+### 5.14 Signal Monitor & Daily Report
+
+Located in `factorlab.research.signal_monitor` (guide: `docs/daily_signal_report.md`). It answers three questions for a run made every day: which factors have evidence behind them, what the signal says today, and what changed since the last run.
+
+- `factor_evidence`: rank IC of every factor against realised forward returns only (the last `horizon` days are never scored), Newey-West t-statistic with `horizon - 1` lags, and Benjamini-Yekutieli false-discovery-rate q-values across all the factors tested.
+- `signal_snapshot` / `signal_changes`: ranking on the latest date, long and short groups, and the moves in score and rank over 1, 5 and 21 trading days.
+- `build_signal_report`: compares today with the stored summary of the previous run and lists what is new: factors that started or stopped passing, names that entered or left a group, a regime change, stale data, and history that was revised after the fact. Every verdict carries the number of consecutive runs it has held, because a daily check is a sequence of tests.
+- `write_signal_report`: writes `latest.html` (self-contained), `whats_new.md`, `latest.json` and the state file `signal_state.json` that the next run compares itself with.
+
+```python
+from factorlab.research import build_signal_report, load_signal_state, previous_summary, write_signal_report
+
+state = load_signal_state("reports/signal_state.json")
+report = build_signal_report(panel[factor_cols], panel["fwd_ret_21"], score="composite_alpha",
+                             horizon=21, previous=previous_summary(state, as_of=None))
+print(report.to_markdown())
+write_signal_report(report, "reports")
+```
+
+The evidence is in-sample and the daily check is repeated, so a factor that has just started passing is a candidate, not a finding. Strategy-level validation stays with `run_cpcv`, the `TrialRegistry` and the Deflated Sharpe ratio (section 5.11).
 
 ---
 
@@ -600,10 +635,10 @@ FactorLab includes two full-featured, production-tested CLI research & backtesti
 
 ### 7.1 Live Non-Crypto US Equities, Style/Macro ETFs & SEC Fundamentals (`yfinance`)
 
-`examples/equities_etf_end_to_end_yfinance.py` exercises **every subsystem of FactorLab across 10 sequential stages** using 100% real non-crypto market data downloaded live via `yfinance`:
+`examples/equities_etf_end_to_end_yfinance.py` exercises **every subsystem of FactorLab across 11 sequential stages** using real non-crypto market data downloaded live via `yfinance` (or a simulated market with `--offline`):
 
 - **Universe:** 20 multi-sector S&P 500 US Large-Cap Equities (`AAPL, MSFT, NVDA, JPM, GS, BAC, UNH, JNJ, LLY, AMZN, HD, PG, KO, CAT, HON, XOM, CVX, GOOGL, META, NEE`), 7 traded US Style/Macro ETFs (`SPY, IWM, VLUE, MTUM, QUAL, USMV, TLT` constructing `MKT_RF, SMB, HML, MOM, BAB, QUAL, TERM`), 13-week US Treasury Bill yields (`^IRX`), corporate cash dividends, and `+60`-calendar-day SEC-filing-lagged point-in-time `mkt_cap`, `pit_book_equity`, `pit_earnings`, and `pit_revenue`.
-- **10 Stages Covered:**
+- **11 Stages Covered:**
   1. Live `yfinance` ingestion & `+60d` SEC point-in-time panel construction (with optional `.csv.gz` `--cache-dir`).
   2. `Pipeline` feature engineering, `LiquidityFilter`, `Weights(lags=1)`, and bit-identical `RollingTransform(R2PCA)` train $\to$ OOS verification.
   3. **40** alpha factors across all 9 non-crypto families (including `OvernightMomentum`, `InformationDiscreteness`, `High52Week`, `DownsideBeta`, `PastorStambaughLiquidity`, `RollSpread`, `Salience`, and `Coskewness`) + symmetric Löwdin cross-sectional `Orthogonalize` across 6 style sleeves (`Momentum`, `Value`, `Carry`, `Quality`, `Low-Risk`, `Reversal`).
@@ -613,16 +648,26 @@ FactorLab includes two full-featured, production-tested CLI research & backtesti
   7. **12** covariance estimators (`Sample`, `EWMA`, `SemiCov`, `LedoitWolf`, `OAS`, `NonlinearLW2020`, `MarchenkoPastur`, `MP_Detoned`, `QIS/LIS/GIS LW2022`, `Gerber_GS2`) benchmarked on OOS GMV volatility + `tail_dependence_matrix`, causal rolling `turbulence_index`, and online `StatisticalJumpModel` SPY regimes.
   8. **15** `BacktestEngine` runs (`EqualWeighted`, `InverseVol`, `SignalWeighted`, `MinVol(QIS)`, `MinVol(Gerber)`, `RiskParity(ERC)`, `MaxDiversification`, `HRP`, `HERC(CVaR)`, `NCO(Denoised)`, `CVaR(Mean-95%)`, `CDaR(Mean-95%)`, `BlackLitterman(IC)`, `MVO(LongOnly-IC)`, `MVO(MktNeutral-LS)`) with `month_end` `Rebalancer` and `CompositeCostModel` (commission + dynamic `EDGE` spread + square-root impact + equity `short_borrow`).
   9. Full `Metrics` tear-sheet vs. `SPY` & `^IRX` (`PSR`, `DSR`, `MinTRL`, `CSCV PBO`, and **Romano-Wolf** stepdown FWER / **Harvey-Liu-Zhu** BHY FDR table), 5-factor `Performance.risk_return_attribution`, and `FactorModel.fama_macbeth_regression`.
-  10. 6 publication-quality PNG charts saved to `--output-dir`.
+  10. 19 PNG charts saved to `--output-dir`: wealth curves, monthly returns, IC bars, correlations, drawdowns, rolling Sharpe, return distribution, a one-page tear sheet, IC through time and by horizon, quintile returns, factor evidence, signal heatmap, weights history, risk contributions, clustered correlations and the market regime.
+  11. The signal report (`--report-dir`): evidence for every factor with a multiple-testing correction, today's ranking, and what changed since the previous run (section 5.14).
 
 ```bash
+# Full run through today: 11 stages, 19 charts and the signal report
 python3 examples/equities_etf_end_to_end_yfinance.py \
     --start 2022-06-01 \
     --eval-start 2024-01-02 \
-    --end 2026-12-01 \
-    --output-dir ./factorlab_yf_report \
+    --output-dir ./factorlab_yf_charts \
+    --report-dir ./factorlab_reports \
     --cache-dir ./factorlab_yf_cache
+
+# Daily run (about half a minute): data, factors, signals and the report only
+python3 examples/equities_etf_end_to_end_yfinance.py --daily --report-dir ./factorlab_reports
+
+# No network: the same code on a simulated market (the report is marked as simulated)
+python3 examples/equities_etf_end_to_end_yfinance.py --daily --offline
 ```
+
+The data runs through today by default (`--end` sets another exclusive end date), and the cache refreshes once a day. The ticker list is a fixed set of survivors, which the run measures and states. `.github/workflows/daily-signals.yml` runs the daily mode on weekdays after the US close and attaches the report to the run; `docs/daily_signal_report.md` explains how to read the report and how to schedule it.
 
 ### 7.2 Multi-Factor Digital-Asset Perpetuals & On-Chain Benchmark
 
@@ -654,7 +699,7 @@ python3 examples/free_equity_data_layer.py --start 2018-01-01 --max-names 60
 ```text
 factorlab/
 ├── examples/
-│   ├── equities_etf_end_to_end_yfinance.py   # 10-stage live yfinance US Equities & Style ETF showcase
+│   ├── equities_etf_end_to_end_yfinance.py   # 11-stage US Equities & Style ETF showcase (live yfinance or --offline), daily signal report
 │   ├── crypto_multifactor_benchmark.py       # Digital-asset perpetuals & C-4 multi-factor benchmark
 │   ├── trial_count_calibration.py            # Deflated Sharpe benchmark vs the realised best Sharpe of unskilled trials
 │   ├── free_equity_data_layer.py             # Survivorship-aware S&P 500 panel from free sources
@@ -675,12 +720,12 @@ factorlab/
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, Composite
 │   │   └── optimization/                     # 14 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, ...)
-│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR) & regime.py (SJM)
+│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report)
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
 │   ├── strategy/                             # Declarative Strategy configuration
 │   ├── targets/                              # ForwardReturns, ExcessReturns, ResidualReturns, TripleBarrierLabels
-│   └── visualization/                        # Bundled fonts + plot_series, monthly_returns_heatmap, plot_bar/table/etc.
+│   └── visualization/                        # Bundled fonts + plot_series, monthly_returns_heatmap, plot_bar/table/etc., research.py (14 research charts), report.py (HtmlReport)
 ├── tests/
 │   ├── data/                                 # Free data layer: point-in-time, survivorship, parsers, live source checks
 │   ├── features/transforms/                  # Unit suites for all feature & signal transforms
@@ -694,14 +739,17 @@ factorlab/
 │   ├── test_no_lookahead_factor_library.py   # Generic future-data perturbation test across the whole factor library
 │   ├── test_net_of_cost_factor_analysis.py   # IC decay, net-of-cost factor portfolios, cost sensitivity
 │   ├── test_overfitting_controls.py          # Effective trials, Deflated Sharpe, Sharpe difference test, TrialRegistry
-│   └── test_yfinance_end_to_end_example.py   # Live yfinance 10-stage end-to-end integration test
+│   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
+│   ├── test_research_charts.py               # Research charts and their colour rules
+│   ├── test_signal_monitor.py                # Factor evidence, snapshot, what-is-new logic, state file, HTML report
+│   └── test_yfinance_end_to_end_example.py   # Live yfinance 11-stage end-to-end integration test
 └── pyproject.toml
 ```
 
 ### Running the Verification Suite
 
 ```bash
-# Run the complete 367-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
+# Run the complete 578-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
 # Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites
