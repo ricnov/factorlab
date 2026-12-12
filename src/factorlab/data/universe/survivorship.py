@@ -92,6 +92,14 @@ class SurvivorshipReport:
     departed_missing_ids: List[str] = field(repr=False, default_factory=list)
     messages: List[str] = field(default_factory=list)
 
+    def __copy__(self) -> "SurvivorshipReport":
+        return self
+
+    def __deepcopy__(self, memo) -> "SurvivorshipReport":
+        # A report is a finished record. pandas deep-copies DataFrame.attrs on nearly every operation, so a
+        # report that copied its coverage series each time would slow down everything done with the panel.
+        return self
+
     @property
     def biased(self) -> bool:
         return self.severity != "none"
