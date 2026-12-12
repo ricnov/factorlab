@@ -1,6 +1,8 @@
 """The simulated market: stable from day to day, shaped like Yahoo, and with a signal that is really there."""
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -180,8 +182,6 @@ def test_synthetic_statements_follow_yahoo_limits_and_the_filing_date():
 
 def test_synthetic_yahoo_plugs_into_the_price_loader(monkeypatch):
     """The data layer's Yahoo loader runs unchanged on the simulation, survivorship audit included."""
-    import sys
-
     yahoo = SyntheticYahoo(seed=2, today="2024-06-28", unavailable=["DEAD"], delist={"FADE": "2023-08-31"})
     monkeypatch.setitem(sys.modules, "yfinance", yahoo)
     universe = PointInTimeUniverse.from_intervals(
@@ -197,3 +197,30 @@ def test_synthetic_yahoo_plugs_into_the_price_loader(monkeypatch):
     assert set(panel.index.get_level_values(1)) == {"S001", "S002", "FADE"}
     assert panel.attrs["missing_tickers"] == ["DEAD"]
     assert panel.xs("FADE", level=1).index.max() == pd.Timestamp("2023-08-31")
+
+
+def test_a_ticker_dropped_by_a_parallel_download_is_fetched_again(monkeypatch):
+    """yfinance sometimes loses a live ticker when its download threads collide; that must not look like a delisting."""
+    yahoo = SyntheticYahoo(seed=4, today="2024-06-28")
+    calls = []
+
+    class FlakyYahoo:
+        @staticmethod
+        def download(tickers, **kwargs):
+            names = [tickers] if isinstance(tickers, str) else list(tickers)
+            calls.append((tuple(names), kwargs.get("threads")))
+            frame = yahoo.download(names, **kwargs)
+            if kwargs.get("threads", True) and "AAA" in names:
+                frame.loc[:, frame.columns.get_level_values(1) == "AAA"] = np.nan
+            return frame
+
+    monkeypatch.setitem(sys.modules, "yfinance", FlakyYahoo)
+    panel = fetch_yfinance_prices(["AAA", "BBB"], "2023-01-02", "2024-06-28", on_bias="ignore")
+    assert set(panel.index.get_level_values(1)) == {"AAA", "BBB"} and panel.attrs["missing_tickers"] == []
+    assert calls == [(("AAA", "BBB"), True), (("AAA",), False)]
+    direct = fetch_yfinance_prices(["AAA", "BBB"], "2023-01-02", "2024-06-28", on_bias="ignore", threads=False)
+    pd.testing.assert_frame_equal(panel, direct)
+
+    calls.clear()
+    partial = fetch_yfinance_prices(["AAA", "BBB"], "2023-01-02", "2024-06-28", on_bias="ignore", retry_missing=False)
+    assert partial.attrs["missing_tickers"] == ["AAA"] and len(calls) == 1
