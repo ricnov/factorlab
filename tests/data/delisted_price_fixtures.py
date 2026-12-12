@@ -14,6 +14,12 @@ The cast:
 ``NEWONLY``  Massive only: a recent delisting inside its two-year window.
 ``SWAP``     died recently and its ticker was reused within months: Tiingo
              cannot serve the old company, Massive returns both in one series.
+``TAKEN``    bought in 2018. Its ticker then went to a company that had traded
+             for years under another symbol, and Tiingo files that company's
+             whole, unbroken history under ``TAKEN``: only the name gives it away.
+``FALLEN``   left the index in 2018 for being too small and traded on to 2022.
+
+``TAKEN`` and ``FALLEN`` are served by :func:`tiingo_name_check_routes` only.
 """
 from __future__ import annotations
 
@@ -40,9 +46,9 @@ REUSE_RESTART = pd.bdate_range(end=TODAY - pd.Timedelta(days=60), periods=1)[0]
 
 # ---------------------------------------------------------------------- Tiingo
 
-def tiingo_list_csv() -> str:
+def tiingo_list_csv(extra_rows: str = "") -> str:
     return f"""ticker,exchange,assetType,priceCurrency,startDate,endDate
-BUSTQ,PINK,Stock,USD,2015-01-02,2023-06-30
+{extra_rows}BUSTQ,PINK,Stock,USD,2015-01-02,2023-06-30
 DEADCO,NYSE,Stock,USD,2015-01-02,2021-06-18
 FAKEQ,NASDAQ,Stock,USD,2015-01-02,{TODAY:%Y-%m-%d}
 FUNDQ,PINK,ETF,USD,2015-01-02,{TODAY:%Y-%m-%d}
@@ -55,10 +61,10 @@ SWAP,BATS,ETF,USD,{REUSE_RESTART:%Y-%m-%d},{TODAY:%Y-%m-%d}
 """
 
 
-def tiingo_list_zip() -> bytes:
+def tiingo_list_zip(extra_rows: str = "") -> bytes:
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("supported_tickers.csv", tiingo_list_csv())
+        archive.writestr("supported_tickers.csv", tiingo_list_csv(extra_rows))
     return buffer.getvalue()
 
 
@@ -145,6 +151,38 @@ def tiingo_routes() -> Dict[str, bytes]:
         tiingo_price_url("BUSTQ"): tiingo_csv(bust_raw()),
         tiingo_price_url("REUSE"): tiingo_csv(reuse_new_raw()),   # by ticker Tiingo serves the newcomer only
     }
+
+
+def tiingo_metadata_url(ticker: str) -> str:
+    return f"{TIINGO_API_URL}/tiingo/daily/{ticker}"
+
+
+def tiingo_metadata(ticker: str, name: str, start: str, end: str, exchange: str = "NYSE") -> bytes:
+    """Tiingo's description of a ticker: the security its price endpoint serves."""
+    return json.dumps({"ticker": ticker, "name": name, "description": f"{name} is a company.", "startDate": start,
+                       "endDate": end, "exchangeCode": exchange}).encode("utf-8")
+
+
+def taken_raw() -> pd.DataFrame:
+    return raw_history("2015-01-02", "2022-07-19", 35.0, 9)
+
+
+def fallen_raw() -> pd.DataFrame:
+    return raw_history("2015-01-02", "2022-02-25", 8.0, 10)
+
+
+def tiingo_name_check_routes(bust_name: str = "Bust Financial Group") -> Dict[str, bytes]:
+    """The usual routes plus TAKEN and FALLEN, and the descriptions the company-name check asks for."""
+    routes = tiingo_routes()
+    routes[TIINGO_TICKER_LIST_URL] = tiingo_list_zip(
+        "FALLEN,NYSE,Stock,USD,2015-01-02,2022-02-25\nTAKEN,NYSE,Stock,USD,2015-01-02,2022-07-19\n"
+    )
+    routes[tiingo_price_url("TAKEN")] = tiingo_csv(taken_raw())
+    routes[tiingo_price_url("FALLEN")] = tiingo_csv(fallen_raw())
+    routes[tiingo_metadata_url("TAKEN")] = tiingo_metadata("TAKEN", "Lifetime Storage Inc", "2015-01-02", "2022-07-19")
+    routes[tiingo_metadata_url("FALLEN")] = tiingo_metadata("FALLEN", "Fallen Angel Stores Inc", "2015-01-02", "2022-02-25")
+    routes[tiingo_metadata_url("BUSTQ")] = tiingo_metadata("BUSTQ", bust_name, "2015-01-02", "2023-06-30", "PINK")
+    return routes
 
 
 # --------------------------------------------------------------------- Massive

@@ -1,0 +1,205 @@
+"""
+Tests of ``examples/factor_risk_model_real_prices.py`` without network.
+
+The example downloads a large panel, so its real run cannot be a test. What is tested here: the whole
+scorecard and backtest chain on a simulated market (``--offline``), and each repair the example applies to
+real data on a small case where the right answer is known.
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+EXAMPLE_FILE = Path(__file__).resolve().parents[1] / "examples" / "factor_risk_model_real_prices.py"
+OFFLINE = ["--offline", "--n-dates", "300", "--n-assets", "30", "--window", "120", "--seed", "2", "--processes", "1"]
+TEST_DATES = 300 - 120 - 1                 # forecasts start at the end of the window; the last bar has no next return
+
+
+@pytest.fixture(scope="module")
+def example():
+    spec = importlib.util.spec_from_file_location("factor_risk_model_real_prices", EXAMPLE_FILE)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["factor_risk_model_real_prices"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(scope="module")
+def run(example):
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        out = example.main(OFFLINE)
+    out["printed"] = printed.getvalue()
+    return out
+
+
+# ------------------------------------------------------------------------------------------------ the offline run
+def test_scorecard_has_every_model_period_and_test(example, run):
+    card = run["scorecard"]
+    models = [f"factor model, regime {h:g}d" for h in example.HALF_LIVES] + list(example.ROLLING)
+    assert list(card.index.get_level_values("model").unique()) == models
+    periods = set(card.index.get_level_values("period"))
+    assert {"all", "calm", "shock", "after"} <= periods
+    assert any(str(p).startswith("Q:") for p in periods)
+    for test in example.TESTS:
+        grid = example.by_period(card, test, "bias", ["calm", "shock", "after"])
+        assert list(grid.columns) == ["all", "calm", "shock", "after"]
+        assert np.isfinite(grid.to_numpy(dtype=float)).all()
+    n = card.attrs["n_dates"]
+    assert n["all"] == TEST_DATES == n["calm"] + n["shock"] + n["after"]
+    assert set(card.attrs["precision"].index.get_level_values(0)) == set(models)
+
+
+def test_periods_show_what_the_pooled_figure_hides(example, run):
+    # 20 seeds of this configuration, default half-life: 1.23 to 1.38 in the shock, 0.59 to 0.69 after it.
+    # With 10 days: 0.77 to 0.93 after the shock, closer to 1 on every seed.
+    bias = example.by_period(run["scorecard"], "random_long_short", "bias", ["calm", "shock", "after"])
+    slow, fast = bias.loc["factor model, regime 42d"], bias.loc["factor model, regime 10d"]
+    assert slow["shock"] > 1.0 > slow["after"]
+    assert abs(fast["after"] - 1.0) < abs(slow["after"] - 1.0)
+    share = example.quarters_in_band(run["scorecard"], "random_long_short")
+    assert ((share >= 0.0) & (share <= 1.0)).all()
+
+
+def test_backtest_reports_predicted_and_realised_tracking_error(example, run):
+    runs = run["backtests"]
+    assert list(runs) == [f"regime {h:g}d" for h in example.HALF_LIVES]
+    for result in runs.values():
+        daily = result["daily"]
+        assert result["failed"] == 0
+        assert len(daily) == TEST_DATES - 1                         # the first trade only builds the portfolio
+        assert np.isfinite(daily[["predicted_te", "active_return", "benchmark_return"]].to_numpy()).all()
+        assert (daily["forecast_date"] < daily.index).all()
+        # 20 seeds: the forecast for the weights held peaks at the limit (3.0%), no rebalance fails, and the bias
+        # statistic of the active returns over the whole test is 0.82 to 1.08
+        assert daily["predicted_te"].max() < 1.2 * example.TE_LIMIT + 0.005
+        table = example.tracking_error_table(daily, {"first half": (None, daily["forecast_date"].iloc[len(daily) // 2 - 1]),
+                                                     "second half": (daily["forecast_date"].iloc[len(daily) // 2], None)})
+        assert table.loc["all", "days"] == len(daily) == table.loc["first half", "days"] + table.loc["second half", "days"]
+        assert 0.4 < table.loc["all", "bias"] < 2.5
+    assert "3. Backtest" in run["printed"] and "2. Scorecard" in run["printed"]
+
+
+def test_backtest_can_be_skipped(example):
+    with contextlib.redirect_stdout(io.StringIO()):
+        out = example.main(["--offline", "--n-dates", "220", "--n-assets", "30", "--window", "100", "--skip-backtest",
+                            "--processes", "1"])
+    assert "backtests" not in out and len(out["scorecard"])
+
+
+# ------------------------------------------------------------------------------------- repairs applied to real data
+def _prices(close, adj, dividends=None, splits=None, ticker="AAA"):
+    days = pd.bdate_range("2020-01-01", periods=len(close))
+    index = pd.MultiIndex.from_product([days, [ticker]], names=["date", "ticker"])
+    return pd.DataFrame({"close": close, "adj_close": adj,
+                         "dividends": dividends if dividends is not None else [0.0] * len(close),
+                         "splits": splits if splits is not None else [0.0] * len(close)}, index=index)
+
+
+def test_double_adjustment_is_undone_and_ordinary_events_are_left_alone(example):
+    # Day 3: a spin-off worth 30 a share, recorded as a 1.3-for-1 split and as a dividend. `close` is already
+    # divided by the split ratio and gains 2%. `adj_close` takes the dividend off the earlier prices as well,
+    # against a price that the split has already reduced, and shows +45%.
+    close = [100.0, 101.0, 103.02, 104.0]
+    cut = 1.0 - 30.0 / 101.0
+    adj = [100.0 * cut, 101.0 * cut, 103.02, 104.0]
+    spun = _prices(close, adj, dividends=[0, 0, 30.0, 0], splits=[0, 0, 1.3, 0])
+    fixed, fixes = example.undo_double_adjustment(spun)
+    assert len(fixes) == 1 and fixes[0][1] == "AAA"
+    assert fixes[0][2] == pytest.approx(103.02 / (101.0 * cut) - 1.0) and fixes[0][3] == pytest.approx(0.02)
+    returns = fixed["adj_close"].pct_change()
+    assert returns.iloc[1:].tolist() == pytest.approx([0.01, 0.02, 104.0 / 103.02 - 1.0])
+    assert spun["adj_close"].iloc[0] == pytest.approx(100.0 * cut)             # the input is not changed
+
+    # an ordinary 2-for-1 split and an ordinary dividend: nothing to repair
+    plain = _prices([50.0, 50.5, 51.0, 51.5], [49.0, 49.5, 50.5, 51.0], dividends=[0, 0, 0.5, 0], splits=[0, 2.0, 0, 0])
+    same, none = example.undo_double_adjustment(plain)
+    assert none == [] and same is plain
+    assert example.undo_double_adjustment(plain[["close", "adj_close"]])[1] == []
+
+
+def test_share_counts_filed_in_thousands_are_rescaled_and_wild_values_dropped(example):
+    days = pd.bdate_range("2020-01-01", periods=10)
+    shares = pd.DataFrame({"A": [1.00e9, 1.01e9, 1.01e6, 1.02e9, 1.02e9, 1.02e3, 1.03e9, 2.1e10, 1.03e9, 1.04e9],
+                           "B": [5.0e7] * 9 + [np.nan], "C": [2.0e8, 0.0, 2.0e8, -1.0, 2.0e8, 2.0e8, 2.1e8, 2.1e8, 2.1e8, 2.1e8]},
+                          index=days)
+    clean, rescaled, dropped = example.clean_share_counts(shares)
+    assert rescaled == 2 and dropped == 1
+    assert clean["A"].iloc[2] == pytest.approx(1.01e9) and clean["A"].iloc[5] == pytest.approx(1.02e9)
+    assert np.isnan(clean["A"].iloc[7])                              # twenty times the usual level: dropped
+    assert clean["B"].iloc[:9].tolist() == pytest.approx([5.0e7] * 9) and np.isnan(clean["B"].iloc[9])
+    assert np.isnan(clean["C"].iloc[1]) and np.isnan(clean["C"].iloc[3])     # zero and negative counts
+
+
+def test_reported_share_counts_move_to_todays_split_basis(example):
+    days = pd.bdate_range("2020-01-01", periods=6)
+    reported = pd.DataFrame({"A": [100.0, 400.0], "B": [10.0, 10.0]}, index=[days[0], days[3]])
+    splits = pd.DataFrame({"date": [days[3], days[5]], "ticker": ["A", "ZZZ"], "ratio": [4.0, 2.0]})
+    out = example.on_split_basis(reported, splits, days)
+    assert out["A"].tolist() == [400.0] * 6                        # 100 shares before a 4-for-1 split are 400 today
+    assert out["B"].tolist() == [10.0] * 6
+
+
+def test_capitalization_is_shared_between_classes_that_are_members(example):
+    days = pd.bdate_range("2020-01-01", periods=2)
+    index = pd.MultiIndex.from_product([days, ["GOOG", "GOOGL", "KDP", "DPS", "XYZ"]], names=["date", "ticker"])
+    cap = pd.Series([1000.0, 1000.0, 40.0, 40.0, 7.0] * 2, index=index)
+    company = pd.Series(["1", "1", "2", "2", None] * 2, index=index, dtype=object)
+    member = pd.Series([True, True, True, False, True, True, False, True, False, True], index=index)
+    out = example.split_share_classes(cap, company, member)
+    assert out.loc[(days[0], "GOOG")] == 500.0 and out.loc[(days[0], "GOOGL")] == 500.0
+    assert out.loc[(days[0], "KDP")] == 40.0 and out.loc[(days[0], "DPS")] == 40.0     # one member: not halved
+    assert out.loc[(days[1], "GOOGL")] == 1000.0                    # the other class is not a member that day
+    assert out.loc[(days[0], "XYZ")] == 7.0                         # no company id: left alone
+
+
+def test_cik_matching_uses_dates_to_tell_holders_of_a_ticker_apart(example):
+    end = pd.Timestamp("2026-12-11")
+    wikipedia = pd.Series({"AAPL": 320193.0})
+    last_price = pd.Series({"AAPL": end, "OLD": pd.Timestamp("2018-06-29"), "MOVED": end - pd.Timedelta(days=1),
+                            "TWICE": pd.Timestamp("2015-03-31"), "HAND": pd.Timestamp("2019-01-31"),
+                            "LOST": pd.Timestamp("2017-05-31")})
+    member_end = pd.Series({"OLD": pd.Timestamp("2018-06-20"), "TWICE": pd.Timestamp("2015-03-20")})
+    active = pd.DataFrame({"ticker": ["MOVED", "TWICE"], "cik": ["0000000077", "0000000099"], "name": ["Moved", "Later"]})
+    delisted = pd.DataFrame({
+        "ticker": ["OLD", "TWICE", "TWICE", "LOST", "NOCIK"],
+        "cik": ["0000000011", "0000000022", "0000000033", "0000000044", None],
+        "name": ["Old Co", "First holder", "Second holder", "Other", "x"],
+        "delisted": pd.to_datetime(["2018-07-02", "2015-04-01", "2022-09-30", "2021-01-15", "2019-01-01"]),
+    })
+    out = example.match_ciks(["AAPL", "OLD", "MOVED", "TWICE", "HAND", "LOST", "NEVER"], wikipedia, last_price, member_end,
+                             end, active=active, delisted=delisted, manual={"HAND": "0000000055"})
+    assert out.loc["AAPL"].tolist() == ["0000320193", "wikipedia"]
+    assert out.loc["OLD"].tolist() == ["0000000011", "massive delisted"]
+    assert out.loc["MOVED"].tolist() == ["0000000077", "massive active"]       # left the index, still trades
+    assert out.loc["TWICE", "cik"] == "0000000022"                  # the 2015 holder, not today's and not the 2022 one
+    assert out.loc["HAND"].tolist() == ["0000000055", "manual"]
+    assert pd.isna(out.loc["LOST", "cik"]) and out.loc["LOST", "how"] == "not found"    # delisted four years apart
+    assert out.loc["NEVER", "how"] == "no price"
+    without = example.match_ciks(["AAPL", "OLD"], wikipedia, last_price, member_end, end)
+    assert without.loc["AAPL", "cik"] == "0000320193" and pd.isna(without.loc["OLD", "cik"])
+
+
+def test_survivorship_counts_member_days_without_price(example):
+    days = pd.bdate_range("2020-01-01", periods=10)
+    intervals = pd.DataFrame({"id": ["A", "B", "C", "D"], "start": [days[0]] * 4,
+                              "end": [pd.NaT, days[5], days[5], pd.NaT]})
+    rows = [(d, "A") for d in days] + [(d, "B") for d in days[:3]] + [(d, "D") for d in days]
+    panel = pd.DataFrame({"close": 1.0, "mkt_cap": 1.0, "industry": "x"}, index=pd.MultiIndex.from_tuples(rows, names=["date", "ticker"]))
+    panel.loc[(days[0], "D"), "mkt_cap"] = np.nan
+    report = example.survivorship(panel, intervals, days[0])
+    assert report["ever_members"] == 4 and report["departed"] == 2
+    assert report["departed_without_price"] == 1 and report["departed_partly_priced"] == 1      # C and B
+    assert report["member_days"] == 30 and report["member_days_missing"] == 7                    # B 2, C 5
+    assert report["priced"] == pytest.approx(23 / 30) and report["usable"] == pytest.approx(22 / 30)
+    assert report["priced_worst_day"] == pytest.approx(0.5)
+    assert report["missing"].to_dict() == {"C": 5, "B": 2}
+    member = example.membership(intervals, days)
+    assert member["B"].sum() == 5 and member["A"].all()

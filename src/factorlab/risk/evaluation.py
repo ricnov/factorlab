@@ -32,7 +32,7 @@ that sample-based forecasts can be compared with a factor model.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -135,6 +135,32 @@ def _covariance_of(model: Any, date: Any, assets: Sequence[Any]) -> Optional[pd.
     return cov
 
 
+def _period_windows(periods: Optional[Mapping[str, Any]]) -> Optional[Dict[str, List[Tuple[Any, Any]]]]:
+    """Normalize ``periods`` to ``{name: [(first, last), ...]}`` with timestamps or ``None`` for an open side."""
+    if periods is None:
+        return None
+    if not isinstance(periods, Mapping) or not periods:
+        raise ValueError("periods must be a non-empty mapping {name: (first, last)}.")
+    out: Dict[str, List[Tuple[Any, Any]]] = {}
+    for name, spans in periods.items():
+        if str(name) == "all":
+            raise ValueError("'all' is the name of the whole sample; give the period another name.")
+        spans = list(spans) if isinstance(spans, (list, tuple)) else None
+        if spans is not None and len(spans) == 2 and not isinstance(spans[0], (list, tuple)):
+            spans = [tuple(spans)]
+        if not spans or any(not isinstance(sp, (list, tuple)) or len(sp) != 2 for sp in spans):
+            raise ValueError(f"periods[{name!r}] must be (first, last) or a list of such pairs.")
+        clean = []
+        for first, last in spans:
+            first = None if first is None else pd.Timestamp(first)
+            last = None if last is None else pd.Timestamp(last)
+            if first is not None and last is not None and first > last:
+                raise ValueError(f"periods[{name!r}]: {first.date()} is after {last.date()}.")
+            clean.append((first, last))
+        out[str(name)] = clean
+    return out
+
+
 def evaluate_risk_model(
     model: Any,
     returns: pd.DataFrame,
@@ -149,6 +175,7 @@ def evaluate_risk_model(
     random_state: int = 0,
     min_assets: int = 10,
     ann_factor: int = 252,
+    periods: Optional[Mapping[str, Any]] = None,
 ) -> pd.DataFrame:
     """
     Score the covariance forecasts of ``model`` out of sample.
@@ -182,6 +209,16 @@ def evaluate_risk_model(
         Number of random long-only and of random dollar-neutral portfolios.
     min_assets : int
         Dates with fewer covered assets are skipped.
+    periods : mapping, optional
+        ``{name: (first, last)}`` or ``{name: [(first, last), ...]}``: score
+        these parts of the sample separately, in the same pass. The bounds are
+        forecast dates, inclusive, like ``start`` and ``end``; ``None`` leaves
+        a side open and periods may overlap. A statistic pooled over a calm
+        and a stressed market can look calibrated while risk was
+        over-predicted in one and under-predicted in the other, so name the
+        stressed windows. Choose them by the calendar, not by the size of the
+        returns: selecting dates on realised volatility makes every forecast
+        look too low.
 
     Returns
     -------
@@ -194,11 +231,17 @@ def evaluate_risk_model(
         ``mean_assets``, ``bias_band`` (95% band of a calibrated forecast),
         ``mahalanobis_mean`` (ideal 1), ``mahalanobis_var`` and
         ``mahalanobis_var_ideal`` (``2 / n``).
+
+        With ``periods`` the index is ``(period, test)``: first ``"all"``,
+        the whole range from ``start`` to ``end``, then each named period
+        that has at least two scored dates. ``.attrs`` describes ``"all"``
+        and ``.attrs["periods"]`` holds the same figures for every period.
     """
     if not isinstance(returns, pd.DataFrame) or isinstance(returns.index, pd.MultiIndex):
         raise TypeError("returns must be a wide DataFrame (dates x assets).")
     if int(step) < 1 or int(horizon) < 1:
         raise ValueError("step and horizon must be >= 1.")
+    windows = _period_windows(periods)
     returns = returns.sort_index()
     dates, assets = returns.index, returns.columns
     R = returns.to_numpy(dtype=float)
@@ -226,6 +269,9 @@ def evaluate_risk_model(
     fam_r: Dict[str, list] = {"random_long_only": [], "random_long_short": []}
     fam_v: Dict[str, list] = {"random_long_only": [], "random_long_short": []}
     maha, n_used = [], []
+    when: Dict[str, list] = {k: [] for k in single}      # date position of each observation, per series
+    fam_when: List[int] = []
+    maha_when: List[int] = []
 
     for t in range(lo, hi + 1, int(step)):
         fwd = R[t + 1: t + 1 + int(horizon)]
@@ -251,6 +297,7 @@ def evaluate_risk_model(
                 z[name].append(ret / np.sqrt(var))
                 pv[name].append(var)
                 rr[name].append(ret)
+                when[name].append(t)
 
         score("equal_weight", np.full(n, 1.0 / n))
         if cap is not None:
@@ -277,6 +324,7 @@ def evaluate_risk_model(
             half = np.linalg.solve(chol, r)
             maha.append(float(half @ half) / n)
             n_used.append(n)
+            maha_when.append(t)
 
         wl = long_scores[:, pos]
         wl = wl / wl.sum(axis=1, keepdims=True)
@@ -285,8 +333,8 @@ def evaluate_risk_model(
         for name, W in (("random_long_only", wl), ("random_long_short", ws)):
             fam_r[name].append(W @ r)
             fam_v[name].append(((W @ cov) * W).sum(axis=1))
+        fam_when.append(t)
 
-    rows: Dict[str, Dict[str, float]] = {}
     ann = float(ann_factor) / float(horizon)
 
     def summarize(ret: np.ndarray, var: np.ndarray) -> Dict[str, float]:
@@ -305,29 +353,60 @@ def evaluate_risk_model(
             "n_obs": float(zz.shape[0]),
         }
 
-    for name in single:
-        if len(z[name]) > 1:
-            rows[name] = summarize(np.asarray(rr[name])[:, None], np.asarray(pv[name])[:, None])
+    order = ["equal_weight", "cap_weight", *custom, "random_long_only", "random_long_short", "min_variance"]
+    series = {name: (np.asarray(when[name], dtype=int), np.asarray(rr[name], dtype=float)[:, None],
+                     np.asarray(pv[name], dtype=float)[:, None]) for name in single if len(z[name])}
     for name in fam_r:
-        if len(fam_r[name]) > 1:
-            rows[name] = summarize(np.vstack(fam_r[name]), np.vstack(fam_v[name]))
-    if not rows:
+        if len(fam_r[name]):
+            series[name] = (np.asarray(fam_when, dtype=int), np.vstack(fam_r[name]), np.vstack(fam_v[name]))
+    maha_t, maha_v, n_v = np.asarray(maha_when, dtype=int), np.asarray(maha, dtype=float), np.asarray(n_used, dtype=float)
+
+    def table(inside: Optional[np.ndarray]) -> Optional[pd.DataFrame]:
+        """Scorecard of the dates flagged in ``inside`` (all scored dates when it is ``None``)."""
+        rows: Dict[str, Dict[str, float]] = {}
+        for name, (pos, ret, var) in series.items():
+            keep = np.ones(len(pos), dtype=bool) if inside is None else inside[pos]
+            if keep.sum() > 1:
+                rows[name] = summarize(ret[keep], var[keep])
+        if not rows:
+            return None
+        tab = pd.DataFrame(rows).T.reindex([k for k in order if k in rows])
+        tab.index.name = "test"
+        n_dates = int(tab["n_obs"].max())
+        keep = np.ones(len(maha_t), dtype=bool) if inside is None else inside[maha_t]
+        m, n_assets = maha_v[keep], n_v[keep]
+        tab.attrs.update(
+            {
+                "n_dates": n_dates,
+                "mean_assets": float(np.mean(n_assets)) if len(n_assets) else float("nan"),
+                "bias_band": (1.0 - np.sqrt(2.0 / n_dates), 1.0 + np.sqrt(2.0 / n_dates)),
+                "mahalanobis_mean": float(np.mean(m)) if len(m) else float("nan"),
+                "mahalanobis_var": float(np.var(m, ddof=1)) if len(m) > 1 else float("nan"),
+                "mahalanobis_var_ideal": float(np.mean(2.0 / n_assets)) if len(n_assets) else float("nan"),
+            }
+        )
+        return tab
+
+    out = table(None)
+    if out is None:
         raise ValueError("No forecast date could be evaluated: check the dates, the universe and min_assets.")
-    order = [k for k in ["equal_weight", "cap_weight", *custom, "random_long_only", "random_long_short", "min_variance"] if k in rows]
-    out = pd.DataFrame(rows).T.reindex(order)
-    out.index.name = "test"
-    n_dates = int(out["n_obs"].max())
-    out.attrs.update(
-        {
-            "n_dates": n_dates,
-            "mean_assets": float(np.mean(n_used)) if n_used else float("nan"),
-            "bias_band": (1.0 - np.sqrt(2.0 / n_dates), 1.0 + np.sqrt(2.0 / n_dates)),
-            "mahalanobis_mean": float(np.mean(maha)) if maha else float("nan"),
-            "mahalanobis_var": float(np.var(maha, ddof=1)) if len(maha) > 1 else float("nan"),
-            "mahalanobis_var_ideal": float(np.mean(2.0 / np.asarray(n_used))) if n_used else float("nan"),
-        }
-    )
-    return out
+    if windows is None:
+        return out
+
+    tables = {"all": out}
+    for name, spans in windows.items():
+        inside = np.zeros(T, dtype=bool)
+        for first, last in spans:
+            a = 0 if first is None else int(dates.searchsorted(first, side="left"))
+            b = T if last is None else int(dates.searchsorted(last, side="right"))
+            inside[a:b] = True
+        tab = table(inside)
+        if tab is not None:
+            tables[name] = tab
+    combined = pd.concat(tables, names=["period", "test"])
+    combined.attrs.update(out.attrs)
+    combined.attrs["periods"] = {name: dict(tab.attrs) for name, tab in tables.items()}
+    return combined
 
 
 def compare_risk_models(models: Mapping[str, Any], returns: pd.DataFrame, **kwargs: Any) -> pd.DataFrame:
@@ -337,21 +416,37 @@ def compare_risk_models(models: Mapping[str, Any], returns: pd.DataFrame, **kwar
     Returns a DataFrame indexed by ``(model, test)``. ``.attrs["precision"]`` is a table with one row
     per model: the Mahalanobis statistics and the realised volatility of each model's
     minimum-variance portfolio (lower is better).
+
+    With ``periods`` (see :func:`evaluate_risk_model`) the index is ``(model, period, test)`` and the
+    precision table has one row per ``(model, period)``.
     """
     if not models:
         raise ValueError("models is empty.")
+
+    def precision(tab: pd.DataFrame, attrs: Mapping[str, Any]) -> Dict[str, float]:
+        has = "min_variance" in tab.index
+        return {
+            "min_variance_realized_vol": float(tab.loc["min_variance", "realized_vol"]) if has else float("nan"),
+            "min_variance_bias": float(tab.loc["min_variance", "bias"]) if has else float("nan"),
+            "mahalanobis_mean": attrs["mahalanobis_mean"],
+            "mahalanobis_var": attrs["mahalanobis_var"],
+            "mahalanobis_var_ideal": attrs["mahalanobis_var_ideal"],
+            "n_dates": attrs["n_dates"],
+        }
+
+    by_period = kwargs.get("periods") is not None
     tables, prec = {}, {}
     for name, model in models.items():
         tab = evaluate_risk_model(model, returns, **kwargs)
         tables[name] = tab
-        prec[name] = {
-            "min_variance_realized_vol": float(tab.loc["min_variance", "realized_vol"]) if "min_variance" in tab.index else float("nan"),
-            "min_variance_bias": float(tab.loc["min_variance", "bias"]) if "min_variance" in tab.index else float("nan"),
-            "mahalanobis_mean": tab.attrs["mahalanobis_mean"],
-            "mahalanobis_var": tab.attrs["mahalanobis_var"],
-            "mahalanobis_var_ideal": tab.attrs["mahalanobis_var_ideal"],
-            "n_dates": tab.attrs["n_dates"],
-        }
-    out = pd.concat(tables, names=["model", "test"])
-    out.attrs["precision"] = pd.DataFrame(prec).T
+        if by_period:
+            for period, attrs in tab.attrs["periods"].items():
+                prec[(name, period)] = precision(tab.xs(period, level="period"), attrs)
+        else:
+            prec[name] = precision(tab, tab.attrs)
+    out = pd.concat(tables, names=["model", "period", "test"] if by_period else ["model", "test"])
+    table = pd.DataFrame(prec).T
+    if by_period:
+        table.index.names = ["model", "period"]
+    out.attrs["precision"] = table
     return out

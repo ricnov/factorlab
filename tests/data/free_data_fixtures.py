@@ -13,7 +13,7 @@ import io
 import json
 import urllib.error
 import zipfile
-from typing import Dict, List, Mapping
+from typing import Dict, List, Mapping, Optional
 
 import numpy as np
 import pandas as pd
@@ -431,11 +431,29 @@ def yfinance_frame(start="2020-01-02", periods=160, split_on=100) -> pd.DataFram
 
 
 class FakeYFinance:
-    """Replaces the ``yfinance`` module: ``download`` returns slices of one canned frame."""
+    """
+    Replaces the ``yfinance`` module: ``download`` returns slices of one canned frame, and
+    ``Ticker(symbol).info`` gives the company name from ``names`` (an unknown symbol raises, as the real one does).
+    """
 
-    def __init__(self, frame: pd.DataFrame):
+    def __init__(self, frame: pd.DataFrame, names: Optional[Mapping[str, str]] = None):
         self.frame = frame
         self.calls: List[dict] = []
+        self.names: Dict[str, str] = dict(names or {})
+        self.name_calls: List[str] = []
+
+    def Ticker(self, symbol: str):
+        fake = self
+
+        class _Ticker:
+            @property
+            def info(self):
+                fake.name_calls.append(symbol)
+                if symbol not in fake.names:
+                    raise KeyError(symbol)
+                return {"symbol": symbol, "longName": fake.names[symbol]}
+
+        return _Ticker()
 
     def download(self, tickers, start=None, end=None, **kwargs):
         self.calls.append({"tickers": list(tickers), "start": start, "end": end, **kwargs})
