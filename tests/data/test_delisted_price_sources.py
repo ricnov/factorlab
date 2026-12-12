@@ -23,10 +23,18 @@ from factorlab.data.sources import (
     fetch_delisting_aware_prices,
     load_us_equity_panel,
 )
-from factorlab.data.sources._prices import keep_needed_security, need_windows, raw_bars_to_panel, total_return_close
+from factorlab.data.sources._prices import (
+    drop_untraded_tail,
+    keep_needed_security,
+    names_agree,
+    need_windows,
+    raw_bars_to_panel,
+    total_return_close,
+    unbroken_until,
+)
 from factorlab.data.sources.massive import MASSIVE_API_URL, massive_symbol, parse_massive_bars
-from factorlab.data.sources.sp500 import _clean_symbol
-from factorlab.data.sources.tiingo import TIINGO_TICKER_LIST_URL, parse_tiingo_prices, parse_tiingo_ticker_list
+from factorlab.data.sources.sp500 import _clean_symbol, read_sp500_tables, sp500_universe
+from factorlab.data.sources.tiingo import TIINGO_API_URL, TIINGO_TICKER_LIST_URL, parse_tiingo_prices, parse_tiingo_ticker_list
 from factorlab.data.sources.yahoo import PRICE_COLUMNS
 from factorlab.data.universe import PointInTimeUniverse, SurvivorshipBiasWarning
 from tests.data.delisted_price_fixtures import (
@@ -39,12 +47,17 @@ from tests.data.delisted_price_fixtures import (
     massive_bars,
     massive_class_b_raw,
     massive_routes,
+    fallen_raw,
     raw_history,
+    taken_raw,
+    tiingo_csv,
     tiingo_list_zip,
+    tiingo_metadata_url,
+    tiingo_name_check_routes,
     tiingo_price_url,
     tiingo_routes,
 )
-from tests.data.free_data_fixtures import FakeTransport, FakeYFinance, make_http
+from tests.data.free_data_fixtures import SP500_CHANGES_HTML, SP500_LIST_HTML, FakeTransport, FakeYFinance, make_http
 
 START, END = pd.Timestamp("2016-01-04"), TODAY
 
@@ -70,12 +83,17 @@ def _massive(routes, cache_dir=False, **kwargs) -> MassiveClient:
 
 
 class QuotaTransport(FakeTransport):
-    """Serves the routes, but answers HTTP 429 once ``allowance`` price requests have been made."""
+    """
+    Serves the routes, but answers HTTP 429 once ``allowance`` price requests have been made
+    (and, when ``descriptions`` is given, once that many company descriptions have been served).
+    """
 
-    def __init__(self, routes, allowance: int):
+    def __init__(self, routes, allowance: int, descriptions: int = 10**9):
         super().__init__(routes)
         self.allowance = allowance
         self.priced = 0
+        self.descriptions = descriptions
+        self.described = 0
 
     def __call__(self, url, headers, timeout):
         if "/prices?" in url:
@@ -83,7 +101,28 @@ class QuotaTransport(FakeTransport):
                 self.calls.append(url)
                 raise urllib.error.HTTPError(url, 429, "Too Many Requests", hdrs=None, fp=None)
             self.priced += 1
+        elif url.startswith(f"{TIINGO_API_URL}/tiingo/daily/"):
+            if self.described >= self.descriptions:
+                self.calls.append(url)
+                raise urllib.error.HTTPError(url, 429, "Too Many Requests", hdrs=None, fp=None)
+            self.described += 1
         return super().__call__(url, headers, timeout)
+
+
+def _named_universe() -> PointInTimeUniverse:
+    """The toy index with company names, plus TAKEN (bought in 2018) and FALLEN (dropped in 2018, traded on)."""
+    ids = ["LIVECO", "DEADCO", "BUST", "TAKEN", "FALLEN"]
+    intervals = pd.DataFrame({"id": ids, "start": ["2015-01-02"] * 5,
+                              "end": [None, "2021-06-21", "2023-03-15", "2018-05-08", "2018-05-08"]})
+    names = pd.DataFrame({"name": ["Liveco Inc", "Deadco Corp", "Bust Financial", "Taken Semiconductor Corporation",
+                                   "Fallen Angel Stores"]}, index=ids)
+    return PointInTimeUniverse(intervals, name="toy index", metadata=names)
+
+
+def _described(client: TiingoClient) -> list:
+    """Tickers whose company description was asked for, in order."""
+    prefix = f"{TIINGO_API_URL}/tiingo/daily/"
+    return [url[len(prefix):] for url in client.http._transport.calls if url.startswith(prefix) and "/prices?" not in url]
 
 
 # ------------------------------------------------- symbols on the Wikipedia page
@@ -326,6 +365,149 @@ def test_tiingo_errors_are_explained_and_never_cached(tmp_path):
     assert parsed.index[0] == pd.Timestamp("2022-10-27") and parsed["close"].iloc[0] == 53.7 and parsed["split_ratio"].iloc[0] == 1.0
 
 
+# ------------------------------------------- stale rows and the company behind a ticker
+
+
+def test_rows_after_the_last_trade_are_cut(tmp_path):
+    days = pd.bdate_range("2021-06-14", periods=6)
+    frame = pd.DataFrame({"close": [9.0, 9.1, 9.2, 9.2, 9.2, 9.3], "volume": [100.0, 0.0, 300.0, 0.0, 0.0, 0.0]}, index=days)
+    cut = drop_untraded_tail(frame)
+    assert list(cut.index) == list(days[:3])                             # a quiet day inside the history stays
+    assert drop_untraded_tail(frame.assign(volume=0.0)).equals(frame.assign(volume=0.0))   # no volume at all: left alone
+    assert drop_untraded_tail(frame[["close"]]).equals(frame[["close"]]) and drop_untraded_tail(cut) is cut
+
+    # Tiingo went on repeating Medco's last price, volume zero, for a year after the takeover (seen on 12 Dec 2026).
+    raw = deadco_raw()
+    after = pd.bdate_range(raw.index[-1] + pd.Timedelta(days=1), periods=250, name="date")
+    padding = pd.DataFrame({column: raw[column].iloc[-1] for column in raw.columns}, index=after).assign(
+        volume=0.0, split_ratio=1.0, dividend=0.0)
+    routes = tiingo_routes()
+    routes[tiingo_price_url("DEADCO")] = tiingo_csv(pd.concat([raw, padding]))
+    client = _tiingo(routes, cache_dir=tmp_path)
+    assert client.daily("DEADCO").index[-1] == pd.Timestamp("2021-06-18")
+    panel = client.fetch_prices(["DEADCO"], START, END, universe=_universe(), on_bias="ignore")
+    assert panel.index.get_level_values(0).max() == pd.Timestamp("2021-06-18")
+    # The padded history is still recognised as finished, so it is never asked for again.
+    again = TiingoClient(api_key="k", http=make_http({}, cache_dir=tmp_path), max_age_days=0.0, ticker_list_max_age_days=1e6)
+    assert again.daily("DEADCO").index[-1] == pd.Timestamp("2021-06-18") and again.http.n_requests == 0
+
+
+def test_company_names_are_compared_without_legal_forms_and_everyday_words():
+    same = [("Sears Holdings", "Sears Holdings Corp"), ("U.S. Steel", "United States Steel Corp"),
+            ("R. R. Donnelley", "RR Donnelley & Sons Co"), ("Radio Shack", "RadioShack Corp"),
+            ("United Technologies", "United Technologies Corp"), ("Macy's", "Macys Inc"),
+            ("Dish Network", "DISH Network Corp - Class A"), ("Alphabet Inc. (Class C)", "Alphabet Inc - Class C"),
+            ("Tegna", "TEGNA Inc"), ("Twitter", None), (float("nan"), "Anything Inc"), ("", "Anything Inc")]
+    # A company renamed after the ticker it has long held is the same company; without the ticker the names differ.
+    renamed = [("Allegheny Technologies", "ATI Inc.", "ATI"), ("Consol Energy", "CNX Resources Corporation", "CNX"),
+               ("Owens-Illinois", "O-I Glass, Inc.", "OI")]
+    assert all(names_agree(a, b, ticker=t) and not names_agree(a, b) for a, b, t in renamed)
+    assert not names_agree("King Pharmaceuticals", "Kestrel Group Ltd", ticker="KG")          # seen at Yahoo
+    assert not names_agree("AGL Resources", "Some Other Gas Company", ticker="GAS")           # an everyday word proves nothing
+    different = [("LSI Corporation", "Life Storage Inc"),                 # the case found on 12 Dec 2026
+                 ("Monsanto", "Monument Circle Acquisition Corp - Class A"),
+                 ("Novellus Systems", "Nivalis Therapeutics Inc"), ("Sprint Corporation", "SentinelOne Inc - Class A"),
+                 ("First Data", "First Derivatives plc"), ("Life Technologies", "Life Storage"),
+                 ("Bed Bath & Beyond", "20230930-DK-Butterfly-1 Inc")]   # a renamed shell fails too: pass an alias
+    assert [pair for pair in same if not names_agree(*pair)] == []
+    assert [pair for pair in different if names_agree(*pair)] == []
+
+    # How long the prices run on without a pause, from a given day.
+    old = pd.bdate_range("2010-01-04", "2012-06-04")
+    new = pd.bdate_range("2015-06-17", "2017-07-24")
+    assert unbroken_until(old.append(new), "2012-06-04") == pd.Timestamp("2012-06-04")
+    assert unbroken_until(old.append(new), "2011-03-05") == pd.Timestamp("2012-06-04")      # a Saturday
+    assert unbroken_until(old.append(new), "2016-01-01") == pd.Timestamp("2017-07-24")
+    assert unbroken_until(old.append(new), "2013-01-01") == pd.Timestamp("2012-06-04")      # last price before it
+    assert unbroken_until(old, "2009-01-01") is None and unbroken_until([], "2012-01-01") is None
+
+
+def test_sp500_former_members_get_the_name_the_change_log_gives_them():
+    constituents, changes = read_sp500_tables(SP500_LIST_HTML, changes_html=SP500_CHANGES_HTML)
+    assert {"added_name", "removed_name"} <= set(changes.columns)
+    universe = sp500_universe(constituents, changes, as_of="2024-06-01", start="2000-01-01")
+    names = universe.metadata["name"]
+    assert names["OLDCO"] == "Oldco Corp" and names["BNI"] == "Burlington Northern"       # no longer in the list
+    assert names["NEWCO"] == "Newco Inc" and names["META"] == "Meta Platforms"            # today's table wins
+    assert not names.reindex(universe.ever_members(start="2005-01-01", end="2024-06-01")).isna().any()
+
+
+def test_tiingo_name_check_drops_a_company_filed_under_a_reused_ticker():
+    ids = ["LIVECO", "DEADCO", "BUST", "TAKEN", "FALLEN"]
+    client = _tiingo(tiingo_name_check_routes())
+    with pytest.warns(UserWarning, match="TAKEN: wanted 'Taken Semiconductor Corporation', Tiingo has 'Lifetime Storage Inc'"):
+        panel = client.fetch_prices(ids, START, END, universe=_named_universe(), on_bias="ignore")
+    # TAKEN's prices run through its index years without a pause, so the dates say nothing: the name does.
+    assert sorted(set(panel.index.get_level_values(1))) == ["BUST", "DEADCO", "FALLEN", "LIVECO"]
+    assert dict(panel.attrs["name_mismatches"]) == {"TAKEN": ("Taken Semiconductor Corporation", "Lifetime Storage Inc")}
+    assert list(panel.attrs["recycled_tickers"]) == ["TAKEN"] and list(panel.attrs["missing_tickers"]) == ["TAKEN"]
+    assert panel.xs("FALLEN", level=1).index.max() == pd.Timestamp("2022-02-25")     # dropped from the index, same company
+    # One request each, and only where the dates leave a doubt: prices that run on after the index exit
+    # (TAKEN, FALLEN) and a guessed bankruptcy symbol (BUSTQ). DEADCO stopped trading when it left.
+    assert sorted(_described(client)) == ["BUSTQ", "FALLEN", "TAKEN"]
+
+    # Stating the ticker yourself, or switching the check off, keeps it. No universe names: nothing to check.
+    trusting = _tiingo(tiingo_name_check_routes())
+    kept = trusting.fetch_prices(ids, START, END, universe=_named_universe(), on_bias="ignore", aliases={"TAKEN": "TAKEN"})
+    assert "TAKEN" in set(kept.index.get_level_values(1)) and dict(kept.attrs["name_mismatches"]) == {}
+    assert sorted(_described(trusting)) == ["BUSTQ", "FALLEN"]
+    unchecked = _tiingo(tiingo_name_check_routes())
+    kept = unchecked.fetch_prices(ids, START, END, universe=_named_universe(), on_bias="ignore", verify_names=False)
+    assert "TAKEN" in set(kept.index.get_level_values(1)) and _described(unchecked) == []
+    nameless = _tiingo(tiingo_name_check_routes())
+    nameless.fetch_prices(["LIVECO", "DEADCO", "BUST"], START, END, universe=_universe(), on_bias="ignore")
+    assert _described(nameless) == []
+
+    # A guessed bankruptcy symbol that turns out to be someone else is dropped, unless you name it yourself.
+    shell = tiingo_name_check_routes(bust_name="Butterfly Shell Holdings")
+    with pytest.warns(UserWarning, match="BUST: wanted 'Bust Financial'"):
+        panel = _tiingo(shell).fetch_prices(["BUST"], START, END, universe=_named_universe(), on_bias="ignore")
+    assert panel.empty and list(panel.attrs["name_mismatches"]) == ["BUST"]
+    panel = _tiingo(shell).fetch_prices(["BUST"], START, END, universe=_named_universe(), on_bias="ignore",
+                                         aliases={"BUST": "BUSTQ"})
+    assert set(panel.index.get_level_values(1)) == {"BUST"}
+
+    # The window may end before the ticker left the index: the check looks at the whole history all the same.
+    early = _tiingo(tiingo_name_check_routes())
+    with pytest.warns(UserWarning, match="TAKEN"):
+        panel = early.fetch_prices(["TAKEN", "FALLEN"], START, "2017-12-29", universe=_named_universe(), on_bias="ignore")
+    assert set(panel.index.get_level_values(1)) == {"FALLEN"}
+
+
+def test_tiingo_name_check_respects_the_allowance_and_is_resumable(tmp_path):
+    ids = ["LIVECO", "DEADCO", "BUST", "TAKEN", "FALLEN"]
+    routes = tiingo_name_check_routes()
+    limited = TiingoClient(api_key="k", http=HttpClient(cache_dir=tmp_path, backoff=0.0, max_retries=2,
+                                                        transport=QuotaTransport(routes, allowance=99, descriptions=1)))
+    with pytest.raises(DataQuotaError, match="2 company name"):
+        limited.fetch_prices(ids, START, END, universe=_named_universe(), on_bias="ignore")
+    # An unchecked ticker is not handed over as if it were fine: it waits in not_fetched.
+    limited.http._transport.described = 1
+    with pytest.warns(UserWarning, match="not fetched"):
+        partial = limited.fetch_prices(ids, START, END, universe=_named_universe(), on_bias="ignore", on_quota="warn")
+    assert sorted(set(partial.index.get_level_values(1))) == ["BUST", "DEADCO", "LIVECO"]   # BUSTQ was checked before
+    assert list(partial.attrs["not_fetched"]) == ["TAKEN", "FALLEN"] and dict(partial.attrs["name_mismatches"]) == {}
+
+    # max_requests counts the descriptions too. A dead ticker's description is kept for good.
+    capped = _tiingo(routes, cache_dir=tmp_path)
+    with pytest.warns(UserWarning) as caught:
+        panel = capped.fetch_prices(ids, START, END, universe=_named_universe(), on_bias="ignore", max_requests=1)
+    assert _described(capped) == ["TAKEN"] and list(panel.attrs["not_fetched"]) == ["FALLEN"]
+    assert any("Lifetime Storage" in str(w.message) for w in caught)
+    offline = TiingoClient(api_key="k", http=make_http({tiingo_metadata_url("FALLEN"): routes[tiingo_metadata_url("FALLEN")]},
+                                                       cache_dir=tmp_path), ticker_list_max_age_days=1e6)
+    with pytest.warns(UserWarning, match="TAKEN"):
+        panel = offline.fetch_prices(["DEADCO", "BUST", "TAKEN", "FALLEN"], START, END, universe=_named_universe(), on_bias="ignore")
+    assert _described(offline) == ["FALLEN"] and sorted(set(panel.index.get_level_values(1))) == ["BUST", "DEADCO", "FALLEN"]
+
+    # Over its allowance Tiingo may answer HTTP 200 with a message: that is not a description and is not kept.
+    over = b'{"detail":"Error: You have run over your hourly request allocation. Please upgrade."}'
+    refusing = _tiingo({tiingo_metadata_url("TAKEN"): over}, cache_dir=tmp_path / "other")
+    with pytest.raises(DataQuotaError, match="allocation"):
+        refusing.metadata("TAKEN")
+    assert refusing.http.cache_path(tiingo_metadata_url("TAKEN")).is_file() is False
+
+
 # ---------------------------------------------------------------------- Massive
 
 
@@ -435,10 +617,11 @@ def test_massive_reference_pages_whole_market_and_errors():
 # -------------------------------------------------- Yahoo first, then the others
 
 
-def _yahoo_frame() -> pd.DataFrame:
+def _yahoo_frame(extra=None) -> pd.DataFrame:
     """What Yahoo has today: LIVECO, and under the REUSE ticker only the company that took it over in 2023."""
     dates = pd.bdate_range("2015-01-02", TODAY, name="Date")
     histories = {"LIVECO": liveco_raw(), "REUSE": raw_history("2023-02-01", f"{TODAY:%Y-%m-%d}", 12.0, 4)}
+    histories.update(extra or {})
     columns = {}
     for ticker, raw in histories.items():
         log_ratio = np.log(raw["split_ratio"].to_numpy())
@@ -489,6 +672,46 @@ def test_fallback_fills_what_yahoo_lacks_and_says_where_each_ticker_came_from(fa
     with pytest.warns(SurvivorshipBiasWarning, match="SURVIVOR-ONLY PRICES"):
         alone = fetch_delisting_aware_prices(ids, START, END, universe=universe, tiingo=False, massive=False)
     assert dict(alone.attrs["source_counts"]) == {"yahoo": 1, "missing": 3}
+
+
+def test_fallback_checks_the_company_behind_a_departed_ticker_at_every_source(monkeypatch, tmp_path):
+    monkeypatch.setenv("FACTORLAB_CACHE_DIR", str(tmp_path))            # where the Yahoo names are kept
+    # Yahoo, like Tiingo, files TAKEN under the company that holds the ticker today, with prices back to 2015.
+    fake = FakeYFinance(_yahoo_frame({"TAKEN": taken_raw(), "FALLEN": fallen_raw()}),
+                        names={"TAKEN": "Lifetime Storage, Inc.", "FALLEN": "Fallen Angel Stores, Inc.", "LIVECO": "Liveco"})
+    monkeypatch.setitem(sys.modules, "yfinance", fake)
+    universe = _named_universe()
+    ids = universe.ever_members(START, END)
+
+    def run(**kwargs):
+        return fetch_delisting_aware_prices(ids, START, END, universe=universe, tiingo=_tiingo(tiingo_name_check_routes()),
+                                            massive=False, **kwargs)
+
+    with pytest.warns(UserWarning) as caught:
+        panel = run()
+    assert any("file the ticker under another company" in str(w.message) and "TAKEN" in str(w.message) for w in caught)
+    assert dict(panel.attrs["price_sources"]) == {"LIVECO": "yahoo", "FALLEN": "yahoo", "DEADCO": "tiingo", "BUST": "tiingo"}
+    assert dict(panel.attrs["name_mismatches"]) == {"TAKEN": ("Taken Semiconductor Corporation", "Lifetime Storage Inc")}
+    assert list(panel.attrs["missing_tickers"]) == ["TAKEN"] and list(panel.attrs["recycled_tickers"]) == ["TAKEN"]
+    assert panel.attrs["survivorship"].departed_missing_ids == ["TAKEN"]          # counted as missing, not as covered
+    assert sorted(fake.name_calls) == ["FALLEN", "TAKEN"]                # only tickers that left the index are looked up
+
+    fake.name_calls.clear()
+    with pytest.warns(UserWarning):
+        run()
+    assert fake.name_calls == []                                         # the names are kept for a month
+
+    # Your word against the names: an alias, even to itself, is trusted at every source. Or switch the check off.
+    kept = run(on_bias="ignore", aliases={"TAKEN": "TAKEN"})
+    assert dict(kept.attrs["price_sources"])["TAKEN"] == "yahoo" and dict(kept.attrs["name_mismatches"]) == {}
+    kept = run(on_bias="ignore", verify_names=False)
+    assert dict(kept.attrs["price_sources"])["TAKEN"] == "yahoo" and fake.name_calls == []
+
+    # Yahoo right, Tiingo not needed; and a lookup that fails is no verdict.
+    fake.names = {"FALLEN": "Fallen Angel Stores, Inc."}
+    monkeypatch.setenv("FACTORLAB_CACHE_DIR", str(tmp_path / "empty"))
+    kept = run(on_bias="ignore")
+    assert dict(kept.attrs["price_sources"])["TAKEN"] == "yahoo" and sorted(fake.name_calls) == ["FALLEN", "TAKEN"]
 
 
 def test_fallback_uses_massive_for_a_reused_ticker_inside_its_window(fake_yf):

@@ -34,10 +34,17 @@ import pandas as pd
 
 from factorlab.data.sources._http import DataQuotaError, DataSourceError
 from factorlab.data.sources._meta import SharedDict, SharedList
-from factorlab.data.sources._prices import clean_symbols, is_cik_id, keep_needed_security, need_windows, set_split_events
+from factorlab.data.sources._prices import (
+    clean_symbols,
+    is_cik_id,
+    keep_needed_security,
+    names_agree,
+    need_windows,
+    set_split_events,
+)
 from factorlab.data.sources.massive import MASSIVE_API_KEY_ENV, _LEGACY_KEY_ENV, MassiveClient
 from factorlab.data.sources.tiingo import TIINGO_API_KEY_ENV, TiingoClient
-from factorlab.data.sources.yahoo import PRICE_COLUMNS, _empty_panel, fetch_yfinance_prices
+from factorlab.data.sources.yahoo import PRICE_COLUMNS, _empty_panel, fetch_yfinance_names, fetch_yfinance_prices
 from factorlab.data.universe.point_in_time import PointInTimeUniverse, _ts
 from factorlab.data.universe.survivorship import audit_survivorship
 
@@ -63,6 +70,7 @@ def fetch_delisting_aware_prices(
     aliases: Optional[Mapping[str, str]] = None,
     max_tiingo_requests: Optional[int] = None,
     max_gap_days: int = 45,
+    verify_names: bool = True,
 ) -> pd.DataFrame:
     """
     Daily prices from Yahoo Finance, with Tiingo and Massive filling in the stocks Yahoo no longer has.
@@ -86,7 +94,8 @@ def fetch_delisting_aware_prices(
         leaves it out. Pass a client to configure it yourself.
     primary : callable, optional
         ``loader(tickers, start, end) -> (date, ticker) panel`` used instead
-        of Yahoo Finance for the first pass.
+        of Yahoo Finance for the first pass. Its answers get the date check
+        only: a loader of your own has no company names to compare.
     on_bias : {"warn", "raise", "ignore"}
         Reaction to the survivorship audit of the combined panel.
     on_quota : {"warn", "raise"}
@@ -101,6 +110,18 @@ def fetch_delisting_aware_prices(
     max_gap_days : int
         A pause in a ticker's prices longer than this many calendar days is
         read as a change of holder.
+    verify_names : bool
+        Let the company name settle what the dates cannot. Yahoo and Tiingo
+        file a ticker under its holder of today, with that holder's whole
+        history, so a company renamed into a dead company's ticker shows an
+        unbroken series across the dead company's years. For every ticker
+        that has left the universe and still has prices, the name the source
+        gives is compared with ``universe.metadata["name"]`` (the S&P 500
+        universe has it) and the ticker is dropped from that source when
+        they disagree (:func:`factorlab.data.sources._prices.names_agree`).
+        It costs one request per ticker checked, cached. A ticker you list
+        in ``aliases`` is taken at your word, also when mapped to itself
+        (``{"AIV": "AIV"}``).
 
     Returns
     -------
@@ -115,6 +136,10 @@ def fetch_delisting_aware_prices(
             Requested, no price from any source.
         ``recycled_tickers``
             The ticker was reused and no source could serve the old company.
+        ``name_mismatches``
+            ``{ticker: (name in the universe, name at the source)}``: left
+            out because every source that has the ticker files it under
+            another company.
         ``ticker_aliases``
             Served by Tiingo under another symbol (``{"SIVB": "SIVBQ"}``).
         ``not_fetched``
@@ -159,9 +184,14 @@ def fetch_delisting_aware_prices(
         base, first_source = _empty_panel(), "yahoo" if primary is None else "primary"
     base = base.reindex(columns=PRICE_COLUMNS)
     base, _ = keep_needed_security(base, windows, max_gap_days=max_gap_days)
+    mismatches: Dict[str, Any] = {}
+    if verify_names and primary is None and len(base):
+        mismatches = _wrong_company_at_yahoo(_found(base), universe, first, aliases, max_gap_days)
+        if mismatches:
+            base = base[~base.index.get_level_values(1).isin(set(mismatches))]
     pieces = [base] if len(base) else []
     sources: Dict[str, str] = {t: first_source for t in _found(base)}
-    recycled: set = set()
+    recycled: set = set(mismatches)
     aliases_used: Dict[str, str] = {}
     not_fetched: List[str] = []
 
@@ -175,7 +205,7 @@ def fetch_delisting_aware_prices(
                 warnings.simplefilter("ignore", UserWarning)  # reported once, below, for the combined panel
                 extra = tiingo.fetch_prices(
                     _gaps(), first, last, universe=universe, on_bias="ignore", aliases=aliases, on_quota=on_quota,
-                    max_requests=max_tiingo_requests, max_gap_days=max_gap_days,
+                    max_requests=max_tiingo_requests, max_gap_days=max_gap_days, verify_names=verify_names,
                 )
         except DataQuotaError:
             raise  # only reached with on_quota="raise"
@@ -187,6 +217,7 @@ def fetch_delisting_aware_prices(
                 sources.update({t: "tiingo" for t in _found(extra)})
             recycled.update(extra.attrs.get("recycled_tickers", []))
             aliases_used.update(extra.attrs.get("ticker_aliases", {}))
+            mismatches.update(extra.attrs.get("name_mismatches", {}))
             not_fetched = list(extra.attrs.get("not_fetched", []))
 
     # ---------------------------------------------------------------- Massive
@@ -218,6 +249,7 @@ def fetch_delisting_aware_prices(
     panel.attrs["source_counts"] = SharedDict(counts)
     panel.attrs["missing_tickers"] = SharedList(missing)
     panel.attrs["recycled_tickers"] = SharedList(sorted(recycled - set(sources)))
+    panel.attrs["name_mismatches"] = SharedDict({k: v for k, v in mismatches.items() if k not in sources})
     panel.attrs["ticker_aliases"] = SharedDict({k: v for k, v in aliases_used.items() if sources.get(k) == "tiingo"})
     panel.attrs["not_fetched"] = SharedList(s for s in not_fetched if s not in sources)
     if panel.attrs["not_fetched"]:
@@ -229,8 +261,54 @@ def fetch_delisting_aware_prices(
             UserWarning,
             stacklevel=2,
         )
+    if panel.attrs["name_mismatches"]:
+        wrong = dict(panel.attrs["name_mismatches"])
+        shown = "; ".join(f"{t}: wanted {a!r}, found {b!r}" for t, (a, b) in list(wrong.items())[:5])
+        warnings.warn(
+            f"{len(wrong)} ticker(s) were left out because the sources file the ticker under another company "
+            f"({shown}{'; ...' if len(wrong) > 5 else ''}). See attrs['name_mismatches']; where the names are one "
+            "company after all, pass aliases={ticker: ticker}.",
+            UserWarning,
+            stacklevel=2,
+        )
     panel.attrs["survivorship"] = audit_survivorship(panel, universe, on_bias=on_bias)
     return panel
+
+
+def _wrong_company_at_yahoo(
+    found: Iterable[str],
+    universe: Optional[PointInTimeUniverse],
+    first: pd.Timestamp,
+    aliases: Optional[Mapping[str, str]],
+    max_gap_days: int,
+) -> Dict[str, Any]:
+    """
+    Tickers that have left the universe and that Yahoo serves under another company's name.
+
+    Returns ``{ticker: (name in the universe, name at Yahoo)}``. Nothing is
+    checked without names in ``universe.metadata``, and a failed lookup
+    counts as no verdict.
+    """
+    names = getattr(universe, "metadata", None)
+    if names is None or "name" not in names.columns:
+        return {}
+    wanted = names["name"].dropna().astype(str).to_dict()
+    trusted = {str(k).strip() for k in (aliases or {})}
+    today = pd.Timestamp(_dt.date.today())
+    found = list(found)
+    member_until = need_windows(found, min(first, today), today, universe)
+    cutoff = today - pd.Timedelta(days=int(max_gap_days))
+    departed = [t for t in found if member_until[t][1] < cutoff and t not in trusted and wanted.get(t, "").strip()]
+    if not departed:
+        return {}
+    try:
+        served = fetch_yfinance_names(departed)
+    except DataSourceError as exc:
+        warnings.warn(f"Company names could not be read from Yahoo ({exc}); its tickers are not checked.",
+                      UserWarning, stacklevel=3)
+        return {}
+    return {t: (wanted[t], str(served[t])) for t in departed
+            if served.get(t) and not names_agree(wanted[t], served[t], ticker=t)}
 
 
 def delisting_aware_price_loader(universe: Optional[PointInTimeUniverse] = None, **kwargs: Any) -> PriceLoader:

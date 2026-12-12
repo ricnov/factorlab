@@ -23,17 +23,21 @@ Price conventions of the returned panel:
 from __future__ import annotations
 
 import datetime as _dt
-from typing import Any, Iterable, List, Optional, Sequence
+import json
+import time
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Union
 
 import numpy as np
 import pandas as pd
 
-from factorlab.data.sources._http import DataSourceError
+from factorlab.data.sources._http import DataSourceError, default_cache_dir
 from factorlab.data.sources._meta import SharedList
 from factorlab.data.universe.point_in_time import PointInTimeUniverse, _ns_index, _ts
 from factorlab.data.universe.survivorship import audit_survivorship
 
-__all__ = ["PRICE_COLUMNS", "yfinance_to_panel", "add_split_factor", "split_event_table", "fetch_yfinance_prices"]
+__all__ = ["PRICE_COLUMNS", "yfinance_to_panel", "add_split_factor", "split_event_table", "fetch_yfinance_prices",
+           "fetch_yfinance_names"]
 
 _FIELD_NAMES = {
     "Open": "open",
@@ -244,3 +248,78 @@ def fetch_yfinance_prices(
         )
     panel.attrs["survivorship"] = audit_survivorship(panel, universe, on_bias=on_bias)
     return panel
+
+
+def fetch_yfinance_names(
+    tickers: Iterable[str],
+    cache_dir: Union[str, Path, bool, None] = None,
+    max_age_days: float = 30.0,
+    pause: float = 0.25,
+) -> Dict[str, Optional[str]]:
+    """
+    The company name Yahoo Finance shows for each ticker today.
+
+    Yahoo files a ticker under whoever holds it now, with that holder's whole
+    history: ``KG`` was King Pharmaceuticals until 2011 and returns Kestrel
+    Group today, prices from 2010 included. The name is what tells the two
+    apart (see :func:`factorlab.data.sources._prices.names_agree`).
+
+    Parameters
+    ----------
+    tickers : iterable of str
+    cache_dir : str, Path, False or None
+        The names are kept in ``<cache_dir>/finance.yahoo.com/company_names.json``
+        (``None``: the default cache directory, ``False``: no cache).
+    max_age_days : float
+        Days a stored name is reused.
+    pause : float
+        Seconds between requests. Each ticker costs one.
+
+    Returns
+    -------
+    dict
+        ``{ticker: name}``; ``None`` where Yahoo gave no name or the request failed.
+    """
+    symbols = list(dict.fromkeys(str(t).strip() for t in tickers if str(t).strip()))
+    path: Optional[Path] = None
+    if cache_dir is not False:
+        root = default_cache_dir() if cache_dir is None or cache_dir is True else Path(cache_dir).expanduser()
+        path = root / "finance.yahoo.com" / "company_names.json"
+    stored: Dict[str, Any] = {}
+    if path is not None and path.is_file():
+        try:
+            stored = dict(json.loads(path.read_text(encoding="utf-8")))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            stored = {}
+    now = time.time()
+    fresh = {t: entry[0] for t, entry in stored.items()
+             if isinstance(entry, list) and len(entry) == 2 and now - float(entry[1]) < float(max_age_days) * 86400.0}
+    out: Dict[str, Optional[str]] = {t: fresh[t] for t in symbols if t in fresh}
+    todo = [t for t in symbols if t not in fresh]
+    if not todo:
+        return out
+    try:
+        import yfinance as yf
+    except ImportError as exc:  # pragma: no cover - yfinance is a declared dependency
+        raise DataSourceError("yfinance is not installed (pip install yfinance).") from exc
+    learned = False
+    for position, symbol in enumerate(todo):
+        if position and pause > 0:
+            time.sleep(pause)
+        try:
+            info = yf.Ticker(symbol).info or {}
+            name = info.get("longName") or info.get("shortName")
+        except Exception:  # yfinance raises many things for an unknown or delisted symbol
+            out[symbol] = None
+            continue
+        out[symbol] = str(name).strip() if name else None
+        if out[symbol]:
+            stored[symbol] = [out[symbol], now]
+            learned = True
+    if path is not None and learned:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(stored, indent=0, sort_keys=True), encoding="utf-8")
+        except OSError:
+            pass  # a read-only cache directory only costs the requests again
+    return out
