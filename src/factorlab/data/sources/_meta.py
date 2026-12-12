@@ -17,3 +17,13 @@ class SharedList(list):
 
     def __deepcopy__(self, memo) -> "SharedList":
         return self
+
+
+class SharedDict(dict):
+    """A dict for ``DataFrame.attrs`` that is shared instead of copied (see :class:`SharedList`)."""
+
+    def __copy__(self) -> "SharedDict":
+        return self
+
+    def __deepcopy__(self, memo) -> "SharedDict":
+        return self

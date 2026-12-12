@@ -11,6 +11,13 @@ Source                      What it provides
                             SIC-to-industry definitions (survivorship-free)
 ``FredClient``              Treasury yields and other FRED series
 ``fetch_yfinance_prices``   Daily prices from Yahoo Finance (survivors only)
+``TiingoClient``            Daily prices from Tiingo, delisted stocks included
+                            (free API key, 50 requests an hour)
+``MassiveClient``           Daily prices from Massive, formerly Polygon.io:
+                            every US stock, delisted included, for the last
+                            two years (free API key, 5 requests a minute)
+``fetch_delisting_aware_prices``  Yahoo first, then Tiingo and Massive for the
+                            stocks Yahoo no longer has
 ``fetch_sp500_universe``    S&P 500 membership through time, from Wikipedia
 ``load_us_equity_panel``    All of the above joined into a ``(date, ticker)``
                             panel, with a survivorship audit attached
@@ -18,7 +25,8 @@ Source                      What it provides
                             for offline runs and tests (not market data)
 ==========================  ====================================================
 """
-from factorlab.data.sources._http import DataNotFoundError, DataSourceError, HttpClient
+from factorlab.data.sources._http import DataNotFoundError, DataQuotaError, DataSourceError, HttpClient
+from factorlab.data.sources.delisted import delisting_aware_price_loader, fetch_delisting_aware_prices
 from factorlab.data.sources.edgar import (
     DEFAULT_CONCEPTS,
     SEC_USER_AGENT_ENV,
@@ -43,8 +51,10 @@ from factorlab.data.sources.industries import (
     parse_sic_definitions,
     sic_to_industry,
 )
+from factorlab.data.sources.massive import MASSIVE_API_KEY_ENV, MassiveClient, fetch_massive_prices
 from factorlab.data.sources.sp500 import fetch_sp500_universe, read_sp500_tables, sp500_universe
 from factorlab.data.sources.synthetic import SyntheticMarket, SyntheticYahoo, simulate_equity_market
+from factorlab.data.sources.tiingo import TIINGO_API_KEY_ENV, TiingoClient, fetch_tiingo_prices
 from factorlab.data.sources.yahoo import (
     PRICE_COLUMNS,
     add_split_factor,
@@ -58,7 +68,16 @@ __all__ = [
     "SyntheticYahoo",
     "simulate_equity_market",
     "DataNotFoundError",
+    "DataQuotaError",
     "DataSourceError",
+    "delisting_aware_price_loader",
+    "fetch_delisting_aware_prices",
+    "MASSIVE_API_KEY_ENV",
+    "MassiveClient",
+    "fetch_massive_prices",
+    "TIINGO_API_KEY_ENV",
+    "TiingoClient",
+    "fetch_tiingo_prices",
     "HttpClient",
     "DEFAULT_CONCEPTS",
     "SEC_USER_AGENT_ENV",

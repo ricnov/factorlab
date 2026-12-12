@@ -1,6 +1,6 @@
 # Free equity data layer
 
-`factorlab.data.sources` builds an equity research panel from public sources that need no API key, and `factorlab.data.universe` keeps that panel honest about survivorship bias. This page explains the rules the layer follows and the limits it cannot remove.
+`factorlab.data.sources` builds an equity research panel from public sources that need no API key, and `factorlab.data.universe` keeps that panel honest about survivorship bias. Two providers with free accounts, Tiingo and Massive, add prices for stocks that no longer trade. This page explains the rules the layer follows and the limits it cannot remove.
 
 ## The two biases it is built around
 
@@ -19,6 +19,9 @@
 | Ken French data library | `KenFrenchLibrary` | Factor and industry returns, industry definitions | CRSP-based, bias-free |
 | FRED | `FredClient` | Treasury yields, risk-free rate | Not applicable |
 | Yahoo Finance | `fetch_yfinance_prices` | Daily prices, dividends, splits | **Survivors only** |
+| Tiingo (free key) | `TiingoClient`, `fetch_tiingo_prices` | Daily prices, dividends, splits, back to the 1960s | Keeps delisted stocks, unless the ticker was reused |
+| Massive, formerly Polygon.io (free key) | `MassiveClient`, `fetch_massive_prices` | Daily prices, dividends, splits for the last two years; list of delisted tickers | Keeps delisted stocks |
+| All three | `fetch_delisting_aware_prices` | Yahoo first, Tiingo then Massive for what Yahoo lacks | Measured by the audit |
 
 ## Point-in-time fundamentals
 
@@ -83,10 +86,67 @@ The panel keeps rows from outside membership and flags them with `in_universe`, 
 
 Any finding raises a `SurvivorshipBiasWarning`. Pass `on_bias="raise"` to turn it into a `SurvivorshipBiasError` in pipelines that must not continue, or `on_bias="ignore"` for benchmark series. The report gives the per-date coverage (`report.coverage`), the missing ids and a plain-language summary, and is stored in `panel.attrs["survivorship"]`.
 
+## Prices of delisted stocks
+
+Yahoo Finance has no prices for a company that stopped trading. For the S&P 500 since 2010 that is 212 of the 322 companies that left the index. Tiingo and Massive keep them, and both give a free API key. Set the keys as environment variables; they are sent in a request header and never appear in a URL, a cache file or an error message.
+
+| | Tiingo | Massive (formerly Polygon.io) |
+| :--- | :--- | :--- |
+| Environment variable | `TIINGO_API_KEY` | `MASSIVE_API_KEY` |
+| History on the free plan | From the 1960s | The last two years |
+| Free allowance | 50 requests an hour, 1,000 a day, 500 different symbols a month | 5 requests a minute |
+| Delisted stocks | Kept. A ticker that was later reused serves only its latest holder | Kept, under the ticker of the time |
+| Adjusted close | Splits and dividends | Splits only; the dividend adjustment is computed here |
+| Also useful | A public file of every ticker with its first and last price date | Delisted tickers with their last trading day; the whole market for one day in one request |
+
+```python
+from factorlab.data.sources import delisting_aware_price_loader, fetch_sp500_universe, load_us_equity_panel
+
+universe = fetch_sp500_universe(start="2015-01-01")
+panel = load_us_equity_panel(universe, "2015-01-01", price_loader=delisting_aware_price_loader(universe))
+
+panel.attrs["source_counts"]       # tickers from yahoo, tiingo, massive, and still missing
+panel.attrs["price_sources"]       # {ticker: source}
+panel.attrs["recycled_tickers"]    # ticker reused: no source could serve the old company
+panel.attrs["not_fetched"]         # left for the next run because Tiingo's allowance ran out
+print(panel.attrs["survivorship"].summary())
+```
+
+`fetch_delisting_aware_prices` does the work. It asks Yahoo for everything, then Tiingo for the tickers that have no Yahoo price on the dates they were index members, then Massive for what is still missing. Each ticker comes from one source for the whole window. All three are put on the same conventions (`close` restated for splits, `adj_close` for splits and dividends, `close * split_factor` the traded price); checked against Yahoo on Apple, Tiingo's close differs by more than 0.01% on one day in twelve years (30 September 2015, by 0.3%) and Massive's on none in two; the twelve-year total return from Tiingo's and Yahoo's `adj_close` is the same to the fourth digit.
+
+**Keeping the wrong company out.** Exchanges hand a dead company's ticker to a new one. `S` was Sprint until 2020 and is SentinelOne today, and a source asked for `S` returns SentinelOne. With a `PointInTimeUniverse` every ticker is tied to the dates it was a member: a price series that only begins after the company left, or that resumes after a pause of more than 45 days, is treated as another security and dropped. This applies to Yahoo's answers too. Without a universe the check cannot be made, so pass one.
+
+**Tiingo's allowance.** `TiingoClient.availability(tickers, start, end, universe=universe)` reads Tiingo's public ticker file and says, without spending a request, which tickers it can serve, which it serves under another symbol and which were reused. One request then fetches a ticker's whole history. It is cached, for good once the ticker has stopped trading, so a ticker costs one request ever and a later backtest over other dates costs nothing. When the hourly allowance runs out the run continues with what it has, lists the rest in `attrs["not_fetched"]` and warns; running again an hour later picks up from the cache. The S&P 500 since 2010 needs about 140 Tiingo requests, three hours of allowance spread over as many runs.
+
+**Bankruptcies.** A bankrupt company usually continues off-exchange under its ticker with a `Q` added, and Tiingo files the whole history under the new symbol: Silicon Valley Bank is `SIVBQ`. When a ticker is unknown, the same ticker with a `Q` is tried, provided it is a stock listed off the main exchanges with prices on the dates needed. The matches are reported in `attrs["ticker_aliases"]`. Other renames need `aliases={"FRC": "FRCB"}`.
+
+**What Massive adds.** Two years is too short for a backtest, so Massive is the last resort: it serves the stocks whose ticker was reused within those two years (Ansys, `ANSS`, in the S&P 500), which Tiingo cannot. `MassiveClient.grouped_daily(date)` returns every US stock for one day in a single request and caches it for good. Calling it once per trading day builds a price history that keeps every stock whatever happens to it later, which no free source offers for the past. `MassiveClient.tickers(active=False)` lists delisted tickers with their last trading day.
+
+### Measured coverage
+
+S&P 500 members from Wikipedia's change log, 4 January 2010 to 11 December 2026, measured on 12 December 2026 with free keys. "Departed" are the 322 companies that left the index in that period; a company counts as covered when it has a price on dates it was a member.
+
+| Departed members without any price | Count | Share |
+| :--- | ---: | ---: |
+| Yahoo Finance alone | 212 of 322 | 66% |
+| With Tiingo, as listed in its public ticker file | 71 of 322 | 22% |
+| With Tiingo and Massive | 70 of 322 | 22% |
+
+Tiingo's file lists 141 of the 212 stocks Yahoo lacks: 137 under their own ticker and 4 under a bankruptcy ticker. Its coverage improves with time: it has 27 of the 61 that left in 2010 to 2014, 66 of the 94 that left in 2015 to 2019, and 48 of the 57 that left since 2020. Of the 71 it cannot serve, 23 are reused tickers and 48 are not in its file, about ten of them companies that only changed ticker and still trade (pass `aliases=` to `fetch_sp500_universe` for those).
+
+These counts say a stock has prices, not that every day is there. One of the first 37 downloaded (`DISCA`) came back with a few weeks instead of its history. The audit's per-date coverage shows such holes.
+
+### What is still not covered
+
+- **About a fifth of departed S&P 500 members since 2010**, and more before: reused tickers, and stocks delisted before Tiingo's coverage begins in earnest (Lehman Brothers, Bear Stearns and Enron have no prices). Results remain biased upwards by the missing names, by less than before. The audit states by how much.
+- **What a holder received after the last trade.** A stock's prices stop on its last trading day. For a takeover the last price is close to the offer. For a bankruptcy that continued off-exchange, Tiingo's history contains the loss itself: Silicon Valley Bank closed at 267.83 on 8 March 2023, was halted at 106.04 and reopened below one dollar. For a company that simply vanished, nothing says what was recovered.
+- **What the backtest does with a position whose prices have stopped** is decided by `BacktestEngine(max_stale_bars=..., delisting_return=...)`. The default write-off of 30% suits a failure and is far too harsh for a takeover, which is how most companies leave the S&P 500. `universe.metadata["removal_reason"]` holds Wikipedia's reason for each removal.
+- **Identity.** Sources are queried by ticker. The membership dates and the 45-day rule catch a reused ticker; they cannot prove that two series are the same company.
+
 ## Limits of free data
 
-- **Prices of dead companies.** Yahoo Finance drops most delisted stocks. The universe and the fundamentals are survivorship-free; the prices are not. `load_us_equity_panel(..., price_loader=my_loader)` accepts any function `loader(tickers, start, end)` returning a `(date, ticker)` panel with a `close` column, so a source that keeps delisted stocks can be plugged in.
-- **Delisting returns.** Even with prices for dead companies, the last return (often a large loss) is frequently missing. See Shumway (1997).
+- **Prices of dead companies.** Yahoo Finance drops most delisted stocks. Tiingo and Massive fill most of the gap, not all of it (see "Prices of delisted stocks"). `load_us_equity_panel(..., price_loader=my_loader)` accepts any function `loader(tickers, start, end)` returning a `(date, ticker)` panel with a `close` column, so another source can be plugged in.
+- **Delisting returns.** Even with prices for dead companies, the last return (often a large loss) is missing unless the stock went on trading off-exchange. See Shumway (1997).
 - **Tickers of dead companies.** The SEC's ticker file lists current tickers only. Dead companies are identified by CIK.
 - **Reorganisations.** A restructuring that creates a new legal entity appears as one CIK ending and another starting.
 - **SIC history.** EDGAR serves the SIC code on file today.
@@ -99,6 +159,8 @@ Any finding raises a `SurvivorshipBiasWarning`. Pass `on_bias="raise"` to turn i
 ## Practicalities
 
 - **SEC identification.** The SEC requires automated clients to send a `User-Agent` naming the caller. Pass `EdgarClient(user_agent="Your Name you@example.com")` or set `SEC_USER_AGENT`. There is no built-in default. Requests are limited to 8 per second (the SEC's ceiling is 10).
-- **Cache.** Downloads are cached in `~/.cache/factorlab` (override with `FACTORLAB_CACHE_DIR` or `cache_dir=`). Finished quarters of the filing index are kept permanently; company data is refreshed daily.
+- **API keys.** `TIINGO_API_KEY` and `MASSIVE_API_KEY` (free accounts at tiingo.com and massive.com). Without them the layer works as before, on Yahoo alone.
+- **Licences.** Tiingo's free data is for internal use and Massive's free plan for personal, non-professional use. Keep what you download in the local cache; do not commit it to a public repository.
+- **Cache.** Downloads are cached in `~/.cache/factorlab` (override with `FACTORLAB_CACHE_DIR` or `cache_dir=`). Finished quarters of the filing index, the price history of a delisted stock and finished days of Massive's market file are kept permanently; company data is refreshed daily.
 - **Reproducibility.** Yahoo re-adjusts history after each split and dividend, and the French library is revised. Save the panel with your results when they must be reproducible.
-- **Tests.** `pytest tests/data` runs 81 offline tests on fixtures written in each service's real layout, plus 7 live checks against the services themselves that are skipped when a host is unreachable.
+- **Tests.** `pytest tests/data` runs 111 offline tests on fixtures written in each service's real layout, plus 9 live checks against the services themselves that are skipped when a host is unreachable. The Tiingo and Massive checks are skipped unless their API keys are set.
