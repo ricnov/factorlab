@@ -246,6 +246,58 @@ Located in `factorlab.risk.RiskMetrics` and `factorlab.research`:
 | **Causal Turbulence Decomposition** | `RiskMetrics.turbulence_index(R, component=..., window_type="rolling", window_size=126)` | **Kritzman & Li (2010)** & **Kinlaw & Turkington (2013)** Mahalanobis `turbulence`, `correlation_surprise`, and `magnitude_surprise` ($\text{Turbulence}_t = \text{CorrSurprise}_t \times \text{MagSurprise}_t$) free of future delisting lookahead. |
 | **Statistical Jump Model Regimes** | `StatisticalJumpModel(n_states=2, jump_penalty=25.0)` | **Bemporad et al. (2018)**, **Nystrup et al. (2020)** & **Shu, Yu & Mulvey (2024)** $O(TK)$ Viterbi jump-penalized temporal clustering with deterministic Bull (`0`) $\to$ Bear (`K-1`) ordering, causal forward-filtered `transform()` / `predict_online()`, and `MultiIndex` `Pipeline` compatibility. |
 
+#### Fundamental Factor Risk Model (`factorlab.risk.FactorRiskModel`)
+
+A characteristic-based cross-sectional risk model written inside FactorLab, with no extra dependency: $\mathbf{r}_t = \mathbf{B}_{t-1}\mathbf{f}_t + \boldsymbol{\varepsilon}_t$ and $\boldsymbol{\Sigma}_t = \mathbf{B}_t\mathbf{F}_t\mathbf{B}_t^{\top} + \mathbf{D}_t$, with a market factor, industry factors and standardized style factors.
+
+| Step | Method |
+| :--- | :--- |
+| **Exposures** | Winsorized and standardized in each cross-section (capitalization-weighted mean, equal-weighted standard deviation). A missing characteristic gets the neutral exposure 0. |
+| **Factor returns** | One weighted least-squares regression per date on exposures lagged by `exposure_lag` bars, with `regression_weights="sqrt_cap"`, `"equal"` or `"inv_specific_var"` (two stages). The capitalization-weighted industry factor returns are constrained to sum to zero, so the market factor is the return of the cap-weighted estimation universe (**Menchero, Orr & Wang 2011**, USE4). |
+| **Factor covariance** | Exponentially weighted with separate half-lives for volatilities and correlations (`vol_half_life`, `corr_half_life`), optional Newey-West lags (`nw_lags`) and correlation shrinkage (`shrinkage`), corrected for the sampling error of the estimated factor returns, $\operatorname{Var}(\hat{\mathbf{f}}) = \mathbf{F} + \mathbb{E}[\mathbf{P}\mathbf{D}\mathbf{P}^{\top}]$ (**Paleologo 2025**). |
+| **Specific risk** | Exponentially weighted, corrected for the degrees of freedom the regression uses, blended with a cross-sectional estimate for short histories and shrunk towards the mean of the size decile. |
+| **Regime adjustment** | Both parts are rescaled by the recent ratio of realised to predicted cross-sectional variance, the volatility regime adjustment of USE4 (`regime_half_life`, 42 bars by default; a shorter value reacts faster to a volatility shock). |
+| **Universe** | `universe_col` (for example the `in_universe` flag of the free data layer) restricts the regressions. Assets outside it still get exposures and forecasts; names that left the panel get none. |
+
+```python
+from factorlab.risk import FactorRiskModel
+
+# panel: (date, ticker) MultiIndex with `ret`, `mkt_cap`, an `industry` label and raw style characteristics
+model = FactorRiskModel(
+    style_factors=["momentum", "value", "size", "volatility"],
+    industry_col="industry",
+    weight_col="mkt_cap",
+    universe_col="in_universe",                       # optional: point-in-time index membership
+).fit(panel)
+
+date = model.dates_[-1]
+B, F, D = model.factor_structure(date)                # exposures, factor covariance, specific variances (per bar)
+cov = model.covariance(date)                          # B F B' + diag(D) for the assets with a forecast
+risk = model.decompose(weights, date, benchmark)      # tracking error split into market, industry, style, specific
+betas = model.predicted_beta(date, benchmark)
+model.summary()                                       # per factor: annualized return and volatility, mean |t|
+```
+
+Every forecast as of a date uses data up to that date only, and fitting on a longer panel does not change an earlier forecast. Also available: `factor_returns_`, `specific_returns_`, `t_stats_`, `pure_factor_portfolios(date)` and `precision(date)` (Woodbury inverse). Not implemented: the eigenfactor adjustment of Menchero, Wang & Orr (2011); with 20 to 50 factors the risk of the minimum-variance portfolio is under-predicted by 7% to 10% in simulations, and `shrinkage` reduces it. The model was calibrated on simulated markets with a known covariance (section 7.4); run the scorecard below on your own panel before relying on the defaults.
+
+#### Risk-Model Scorecard (`evaluate_risk_model`, `compare_risk_models`)
+
+Scores any covariance forecaster out of sample on the tests of **Paleologo (2025, ch. 5)**: the bias statistic, QLIKE (**Patton 2011**) and relative MSE of predicted volatility on equal-weighted, cap-weighted, custom and random long-only and long-short portfolios, plus two tests of the precision matrix an optimizer uses: the realised volatility and bias of the minimum-variance portfolio built from the forecast (**Engle & Colacito 2006**) and the Mahalanobis distance of realised returns. `RollingCovariance` wraps any `RiskMetrics` estimator so that sample-based forecasts can be scored next to a `FactorRiskModel`. The cross-sectional $R^2$ is not part of the scorecard, because it rises with every added factor.
+
+```python
+from factorlab.risk import RollingCovariance, compare_risk_models
+
+returns = panel["ret"].unstack()
+table = compare_risk_models(
+    {"factor model": model, "Ledoit-Wolf": RollingCovariance(returns, "ledoit_wolf", window=504)},
+    returns, start="2022-01-03", caps=panel["mkt_cap"].unstack(),
+)
+table["bias"].unstack("test")        # 1.0 is calibrated; above 1 the risk was under-predicted
+table.attrs["precision"]             # minimum-variance realised volatility and bias, Mahalanobis distance
+```
+
+A bias statistic pooled over a volatility shock can hide errors that offset each other (too low in the shock, too high after it), so score calm and stressed periods separately with `start` and `end`.
+
 ---
 
 ### 5.8 Portfolio Construction, Sorts, FMP & Optimization Suite
@@ -258,7 +310,7 @@ Located in `factorlab.risk.RiskMetrics` and `factorlab.research`:
 
 #### Portfolio Optimization Suite (`factorlab.portfolio.optimization`)
 
-All **14** registered optimizers inherit from `PortfolioOptimizerBase` (supporting `window_size`, `risk_estimator` including `"qis_covariance"` and `"gerber_covariance"`, `vol_target`, `leverage`, and exact Euclidean capped-simplex box-bound projection) and can be instantiated directly or via `PortfolioOptimizer.create_optimizer(method, **kwargs)`:
+All **15** registered optimizers inherit from `PortfolioOptimizerBase` (supporting `window_size`, `risk_estimator` including `"qis_covariance"` and `"gerber_covariance"`, `vol_target`, `leverage`, and exact Euclidean capped-simplex box-bound projection) and can be instantiated directly or via `PortfolioOptimizer.create_optimizer(method, **kwargs)`:
 
 | Optimizer Class | Factory Key | Formulation & Features |
 | :--- | :--- | :--- |
@@ -276,6 +328,31 @@ All **14** registered optimizers inherit from `PortfolioOptimizerBase` (supporti
 | `CDaROptimizer` | `"cdar"` | **Chekhlov, Uryasev & Zabarankin (2005)** exact convex path-dependent Conditional Drawdown-at-Risk & Max-Drawdown LP (`objective="min_cdar"`, `"mean_cdar"`, or `"min_max_dd"`, `dollar_neutral`, $L_1$ `turnover_penalty`, dual `CLARABEL` + SciPy `HiGHS` solvers). |
 | `BlackLittermanOptimizer` | `"black_litterman"` | **Black & Litterman (1992)** / **He & Litterman (1999)** / **Idzorek (2005)** Bayesian factor-views optimizer combining equilibrium prior $\boldsymbol{\Pi} = \delta\boldsymbol{\Sigma}\mathbf{w}_{\text{eq}}$ with `"absolute"` or `"factor_characteristic"` views via singularity-free Woodbury/Kalman posterior $(\boldsymbol{\mu}_{\text{BL}}, \boldsymbol{\Sigma}_{\text{BL}})$. |
 | `MeanVarianceOptimizer` | `"mean_variance"` | Institutional MVO ($\max_{\mathbf{w}} \mathbf{w}^{\top}\boldsymbol{\mu} - \frac{\lambda}{2}\mathbf{w}^{\top}\boldsymbol{\Sigma}\mathbf{w} - \tau \lVert \mathbf{w} - \mathbf{w}_{t-1} \rVert_1$) with **Grinold-Kahn** implied return scaling ($\boldsymbol{\mu} = \text{IC} \cdot \boldsymbol{\sigma} \circ \mathbf{s}$), `fully_invested=True`, and `dollar_neutral=True`. |
+| `ConstrainedMeanVarianceOptimizer` | `"constrained_mean_variance"` | `MeanVarianceOptimizer` plus a `benchmark`, a `tracking_error` or `max_volatility` limit (second-order cone), `factor_bounds` and `group_bounds` (sectors), absolute or relative to the benchmark, `max_active_weight` and a hard one-way `max_turnover`. The covariance comes from a `FactorRiskModel` in factor form ($\lVert\mathbf{F}^{1/2}\mathbf{B}^{\top}\mathbf{x}\rVert^2 + \lVert\mathbf{D}^{1/2}\mathbf{x}\rVert^2$) or from any `risk_estimator`. Limits that conflict are relaxed by the smallest total relative violation and reported (`on_infeasible="relax"`), or raise (`"raise"`). |
+
+#### Benchmark-Relative Optimization with a Factor Risk Model
+
+```python
+from factorlab.portfolio.optimization import ConstrainedMeanVarianceOptimizer
+
+optimizer = ConstrainedMeanVarianceOptimizer(
+    risk_model=model,                                 # fitted FactorRiskModel, read as of the bar before each trade
+    benchmark=benchmark_weights,                      # by asset, by (date, asset), or wide dates x assets
+    tracking_error=0.04,                              # annualized, predicted
+    groups=panel["industry"],
+    group_bounds={"*": (-0.02, 0.02)},                # every industry within 2% of its benchmark weight
+    factor_bounds={"momentum": (-0.1, 0.3), "size": 0.0},   # active exposures; a single number is a target
+    max_active_weight=0.03,                           # per name, against the benchmark
+    max_turnover=0.10,                                # one-way, per rebalance
+    fully_invested=True, ic=0.05,
+)
+strategy = Strategy("active", pipeline, optimizer, rebal_freq="month_end")
+results = BacktestEngine(strategy, panel).run_backtest()
+results["optimizer_warnings"]                         # rebalances where a limit had to be relaxed, and by how much
+optimizer.diagnostics_                                # last solve: predicted tracking error, exposures, group weights, turnover
+```
+
+Weight bounds and the budget are never relaxed. A `max_weight` below the benchmark weight of the largest names forces a large active position and can conflict with the tracking-error limit; for a benchmark-relative portfolio use `max_active_weight`.
 
 ---
 
@@ -692,6 +769,27 @@ export SEC_USER_AGENT="Your Name you@example.com"
 python3 examples/free_equity_data_layer.py --start 2018-01-01 --max-names 60
 ```
 
+### 7.4 Factor Risk Model Calibration & Benchmark-Relative Backtest
+
+`examples/factor_risk_model_calibration.py` simulates a market whose true covariance is known (`simulate_factor_panel`: market, industry and style factors, larger specific risk for small stocks, fat tails, and a period in which volatility doubles). It scores the `FactorRiskModel` against rolling sample, Ledoit-Wolf and QIS covariances with `compare_risk_models`, then trades one signal against a cap-weighted benchmark with `ConstrainedMeanVarianceOptimizer` under a 4% tracking-error limit, once per risk forecast.
+
+```bash
+python3 examples/factor_risk_model_calibration.py                 # 760 days, 150 stocks, about 100 seconds
+python3 examples/factor_risk_model_calibration.py 300 60 3 120    # n_dates n_assets seed window, about 20 seconds
+```
+
+Default run. The bias statistic is 1.00 for a calibrated forecast and above 1 when risk was under-predicted. Min-var is the minimum-variance portfolio, L/S the random long-short portfolios, and TE the tracking error of the backtest measured with the simulation's own covariance (limit 4%):
+
+| Risk forecast | Min-var bias, calm | L/S bias, calm | L/S bias, shock | L/S bias, after | True TE, calm | True TE, shock | True TE, after |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `FactorRiskModel` | 0.98 | 1.01 | 1.25 | 0.69 | 4.1% | 5.2% | 2.8% |
+| `FactorRiskModel(regime_half_life=10)` | 0.98 | 1.01 | 1.06 | 0.92 | 4.1% | 4.5% | 3.7% |
+| Sample covariance, 504 days | 1.46 | 1.01 | 1.82 | 0.87 | | | |
+| Ledoit-Wolf, 504 days | 1.38 | 1.01 | 1.80 | 0.86 | 4.1% | 7.6% | 3.6% |
+| QIS shrinkage, 504 days | 1.28 | 1.00 | 1.81 | 0.86 | | | |
+
+In a calm market every forecast is calibrated on random portfolios, and only the factor model is calibrated on the minimum-variance portfolio, the one an optimizer builds. Around the shock the factor model lags by weeks (too low during, too high after) and the rolling windows hardly react; a shorter `regime_half_life` closes most of the gap in this stylized shock. The simulated returns follow a factor structure with the factors the model is given, so the example checks the estimation, not whether those factors describe real stocks.
+
 ---
 
 ## 8. Repository Structure & Test Suite
@@ -703,6 +801,7 @@ factorlab/
 │   ├── crypto_multifactor_benchmark.py       # Digital-asset perpetuals & C-4 multi-factor benchmark
 │   ├── trial_count_calibration.py            # Deflated Sharpe benchmark vs the realised best Sharpe of unskilled trials
 │   ├── free_equity_data_layer.py             # Survivorship-aware S&P 500 panel from free sources
+│   ├── factor_risk_model_calibration.py      # Factor risk model vs rolling covariances on a market with a known covariance
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
@@ -719,8 +818,9 @@ factorlab/
 │   ├── portfolio/
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, Composite
-│   │   └── optimization/                     # 14 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, ...)
+│   │   └── optimization/                     # 15 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, constrained MVO, ...)
 │   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report)
+│   ├── risk/                                 # FactorRiskModel, risk-model scorecard, simulated factor panel
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
 │   ├── strategy/                             # Declarative Strategy configuration
@@ -739,6 +839,9 @@ factorlab/
 │   ├── test_no_lookahead_factor_library.py   # Generic future-data perturbation test across the whole factor library
 │   ├── test_net_of_cost_factor_analysis.py   # IC decay, net-of-cost factor portfolios, cost sensitivity
 │   ├── test_overfitting_controls.py          # Effective trials, Deflated Sharpe, Sharpe difference test, TrialRegistry
+│   ├── test_factor_risk_model.py             # Factor risk model against a simulated truth, scorecard, causality
+│   ├── test_constrained_mvo.py               # Tracking-error, factor, group and turnover constraints, relaxation, engine run
+│   ├── test_factor_risk_model_example.py     # Smoke test of the calibration example
 │   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
 │   ├── test_research_charts.py               # Research charts and their colour rules
 │   ├── test_signal_monitor.py                # Factor evidence, snapshot, what-is-new logic, state file, HTML report
@@ -749,7 +852,7 @@ factorlab/
 ### Running the Verification Suite
 
 ```bash
-# Run the complete 578-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
+# Run the complete 634-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
 # Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites
@@ -792,6 +895,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Corwin, S. A., & Schultz, P. (2012).** *A Simple Way to Estimate Bid-Ask Spreads from Daily High and Low Prices.* Journal of Finance, 67(2), 719–760.
 - **Cosemans, M., & Frehen, R. (2021).** *Salience theory and stock prices (`Salience`).* Journal of Financial Economics, 140(2), 460–483.
 - **Da, Z., Gurun, U. G., & Warachka, M. (2014).** *Frog in the Pan: Continuous Information and Momentum (`InformationDiscreteness`).* Review of Financial Studies, 27(7), 2171–2218.
+- **Engle, R., & Colacito, R. (2006).** *Testing and Valuing Dynamic Correlations for Asset Allocation (minimum-variance test in `evaluate_risk_model`).* Journal of Business & Economic Statistics, 24(2), 238–253.
 - **Fama, E. F., & French, K. R. (1997).** *Industry Costs of Equity (`sic_to_industry`, `KenFrenchLibrary`).* Journal of Financial Economics, 43(2), 153–193.
 - **Fama, E. F., & MacBeth, J. D. (1973).** *Risk, Return, and Equilibrium: Empirical Tests.* Journal of Political Economy, 81(3), 607–636.
 - **George, T. J., & Hwang, C.-Y. (2004).** *The 52-Week High and Momentum Investing (`High52Week`).* Journal of Finance, 59(5), 2145–2176.
@@ -800,6 +904,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Harvey, C. R., & Siddique, A. (2000).** *Conditional Skewness in Asset Pricing Tests (`Coskewness`).* Journal of Finance, 55(3), 1263–1295.
 - **Huang, D., Jiang, F., Tong, G., Tu, J., & Zhou, G. (2022).** *Scaled PCA: A New Approach to Dimension Reduction (`SPCA`).* Management Science, 68(3), 1678–1695.
 - **Idzorek, T. M. (2005).** *A Step-by-Step Guide to the Black-Litterman Model: Incorporating User-Specified Confidence Levels.* Zephyr Associates.
+- **Jagannathan, R., & Ma, T. (2003).** *Risk Reduction in Large Portfolios: Why Imposing the Wrong Constraints Helps (`ConstrainedMeanVarianceOptimizer`).* Journal of Finance, 58(4), 1651–1683.
 - **Jegadeesh, N., & Titman, S. (1993).** *Returns to Buying Winners and Selling Losers: Implications for Stock Market Efficiency (overlapping holding-period cohorts in `net_factor_returns`).* Journal of Finance, 48(1), 65–91.
 - **Kelly, B. T., Malamud, S., & Zhou, K. (2024).** *The Virtue of Complexity in Return Prediction (`RandomFourierFeaturesRidge`).* Journal of Finance, 79(1), 459–503.
 - **Kelly, B. T., Pruitt, S., & Su, Y. (2019).** *Characteristics are covariances: A unified model of risk and return (`IPCA`).* Journal of Financial Economics, 134(3), 501–524.
@@ -816,8 +921,11 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **López de Prado, M. (2020).** *Machine Learning for Asset Managers* (Marchenko-Pastur RMT Denoising & Detoning). Cambridge University Press.
 - **López de Prado, M., & Lewis, M. J. (2019).** *Detection of False Investment Strategies Using Unsupervised Learning Methods (`effective_n_trials`, ONC).* Quantitative Finance, 19(9), 1555–1565.
 - **Lou, D., Polk, C., & Skouras, S. (2019).** *A Tug of War: Overnight Versus Intraday Expected Returns (`OvernightMomentum`).* Journal of Financial Economics, 134(1), 192–213.
+- **Menchero, J., Orr, D. J., & Wang, J. (2011).** *The Barra US Equity Model (USE4): Methodology Notes (`FactorRiskModel`).* MSCI.
 - **Novy-Marx, R., & Velikov, M. (2016).** *A Taxonomy of Anomalies and Their Trading Costs (`net_factor_returns`, `cost_sensitivity`).* Review of Financial Studies, 29(1), 104–147.
+- **Paleologo, G. A. (2025).** *The Elements of Quantitative Investing (`FactorRiskModel`, `evaluate_risk_model`).* Wiley.
 - **Pástor, L., & Stambaugh, R. F. (2003).** *Liquidity Risk and Expected Stock Returns (`PastorStambaughLiquidity`).* Journal of Political Economy, 111(3), 642–685.
+- **Patton, A. J. (2011).** *Volatility Forecast Comparison Using Imperfect Volatility Proxies (`qlike`).* Journal of Econometrics, 160(1), 246–256.
 - **Qian, E. E., Hua, R. H., & Sorensen, E. H. (2007).** *Quantitative Equity Portfolio Management: Modern Techniques and Applications* (`OptimalICFactorCombiner`). Chapman & Hall/CRC.
 - **Raffinot, T. (2018).** *The Hierarchical Equal Risk Contribution Portfolio (`HERC`).* SSRN Working Paper 3237540.
 - **Rockafellar, R. T., & Uryasev, S. (2000).** *Optimization of Conditional Value-at-Risk (`CVaR`).* Journal of Risk, 2(3), 21–41.

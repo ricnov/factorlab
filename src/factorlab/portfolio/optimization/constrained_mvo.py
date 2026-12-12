@@ -1,0 +1,481 @@
+"""
+Mean-variance optimization with a factor risk model and portfolio-level constraints.
+
+``MeanVarianceOptimizer`` knows weight bounds, a budget and a turnover penalty.
+Equity portfolios are usually built against more than that: a benchmark, a
+tracking-error budget, limits on sector weights and on exposures to risk
+factors, a cap on turnover. :class:`ConstrainedMeanVarianceOptimizer` adds them
+and can take its covariance from a
+:class:`~factorlab.risk.factor_model.FactorRiskModel`, in which case the risk
+term is written in factor form, ``|F^(1/2) B' x|^2 + |D^(1/2) x|^2``, which
+stays fast and well conditioned for thousands of assets.
+
+The constraints act as regularization as much as restriction: they keep the
+optimizer from loading on the estimation errors of the expected returns and of
+the covariance (Jagannathan & Ma 2003; Paleologo 2025, ch. 9).
+
+When the constraints cannot all hold on a date, the optimizer either raises or
+(default) finds the portfolio that violates the portfolio-level limits by the
+smallest total relative amount, optimizes within that, warns, and records what
+was relaxed in ``diagnostics_``. Weight bounds and the budget are never relaxed.
+"""
+from __future__ import annotations
+
+import copy
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from warnings import warn
+
+import numpy as np
+import pandas as pd
+
+try:
+    import cvxpy as cp
+
+    _HAS_CVXPY = True
+except ImportError:  # pragma: no cover - cvxpy is a declared dependency
+    cp = None
+    _HAS_CVXPY = False
+
+from factorlab.portfolio.optimization.mvo import MeanVarianceOptimizer
+
+__all__ = ["ConstrainedMeanVarianceOptimizer"]
+
+Bounds = Union[float, Tuple[Optional[float], Optional[float]]]
+
+_SHARED_INPUTS = ("risk_model", "benchmark", "factor_exposures", "groups")
+
+
+def _as_bounds(value: Bounds, what: str) -> Tuple[float, float]:
+    if isinstance(value, (int, float, np.integer, np.floating)) and not isinstance(value, bool):
+        return float(value), float(value)
+    try:
+        lo, hi = value
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{what}: give a number (target) or a (low, high) pair; None leaves a side open.") from exc
+    lo = -np.inf if lo is None else float(lo)
+    hi = np.inf if hi is None else float(hi)
+    if lo > hi:
+        raise ValueError(f"{what}: low {lo} is above high {hi}.")
+    return lo, hi
+
+
+class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
+    """
+    Mean-variance optimizer with benchmark, tracking-error, factor, group and turnover constraints.
+
+    It maximizes ``mu' w - risk_aversion * x' S x - turnover_penalty * |w - w_prev|_1`` where ``x`` is
+    ``w`` or, with ``active_risk``, the active weights ``w - benchmark``. All arguments of
+    :class:`MeanVarianceOptimizer` (``risk_aversion``, ``min_weight``, ``max_weight``, ``budget``,
+    ``fully_invested``, ``dollar_neutral``, ``turnover_penalty``, ``ic``, ``solver``, ...) keep their
+    meaning.
+
+    Parameters
+    ----------
+    risk_model : FactorRiskModel, optional
+        Fitted risk model. The covariance of each rebalance is the model's
+        forecast as of the last date of the returns passed to ``fit`` (the day
+        before the trade in ``BacktestEngine``), so nothing looks ahead. Without
+        it the covariance comes from ``risk_estimator`` on the returns window,
+        as in ``MeanVarianceOptimizer``.
+    benchmark : pd.Series, pd.DataFrame or "equal", optional
+        Benchmark weights: by asset, by ``(date, asset)``, or wide (dates x
+        assets); the row at or before the rebalance date is used. Restricted to
+        the assets being optimized and rescaled to sum to ``budget``.
+    tracking_error : float, optional
+        Maximum annualized predicted volatility of ``w - benchmark``.
+    max_volatility : float, optional
+        Maximum annualized predicted volatility of the portfolio.
+    factor_exposures : pd.DataFrame, optional
+        Exposures to constrain: assets x factors, or indexed by ``(date,
+        asset)``. Default: the exposures of ``risk_model``.
+    factor_bounds : mapping, optional
+        ``{factor: (low, high)}`` or ``{factor: target}`` on the portfolio's
+        exposure ``sum_i w_i * exposure_i``. ``None`` leaves a side open.
+    groups : pd.Series or pd.DataFrame, optional
+        Group (sector, industry, country) of each asset: by asset, by ``(date,
+        asset)``, or wide.
+    group_bounds : mapping, optional
+        ``{group: (low, high)}`` on the summed weight of a group. The key
+        ``"*"`` applies to every group that is not listed.
+    relative : bool, optional
+        Apply ``factor_bounds`` and ``group_bounds`` to active exposures and
+        weights (portfolio minus benchmark). Default: ``True`` when a benchmark
+        is given.
+    active_risk : bool, optional
+        Penalize the variance of the active weights instead of the total
+        variance. Default: ``True`` when a benchmark is given.
+    max_active_weight : float, optional
+        Largest absolute difference between an asset's weight and its benchmark
+        weight.
+    max_turnover : float, optional
+        Cap on one-way turnover, ``0.5 * sum |w - w_prev|``. Not applied while
+        the portfolio is still empty.
+    on_infeasible : {"relax", "raise"}
+        What to do when the constraints cannot all hold.
+
+    Attributes
+    ----------
+    diagnostics_ : dict
+        Of the last solve: ``status`` ("optimal", "relaxed"), ``as_of``,
+        ``n_assets``, ``dropped_assets``, ``predicted_vol``, ``tracking_error``
+        (annualized), ``turnover``, ``factor_exposures``, ``group_weights``,
+        ``benchmark_coverage`` and ``relaxed`` (constraint -> amount by which
+        it is exceeded).
+
+    Notes
+    -----
+    ``vol_target`` and ``leverage`` rescale the weights after the optimization,
+    so constraints on weights and exposures no longer hold exactly; prefer
+    ``max_volatility`` and ``budget``.
+
+    When the optimizer uses a risk model, the returns passed to ``fit`` only
+    tell it the date and the assets, and ``window_size`` only sets how many
+    bars ``BacktestEngine`` waits before the first rebalance. When it is not
+    given it is the number of bars the fitted risk model needs for its first
+    covariance, and ``ann_factor`` is taken from the risk model.
+
+    When the constraints conflict, the relaxation minimizes the sum of the
+    violations, each divided by the size of its own limit, so a limit is not
+    given up for a slightly smaller breach of another one.
+    """
+
+    def __init__(
+        self,
+        risk_model: Any = None,
+        benchmark: Any = None,
+        tracking_error: Optional[float] = None,
+        max_volatility: Optional[float] = None,
+        factor_exposures: Optional[pd.DataFrame] = None,
+        factor_bounds: Optional[Mapping[str, Bounds]] = None,
+        groups: Any = None,
+        group_bounds: Optional[Mapping[Any, Bounds]] = None,
+        relative: Optional[bool] = None,
+        active_risk: Optional[bool] = None,
+        max_active_weight: Optional[float] = None,
+        max_turnover: Optional[float] = None,
+        on_infeasible: str = "relax",
+        **kwargs: Any,
+    ):
+        if not _HAS_CVXPY:  # pragma: no cover
+            raise ImportError("ConstrainedMeanVarianceOptimizer needs cvxpy.")
+        if on_infeasible not in {"relax", "raise"}:
+            raise ValueError("on_infeasible must be 'relax' or 'raise'.")
+        for name, value in (("tracking_error", tracking_error), ("max_volatility", max_volatility),
+                            ("max_active_weight", max_active_weight), ("max_turnover", max_turnover)):
+            if value is not None and not float(value) > 0.0:
+                raise ValueError(f"{name} must be > 0 when given.")
+        if benchmark is None and (tracking_error is not None or max_active_weight is not None):
+            raise ValueError("tracking_error and max_active_weight need a benchmark.")
+        if benchmark is None and (relative or active_risk):
+            raise ValueError("relative=True and active_risk=True need a benchmark.")
+        if isinstance(benchmark, str) and benchmark != "equal":
+            raise ValueError("benchmark must be weights or the string 'equal'.")
+        if factor_bounds and factor_exposures is None and risk_model is None:
+            raise ValueError("factor_bounds needs factor_exposures or a risk_model.")
+        if group_bounds and groups is None:
+            raise ValueError("group_bounds needs groups.")
+        if risk_model is not None and not hasattr(risk_model, "factor_structure"):
+            raise TypeError("risk_model must provide factor_structure(date, assets, on_missing), like FactorRiskModel.")
+        if risk_model is not None and "ann_factor" not in kwargs and hasattr(risk_model, "ann_factor"):
+            kwargs["ann_factor"] = int(risk_model.ann_factor)
+        if risk_model is not None and "window_size" not in kwargs:
+            try:  # start the backtest on the first bar the model has a covariance for
+                kwargs["window_size"] = max(2, int(risk_model.dates_.get_loc(risk_model.first_date())) + 1)
+            except Exception:  # a model that is not fitted yet, or one without these attributes
+                pass
+        super().__init__(**kwargs)
+
+        self.name = "ConstrainedMeanVarianceOptimizer"
+        self.description = "Mean-variance optimizer with a factor risk model and benchmark, factor, group and turnover constraints."
+        self.risk_model = risk_model
+        self.benchmark = benchmark
+        self.tracking_error = None if tracking_error is None else float(tracking_error)
+        self.max_volatility = None if max_volatility is None else float(max_volatility)
+        self.factor_exposures = factor_exposures
+        self.factor_bounds = {str(k): _as_bounds(v, f"factor_bounds[{k!r}]") for k, v in (factor_bounds or {}).items()}
+        self.groups = groups
+        self.group_bounds = {k: _as_bounds(v, f"group_bounds[{k!r}]") for k, v in (group_bounds or {}).items()}
+        self.relative = (benchmark is not None) if relative is None else bool(relative)
+        self.active_risk = (benchmark is not None) if active_risk is None else bool(active_risk)
+        self.max_active_weight = None if max_active_weight is None else float(max_active_weight)
+        self.max_turnover = None if max_turnover is None else float(max_turnover)
+        self.on_infeasible = on_infeasible
+        self.diagnostics_: Dict[str, Any] = {}
+        self._date_cache: Dict[str, Tuple[Any, pd.Index]] = {}
+
+    def __deepcopy__(self, memo: Dict[int, Any]) -> "ConstrainedMeanVarianceOptimizer":
+        # run_cpcv clones the optimizer for every path. The fitted risk model and the other inputs are
+        # only read, so the clones share them instead of copying arrays of the size of the panel.
+        clone = self.__class__.__new__(self.__class__)
+        memo[id(self)] = clone
+        for key, value in self.__dict__.items():
+            setattr(clone, key, value if key in _SHARED_INPUTS else copy.deepcopy(value, memo))
+        clone._date_cache = {}
+        return clone
+
+    # ------------------------------------------------------------------------------- as-of lookups
+    def _dates_of(self, obj: Any, what: str) -> pd.Index:
+        cached = self._date_cache.get(what)
+        if cached is None or cached[0] is not obj:
+            idx = obj.index.get_level_values(0) if isinstance(obj.index, pd.MultiIndex) else obj.index
+            cached = (obj, pd.Index(idx.unique()).sort_values())
+            self._date_cache[what] = cached
+        return cached[1]
+
+    def _as_of(self, obj: Any, as_of: Any, what: str) -> Any:
+        """Cross-section of a ``(date, asset)`` object at the last date not after ``as_of``."""
+        dates = self._dates_of(obj, what)
+        pos = int(dates.searchsorted(pd.Timestamp(as_of), side="right")) - 1
+        if pos < 0:
+            raise ValueError(f"{self.name}: no {what} on or before {pd.Timestamp(as_of).date()}.")
+        return obj.xs(dates[pos], level=0) if isinstance(obj.index, pd.MultiIndex) else obj.loc[dates[pos]]
+
+    def _by_asset(self, obj: Any, as_of: Any, what: str) -> pd.Series:
+        if isinstance(obj, pd.DataFrame):
+            return self._as_of(obj, as_of, what)          # wide: one row per date
+        if isinstance(obj, pd.Series):
+            return self._as_of(obj, as_of, what) if isinstance(obj.index, pd.MultiIndex) else obj
+        raise TypeError(f"{self.name}: {what} must be a pandas Series or DataFrame.")
+
+    # ----------------------------------------------------------------------------------- estimators
+    def _compute_estimators(self, returns: pd.DataFrame) -> Dict[str, Any]:
+        as_of = returns.index[-1]
+        if self.risk_model is None:
+            est = super()._compute_estimators(returns)
+            est.update({"as_of": as_of, "requested": list(returns.columns), "factor_form": None})
+            return est
+        requested = list(returns.columns)
+        try:
+            B, F, dvar = self.risk_model.factor_structure(as_of, requested, on_missing="drop")
+        except ValueError as exc:
+            raise ValueError(
+                f"{self.name}: the risk model has no forecast as of {pd.Timestamp(as_of).date()} ({exc}) "
+                "Start the backtest later (window_size) or fit the risk model on a longer history."
+            ) from exc
+        if len(B) == 0:
+            raise ValueError(f"{self.name}: the risk model covers none of the assets on {pd.Timestamp(as_of).date()}.")
+        assets = list(B.index)
+        b, f, dv = B.to_numpy(dtype=float), F.to_numpy(dtype=float), dvar.to_numpy(dtype=float)
+        if not (np.isfinite(dv).all() and (dv > 0.0).all()):
+            raise ValueError(f"{self.name}: the risk model returned a non-positive specific variance.")
+        evals, evecs = np.linalg.eigh(0.5 * (f + f.T))
+        f_half = evecs * np.sqrt(np.maximum(evals, 0.0))          # f = f_half f_half'
+        cov = b @ f @ b.T
+        cov[np.diag_indices_from(cov)] += dv
+        self._n_assets, self._asset_names = len(assets), assets
+        return {
+            "assets": assets,
+            "n_assets": len(assets),
+            "cov_matrix": pd.DataFrame(cov, index=assets, columns=assets),
+            "cov_matrix_np": cov,
+            "as_of": as_of,
+            "requested": requested,
+            "factor_form": (b @ f_half, np.sqrt(dv)),
+            "model_exposures": B,
+        }
+
+    # ---------------------------------------------------------------------------------------- solve
+    def _compute_weights(self, estimators: Dict[str, Any], signals: Optional[pd.Series], current_weights: Optional[pd.Series]) -> pd.Series:
+        assets: List[Any] = estimators["assets"]
+        n = estimators["n_assets"]
+        as_of = estimators["as_of"]
+        cov = estimators["cov_matrix_np"]
+        dropped = [a for a in estimators["requested"] if a not in set(assets)]
+        if dropped:
+            warn(
+                f"{self.name}: {len(dropped)} asset(s) have no covariance forecast on {pd.Timestamp(as_of).date()} "
+                f"and get zero weight: {[str(a) for a in dropped[:8]]}.",
+                RuntimeWarning,
+            )
+
+        def clean(series: Optional[pd.Series]) -> np.ndarray:
+            if series is None:
+                return np.zeros(n)
+            return series.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
+
+        mu = clean(signals)
+        if self.ic is not None:
+            mu = self.ic * np.sqrt(np.maximum(np.diag(cov), 0.0)) * mu
+        prev = clean(current_weights)
+        has_prev = current_weights is not None and float(np.abs(prev).sum()) > 1e-10
+        lb, ub = self._effective_bounds(n)
+
+        # benchmark, restricted to the optimized assets and rescaled to the budget
+        bench = np.zeros(n)
+        coverage = np.nan
+        if self.benchmark is not None:
+            if isinstance(self.benchmark, str):
+                raw = pd.Series(1.0, index=assets)
+            else:
+                raw = self._by_asset(self.benchmark, as_of, "benchmark weights").astype(float)
+            total = float(raw.abs().sum())
+            bench = raw.reindex(assets).fillna(0.0).to_numpy(dtype=float)
+            if total <= 0.0 or float(np.abs(bench).sum()) <= 0.0:
+                raise ValueError(f"{self.name}: the benchmark has no weight on the optimized assets on {pd.Timestamp(as_of).date()}.")
+            coverage = float(np.abs(bench).sum()) / total
+            bench = bench / bench.sum() * self.budget if abs(bench.sum()) > 1e-12 else bench
+        ref = bench if self.relative else np.zeros(n)
+
+        # risk in "root" form: variance(x) = |root(x)|^2, scaled so that it is O(1)
+        v_scale = float(np.mean(np.maximum(np.diag(cov), 0.0)))
+        if not v_scale > 0.0:
+            raise ValueError(f"{self.name}: the covariance matrix has no positive variance.")
+        root_scale = 1.0 / np.sqrt(v_scale)
+        if estimators.get("factor_form") is not None:
+            load, spec_sd = estimators["factor_form"]
+            load_t, spec_s = (load * root_scale).T, spec_sd * root_scale
+
+            def root(x: Any) -> Any:
+                return cp.hstack([load_t @ x, cp.multiply(spec_s, x)])
+        else:
+            chol_t = np.linalg.cholesky(self._regularize_cov_matrix(cov)).T * root_scale
+
+            def root(x: Any) -> Any:
+                return chol_t @ x
+
+        per_bar = 1.0 / np.sqrt(float(self.ann_factor))
+        obj_scale = max(self.risk_aversion * v_scale, float(np.max(np.abs(mu))) if n else 0.0, self.turnover_penalty, 1e-30)
+
+        # portfolio-level (soft) constraints: (name, builder(w, slack) -> list of constraints, scale of the slack)
+        w = cp.Variable(n)
+        soft: List[Tuple[str, Any, float]] = []
+        if self.tracking_error is not None:
+            lim = self.tracking_error * per_bar * root_scale
+            soft.append(("tracking_error", lambda s, lim=lim: [cp.norm(root(w - bench), 2) <= lim + s], lim))
+        if self.max_volatility is not None:
+            lim = self.max_volatility * per_bar * root_scale
+            soft.append(("max_volatility", lambda s, lim=lim: [cp.norm(root(w), 2) <= lim + s], lim))
+        if self.max_active_weight is not None:
+            lim = self.max_active_weight
+            soft.append(("max_active_weight", lambda s, lim=lim: [cp.abs(w - bench) <= lim + s], lim))
+        if self.max_turnover is not None and has_prev:
+            lim = self.max_turnover
+            soft.append(("max_turnover", lambda s, lim=lim: [0.5 * cp.norm1(w - prev) <= lim + s], lim))
+
+        expo: Optional[pd.DataFrame] = None
+        if self.factor_bounds:
+            if self.factor_exposures is not None:
+                fx = self.factor_exposures
+                expo = self._as_of(fx, as_of, "factor exposures") if isinstance(fx.index, pd.MultiIndex) else fx
+            else:
+                expo = estimators.get("model_exposures")
+                if expo is None:
+                    expo = self.risk_model.exposures(as_of, assets, on_missing="drop")
+            unknown = [k for k in self.factor_bounds if k not in expo.columns]
+            if unknown:
+                raise ValueError(f"{self.name}: unknown factor(s) in factor_bounds: {unknown}. Available: {list(expo.columns)[:20]}.")
+            expo = expo.reindex(index=assets, columns=list(self.factor_bounds)).astype(float).fillna(0.0)
+            for k, (lo, hi) in self.factor_bounds.items():
+                a = expo[k].to_numpy(dtype=float)
+                scale = max(float(np.abs(a).mean()), 1e-6) * max(self.budget, 1e-6)
+                soft.append((f"factor:{k}", self._two_sided(a, w, ref, lo, hi), scale))
+
+        labels: Optional[pd.Series] = None
+        if self.groups is not None:
+            labels = self._by_asset(self.groups, as_of, "groups").reindex(assets)
+        if self.group_bounds and labels is not None:
+            default = self.group_bounds.get("*")
+            for g in pd.unique(labels.dropna()):
+                bounds = self.group_bounds.get(g, default)
+                if bounds is None:
+                    continue
+                member = (labels == g).to_numpy(dtype=float)
+                soft.append((f"group:{g}", self._two_sided(member, w, ref, bounds[0], bounds[1]), max(self.budget, 1e-6) * 0.05))
+
+        hard = [w >= lb, w <= ub]
+        if self.dollar_neutral:
+            hard += [cp.sum(w) == 0.0, cp.norm1(w) <= self.budget]
+        elif self.fully_invested:
+            hard.append(cp.sum(w) == self.budget)
+        else:
+            hard.append(cp.sum(w) <= self.budget)
+
+        x_risk = w - bench if self.active_risk else w
+        objective = (self.risk_aversion * v_scale / obj_scale) * cp.sum_squares(root(x_risk)) - (mu / obj_scale) @ w
+        if self.turnover_penalty > 0.0 and current_weights is not None:
+            objective = objective + (self.turnover_penalty / obj_scale) * cp.norm1(w - prev)
+
+        zero = [0.0] * len(soft)
+        status, relaxed = "optimal", {}
+        value = self._solve(objective, hard + self._soft_constraints(soft, zero), w)
+        if value is None:
+            if self.on_infeasible == "raise" or not soft:
+                raise ValueError(
+                    f"{self.name}: the constraints cannot all be satisfied on {pd.Timestamp(as_of).date()}"
+                    + ("." if soft else " (weight bounds and budget are inconsistent).")
+                )
+            # phase 1: smallest total violation, each measured relative to the size of its own limit
+            slack = cp.Variable(len(soft), nonneg=True)
+            scales = np.array([sc for _, _, sc in soft], dtype=float)
+            phase1 = self._solve(cp.sum(cp.multiply(1.0 / scales, slack)), hard + self._soft_constraints(soft, slack), w, also=slack)
+            if phase1 is None:
+                raise ValueError(f"{self.name}: weight bounds and budget are inconsistent on {pd.Timestamp(as_of).date()}.")
+            viol = np.maximum(np.asarray(slack.value, dtype=float), 0.0)
+            viol = np.where(viol > 1e-7 * scales, viol, 0.0)
+            allowed = viol * (1.0 + 1e-4) + 1e-7 * scales
+            value = self._solve(objective, hard + self._soft_constraints(soft, list(allowed)), w)
+            if value is None:
+                value = phase1
+            unit = {"tracking_error": 1.0 / (per_bar * root_scale), "max_volatility": 1.0 / (per_bar * root_scale)}
+            relaxed = {name: float(v * unit.get(name, 1.0)) for (name, _, _), v in zip(soft, viol) if v > 0.0}
+            if relaxed:  # otherwise the first solve failed numerically and the retry satisfied every limit
+                status = "relaxed"
+                warn(
+                    f"{self.name}: the constraints cannot all hold on {pd.Timestamp(as_of).date()}; exceeded "
+                    + ", ".join(f"{k} by {v:.4g}" for k, v in relaxed.items()) + ".",
+                    RuntimeWarning,
+                )
+
+        weights = np.clip(np.asarray(value, dtype=float), lb, ub)
+        weights[np.abs(weights) < 1e-10] = 0.0
+        active = weights - bench
+        self.diagnostics_ = {
+            "status": status,
+            "as_of": pd.Timestamp(as_of),
+            "n_assets": n,
+            "dropped_assets": dropped,
+            "predicted_vol": float(np.sqrt(max(weights @ cov @ weights, 0.0) * self.ann_factor)),
+            "tracking_error": float(np.sqrt(max(active @ cov @ active, 0.0) * self.ann_factor)) if self.benchmark is not None else None,
+            "turnover": float(0.5 * np.abs(weights - prev).sum()) if has_prev else None,
+            "factor_exposures": None if expo is None else pd.Series(expo.to_numpy().T @ (weights - ref), index=expo.columns),
+            "group_weights": None if labels is None else pd.Series(weights - ref, index=assets).groupby(labels.to_numpy()).sum(),
+            "benchmark_coverage": None if self.benchmark is None else coverage,
+            "relaxed": relaxed,
+        }
+        return pd.Series(weights, index=assets, dtype=float)
+
+    @staticmethod
+    def _two_sided(a: np.ndarray, w: Any, ref: np.ndarray, lo: float, hi: float) -> Any:
+        def build(s: Any) -> List[Any]:
+            cons = []
+            value = a @ (w - ref)
+            if np.isfinite(hi):
+                cons.append(value <= hi + s)
+            if np.isfinite(lo):
+                cons.append(value >= lo - s)
+            return cons
+
+        return build
+
+    @staticmethod
+    def _soft_constraints(soft: Sequence[Tuple[str, Any, float]], slack: Any) -> List[Any]:
+        cons: List[Any] = []
+        for j, (_, build, _) in enumerate(soft):
+            cons.extend(build(slack[j]))
+        return cons
+
+    def _solve(self, objective: Any, constraints: List[Any], w: Any, also: Any = None) -> Optional[np.ndarray]:
+        """Solve and return the weights, or ``None`` when the problem is infeasible or the solver fails."""
+        prob = cp.Problem(cp.Minimize(objective), constraints)
+        for solver in dict.fromkeys([self.solver, "CLARABEL", "SCS"]):
+            try:
+                prob.solve(solver=solver)
+            except Exception:  # a solver that is not installed, or a numerical failure: try the next one
+                continue
+            if prob.status in {cp.OPTIMAL, cp.OPTIMAL_INACCURATE} and w.value is not None and np.all(np.isfinite(w.value)):
+                if also is not None and (also.value is None or not np.all(np.isfinite(also.value))):
+                    continue
+                return np.asarray(w.value, dtype=float)
+            if prob.status in {cp.INFEASIBLE, cp.INFEASIBLE_INACCURATE}:
+                return None
+        return None
