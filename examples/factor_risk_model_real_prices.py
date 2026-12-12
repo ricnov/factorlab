@@ -758,7 +758,7 @@ def backtest(panel: pd.DataFrame, styles: Sequence[str], half_life: float, first
     daily["turnover"] = result["turnover"].reindex(daily.index) / 2.0
     return {"daily": daily, "rebalances": engine.n_rebalances_, "relaxed": len(result["optimizer_warnings"]),
             "failed": len(result["rebalance_failures"]), "written_off": len(result["delistings"]),
-            "seconds": time.time() - started}
+            "delistings": result["delistings"], "seconds": time.time() - started}
 
 
 def tracking_error_table(daily: pd.DataFrame, periods: Mapping[str, Any]) -> pd.DataFrame:
@@ -872,6 +872,8 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser.add_argument("--tiingo-requests", type=int, default=None, help="cap on Tiingo requests in this run (0: cache only)")
     parser.add_argument("--refresh", action="store_true", help="rebuild the panel even if today's copy is cached")
     parser.add_argument("--skip-backtest", action="store_true")
+    parser.add_argument("--save", default=None, metavar="FILE",
+                        help="pickle the scorecard, the survivorship report and the daily backtest frames to FILE")
     parser.add_argument("--backtest-half-lives", type=float, nargs="*", default=None,
                         help="regime half-lives to backtest (default: all)")
     parser.add_argument("--processes", type=int, default=min(4, os.cpu_count() or 1),
@@ -914,6 +916,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         finally:
             _BACKTEST.clear()
         print_backtests(out["backtests"], periods)
+    if args.save:
+        with open(args.save, "wb") as handle:
+            pickle.dump({key: value for key, value in out.items() if key not in ("panel", "info")}, handle)
     say(f"\nDone in {time.time() - started:.0f}s")
     return out
 
