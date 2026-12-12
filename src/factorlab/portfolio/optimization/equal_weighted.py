@@ -24,6 +24,14 @@ class EqualWeighted(PortfolioOptimizerBase):
         """
         import numpy as np
 
+        if self.vol_target is None:
+            # Only the asset names are needed: every column with at least one finite return
+            values = returns.to_numpy(dtype=float, na_value=np.nan)
+            return {
+                'assets': returns.columns[np.isfinite(values).any(axis=0)].tolist(),
+                'cov_matrix': None,
+            }
+
         clean_ret = returns.astype(float).replace([np.inf, -np.inf], np.nan).dropna(axis=1, how='all')
         assets = clean_ret.columns.tolist()
         cov_matrix = None
@@ -67,5 +75,5 @@ class EqualWeighted(PortfolioOptimizerBase):
         if signals is None:
             return ew
 
-        sig = signals.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        sig = self._signals_on(signals, assets)
         return sig * ew

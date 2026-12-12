@@ -13,6 +13,7 @@
 - Tests: engine realism, generic look-ahead test for the factor library, net-of-cost analysis, overfitting controls. GitHub Actions workflow.
 - Fixed: `fetch_sp500_universe` failed with "layout has changed" because Wikipedia moved the log of index additions and removals from "List of S&P 500 companies" to the article "Historical components of the S&P 500". The log is now read from that article when the list has none; `read_sp500_tables` accepts the second page as `changes_html`.
 - Fixed: `describe_backtest` included the random `feature_id` / `target_id` of library factors and targets in the fingerprint, so `TrialRegistry` counted every re-run of such a pipeline as a new trial.
+- Performance: the `BacktestEngine` bar loop runs on NumPy arrays and builds pandas objects only on rebalance bars; cost models skip the pandas alignment when current and target weights share an index; `EqualWeighted` and `SignalWeighted` no longer clean the whole lookback window to list their assets. A 10-year daily backtest on 500 names is about 14 times faster with monthly rebalancing and 5 times faster with daily rebalancing, with unchanged results (`tests/test_engine_bar_loop.py`, `benchmarks/bench_backtest_engine.py`).
 
 ## v0.1.0 (05/10/2022)
 
