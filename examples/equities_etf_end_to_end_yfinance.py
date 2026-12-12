@@ -357,6 +357,33 @@ def _fetch_single_ticker_pit_fundamentals(
 # ---------------------------------------------------------------------------
 
 
+def _retry_failed_downloads(raw: pd.DataFrame, symbols: List[str], start: str, end: str) -> List[str]:
+    """
+    `yf.download` reports a symbol that failed (a rate limit, or its cache database locked by another
+    download thread) only in the log and returns all-NaN columns for it. This retries such symbols one
+    at a time, fills `raw` in place, and returns the symbols that still have no prices.
+    """
+
+    def _without_prices() -> List[str]:
+        close = raw["Close"]
+        return [s for s in symbols if s not in close.columns or not close[s].notna().any()]
+
+    for sym in _without_prices():
+        try:
+            one = yf.download(sym, start=start, end=end, auto_adjust=False, actions=True, progress=False, threads=False)
+        except Exception:
+            continue
+        if one is None or one.empty:
+            continue
+        one.index = pd.to_datetime(one.index).tz_localize(None)
+        nested = isinstance(one.columns, pd.MultiIndex)
+        for field in raw.columns.get_level_values(0).unique():
+            key = (field, sym) if nested else field
+            if key in one.columns:
+                raw[(field, sym)] = one[key].reindex(raw.index)
+    return _without_prices()
+
+
 def fetch_yfinance_equities_and_macro_factors(
     equities: Tuple[str, ...] = DEFAULT_US_EQUITIES,
     start: str = "2022-06-01",
@@ -393,6 +420,12 @@ def fetch_yfinance_equities_and_macro_factors(
 
     raw.index = pd.to_datetime(raw.index).tz_localize(None)
     raw = raw.sort_index()
+
+    no_data = _retry_failed_downloads(raw, all_symbols, start, end)
+    missing_etfs = [s for s in no_data if s in FACTOR_ETFS]
+    if missing_etfs:
+        # Without this check the style factors built from these ETFs would be silently all-NaN
+        raise RuntimeError(f"yfinance returned no data for {missing_etfs}; the style-factor benchmarks need them.")
 
     close_all = raw["Close"]
     adj_close_all = raw["Adj Close"] if "Adj Close" in raw.columns.get_level_values(0) else close_all

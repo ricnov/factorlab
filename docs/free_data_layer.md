@@ -61,7 +61,7 @@ universe.mask(panel.index)                 # boolean, aligned to a (date, ticker
 
 Three ways to build one:
 
-- `fetch_sp500_universe(start="2000-01-01")` rolls today's S&P 500 back through Wikipedia's log of additions and removals.
+- `fetch_sp500_universe(start="2000-01-01")` rolls today's S&P 500 back through Wikipedia's log of additions and removals. It reads two articles: "List of S&P 500 companies" for today's members and "Historical components of the S&P 500" for the log, which Wikipedia moved out of the list article. If neither page has a log it raises instead of returning today's members as the whole history.
 - `EdgarClient.filer_universe(start, end)` lists every company filing annual or quarterly reports. A company is a member on date `t` when it filed a 10-K/10-Q in the 400 days before `t` and has not filed a Form 15 deregistration since. Both conditions look backwards only. Ids are CIK numbers; `universe.rename_ids(edgar.cik_to_ticker())` labels the ones that are listed today. The list includes trusts and shells as well as listed stocks: screen it with SIC codes or the `public_float` field, which exist for dead companies too, and never on whether a survivor-only price source has data.
 - `PointInTimeUniverse.from_changes`, `.from_snapshots`, `.from_intervals` or `.read_csv` for your own records.
 

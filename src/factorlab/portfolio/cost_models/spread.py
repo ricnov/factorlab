@@ -10,6 +10,7 @@ Audit Pass 4 Fixes:
 """
 
 from typing import Optional, Union
+from warnings import warn
 
 import numpy as np
 import pandas as pd
@@ -51,6 +52,8 @@ class SpreadCostModel(CostModelBase):
         self.min_spread = float(min_spread)
         self.max_spread = float(max_spread)
         self._current_spreads: Optional[Union[float, pd.Series]] = None
+        self._last_missing: Optional[pd.Series] = None
+        self._warned_default = False
 
     def update_market_state(
         self,
@@ -94,7 +97,9 @@ class SpreadCostModel(CostModelBase):
             val = float(source) if np.isfinite(source) else self.default_spread
             resolved = pd.Series(val, index=assets, dtype=float)
         elif isinstance(source, pd.Series):
-            resolved = source.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(self.default_spread)
+            raw = source.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan)
+            self._last_missing = raw.isna()
+            resolved = raw.fillna(self.default_spread)
         else:
             raise TypeError(f"Unsupported spreads type: {type(source)}")
 
@@ -113,6 +118,16 @@ class SpreadCostModel(CostModelBase):
             return 0.0
         aligned = pd.concat([current_weights, target_weights], axis=1).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
         turnover = (aligned.iloc[:, 1] - aligned.iloc[:, 0]).abs()
+        self._last_missing = None
         spread_vec = self._resolve_spreads(assets=turnover.index, prices=prices, spreads_override=spreads, date=date)
+        if self._last_missing is not None and not self._warned_default:
+            n_miss = int((self._last_missing & (turnover > 0.0)).sum())
+            if n_miss > 0:
+                self._warned_default = True
+                warn(
+                    f"SpreadCostModel: {n_miss} traded asset(s) have no spread data; using "
+                    f"default_spread={self.default_spread}. This warning is shown once.",
+                    RuntimeWarning,
+                )
         effective_rate = self.half_spread_factor * spread_vec + self.commission_rate
         return float((turnover * effective_rate).sum() * float(portfolio_value))
