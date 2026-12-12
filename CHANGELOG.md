@@ -30,6 +30,9 @@
 - Fixed: Tiingo repeats the last price of some delisted stocks with zero volume after the last trade (a year of it for `MHS`). `TiingoClient.daily` cuts those rows.
 - Fixed: Yahoo keeps a single stale row for a stock delisted in the last months, which passed for coverage, so the other sources were never asked. `fetch_delisting_aware_prices(min_coverage=0.9)` looks a ticker up at the next source when it has prices on less than that share of the business days it is needed, keeps the fuller source and lists what stays partial in `attrs["partial_tickers"]`.
 - Fixed: `fetch_sp500_universe` kept stray characters that Wikipedia leaves on some symbols (`"ITT |"`), producing ids no price source knows.
+- `factorlab.risk.characteristics.style_characteristics`: the raw style characteristics of a fundamental risk model (size, beta, residual volatility, momentum, reversal, liquidity, book-to-price, earnings yield) from a `(date, ticker)` panel, point in time, in one vectorised pass.
+- `evaluate_risk_model` and `compare_risk_models` accept `periods={name: (first, last)}` and return the scorecard for the whole test and for each period in one pass over the forecasts. Without `periods` the output is unchanged.
+- `examples/factor_risk_model_real_prices.py`: the risk-model scorecard and a tracking-error backtest on the point-in-time S&P 500 since 2016 (prices from Yahoo and Tiingo, share counts, book equity, earnings and industries from the SEC), with the remaining survivorship printed. It repairs what the free sources get wrong (share counts filed in thousands, companies re-registered under a new SEC number, share classes counted twice, a spin-off adjusted twice by Yahoo). `--offline` runs the same code on a simulated market. Results and limits are in the file's docstring and in README section 7.5.
 
 ## v0.1.0 (05/10/2022)
 
