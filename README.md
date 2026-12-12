@@ -25,6 +25,7 @@ Built around a strict scikit-learn-style `fit()` / `transform()` pipeline contra
    - [5.10 Strategy Specification, Causal Rebalancer & BacktestEngine](#510-strategy-specification-causal-rebalancer--backtestengine)
    - [5.11 Institutional Performance Analytics, Euler Attribution & Fama-MacBeth](#511-institutional-performance-analytics-euler-attribution--fama-macbeth)
    - [5.12 Publication-Quality Visualization](#512-publication-quality-visualization)
+   - [5.13 Free Equity Data Layer & Survivorship-Bias Controls](#513-free-equity-data-layer--survivorship-bias-controls)
 6. [Quickstart Walkthroughs](#6-quickstart-walkthroughs)
 7. [Comprehensive End-to-End Showcases (`examples/`)](#7-comprehensive-end-to-end-showcases-examples)
 8. [Repository Structure & Test Suite](#8-repository-structure--test-suite)
@@ -88,6 +89,7 @@ pip install -e . pytest jupyter
 - **Convex & Conic Optimization:** `cvxpy >= 1.4.3`, `clarabel >= 0.9.0`, `cvxopt >= 1.3.2`
 - **Machine Learning:** `scikit-learn >= 1.4.1`, `xgboost == 2.0.3`, `joblib >= 1.2.0`
 - **Live Market Data & Visualization:** `yfinance >= 0.2.40`, `matplotlib >= 3.6.0`, `seaborn >= 0.12.1`, `plotly >= 5.11.0`, `pillow >= 9.0.0`
+- **Optional:** `lxml` (only to read the Wikipedia S&P 500 tables in `fetch_sp500_universe`)
 
 ---
 
@@ -98,6 +100,7 @@ FactorLab operates natively on standard `pandas.DataFrame` structures:
 1. **Multi-Asset Panel (`MultiIndex`):**
    - Index levels: `["date", "ticker"]` where level `0` is a sorted `pd.DatetimeIndex` and level `1` is the asset identifier (`str`).
    - Standard market columns: `open`, `high`, `low`, `close`, `volume` (plus optional `mkt_cap`, point-in-time fundamentals, `rf_daily`, `funding_rate`, or `short_borrow_rate`).
+   - `factorlab.data.sources.load_us_equity_panel` builds this panel from free sources and adds `in_universe`, `sic`, `industry`, `mkt_cap` and filing-dated fundamentals (section 5.13).
 2. **Single-Asset or Wide Return Matrix (`DatetimeIndex`):**
    - Index: sorted `pd.DatetimeIndex`.
    - Wide return matrices (`dates x tickers`) are consumed directly by `RiskMetrics`, `PortfolioOptimizer`, `FMP`, `Metrics`, `Performance`, `romano_wolf_stepdown`, and `probability_of_backtest_overfitting`.
@@ -418,6 +421,52 @@ Located in `factorlab.visualization` (bundled with `Lato`, `Roboto`, `NotoSans`,
 
 ---
 
+### 5.13 Free Equity Data Layer & Survivorship-Bias Controls
+
+Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything here uses free, key-less public sources and returns the library's `(date, ticker)` panel. No new dependency is required (HTTP uses the standard library; reading the Wikipedia tables needs `lxml`).
+
+| Component | Source | What it gives |
+| :--- | :--- | :--- |
+| `EdgarClient.fundamentals` | SEC EDGAR `companyfacts` | Reported fundamentals **keyed on the filing date**. A figure enters the panel one business day after it was filed, a restatement only from the day it was filed, and nothing is ever back-filled. Flows are trailing-twelve-month totals built from what each 10-K/10-Q actually contained. Works for delisted companies (by CIK). |
+| `EdgarClient.sic_codes` + `sic_to_industry` | SEC EDGAR `submissions` | SIC code for live and dead companies, mapped to SIC divisions, Fama-French 12 (built in) or any Fama-French scheme. |
+| `EdgarClient.filer_universe` | SEC EDGAR `full-index` | Point-in-time universe of every company filing 10-K/10-Q reports, **including those that later failed, were acquired or deregistered**. |
+| `fetch_sp500_universe` | Wikipedia | S&P 500 membership through time, removed companies put back. |
+| `KenFrenchLibrary` | Ken French data library | Fama-French 3/5 factors, momentum, reversal, industry portfolios and industry definitions. CRSP-based, so free of survivorship bias: the natural benchmark. |
+| `FredClient` | FRED | Treasury yields and a per-period risk-free rate. |
+| `fetch_yfinance_prices` | Yahoo Finance | Daily OHLCV, dividends, splits and a `split_factor` that recovers the traded price. **Survivors only.** |
+| `load_us_equity_panel` / `build_equity_panel` | all of the above | One panel: prices, point-in-time fundamentals, split-consistent `mkt_cap`, `sic`, `industry`, `in_universe`, `rf`, with the survivorship audit attached. |
+
+**Survivorship bias is handled explicitly, never silently:**
+
+- `PointInTimeUniverse` stores membership as `[start, end)` intervals per asset and keeps departed members forever. It answers `members(date)`, `mask(panel.index)` and `ever_members(start, end)`, and refuses dates outside its records rather than guessing. `UniverseFilter` applies it inside a `Pipeline`.
+- `audit_survivorship(panel, universe)` compares prices with the membership history and reports how many departed members have no price, date by date. It raises a `SurvivorshipBiasWarning` (or a `SurvivorshipBiasError` with `on_bias="raise"`) whenever the data is survivor-only. Every loader runs it and stores the report in `panel.attrs["survivorship"]`.
+- A plain list of tickers is accepted but is flagged for what it is, a list of survivors, and always triggers the warning.
+
+```python
+from factorlab.data.sources import EdgarClient, FredClient, fetch_sp500_universe, load_us_equity_panel
+
+universe = fetch_sp500_universe(start="2010-01-01")           # index as it stood on each date
+edgar = EdgarClient(user_agent="Your Name you@example.com")   # or set SEC_USER_AGENT; the SEC requires it
+rf = FredClient().risk_free_rate("2015-01-01")
+
+panel = load_us_equity_panel(universe, "2015-01-01", edgar=edgar, risk_free=rf)
+# SurvivorshipBiasWarning: ... N of M departed members have no price ...
+print(panel.attrs["survivorship"].summary())
+
+investable = panel[panel["in_universe"]]                      # each day's actual index members
+book_to_market = investable["book_equity"] / investable["mkt_cap"]
+```
+
+**What free data cannot do, stated plainly:**
+
+- Yahoo Finance has no prices for most delisted companies. The universe and the fundamentals are survivorship-free; the *prices* are not, and the audit measures the gap. To close it, pass `price_loader=` a source that keeps delisted stocks.
+- The SEC's ticker list covers currently listed companies only, so dead companies are identified by CIK.
+- SIC codes are the codes on file today, not a history. XBRL fundamentals start in 2009-2011.
+- The Wikipedia change log is reliable from about 2000 and uses the tickers of the time.
+- FRED's CSV endpoint serves the latest vintage: fine for market rates, not for revised macro series.
+
+---
+
 ## 6. Quickstart Walkthroughs
 
 ### 6.1 Causal Factor, Orthogonalization & Triple-Barrier Pipeline (`yfinance`)
@@ -570,6 +619,17 @@ python3 examples/crypto_multifactor_benchmark.py --data-dir tests/datasets/data
 
 ---
 
+### 7.3 Survivorship-Aware Free Data Panel
+
+`examples/free_equity_data_layer.py` builds a point-in-time S&P 500 panel from Wikipedia, Yahoo Finance, SEC EDGAR, FRED and the Ken French library, prints the survivorship audit, and derives a filing-dated book-to-market signal restricted to each day's index members.
+
+```bash
+export SEC_USER_AGENT="Your Name you@example.com"
+python3 examples/free_equity_data_layer.py --start 2018-01-01 --max-names 60
+```
+
+---
+
 ## 8. Repository Structure & Test Suite
 
 ```text
@@ -578,12 +638,14 @@ factorlab/
 │   ├── equities_etf_end_to_end_yfinance.py   # 10-stage live yfinance US Equities & Style ETF showcase
 │   ├── crypto_multifactor_benchmark.py       # Digital-asset perpetuals & C-4 multi-factor benchmark
 │   ├── trial_count_calibration.py            # Deflated Sharpe benchmark vs the realised best Sharpe of unskilled trials
+│   ├── free_equity_data_layer.py             # Survivorship-aware S&P 500 panel from free sources
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
 │   ├── backtesting/                          # Event-driven causal BacktestEngine (with forward-target horizon purging), strategy-level CPCV
 │   ├── core/                                 # BaseTransform, Pipeline, Rolling/ExpandingTransform, R2PCA
-│   ├── data/universe/                        # LiquidityFilter
+│   ├── data/sources/                         # SEC EDGAR, Ken French, FRED, Yahoo, S&P 500 history, panel builder
+│   ├── data/universe/                        # LiquidityFilter, PointInTimeUniverse, UniverseFilter, survivorship audit
 │   ├── execution/                            # Causal holiday-aware Rebalancer
 │   ├── factors/
 │   │   ├── analysis/                         # Newey-West HAC IC, IC decay, quantile spreads, turnover, net-of-cost returns, tearsheets
@@ -601,6 +663,7 @@ factorlab/
 │   ├── targets/                              # ForwardReturns, ExcessReturns, ResidualReturns, TripleBarrierLabels
 │   └── visualization/                        # Bundled fonts + plot_series, monthly_returns_heatmap, plot_bar/table/etc.
 ├── tests/
+│   ├── data/                                 # Free data layer: point-in-time, survivorship, parsers, live source checks
 │   ├── features/transforms/                  # Unit suites for all feature & signal transforms
 │   ├── risk/estimators/                      # Return & risk estimator unit tests
 │   ├── test_factorlab_v2_suite.py            # V2 optimizer, cost model, signal & target verification suite
@@ -619,7 +682,7 @@ factorlab/
 ### Running the Verification Suite
 
 ```bash
-# Run the complete verification suite (including live yfinance integration)
+# Run the complete 367-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
 # Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites
@@ -632,6 +695,12 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest \
     tests/test_factorlab_v2_suite.py \
     tests/test_factorlab_audit_fixes.py \
     tests/test_factorlab_methodology_v3.py -v
+```
+
+```bash
+# Run the free data layer suite. The offline tests need no network; the live checks
+# compare the real services with public figures and need SEC_USER_AGENT for the SEC ones.
+SEC_USER_AGENT="Your Name you@example.com" pytest tests/data -v
 ```
 
 ---
@@ -649,12 +718,13 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Bailey, D. H., Borwein, J., López de Prado, M., & Zhu, Q. J. (2017).** *The Probability of Backtest Overfitting (`CSCV PBO`).* Journal of Computational Finance, 20(4), 39–69.
 - **Bali, T. G., Cakici, N., & Whitelaw, R. F. (2011).** *Maxing out: Stocks as lotteries and the cross-section of expected returns.* Journal of Financial Economics, 99(2), 427–446.
 - **Black, F., & Litterman, R. (1992).** *Global Portfolio Optimization (`BlackLittermanOptimizer`).* Financial Analysts Journal, 48(5), 28–43.
+- **Brown, S. J., Goetzmann, W., Ibbotson, R. G., & Ross, S. A. (1992).** *Survivorship Bias in Performance Studies (`audit_survivorship`).* Review of Financial Studies, 5(4), 553–580.
 - **Chekhlov, A., Uryasev, S., & Zabarankin, M. (2005).** *Drawdown Measure in Portfolio Optimization (`CDaROptimizer`).* International Journal of Theoretical and Applied Finance, 8(1), 13–58.
 - **Choueifaty, Y., & Coignard, Y. (2008).** *Toward Maximum Diversification.* Journal of Portfolio Management, 35(1), 40–51.
 - **Corwin, S. A., & Schultz, P. (2012).** *A Simple Way to Estimate Bid-Ask Spreads from Daily High and Low Prices.* Journal of Finance, 67(2), 719–760.
 - **Cosemans, M., & Frehen, R. (2021).** *Salience theory and stock prices (`Salience`).* Journal of Financial Economics, 140(2), 460–483.
 - **Da, Z., Gurun, U. G., & Warachka, M. (2014).** *Frog in the Pan: Continuous Information and Momentum (`InformationDiscreteness`).* Review of Financial Studies, 27(7), 2171–2218.
-- **DeMiguel, V., Martín-Utrera, A., Nogales, F. J., & Uppal, R. (2020).** *A Transaction-Cost Perspective on the Multitude of Firm Characteristics.* Review of Financial Studies, 33(5).
+- **Fama, E. F., & French, K. R. (1997).** *Industry Costs of Equity (`sic_to_industry`, `KenFrenchLibrary`).* Journal of Financial Economics, 43(2), 153–193.
 - **Fama, E. F., & MacBeth, J. D. (1973).** *Risk, Return, and Equilibrium: Empirical Tests.* Journal of Political Economy, 81(3), 607–636.
 - **George, T. J., & Hwang, C.-Y. (2004).** *The 52-Week High and Momentum Investing (`High52Week`).* Journal of Finance, 59(5), 2145–2176.
 - **Gerber, S., Markowitz, H., Ernst, P. A., Miao, Y., Javid, B., & Sargen, P. (2022).** *The Gerber Statistic: A Robust Co-Movement Measure for Portfolio Optimization (`gerber_statistic`, `gerber_covariance`).* Journal of Portfolio Management, 48(3), 87–102.
@@ -687,6 +757,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Romano, J. P., & Wolf, M. (2005, 2016).** *Exact and Approximate Stepdown Methods for Multiple Hypothesis Testing (`romano_wolf_stepdown`).* Journal of the American Statistical Association, 100(469), 94–108; Statistics & Probability Letters, 113, 38–40.
 - **Shumway, T. (1997).** *The Delisting Bias in CRSP Data (`BacktestEngine(delisting_return=...)`).* Journal of Finance, 52(1), 327–340.
 - **Shu, Y., Yu, C., & Mulvey, J. M. (2024).** *Downside Risk Reduction Using Regime-Switching Signals: A Statistical Jump Model Approach (`StatisticalJumpModel`).* Journal of Asset Management, 25, 493–507.
+- **Shumway, T. (1997).** *The Delisting Bias in CRSP Data.* Journal of Finance, 52(1), 327–340.
 - **Spinu, F. (2013).** *An Algorithm for Computing Risk Parity Weights.* SSRN Working Paper 2297383.
 - **Tipping, M. E., & Bishop, C. M. (1999).** *Probabilistic Principal Component Analysis (`PPCA`).* Journal of the Royal Statistical Society: Series B, 61(3), 611–622.
 - **Treynor, J. L., & Black, F. (1973).** *How to Use Security Analysis to Improve Portfolio Selection (Appraisal Ratio).* Journal of Business, 46(1), 66–86.

@@ -6,6 +6,7 @@
 :hidden:
 
 example.ipynb
+free_data_layer.md
 changelog.md
 contributing.md
 conduct.md
