@@ -22,13 +22,22 @@ from Yahoo Finance via `yfinance` (zero cryptocurrency data):
             across 15 FactorLab Optimizer Configurations (incl. CDaR, Black-Litterman & Gerber Min-Vol)
   Stage 9 : Institutional Analytics (`Metrics`, `PSR`, `DSR`, `MinTRL`, `PBO`, Romano-Wolf Stepdown FWER & BHY FDR),
             Euler Risk/Return Attribution & Fama-MacBeth
-  Stage 10: Publication-Quality Headless Visualizations (`plot_series`, `monthly_returns_heatmap`, `plot_bar`,
-            `plot_heatmap`, `plot_scatter`, `plot_table`)
+  Stage 10: Headless Visualizations: 19 charts (equity curves, drawdowns, rolling Sharpe, return distribution,
+            strategy tear-sheet, IC series and decay, quintile returns, factor evidence, signal heatmap,
+            holdings, risk contributions, clustered correlations, market regime)
+  Stage 11: Daily Signal Monitor: every factor tested against realised returns with a multiple-testing
+            correction, today's stock ranking, and what changed since the previous run, as one HTML report
 
 Usage
 -----
   python3 examples/equities_etf_end_to_end_yfinance.py
   python3 examples/equities_etf_end_to_end_yfinance.py --output-dir /tmp/factorlab_yf_report
+
+  # Once a day: the signal report only (about half a minute). Open factorlab_reports/latest.html.
+  python3 examples/equities_etf_end_to_end_yfinance.py --daily --report-dir factorlab_reports
+
+  # Without a network connection, on a simulated market (the numbers are not market data).
+  python3 examples/equities_etf_end_to_end_yfinance.py --daily --offline
 """
 
 from __future__ import annotations
@@ -79,7 +88,9 @@ from factorlab.factors.analysis import (
     compute_quantile_returns,
     create_factor_tear_sheet,
     factor_autocorrelation,
+    ic_decay,
     ic_summary,
+    net_factor_returns,
     quantile_spread,
     quantile_turnover,
 )
@@ -179,14 +190,20 @@ from factorlab.portfolio.optimization import (
 )
 from factorlab.research import (
     StatisticalJumpModel,
+    build_signal_report,
+    factor_evidence,
     gerber_covariance,
     gis_covariance,
     lis_covariance,
     minimum_track_record_length,
     probability_of_backtest_overfitting,
+    load_signal_state,
+    previous_summary,
     qis_covariance,
     romano_wolf_stepdown,
+    signal_snapshot,
     tail_dependence_matrix,
+    write_signal_report,
 )
 from factorlab.risk import RiskMetrics
 from factorlab.strategy import Strategy
@@ -196,10 +213,23 @@ from factorlab.analytics import FactorModel, Metrics, Performance
 from factorlab.visualization import (
     monthly_returns_heatmap,
     plot_bar,
+    plot_correlation_matrix,
+    plot_drawdown,
+    plot_factor_evidence,
     plot_heatmap,
+    plot_ic_decay,
+    plot_ic_series,
+    plot_quantile_returns,
+    plot_regime_timeline,
+    plot_return_distribution,
+    plot_risk_contributions,
+    plot_rolling_sharpe,
     plot_scatter,
     plot_series,
+    plot_signal_heatmap,
+    plot_strategy_tearsheet,
     plot_table,
+    plot_weights_history,
 )
 
 
@@ -862,8 +892,14 @@ def run_core_and_feature_engineering_stage(panel: pd.DataFrame) -> Tuple[pd.Data
 # ---------------------------------------------------------------------------
 
 
+#: Names of the factors computed by Stage 3, in order. The daily signal report tests every one of them.
+FACTOR_ALIASES: List[str] = []
+
+
 def _compute_factor_col(work: pd.DataFrame, factor_obj: Any, alias: str) -> pd.DataFrame:
     """Computes `factor_obj` on `work` and assigns the newly generated factor series to `work[alias]`."""
+    if alias not in FACTOR_ALIASES:
+        FACTOR_ALIASES.append(alias)
     prev_cols = set(work.columns)
     out = factor_obj.compute(work)
     if alias not in out.columns:
@@ -1638,6 +1674,7 @@ def run_backtesting_and_optimizers_stage(
 
     strategy_returns: Dict[str, pd.Series] = {}
     strategy_equity: Dict[str, pd.Series] = {}
+    strategy_weights: Dict[str, pd.DataFrame] = {}
     engine_summaries: Dict[str, Dict[str, float]] = {}
 
     for strat_name, (opt_inst, is_ls, use_unit_sig) in optimizers_suite.items():
@@ -1662,6 +1699,7 @@ def run_backtesting_and_optimizers_stage(
         res = engine.run_backtest()
         strategy_returns[strat_name] = res["returns"].rename(strat_name)
         strategy_equity[strat_name] = res["account_value"].rename(strat_name)
+        strategy_weights[strat_name] = res["weights"]
         engine_summaries[strat_name] = {
             **engine.get_summary(),
             "total_tcost_dollars": float(res["t-costs"].sum()),
@@ -1675,6 +1713,7 @@ def run_backtesting_and_optimizers_stage(
         "available_optimizer_methods": PortfolioOptimizer.available_methods(),
         "returns_matrix": ret_matrix,
         "equity_matrix": eq_matrix,
+        "weights": strategy_weights,
         "engine_summaries": engine_summaries,
     }
 
@@ -1806,7 +1845,7 @@ def run_visualization_stage(
     spy_ret: pd.Series,
     output_dir: str,
 ) -> List[str]:
-    """Generates and saves 6 FactorLab publication charts headlessly using Matplotlib Agg."""
+    """Generates and saves 19 FactorLab charts headlessly using Matplotlib Agg."""
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     saved_files: List[str] = []
@@ -1912,9 +1951,170 @@ def run_visualization_stage(
     p6 = str(out_path / "06_optimizer_summary_table.png")
     fig6.savefig(p6, dpi=140, bbox_inches="tight")
     saved_files.append(p6)
+    plt.close("all")
+
+    # 7-19. Research charts (factorlab.visualization.research): risk, signal quality, positions and regime
+    def _save(fig, name: str) -> None:
+        path = str(out_path / name)
+        fig.savefig(path, dpi=140)
+        plt.close(fig)
+        saved_files.append(path)
+
+    focus = "BlackLitterman(IC)"
+    compare = pd.concat([ret_mat[["EqualWeighted", "MinVol(Gerber)", focus, "MVO(LongOnly-IC)"]], spy_sub], axis=1)
+    source = "FactorLab BacktestEngine, net of costs"
+    _save(plot_drawdown(compare, source=source)[0], "07_drawdowns.png")
+    _save(plot_rolling_sharpe(compare[[focus, "EqualWeighted", "SPY"]], window=126, source=source)[0], "08_rolling_sharpe.png")
+    _save(plot_return_distribution(ret_mat[focus], title=f"Daily returns of {focus}", source=source)[0], "09_return_distribution.png")
+    _save(plot_strategy_tearsheet(ret_mat[focus], benchmark=spy_sub, source=source)[0], "10_strategy_tearsheet.png")
+
+    panel_dates = df.index.get_level_values(0)
+    evaluated = df[panel_dates >= ret_mat.index[0]]
+    composite_ic = compute_ic(evaluated["composite_alpha"], evaluated["fwd_ret_21"], method="spearman").dropna()
+    _save(plot_ic_series(composite_ic.rename("composite_alpha"), window=63)[0], "11_composite_ic_series.png")
+    decay = ic_decay(evaluated["composite_alpha"], evaluated["ret"], horizons=(1, 5, 10, 21, 63))
+    half_width = 1.96 * (decay["mean_ic"] / decay["t_stat"]).abs()
+    decay_band = pd.DataFrame({"mean_ic": decay["mean_ic"], "lower": decay["mean_ic"] - half_width, "upper": decay["mean_ic"] + half_width})
+    _save(plot_ic_decay(decay_band.dropna())[0], "12_composite_ic_decay.png")
+    # The sort returns one column per quintile (1 = lowest score) plus the high-minus-low spread; keep the quintiles.
+    sorted_rets = stage4["single_sort_rets"]
+    quintile_cols = [c for c in sorted_rets.columns if isinstance(c, (int, np.integer))]
+    if len(quintile_cols) >= 2:
+        quintiles = sorted_rets[quintile_cols].set_axis([f"Q{int(c)}" for c in quintile_cols], axis=1)
+        _save(plot_quantile_returns(quintiles.dropna(how="all"), period_label="day",
+                                    title="Returns by composite-alpha quintile")[0], "13_quintile_returns.png")
+
+    tested = [c for c in dict.fromkeys([*FACTOR_ALIASES, *[c for c in df.columns if c.startswith("sleeve_") and not c.endswith("_orth")],
+                                       "composite_alpha", "blended_alpha", "signal"]) if c in df.columns]
+    evidence = factor_evidence(df[tested], df["fwd_ret_21"], horizon=21)
+    _save(plot_factor_evidence(evidence, max_rows=30, source="21-day rank IC, Newey-West t-statistics, Benjamini-Yekutieli FDR 10%")[0],
+          "14_factor_evidence.png")
+    sleeves = [c for c in df.columns if c.startswith("sleeve_") and not c.endswith("_orth")]
+    snapshot = signal_snapshot(df["composite_alpha"], components=df[sleeves])
+    heat = snapshot[["score", *sleeves]].rename(columns={"score": "composite", **{c: c.replace("sleeve_", "") for c in sleeves}})
+    _save(plot_signal_heatmap(heat, sort_by="composite", subtitle=f"Cross-sectional scores on {snapshot.attrs['as_of']}; blue is positive, red is negative")[0],
+          "15_signal_heatmap.png")
+
+    weights = stage8.get("weights", {}).get(focus)
+    if weights is not None and not weights.empty:
+        _save(plot_weights_history(weights, title=f"Holdings of {focus} through time")[0], "16_weights_history.png")
+        latest = weights.iloc[-1].reindex(stage7["qis_correlation"].index).fillna(0.0)
+        cov = RiskMetrics.ledoit_wolf(df["ret"].unstack("ticker").dropna(how="any").iloc[-252:])
+        cov = cov.reindex(index=latest.index, columns=latest.index)
+        contributions = (latest * (cov @ latest))[latest.abs() > 1e-3]  # holdings above 0.1% of capital
+        if float(contributions.sum()) > 0.0:
+            _save(plot_risk_contributions(contributions,
+                                          subtitle=f"Share of the variance of {focus}'s latest holdings")[0], "17_risk_contributions.png")
+    _save(plot_correlation_matrix(stage7["qis_correlation"], title="Correlation matrix (Ledoit-Wolf QIS shrinkage)")[0], "18_clustered_correlation.png")
+
+    regimes = stage7["sjm_online_regimes"]
+    market = (1.0 + spy_ret.dropna()).cumprod().rename("SPY")
+    market_vol = (spy_ret.rolling(21).std() * np.sqrt(252.0)).dropna()
+    _save(plot_regime_timeline(market.loc[regimes.index[0]:], regimes["bull_prob"] < 0.5, indicator=market_vol.loc[regimes.index[0]:],
+                               indicator_label="SPY 21-day volatility", subtitle="Online statistical jump model on SPY returns")[0],
+          "19_market_regime.png")
 
     plt.close("all")
     return saved_files
+
+
+# ---------------------------------------------------------------------------
+# Stage 11: Daily Signal Monitor ("what is new today") & Self-Contained HTML Report
+# ---------------------------------------------------------------------------
+
+SLEEVE_LABELS = {
+    "sleeve_momentum": "Momentum",
+    "sleeve_value": "Value",
+    "sleeve_carry": "Carry",
+    "sleeve_quality": "Quality",
+    "sleeve_low_risk": "Low risk",
+    "sleeve_reversal": "Reversal",
+    "composite_alpha": "Composite alpha",
+    "blended_alpha": "Blended alpha",
+    "signal": "Traded signal",
+}
+
+
+def run_signal_monitor_stage(
+    df: pd.DataFrame,
+    sleeve_cols: List[str],
+    stage7: Dict[str, Any],
+    spy_ret: pd.Series,
+    report_dir: str,
+    data_notes: Optional[Dict[str, Any]] = None,
+    score: str = "composite_alpha",
+    horizon: int = 21,
+    run_date: Optional[str] = None,
+    as_of: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Tests every factor against realised `horizon`-day returns, ranks the stocks on `score` for the latest
+    date, compares both with the previous run stored in `report_dir`, and writes the HTML report.
+
+    Run it once a day: the state file in `report_dir` is what lets the next run say what is new.
+    `as_of` replays an earlier day: rows after it, and returns that had not been realised by then, are ignored.
+    """
+    notes = dict(data_notes or {})
+    tested = [c for c in dict.fromkeys([*FACTOR_ALIASES, *sleeve_cols, "composite_alpha", "blended_alpha", "signal"]) if c in df.columns]
+    target = f"fwd_ret_{int(horizon)}"
+    if target not in df.columns:
+        raise ValueError(f"The panel has no '{target}' column; Stage 4 computes forward returns for 1, 5 and 21 days.")
+    if score not in tested:
+        raise ValueError(f"score must be one of the tested columns, e.g. composite_alpha, blended_alpha or signal; got '{score}'.")
+
+    alerts, remarks = [], []
+    if notes.get("simulated"):
+        alerts.append("SIMULATED DATA: prices and fundamentals come from the offline market simulator, not from the market.")
+    audit = notes.get("survivorship")
+    if audit is not None and audit.severity != "none":
+        alerts.append(
+            "Survivor-only universe: the tickers are a fixed list of companies chosen today, so the evidence below "
+            "flatters every factor. Treat it as a demonstration until the universe is point-in-time."
+        )
+    n_names = df.index.get_level_values(1).nunique()
+    remarks.append(f"{n_names} stocks. With so few names each day's IC is noisy, so only strong and persistent effects can pass.")
+    remarks.append(f"Fundamentals: {FUNDAMENTALS_LABEL[notes.get('fundamentals_source', 'yfinance')]}.")
+
+    regimes = stage7["sjm_online_regimes"]
+    stress = regimes["bull_prob"] < 0.5
+    state_path = Path(report_dir) / "signal_state.json"
+    latest_date = df.index.get_level_values(0).max()
+    if as_of is not None:
+        latest_date = min(latest_date, pd.Timestamp(as_of))
+    report = build_signal_report(
+        df[tested],
+        df[target],
+        score=score,
+        horizon=int(horizon),
+        components=[c for c in sleeve_cols if c != score],
+        previous=previous_summary(load_signal_state(state_path), as_of=latest_date),
+        regime=stress,
+        regime_labels={False: "calm", True: "stress"},
+        as_of=as_of,
+        run_date=run_date or as_of,
+        notes=remarks,
+        alerts=alerts,
+    )
+
+    # A simple way to trade the score, net of costs: top quintile minus bottom quintile, held 21 days in
+    # overlapping cohorts, traded one bar after the signal, 10 bps one way.
+    portfolio = net_factor_returns(df[score], df["ret"], quantiles=5, cost_bps=10.0, holding_period=int(horizon), lag=1)
+    market = (1.0 + spy_ret.dropna()).cumprod().rename("SPY")
+    market_vol = (spy_ret.rolling(21).std() * np.sqrt(252.0)).dropna()
+    paths = write_signal_report(
+        report,
+        report_dir,
+        market=market.loc[regimes.index[0]:],
+        stress=stress,
+        indicator=market_vol.loc[regimes.index[0]:],
+        indicator_label="SPY 21-day volatility",
+        strategy_returns=portfolio["net_series"].dropna().rename(f"{SLEEVE_LABELS.get(score, score)} long-short"),
+        benchmark_returns=spy_ret.rename("SPY"),
+        title="FactorLab daily signal report" + (" (simulated data)" if notes.get("simulated") else ""),
+        labels=SLEEVE_LABELS,
+    )
+    plt.close("all")
+    return {"report": report, "paths": {k: str(v) for k, v in paths.items()}, "signal_portfolio": portfolio}
 
 
 # ---------------------------------------------------------------------------
@@ -1936,14 +2136,24 @@ def run_end_to_end_yfinance_showcase(
     as_of: Optional[str] = None,
     refresh: bool = False,
     on_bias: str = "warn",
+    report_dir: Optional[str] = None,
+    score: str = "composite_alpha",
+    daily: bool = False,
 ) -> Dict[str, Any]:
     """
-    Executes all 10 stages of the FactorLab US Equities & ETF `yfinance` end-to-end workflow.
+    Executes the FactorLab US Equities & ETF `yfinance` end-to-end workflow.
 
     `end=None` (default) runs up to and including today. See `fetch_yfinance_equities_and_macro_factors`
     for `fundamentals`, `edgar`, `yf_module` (pass `SyntheticYahoo()` to run offline on simulated data),
     `as_of`, `refresh` and `on_bias`.
+
+    `report_dir` adds Stage 11: the daily signal report (`latest.html`, `whats_new.md`, `latest.json`) and
+    the state file that lets the next run say what changed. `score` is the column the stocks are ranked on.
+    `daily=True` runs only what that report needs (Stages 1-5, 7 and 11; about half a minute for 20 stocks)
+    and skips machine learning, the optimizer backtests and the chart gallery.
     """
+    if daily and report_dir is None:
+        report_dir = "factorlab_reports"
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=PendingDeprecationWarning)
 
@@ -2022,8 +2232,8 @@ def run_end_to_end_yfinance_showcase(
             )
 
         # Stage 6
-        stage6 = run_learning_and_econometrics_stage(df_sig, sleeve_cols, factor_bench, eval_start)
-        if verbose:
+        stage6 = None if daily else run_learning_and_econometrics_stage(df_sig, sleeve_cols, factor_bench, eval_start)
+        if verbose and stage6 is not None:
             print(
                 f"\n[Stage 6] Leakage-Free ML & Econometrics:"
                 f"\n          PurgedKFold (5-fold, 2% embargo, h=21) OOS Mean Rank IC = {stage6['purged_kfold_mean_oos_ic']:+.4f}"
@@ -2054,18 +2264,18 @@ def run_end_to_end_yfinance_showcase(
             )
 
         # Stage 8
-        stage8 = run_backtesting_and_optimizers_stage(df_sig, eval_start=eval_start)
-        if verbose:
+        stage8 = None if daily else run_backtesting_and_optimizers_stage(df_sig, eval_start=eval_start)
+        if verbose and stage8 is not None:
             print(
                 f"\n[Stage 8] Completed {stage8['returns_matrix'].shape[1]} Event-Driven BacktestEngine runs "
                 f"(incl. CDaR, Black-Litterman & Gerber Min-Vol with Composite Transaction & Borrow Costs)"
             )
 
         # Stage 9
-        stage9 = run_analytics_attribution_and_sota_stage(
+        stage9 = None if daily else run_analytics_attribution_and_sota_stage(
             df_sig, sleeve_cols, stage8, factor_bench, spy_ret, rf_annual, eval_start
         )
-        if verbose:
+        if verbose and stage9 is not None:
             print("\n[Stage 9] Institutional Multi-Optimizer Tear-Sheet (Net of Costs, vs SPY & 3M T-Bill ^IRX):")
             cols_show = [
                 "CAGR", "AnnVol", "Sharpe", "Sortino", "MaxDD", "CDaR(95%)",
@@ -2084,12 +2294,25 @@ def run_end_to_end_yfinance_showcase(
             print(stage9["fama_macbeth_cs"].round(5).to_string())
 
         # Stage 10
-        chart_dir = output_dir or str(Path("/tmp") / "factorlab_yfinance_showcase_charts")
-        saved_charts = run_visualization_stage(df_sig, stage4, stage7, stage8, stage9, spy_ret, chart_dir)
+        saved_charts: List[str] = []
+        if not daily:
+            chart_dir = output_dir or str(Path("/tmp") / "factorlab_yfinance_showcase_charts")
+            saved_charts = run_visualization_stage(df_sig, stage4, stage7, stage8, stage9, spy_ret, chart_dir)
+            if verbose:
+                print(f"\n[Stage 10] Saved {len(saved_charts)} publication-quality charts to: {chart_dir}")
+                for p in saved_charts:
+                    print(f"           - {os.path.basename(p)}")
+
+        # Stage 11
+        stage11 = None
+        if report_dir is not None:
+            stage11 = run_signal_monitor_stage(
+                df_sig, sleeve_cols, stage7, spy_ret, report_dir, data_notes=data_notes, score=score, run_date=as_of
+            )
+            if verbose:
+                print(f"\n[Stage 11] Daily signal report written to: {stage11['paths']['html']}\n")
+                print(stage11["report"].to_markdown())
         if verbose:
-            print(f"\n[Stage 10] Saved {len(saved_charts)} publication-quality charts to: {chart_dir}")
-            for p in saved_charts:
-                print(f"           - {os.path.basename(p)}")
             print("=" * 96)
 
     return {
@@ -2106,6 +2329,7 @@ def run_end_to_end_yfinance_showcase(
         "stage8_backtesting": stage8,
         "stage9_analytics": stage9,
         "stage10_charts": saved_charts,
+        "stage11_signal_monitor": stage11,
     }
 
 
@@ -2129,6 +2353,19 @@ def main() -> None:
         help="Run on a simulated market (no network). The numbers are not market data.",
     )
     parser.add_argument("--seed", type=int, default=0, help="Seed of the simulated market used by --offline.")
+    parser.add_argument(
+        "--daily", action="store_true",
+        help="Daily run: data, factors, signals and the signal report only (about half a minute). "
+        "Run it once a day; each run compares itself with the previous one.",
+    )
+    parser.add_argument(
+        "--report-dir", type=str, default=None,
+        help="Directory for the daily signal report and its state file (default with --daily: ./factorlab_reports).",
+    )
+    parser.add_argument(
+        "--score", type=str, default="composite_alpha",
+        help="Column the stocks are ranked on in the signal report (composite_alpha, blended_alpha, signal or a factor).",
+    )
     args = parser.parse_args()
 
     equities = tuple(t.strip().upper() for t in args.tickers.split(",") if t.strip()) if args.tickers else DEFAULT_US_EQUITIES
@@ -2143,6 +2380,9 @@ def main() -> None:
         fundamentals=args.fundamentals,
         yf_module=SyntheticYahoo(seed=args.seed, sectors=SECTOR_MAP) if args.offline else None,
         refresh=args.refresh,
+        report_dir=args.report_dir,
+        score=args.score,
+        daily=args.daily,
     )
 
 

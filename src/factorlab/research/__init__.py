@@ -7,6 +7,20 @@ from factorlab.research.overfitting import (
     sharpe_difference_test,
 )
 from factorlab.research.regime import StatisticalJumpModel
+from factorlab.research.signal_monitor import (
+    SignalReport,
+    benjamini_yekutieli,
+    build_signal_report,
+    cross_sectional_ic,
+    describe_regime,
+    factor_evidence,
+    load_signal_state,
+    previous_summary,
+    signal_changes,
+    signal_snapshot,
+    update_signal_state,
+    write_signal_report,
+)
 from factorlab.research.sota import (
     CryptoC4FactorSuite,
     gerber_covariance,
@@ -38,4 +52,16 @@ __all__ = [
     "deflated_sharpe_table",
     "sharpe_difference_test",
     "describe_backtest",
+    "SignalReport",
+    "benjamini_yekutieli",
+    "build_signal_report",
+    "cross_sectional_ic",
+    "describe_regime",
+    "factor_evidence",
+    "load_signal_state",
+    "previous_summary",
+    "signal_changes",
+    "signal_snapshot",
+    "update_signal_state",
+    "write_signal_report",
 ]
