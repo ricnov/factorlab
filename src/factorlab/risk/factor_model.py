@@ -185,6 +185,10 @@ class FactorRiskModel:
         that specific variances are not understated in small universes.
     regime_half_life : float, optional
         Half-life of the volatility regime adjustment. ``None`` disables it.
+        A shorter half-life follows a change in the level of volatility
+        sooner and is noisier in calm markets; compare settings with
+        :func:`~factorlab.risk.evaluation.evaluate_risk_model` over calm and
+        stressed periods separately.
     min_assets : int, optional
         Minimum number of assets in a cross-section for a regression. Default
         ``max(20, 3 * number of factors)``.
