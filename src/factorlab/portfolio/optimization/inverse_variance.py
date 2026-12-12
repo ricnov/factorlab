@@ -58,7 +58,7 @@ class InverseVariance(PortfolioOptimizerBase):
             ivp_series = pd.Series(np.nan_to_num(ivp / total, nan=0.0), index=assets, dtype=float)
 
         if self.apply_signal and signals is not None:
-            sig = signals.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            sig = self._signals_on(signals, assets)
             target = sig * ivp_series
             return target if target.abs().sum() > 0.0 else pd.Series(0.0, index=assets, dtype=float)
         return ivp_series

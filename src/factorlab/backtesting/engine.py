@@ -351,10 +351,30 @@ class BacktestEngine:
 
     def _extract_features(self) -> None:
         is_mi = isinstance(self.pipeline.index, pd.MultiIndex)
+        self._has_pipeline_funding = (
+            "funding_rate" in self.pipeline.columns
+            and bool(self.pipeline["funding_rate"].replace([np.inf, -np.inf], np.nan).notna().any())
+        )
+
+        wide_all = None
         if is_mi:
-            self.signals = self.pipeline["signal"].unstack().sort_index()
+            # One shared unstack for the columns the engine only reads bar by bar (several times faster than
+            # one unstack per column). Returns keep their own unstack: optimizers receive slices of this frame,
+            # and a frame cut out of a wider block has a different memory layout, which can change the last
+            # bits of a covariance estimate.
+            wide_cols = ["signal", "close"]
+            if self._has_pipeline_funding:
+                wide_cols.append("funding_rate")
+            if self.fill == "next_open" and "open" in self.pipeline.columns:
+                wide_cols.append("open")
+            if self.max_participation is not None and self.adv_col in self.pipeline.columns:
+                wide_cols.append(self.adv_col)
+            if self.tradable_col and self.tradable_col in self.pipeline.columns:
+                wide_cols.append(self.tradable_col)
+            wide_all = self.pipeline[list(dict.fromkeys(wide_cols))].unstack().sort_index()
+            self.signals = wide_all["signal"]
             self.returns = self.pipeline["ret"].unstack().sort_index()
-            self.prices = self.pipeline["close"].unstack().sort_index()
+            self.prices = wide_all["close"]
         else:
             asset_col = getattr(self.pipeline, "name", None) or "asset"
             idx_sorted = self.pipeline.index.sort_values()
@@ -362,14 +382,9 @@ class BacktestEngine:
             self.returns = self.pipeline.loc[idx_sorted, ["ret"]].rename(columns={"ret": asset_col})
             self.prices = self.pipeline.loc[idx_sorted, ["close"]].rename(columns={"close": asset_col})
 
-        self._has_pipeline_funding = (
-            "funding_rate" in self.pipeline.columns
-            and bool(self.pipeline["funding_rate"].replace([np.inf, -np.inf], np.nan).notna().any())
-        )
-
         if self._has_pipeline_funding:
             raw_fund = (
-                self.pipeline["funding_rate"].unstack().sort_index()
+                wide_all["funding_rate"]
                 if is_mi
                 else self.pipeline.loc[self.returns.index, ["funding_rate"]].rename(columns={"funding_rate": self.returns.columns[0]})
             )
@@ -384,7 +399,7 @@ class BacktestEngine:
 
         def _wide(col: str) -> pd.DataFrame:
             if is_mi:
-                return self.pipeline[col].unstack().sort_index().reindex_like(self.returns)
+                return wide_all[col].reindex_like(self.returns)
             return self.pipeline.loc[self.returns.index, [col]].rename(columns={col: self.returns.columns[0]})
 
         self.opens = None
@@ -418,18 +433,42 @@ class BacktestEngine:
         self.costs = pd.Series(np.nan, index=self.dates, dtype=float)
         self.turnover = pd.Series(np.nan, index=self.dates, dtype=float)
 
-    def _apply_trade_limits(self, target_weights: pd.Series, date_ref: pd.Timestamp) -> tuple:
+    @staticmethod
+    def _skipna_sum(values: np.ndarray) -> float:
+        """Sum that skips NaN exactly like `pd.Series.sum()` (same summation order when nothing is missing)."""
+        total = float(values.sum())
+        if total != total:
+            total = float(np.where(np.isnan(values), 0.0, values).sum())
+        return total
+
+    def _aligned(self, frame: pd.DataFrame) -> pd.DataFrame:
+        """Reindexes a wide frame to `self.dates` x `self.assets` (a no-op for the usual pipeline output)."""
+        if not frame.index.equals(self.dates):
+            frame = frame.reindex(self.dates)
+        if not frame.columns.equals(self.assets):
+            frame = frame.reindex(columns=self.assets)
+        return frame
+
+    def _float_matrix(self, frame: pd.DataFrame) -> np.ndarray:
+        """(n_dates, n_assets) float array of a wide frame; missing values become NaN, +/-inf is kept."""
+        return self._aligned(frame).to_numpy(dtype=float, na_value=np.nan)
+
+    def _apply_trade_limits(
+        self, target: np.ndarray, current: np.ndarray, adv_row: Optional[np.ndarray], market_value: float
+    ) -> tuple:
         """Applies ADV participation caps and the minimum trade size. Returns (weights, unfilled_turnover)."""
-        delta = (target_weights - self.current_weights).astype(float)
-        wanted = delta.copy()
-        if self.max_participation is not None and self.adv is not None and self.market_value > 1e-12:
-            adv_row = self.adv.loc[date_ref].reindex(self.assets)
-            max_dw = (self.max_participation * adv_row / self.market_value).where(adv_row.notna(), np.inf)
-            delta = delta.clip(lower=-max_dw, upper=max_dw)
+        delta = target - current
+        wanted = delta
+        if self.max_participation is not None and adv_row is not None and market_value > 1e-12:
+            max_dw = np.where(np.isnan(adv_row), np.inf, self.max_participation * adv_row / market_value)
+            # Same two-step clip as `pd.Series.clip(lower=-max_dw, upper=max_dw)`: both bounds test the unclipped
+            # trade, which only matters when a negative ADV makes the lower bound exceed the upper one.
+            capped = np.where((delta >= -max_dw) | np.isnan(delta), delta, -max_dw)
+            delta = np.where((wanted <= max_dw) | np.isnan(capped), capped, max_dw)
         if self.min_trade_notional > 0.0:
-            small = (delta.abs() * self.market_value) < self.min_trade_notional
-            delta = delta.where(~small, 0.0)
-        return self.current_weights + delta, float((wanted - delta).abs().sum())
+            small = (np.abs(delta) * market_value) < self.min_trade_notional
+            delta = np.where(small, 0.0, delta)
+        return current + delta, self._skipna_sum(np.abs(wanted - delta))
 
     def run_backtest(self) -> Dict[str, pd.DataFrame]:
         self._compute_pipeline()
@@ -443,9 +482,6 @@ class BacktestEngine:
                 f"Insufficient history ({len(self.dates)} dates) for optimizer window_size={min_start_index}."
             )
 
-        trading_dates = self.dates[min_start_index:]
-        start_date = self.dates[min_start_index - 1]
-        self.account_value.loc[start_date] = self.initial_capital
         rebalancer = Rebalancer(self.config)
         exec_models, fund_models = self._split_execution_and_funding_models(self.config.cost_model)
 
@@ -455,224 +491,306 @@ class BacktestEngine:
             and freq_raw.strip().lower() in {"month_end", "monthly", "m", "me", "1m", "quarter_end", "quarterly", "q", "qe", "1q"}
         )
 
-        # Consecutive missing-price streak per asset (causal: streak at t uses prices <= t)
-        px_na = self.prices.reindex(self.dates).isna()
-        grp = (~px_na).cumsum()
-        stale_streak = pd.DataFrame(
-            {c: px_na[c].astype(int).groupby(grp[c]).cumsum() for c in px_na.columns}, index=px_na.index
-        ).reindex(columns=self.assets)
+        # ------------------------------------------------------------------------------------------
+        # The bar loop runs on NumPy arrays: every per-bar input is extracted once into an
+        # (n_dates, n_assets) matrix and portfolio state lives in plain arrays / floats. pandas objects
+        # are only built on rebalance bars, for the optimizer and the cost models.
+        # ------------------------------------------------------------------------------------------
+        dates = self.dates
+        assets = self.assets
+        n_dates, n_assets = len(dates), len(assets)
+        date_list = list(dates)
+        next_open = self.fill == "next_open"
 
-        self.frozen_weight = pd.Series(np.nan, index=self.dates, dtype=float)
-        self.unfilled_turnover = pd.Series(np.nan, index=self.dates, dtype=float)
+        prices_wide = self._aligned(self.prices)
+        px_isna = prices_wide.isna().to_numpy()
+        px_notna = ~px_isna
+        ret_notna = self._aligned(self.returns).notna().to_numpy()
+        ret_any_notna = ret_notna.any(axis=1)
+        sig_notna = self._aligned(self.signals).notna().to_numpy()
+        raw_rets = self._float_matrix(self.returns)
+        bar_rets_m = np.where(np.isfinite(raw_rets), raw_rets, 0.0)
+        del raw_rets
+        fund_m = None
+        if self._has_pipeline_funding:
+            raw_fund = self._float_matrix(self.funding_rate)
+            fund_m = np.where(np.isfinite(raw_fund), raw_fund, 0.0)
+            del raw_fund
+        zero_row = np.zeros(n_assets, dtype=float)
+        adv_m = self._float_matrix(self.adv) if self.adv is not None else None
+        tradable_m = self._aligned(self.tradable).to_numpy(dtype=bool) if self.tradable is not None else None
+
+        # Split of each bar return into the part earned before the fill and the part earned after it
+        pre_rets_m = None
+        post_rets_m = bar_rets_m
+        open_isna = None
+        if next_open:
+            open_m = self._float_matrix(self.opens)
+            open_isna = np.isnan(open_m)
+            with np.errstate(all="ignore"):
+                intraday = self._float_matrix(self.prices) / np.where(open_m > 0.0, open_m, np.nan) - 1.0
+                intraday[~np.isfinite(intraday)] = np.nan
+                post_rets_m = np.where((1.0 + intraday) > 1e-12, intraday, 0.0)
+                pre_rets_m = (1.0 + bar_rets_m) / (1.0 + post_rets_m) - 1.0
+                pre_rets_m[np.isnan(pre_rets_m)] = 0.0
+            del open_m, intraday
+
+        # Consecutive missing-price streak per asset (causal: streak at t uses prices <= t)
+        row_pos = np.arange(n_dates, dtype=np.int32)[:, None]
+        last_priced = np.maximum.accumulate(np.where(px_isna, np.int32(-1), row_pos), axis=0)
+        stale_streak = np.where(px_isna, row_pos - last_priced, np.int32(0))
+        del last_priced
+        stale_any = px_isna.any(axis=1)
+
+        account_value = np.full(n_dates, np.nan)
+        portfolio_return = np.full(n_dates, np.nan)
+        gross_return = np.full(n_dates, np.nan)
+        pnl = np.full(n_dates, np.nan)
+        funding_pnl = np.full(n_dates, np.nan)
+        costs = np.full(n_dates, np.nan)
+        turnover = np.full(n_dates, np.nan)
+        frozen_weight = np.full(n_dates, np.nan)
+        unfilled_turnover = np.full(n_dates, np.nan)
+        weights_m = np.full((n_dates, n_assets), np.nan)
+        target_weights_m = np.full((n_dates, n_assets), np.nan)
+        account_value[min_start_index - 1] = self.initial_capital
+
         failures: Dict[pd.Timestamp, str] = {}
         opt_warnings: Dict[pd.Timestamp, str] = {}
         delistings: List[dict] = []
         n_rebalances = 0
         max_frozen_streak = 0
+        has_trade_limits = self.max_participation is not None or self.min_trade_notional > 0.0
+        skipna_sum = self._skipna_sum
 
-        for i, date_t in enumerate(trading_dates, start=min_start_index):
-            date_t_minus_1 = self.dates[i - 1]
-            sig_pos = i - 1 - self.signal_lag
-            signal_series = (
-                self.signals.loc[self.dates[sig_pos]]
-                if sig_pos >= 0
-                else pd.Series(np.nan, index=self.assets, dtype=float)
-            )
-            prev_prices = self.prices.loc[date_t_minus_1]
-            prev_mv = self.market_value
+        mv = self.market_value
+        w = np.zeros(n_assets, dtype=float)
 
-            if self.market_value <= 1e-12:
-                self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
-                self.account_value.loc[date_t] = 0.0
-                self.weights.loc[date_t] = self.current_weights
-                self.target_weights_df.loc[date_t] = self.current_weights
-                self.portfolio_return.loc[date_t] = 0.0
-                self.gross_return.loc[date_t] = 0.0
-                self.pnl.loc[date_t] = 0.0
-                self.funding_pnl.loc[date_t] = 0.0
-                self.costs.loc[date_t] = 0.0
-                self.turnover.loc[date_t] = 0.0
-                self.frozen_weight.loc[date_t] = 0.0
-                self.unfilled_turnover.loc[date_t] = 0.0
-                continue
+        try:
+            for i in range(min_start_index, n_dates):
+                prev = i - 1
+                prev_mv = mv
 
-            # Step 0: split the bar return into the part earned before the fill and the part earned after it
-            bar_rets = (
-                self.returns.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-            )
-            if self.fill == "next_open":
-                open_t = self.opens.loc[date_t].reindex(self.assets)
-                close_t = self.prices.loc[date_t].reindex(self.assets)
-                intraday = (close_t / open_t.where(open_t > 0.0) - 1.0).replace([np.inf, -np.inf], np.nan)
-                post_rets = intraday.where((1.0 + intraday) > 1e-12).fillna(0.0)
-                pre_rets = ((1.0 + bar_rets) / (1.0 + post_rets) - 1.0).fillna(0.0)
-                exec_prices = open_t
-            else:
-                pre_rets = pd.Series(0.0, index=self.assets, dtype=float)
-                post_rets = bar_rets
-                exec_prices = prev_prices
+                if mv <= 1e-12:
+                    w = np.zeros(n_assets, dtype=float)
+                    account_value[i] = 0.0
+                    weights_m[i] = 0.0
+                    target_weights_m[i] = 0.0
+                    portfolio_return[i] = 0.0
+                    gross_return[i] = 0.0
+                    pnl[i] = 0.0
+                    funding_pnl[i] = 0.0
+                    costs[i] = 0.0
+                    turnover[i] = 0.0
+                    frozen_weight[i] = 0.0
+                    unfilled_turnover[i] = 0.0
+                    continue
 
-            # Written-off (delisted) positions: missing price for more than `max_stale_bars` bars
-            streak_prev = stale_streak.loc[date_t_minus_1]
-            held = self.current_weights.abs() > 1e-12
-            if held.any():
-                max_frozen_streak = max(max_frozen_streak, int(streak_prev[held].max()))
-            self.frozen_weight.loc[date_t] = float(self.current_weights[held & (streak_prev > 0)].abs().sum())
-            write_off = pd.Series(False, index=self.assets)
-            if self.max_stale_bars is not None:
-                write_off = held & (streak_prev > self.max_stale_bars)
-                if write_off.any():
-                    pre_rets = pre_rets.where(~write_off, 0.0)
-                    post_rets = post_rets.where(~write_off, self.delisting_return)
-                    for a_name in self.assets[write_off.to_numpy()]:
-                        delistings.append(
-                            {"date": date_t, "asset": a_name, "weight": float(self.current_weights[a_name]),
-                             "return": self.delisting_return}
-                        )
+                # Step 0: returns earned before the fill (overnight, next-open fills only) and after it
+                pre_rets = pre_rets_m[i] if next_open else None
+                post_rets = post_rets_m[i]
 
-            # Step 0b: pre-fill drift (overnight return when filling at the next open)
-            pre_gross = float((self.current_weights * pre_rets).sum())
-            if pre_gross != 0.0:
-                pre_denom = 1.0 + pre_gross
-                self.market_value = max(self.market_value * pre_denom, 0.0)
-                if pre_denom > 1e-12 and self.market_value > 1e-12:
-                    self.current_weights = (self.current_weights * (1.0 + pre_rets)) / pre_denom
-                else:
-                    self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
+                # Written-off (delisted) positions: missing price for more than `max_stale_bars` bars
+                write_off = None
+                frozen_w = 0.0
+                if stale_any[prev]:
+                    held = np.abs(w) > 1e-12
+                    if held.any():
+                        streak_prev = stale_streak[prev]
+                        max_frozen_streak = max(max_frozen_streak, int(streak_prev[held].max()))
+                        frozen_w = skipna_sum(np.abs(w[held & (streak_prev > 0)]))
+                        if self.max_stale_bars is not None:
+                            stale_out = held & (streak_prev > self.max_stale_bars)
+                            if stale_out.any():
+                                write_off = stale_out
+                                if next_open:
+                                    pre_rets = np.where(write_off, 0.0, pre_rets)
+                                post_rets = np.where(write_off, self.delisting_return, post_rets)
+                                for k in np.flatnonzero(write_off):
+                                    delistings.append(
+                                        {"date": date_list[i], "asset": assets[k], "weight": float(w[k]),
+                                         "return": self.delisting_return}
+                                    )
+                frozen_weight[i] = frozen_w
 
-            # Step 1: Rebalance decision (if optimizer/rebalance fails, carry held weights forward so market P&L still accrues!)
-            target_weights = self.current_weights.copy()
-            execution_cost = 0.0
-            daily_to = 0.0
-            unfilled = 0.0
-            try:
-                fit_start_index = i - min_start_index
-                lookback_returns = self.returns.loc[self.dates[fit_start_index] : date_t_minus_1]
-                sched_date = date_t_minus_1 if is_period_end_freq else date_t
+                # Step 0b: pre-fill drift (overnight return when filling at the next open)
+                pre_gross = 0.0
+                if next_open:
+                    pre_gross = skipna_sum(w * pre_rets)
+                    if pre_gross != 0.0:
+                        pre_denom = 1.0 + pre_gross
+                        mv = max(mv * pre_denom, 0.0)
+                        if pre_denom > 1e-12 and mv > 1e-12:
+                            w = (w * (1.0 + pre_rets)) / pre_denom
+                        else:
+                            w = np.zeros(n_assets, dtype=float)
 
-                if self.market_value > 1e-12 and ((i == min_start_index) or rebalancer.is_rebalance_day(sched_date, self.dates)):
-                    n_rebalances += 1
-                    for em in exec_models:
-                        if hasattr(em, "update_market_state"):
-                            em.update_market_state(date=date_t_minus_1)
-
-                    prev_rets = self.returns.loc[date_t_minus_1]
-                    # Freeze held positions that have missing/untradable execution prices
-                    frozen_mask = exec_prices.isna() & (self.current_weights.abs() > 1e-12)
-                    frozen_weights = self.current_weights.loc[frozen_mask]
-                    tradable_mask = (
-                        exec_prices.notna()
-                        & prev_prices.notna()
-                        & signal_series.notna()
-                        & (prev_rets.notna() if prev_rets.notna().any() else True)
-                    )
-                    if self.tradable is not None:
-                        tradable_mask = tradable_mask & self.tradable.loc[date_t_minus_1].reindex(self.assets).fillna(False)
-                    tradable_cols = self.assets[tradable_mask]
-
-                    if len(tradable_cols) == 0:
-                        target_weights = pd.Series(0.0, index=self.assets, dtype=float)
-                        if frozen_mask.any():
-                            target_weights.loc[frozen_mask] = frozen_weights
-                    else:
-                        active_lookback = lookback_returns[tradable_cols]
-                        active_signals = signal_series.reindex(tradable_cols)
-                        active_curr_w = self.current_weights.reindex(tradable_cols).fillna(0.0)
-                        with warnings.catch_warnings(record=True) as caught:
-                            warnings.simplefilter("always")
-                            self.config.optimizer.fit(active_lookback)
-                            raw_tw = self.config.optimizer.transform(active_signals, active_curr_w)
-                        if caught:
-                            opt_warnings[date_t] = " | ".join(str(w.message) for w in caught)
-                            for w in caught:
-                                warnings.warn(w.message, w.category, stacklevel=2)
-                        target_weights = (
-                            raw_tw.reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-                        )
-                        if frozen_mask.any():
-                            avail_scale = max(0.0, 1.0 - float(frozen_weights.abs().sum()))
-                            target_weights = target_weights * avail_scale
-                            target_weights.loc[frozen_mask] = frozen_weights
-
-                    if self.max_participation is not None or self.min_trade_notional > 0.0:
-                        target_weights, unfilled = self._apply_trade_limits(target_weights, date_t_minus_1)
-
-                    raw_exec_cost = sum(
-                        float(
-                            m.compute_cost(
-                                current_weights=self.current_weights,
-                                target_weights=target_weights,
-                                prices=exec_prices,
-                                portfolio_value=self.market_value,
-                            )
-                        )
-                        for m in exec_models
-                    )
-                    if not np.isfinite(float(raw_exec_cost)):
-                        raise FloatingPointError(f"Non-finite execution cost ({raw_exec_cost}).")
-                    execution_cost = min(max(float(raw_exec_cost), 0.0), self.market_value)
-                    daily_to = float((target_weights - self.current_weights).abs().sum())
-            except Exception as exc:
-                if self.strict:
-                    raise
-                failures[date_t] = f"{type(exc).__name__}: {exc}"
-                if self.verbose:
-                    print(f"\nWarning on date {date_t} during rebalance: {exc}. Carrying held weights forward.")
-                target_weights = self.current_weights.copy()
+                # Step 1: Rebalance decision (if optimizer/rebalance fails, carry held weights forward so market P&L still accrues!)
+                target = w
                 execution_cost = 0.0
                 daily_to = 0.0
                 unfilled = 0.0
+                try:
+                    sched_date = date_list[prev] if is_period_end_freq else date_list[i]
+                    if mv > 1e-12 and ((i == min_start_index) or rebalancer.is_rebalance_day(sched_date, dates)):
+                        n_rebalances += 1
+                        date_prev = date_list[prev]
+                        for em in exec_models:
+                            if hasattr(em, "update_market_state"):
+                                em.update_market_state(date=date_prev)
 
-            # Step 2: Deduct pure execution costs and accrue market + per-bar funding P&L
-            mv_after_cost = max(self.market_value - execution_cost, 0.0)
-            self.current_weights = target_weights
-            self.target_weights_df.loc[date_t] = target_weights
+                        # Freeze held positions that have missing/untradable execution prices
+                        exec_isna = open_isna[i] if next_open else px_isna[prev]
+                        frozen_mask = exec_isna & (np.abs(w) > 1e-12)
+                        any_frozen = bool(frozen_mask.any())
+                        sig_pos = prev - self.signal_lag
+                        if sig_pos >= 0:
+                            tradable_mask = ~exec_isna & px_notna[prev] & sig_notna[sig_pos]
+                            if ret_any_notna[prev]:
+                                tradable_mask &= ret_notna[prev]
+                            if tradable_m is not None:
+                                tradable_mask &= tradable_m[prev]
+                            active_pos = np.flatnonzero(tradable_mask)
+                        else:
+                            active_pos = np.empty(0, dtype=np.intp)
 
-            asset_rets = post_rets
-            fund_rates = (
-                self.funding_rate.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+                        if len(active_pos) == 0:
+                            target = np.zeros(n_assets, dtype=float)
+                            if any_frozen:
+                                target[frozen_mask] = w[frozen_mask]
+                        else:
+                            tradable_cols = assets[active_pos]
+                            lookback_returns = self.returns.loc[date_list[i - min_start_index] : date_prev]
+                            active_lookback = lookback_returns[tradable_cols]
+                            active_signals = self.signals.loc[date_list[sig_pos]].reindex(tradable_cols)
+                            curr_active = w[active_pos]
+                            if np.isnan(curr_active).any():
+                                curr_active = np.where(np.isnan(curr_active), 0.0, curr_active)
+                            active_curr_w = pd.Series(curr_active, index=tradable_cols, dtype=float)
+                            with warnings.catch_warnings(record=True) as caught:
+                                warnings.simplefilter("always")
+                                self.config.optimizer.fit(active_lookback)
+                                raw_tw = self.config.optimizer.transform(active_signals, active_curr_w)
+                            if caught:
+                                opt_warnings[date_list[i]] = " | ".join(str(cw.message) for cw in caught)
+                                for cw in caught:
+                                    warnings.warn(cw.message, cw.category, stacklevel=2)
+                            if isinstance(raw_tw, pd.Series) and raw_tw.index.equals(tradable_cols):
+                                target = np.zeros(n_assets, dtype=float)
+                                target[active_pos] = raw_tw.to_numpy(dtype=float, na_value=np.nan)
+                            else:
+                                target = raw_tw.reindex(assets).to_numpy(dtype=float, na_value=np.nan)
+                            target = np.where(np.isfinite(target), target, 0.0)
+                            if any_frozen:
+                                frozen_weights = w[frozen_mask]
+                                avail_scale = max(0.0, 1.0 - skipna_sum(np.abs(frozen_weights)))
+                                target = target * avail_scale
+                                target[frozen_mask] = frozen_weights
+
+                        if has_trade_limits:
+                            target, unfilled = self._apply_trade_limits(
+                                target, w, adv_m[prev] if adv_m is not None else None, mv
+                            )
+
+                        raw_exec_cost = 0.0
+                        if exec_models:
+                            curr_s = pd.Series(w, index=assets, dtype=float)
+                            target_s = pd.Series(target, index=assets, dtype=float)
+                            exec_prices = (
+                                self.opens.loc[date_list[i]].reindex(assets) if next_open else self.prices.loc[date_prev]
+                            )
+                            raw_exec_cost = sum(
+                                float(
+                                    m.compute_cost(
+                                        current_weights=curr_s,
+                                        target_weights=target_s,
+                                        prices=exec_prices,
+                                        portfolio_value=mv,
+                                    )
+                                )
+                                for m in exec_models
+                            )
+                        if not np.isfinite(float(raw_exec_cost)):
+                            raise FloatingPointError(f"Non-finite execution cost ({raw_exec_cost}).")
+                        execution_cost = min(max(float(raw_exec_cost), 0.0), mv)
+                        daily_to = skipna_sum(np.abs(target - w))
+                except Exception as exc:
+                    if self.strict:
+                        raise
+                    failures[date_list[i]] = f"{type(exc).__name__}: {exc}"
+                    if self.verbose:
+                        print(f"\nWarning on date {date_list[i]} during rebalance: {exc}. Carrying held weights forward.")
+                    target = w
+                    execution_cost = 0.0
+                    daily_to = 0.0
+                    unfilled = 0.0
+
+                # Step 2: Deduct pure execution costs and accrue market + per-bar funding P&L
+                mv_after_cost = max(mv - execution_cost, 0.0)
+                w = target
+                target_weights_m[i] = target
+
+                price_ret = skipna_sum(w * post_rets)
+                col_fund_ret = skipna_sum(-w * (fund_m[i] if fund_m is not None else zero_row))
+                model_fund_cost = 0.0
+                if fund_models and not self._has_pipeline_funding and mv_after_cost > 1e-12:
+                    held_s = pd.Series(w, index=assets, dtype=float)
+                    prev_prices = self.prices.loc[date_list[prev]]
+                    for fm in fund_models:
+                        if hasattr(fm, "update_market_state"):
+                            fm.update_market_state(date=date_list[i])
+                        c_fm = float(fm.compute_cost(held_s, held_s, prev_prices, mv_after_cost))
+                        if np.isfinite(c_fm):
+                            model_fund_cost += c_fm
+                model_fund_ret = (-model_fund_cost / mv_after_cost) if mv_after_cost > 1e-12 else 0.0
+
+                fund_ret = col_fund_ret + model_fund_ret
+                post_gross = price_ret + fund_ret
+                gross_ret = (1.0 + pre_gross) * (1.0 + post_gross) - 1.0
+                trading_pnl = mv_after_cost * post_gross
+                fund_dollar = mv_after_cost * fund_ret
+
+                mv = max(mv_after_cost + trading_pnl, 0.0)
+                net_pnl = mv - prev_mv
+                net_ret = (mv / prev_mv - 1.0) if prev_mv > 1e-12 else 0.0
+
+                denom = 1.0 + post_gross
+                if denom > 1e-12 and mv > 1e-12:
+                    w = (w * (1.0 + post_rets)) / denom
+                else:
+                    w = np.zeros(n_assets, dtype=float)
+                if write_off is not None:
+                    # Residual value of written-off positions is realised as cash
+                    w = np.where(write_off, 0.0, w)
+
+                portfolio_return[i] = net_ret
+                gross_return[i] = gross_ret
+                pnl[i] = net_pnl
+                funding_pnl[i] = fund_dollar
+                account_value[i] = mv
+                weights_m[i] = w
+                costs[i] = execution_cost
+                turnover[i] = daily_to
+                unfilled_turnover[i] = unfilled
+        finally:
+            # Publish state as pandas objects (also after a strict-mode error, so the partial run can be inspected)
+            self.market_value = mv
+            self.current_weights = pd.Series(w, index=assets, dtype=float)
+            self.portfolio_return = pd.Series(portfolio_return, index=dates, dtype=float)
+            self.gross_return = pd.Series(gross_return, index=dates, dtype=float)
+            self.pnl = pd.Series(pnl, index=dates, dtype=float)
+            self.funding_pnl = pd.Series(funding_pnl, index=dates, dtype=float)
+            self.account_value = pd.Series(account_value, index=dates, dtype=float)
+            # Column-major copies give the frames the same memory layout as frames filled row by row with
+            # `.loc`, so reductions such as `weights.sum(axis=1)` add in the same order as before.
+            self.weights = pd.DataFrame(np.asfortranarray(weights_m), index=dates, columns=assets, copy=False)
+            self.target_weights_df = pd.DataFrame(
+                np.asfortranarray(target_weights_m), index=dates, columns=assets, copy=False
             )
-
-            price_ret = float((self.current_weights * asset_rets).sum())
-            col_fund_ret = float((-self.current_weights * fund_rates).sum())
-            model_fund_cost = 0.0
-            if fund_models and not self._has_pipeline_funding and mv_after_cost > 1e-12:
-                for fm in fund_models:
-                    if hasattr(fm, "update_market_state"):
-                        fm.update_market_state(date=date_t)
-                    c_fm = float(fm.compute_cost(self.current_weights, self.current_weights, prev_prices, mv_after_cost))
-                    if np.isfinite(c_fm):
-                        model_fund_cost += c_fm
-            model_fund_ret = (-model_fund_cost / mv_after_cost) if mv_after_cost > 1e-12 else 0.0
-
-            fund_ret = col_fund_ret + model_fund_ret
-            post_gross = price_ret + fund_ret
-            gross_ret = (1.0 + pre_gross) * (1.0 + post_gross) - 1.0
-            trading_pnl = mv_after_cost * post_gross
-            fund_dollar = mv_after_cost * fund_ret
-
-            self.market_value = max(mv_after_cost + trading_pnl, 0.0)
-            net_pnl = self.market_value - prev_mv
-            net_ret = (self.market_value / prev_mv - 1.0) if prev_mv > 1e-12 else 0.0
-
-            denom = 1.0 + post_gross
-            if denom > 1e-12 and self.market_value > 1e-12:
-                self.current_weights = (self.current_weights * (1.0 + asset_rets)) / denom
-            else:
-                self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
-            if write_off.any():
-                # Residual value of written-off positions is realised as cash
-                self.current_weights = self.current_weights.where(~write_off, 0.0)
-
-            self.portfolio_return.loc[date_t] = net_ret
-            self.gross_return.loc[date_t] = gross_ret
-            self.pnl.loc[date_t] = net_pnl
-            self.funding_pnl.loc[date_t] = fund_dollar
-            self.account_value.loc[date_t] = self.market_value
-            self.weights.loc[date_t] = self.current_weights
-            self.costs.loc[date_t] = execution_cost
-            self.turnover.loc[date_t] = daily_to
-            self.unfilled_turnover.loc[date_t] = unfilled
+            self.costs = pd.Series(costs, index=dates, dtype=float)
+            self.turnover = pd.Series(turnover, index=dates, dtype=float)
+            self.frozen_weight = pd.Series(frozen_weight, index=dates, dtype=float)
+            self.unfilled_turnover = pd.Series(unfilled_turnover, index=dates, dtype=float)
 
         self.results["account_value"] = self.account_value.dropna()
         self.results["returns"] = self.portfolio_return.dropna()

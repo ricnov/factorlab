@@ -1,4 +1,8 @@
+import numpy as np
 import pandas as pd
+
+_ONE_DAY = pd.Timedelta(days=1)
+_ONE_BDAY = pd.tseries.offsets.BDay(1)
 
 
 class Rebalancer:
@@ -26,6 +30,16 @@ class Rebalancer:
             'saturday': 5,
             'sunday': 6,
         }
+        self._weekend_cache = None
+
+    def _has_weekend_bar(self, dates: pd.Index, start: int, stop: int) -> bool:
+        """True if any of `dates[start:stop]` falls on a weekend (the day-of-week array is cached per index)."""
+        if isinstance(dates, pd.DatetimeIndex):
+            cache = self._weekend_cache
+            if cache is None or cache[0] is not dates:
+                cache = self._weekend_cache = (dates, np.asarray(dates.day_of_week) >= 5)
+            return bool(cache[1][start:stop].any())
+        return any(pd.Timestamp(d).day_of_week >= 5 for d in dates[start:stop])
 
     def is_rebalance_day(self, date_t: pd.Timestamp, dates: pd.Index) -> bool:
         """Determines if a rebalance should occur on the given date based on config."""
@@ -87,8 +101,8 @@ class Rebalancer:
 
             if f in {'month_end', 'monthly', 'm', 'me', '1m'}:
                 trail_start = max(0, current_index - 13)
-                has_weekends = any(pd.Timestamp(d).day_of_week >= 5 for d in dates[trail_start : current_index + 1])
-                step = pd.Timedelta(days=1) if has_weekends else pd.tseries.offsets.BDay(1)
+                has_weekends = self._has_weekend_bar(dates, trail_start, current_index + 1)
+                step = _ONE_DAY if has_weekends else _ONE_BDAY
                 expected_next = date_t + step
                 if date_t.month != expected_next.month:
                     return True
@@ -101,8 +115,8 @@ class Rebalancer:
 
             if f in {'quarter_end', 'quarterly', 'q', 'qe', '1q'}:
                 trail_start = max(0, current_index - 13)
-                has_weekends = any(pd.Timestamp(d).day_of_week >= 5 for d in dates[trail_start : current_index + 1])
-                step = pd.Timedelta(days=1) if has_weekends else pd.tseries.offsets.BDay(1)
+                has_weekends = self._has_weekend_bar(dates, trail_start, current_index + 1)
+                step = _ONE_DAY if has_weekends else _ONE_BDAY
                 expected_next = date_t + step
                 if (date_t.month in (3, 6, 9, 12)) and (date_t.month != expected_next.month):
                     return True

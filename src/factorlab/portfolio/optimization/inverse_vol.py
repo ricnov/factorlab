@@ -79,5 +79,5 @@ class InverseVolatility(PortfolioOptimizerBase):
         if signals is None:
             return ivp_s
 
-        sig = signals.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        sig = self._signals_on(signals, assets)
         return sig * ivp_s

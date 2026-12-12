@@ -25,6 +25,14 @@ class SignalWeighted(PortfolioOptimizerBase):
         """
         Gathers necessary information (asset names, optional cov_matrix for vol_target) for weight calculation.
         """
+        if self.vol_target is None:
+            # Only the asset names are needed: every column with at least one finite return
+            values = returns.to_numpy(dtype=float, na_value=np.nan)
+            return {
+                'assets': returns.columns[np.isfinite(values).any(axis=0)].tolist(),
+                'cov_matrix': None,
+            }
+
         clean_ret = returns.astype(float).replace([np.inf, -np.inf], np.nan).dropna(axis=1, how='all')
         assets = clean_ret.columns.tolist()
         cov_matrix = None
@@ -64,7 +72,7 @@ class SignalWeighted(PortfolioOptimizerBase):
         if signals is None:
             return pd.Series(1.0 / len(assets), index=assets, dtype=float)
 
-        sig = signals.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        sig = self._signals_on(signals, assets)
         denom = float(sig.abs().sum())
         if denom <= 1e-15:
             return pd.Series(0.0, index=assets, dtype=float)

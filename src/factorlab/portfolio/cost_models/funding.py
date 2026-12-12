@@ -5,7 +5,7 @@ from typing import Optional, Union
 import numpy as np
 import pandas as pd
 
-from factorlab.portfolio.cost_models.base import CostModelBase
+from factorlab.portfolio.cost_models.base import CostModelBase, skipna_sum, values_on
 
 
 class FundingCostModel(CostModelBase):
@@ -44,7 +44,7 @@ class FundingCostModel(CostModelBase):
             prior = self.rates.loc[:date]
             self._current_rates = prior.iloc[-1] if not prior.empty else pd.Series(dtype=float)
 
-    def _resolve_rates(self, assets: pd.Index, prices: Optional[pd.Series]) -> pd.Series:
+    def _resolve_rate_values(self, assets: pd.Index, prices: Optional[pd.Series]) -> np.ndarray:
         source = self._current_rates
         if source is None:
             if isinstance(self.rates, pd.DataFrame):
@@ -58,11 +58,14 @@ class FundingCostModel(CostModelBase):
                 source = self.rates
 
         if source is None:
-            return pd.Series(self.default_rate, index=assets, dtype=float)
+            return np.full(len(assets), self.default_rate, dtype=float)
         if np.isscalar(source):
-            val = float(source) if np.isfinite(source) else self.default_rate
-            return pd.Series(val, index=assets, dtype=float)
-        return source.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(self.default_rate)
+            return np.full(len(assets), float(source) if np.isfinite(source) else self.default_rate, dtype=float)
+        raw = values_on(source, assets)
+        return np.where(np.isfinite(raw), raw, self.default_rate)
+
+    def _resolve_rates(self, assets: pd.Index, prices: Optional[pd.Series]) -> pd.Series:
+        return pd.Series(self._resolve_rate_values(assets, prices), index=assets, dtype=float)
 
     def compute_cost(
         self,
@@ -73,10 +76,10 @@ class FundingCostModel(CostModelBase):
     ) -> float:
         if portfolio_value <= 0.0:
             return 0.0
-        w = target_weights.astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-        r = self._resolve_rates(w.index, prices)
+        w = target_weights.to_numpy(dtype=float, na_value=np.nan)
+        w = np.where(np.isfinite(w), w, 0.0)
+        r = self._resolve_rate_values(target_weights.index, prices)
         if self.mode == "perpetual":
-            return float((w * r).sum() * float(portfolio_value))
-        short_exposure = (-w).clip(lower=0.0)
-        return float((short_exposure * r.clip(lower=0.0)).sum() * float(portfolio_value))
-
+            return float(skipna_sum(w * r) * float(portfolio_value))
+        short_exposure = np.where(-w >= 0.0, -w, 0.0)
+        return float(skipna_sum(short_exposure * np.where(np.isnan(r) | (r >= 0.0), r, 0.0)) * float(portfolio_value))
