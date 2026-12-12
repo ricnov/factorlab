@@ -1,5 +1,3 @@
-![](factorlab_logo.jpeg)
-
 # FactorLab
 
 **FactorLab** is an institutional-grade, leakage-free Python quantitative research, portfolio optimization, and event-driven backtesting library for multi-asset (equities, ETFs, macro/rates, FX) and digital-asset markets.
