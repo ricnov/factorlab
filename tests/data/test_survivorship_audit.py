@@ -150,7 +150,9 @@ def test_a_report_in_attrs_does_not_slow_the_panel_down():
 
     panel.attrs["survivorship"] = report
     panel.attrs["split_events"] = events
-    derived = (panel["close"] * 2.0).groupby(level=0).mean()
+    # A frame selection, not panel["close"]: pandas 2 caches a column the first time it is read, together
+    # with the attrs the frame had at that moment.
+    derived = (panel[["close"]] * 2.0).groupby(level=0).mean()
     assert derived.attrs["survivorship"] is report and derived.attrs["split_events"] is events
     # Combining two panels compares their attrs with ==; that must not raise.
     assert len(pd.concat([panel, panel])) == 2 * len(panel)

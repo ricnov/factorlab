@@ -334,7 +334,9 @@ def _extract_pit_statement_series(
     if raw.empty:
         return pd.Series(np.nan, index=trading_dates, dtype=float)
 
-    dt_idx = pd.to_datetime(raw.index).tz_localize(None)
+    # Rebuilt from plain values so the index carries no frequency: pandas 2 cannot group on a
+    # regular index that runs newest first ("ndarray is not C-contiguous").
+    dt_idx = pd.DatetimeIndex(pd.to_datetime(raw.index).tz_localize(None).to_numpy())
     s_fiscal = pd.Series(raw.to_numpy(dtype=float), index=dt_idx).groupby(level=0).last().sort_index()
     s_fiscal = _shares_on_current_split_basis(s_fiscal, splits)
     if quarterly_sum_k > 1 and len(s_fiscal) >= quarterly_sum_k:

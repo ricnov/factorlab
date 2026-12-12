@@ -385,7 +385,10 @@ class _SyntheticTicker:
             # Yahoo serves only the last four fiscal years and the last five quarters.
             data = data.tail(4 if annual else 5)
         out = data.rename(columns={v: k for k, v in rows.items()}).T
-        return out[sorted(out.columns, reverse=True)]
+        out = out[sorted(out.columns, reverse=True)]
+        # Like Yahoo's tables: plain dates, newest first, no name and no frequency on the columns.
+        out.columns = pd.DatetimeIndex(out.columns.to_numpy())
+        return out
 
     @property
     def balance_sheet(self) -> pd.DataFrame:
