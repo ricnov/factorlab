@@ -30,8 +30,8 @@ Result of the default run (760 days, 150 stocks, seed 1, 504-day window; about 1
 
                                  random long-short portfolios    minimum-variance portfolio        whole test period
                                      all   calm  shock  after       all   calm  shock  after     min-var vol  Mahalanobis
-    factor model                    0.98   1.01   1.25   0.69      0.97   0.98   1.28   0.68           21.1%         0.98
-    factor model, 10-day regime     1.00   1.01   1.06   0.92      0.97   0.98   1.07   0.90           21.1%         1.00
+    factor model                    0.98   1.01   1.25   0.69      0.96   0.97   1.26   0.66           21.3%         0.98
+    factor model, 10-day regime     1.00   1.01   1.06   0.92      0.96   0.97   1.06   0.86           21.3%         1.00
     sample                          1.23   1.01   1.82   0.87      1.86   1.46   2.90   1.24           26.7%         2.34
     Ledoit-Wolf                     1.22   1.01   1.80   0.86      1.73   1.38   2.67   1.15           24.5%         1.90
     QIS shrinkage                   1.22   1.00   1.81   0.86      1.61   1.28   2.48   1.10           23.7%         1.58
@@ -41,14 +41,14 @@ Result of the default run (760 days, 150 stocks, seed 1, 504-day window; about 1
 
                                           true tracking error         realised         expected    expected
                                           all   calm  shock  after          TE    active return          IR
-    factor risk model                    4.0%   4.1%   5.2%   2.8%        4.0%            12.1%        2.99
+    factor risk model                    4.0%   4.1%   5.2%   2.8%        3.9%            12.1%        3.00
     factor risk model, 10-day regime     4.1%   4.1%   4.5%   3.7%        4.0%            12.1%        2.99
     Ledoit-Wolf covariance               5.1%   4.1%   7.6%   3.6%        4.8%            13.0%        2.56
 
 What it shows:
 
 - Calm market. Every forecast is calibrated on random portfolios. Only the factor model is calibrated on
-  the minimum-variance portfolio (0.98); the rolling windows under-predict its risk by 28% to 46%, because
+  the minimum-variance portfolio (0.97); the rolling windows under-predict its risk by 28% to 46%, because
   a 150 x 150 matrix estimated from 504 days is too optimistic about the portfolio that is optimized on it
   (for the sample covariance theory gives 1 / (1 - 150/504) = 1.42). The factor model's minimum-variance
   portfolio is also the least risky: 21% against 24% to 27%.

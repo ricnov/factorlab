@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from factorlab.risk import factor_model as factor_model_module
 from factorlab.risk import (
     FactorRiskModel,
     RiskMetrics,
@@ -209,7 +210,8 @@ def test_pure_factor_portfolios_have_the_documented_exposures(market, model, cap
 # ---------------------------------------------------------------------------------------------------
 def test_risk_forecasts_are_calibrated_out_of_sample(market, model, wide, caps):
     card = evaluate_risk_model(model, wide, start=model.first_date(), caps=caps, n_random=50)
-    assert list(card.index) == ["equal_weight", "cap_weight", "random_long_only", "random_long_short", "min_variance"]
+    assert list(card.index) == ["equal_weight", "cap_weight", "random_long_only", "random_long_short",
+                                "eigenfactors_low", "eigenfactors_high", "min_variance"]
     n_dates = len(model.dates_) - 1 - model.dates_.get_loc(model.first_date())
     assert card.attrs["n_dates"] == n_dates and (card["n_obs"] == n_dates).all()
     assert card.attrs["mean_assets"] == 120
@@ -327,6 +329,116 @@ def test_shrinkage_of_one_removes_factor_correlations(market):
 
 
 # ---------------------------------------------------------------------------------------------------
+# Sampling error of the factor covariance: bounded noise correction and eigenfactor adjustment
+# ---------------------------------------------------------------------------------------------------
+def _smallest_kept_share(cov, reference):
+    """Smallest share of its variance under `reference` that any combination of factors keeps under `cov`."""
+    vals, vecs = np.linalg.eigh(reference)
+    whitened = vecs / np.sqrt(vals)
+    return float(np.linalg.eigvalsh(whitened.T @ cov @ whitened).min())
+
+
+def test_the_noise_correction_leaves_no_combination_of_factors_without_risk(monkeypatch):
+    # 12 industries of about 12 stocks each: industry returns are estimated with as much noise as signal.
+    # Without a market factor no combination of factors is redundant, so every one of them has risk.
+    panel, _ = simulate_factor_panel(n_dates=130, n_assets=150, n_industries=12, n_styles=3, seed=SEED)
+    options = dict(MODEL, market_factor=False, regime_half_life=None)
+    raw = FactorRiskModel(bias_correction=False, eigen_adjust=False, **options).fit(panel)
+    dates = raw.dates_[raw.dates_.get_loc(raw.first_date())::5]
+
+    def smallest_share(fitted):
+        return min(
+            _smallest_kept_share(fitted.factor_covariance(d).to_numpy(), raw.factor_covariance(d).to_numpy()) for d in dates
+        )
+
+    # the correction removes at most about 90% of the variance of the estimated factor returns, in any direction
+    assert smallest_share(FactorRiskModel(eigen_adjust=False, **options).fit(panel)) > 0.05
+    assert smallest_share(FactorRiskModel(**options).fit(panel)) > 0.05
+    # an unbounded correction is clipped at zero: some combinations of factors are then predicted to be
+    # riskless although their returns vary
+    monkeypatch.setattr(factor_model_module, "_bounded_noise", lambda base, noise: noise)
+    assert smallest_share(FactorRiskModel(eigen_adjust=False, **options).fit(panel)) < 1e-6
+
+
+def test_eigenfactor_adjustment_changes_correlations_not_volatilities(market, model):
+    plain = FactorRiskModel(eigen_adjust=False, **MODEL).fit(market[0])
+    assert plain.eigen_bias_ is None
+    bias = model.eigen_bias_
+    first, last = model.first_date(), model.dates_[-1]
+    assert bias.shape == (len(model.dates_), len(model.factors_)) and bias.columns.name == "rank"
+    assert bias.loc[:first].iloc[:-1].isna().all().all() and bias.loc[first:].notna().all().all()
+    # Sampling error spreads the eigenvalues of the correlations: small ones are too small and large ones
+    # too large, the more so the shorter the history. Rank 0 is the redundant combination of a model
+    # with a market factor and industries.
+    assert bias.loc[first, 1] > bias.loc[last, 1] + 0.05 and bias.loc[last, 1] > 1.02
+    assert bias.loc[first].iloc[-1] < 0.97 and bias.loc[last].iloc[-1] < 1.0
+    assert bias.loc[first:].min().min() > 1.0 / 3.0 - 1e-12 and bias.loc[first:].max().max() < 3.0 + 1e-12
+    for date in (first, model.dates_[250], last):
+        adjusted, raw = model.factor_covariance(date).to_numpy(), plain.factor_covariance(date).to_numpy()
+        assert np.allclose(np.diag(adjusted), np.diag(raw), rtol=1e-12, atol=0.0)   # every factor keeps its volatility
+        assert np.linalg.eigvalsh(adjusted).min() > 0.0
+        sd = np.sqrt(np.diag(raw))
+        spread = [np.linalg.eigvalsh(m / np.outer(sd, sd))[1:].std() for m in (adjusted, raw)]
+        assert spread[0] < 0.97 * spread[1]
+    # the regime adjustment is measured on single factors, so it is the same for both
+    assert model.regime_multiplier_.equals(plain.regime_multiplier_)
+
+
+def test_eigenfactor_adjustment_options(market, model):
+    panel = market[0]
+    date = model.dates_[-1]
+    simulated = model.eigen_bias_.loc[date].to_numpy()
+    plain = FactorRiskModel(eigen_adjust=False, **MODEL).fit(panel)
+
+    off = FactorRiskModel(eigen_scale=0.0, **MODEL).fit(panel)
+    assert (off.eigen_bias_.loc[date] == 1.0).all()
+    assert np.allclose(off.factor_covariance(date), plain.factor_covariance(date), rtol=1e-9, atol=1e-18)
+    half = FactorRiskModel(eigen_scale=0.5, **MODEL).fit(panel)
+    assert np.allclose(half.eigen_bias_.loc[date], 1.0 + 0.5 * (simulated - 1.0))
+    # a scale above 1 amplifies only the corrections that add risk
+    double = FactorRiskModel(eigen_scale=2.0, **MODEL).fit(panel)
+    assert np.allclose(double.eigen_bias_.loc[date], np.where(simulated > 1.0, 1.0 + 2.0 * (simulated - 1.0), simulated))
+
+    # the simulations are seeded: the same seed repeats the forecast, another one stays close to it
+    again = FactorRiskModel(**MODEL).fit(panel)
+    assert again.eigen_bias_.equals(model.eigen_bias_)
+    assert np.array_equal(again.factor_covariance(date).to_numpy(), model.factor_covariance(date).to_numpy())
+    other = FactorRiskModel(random_state=7, **MODEL).fit(panel)
+    assert not other.eigen_bias_.equals(model.eigen_bias_)
+    assert np.allclose(other.eigen_bias_.loc[date], simulated, atol=0.1)
+    coarse = FactorRiskModel(eigen_simulations=10, eigen_refresh=5, **MODEL).fit(panel)
+    assert np.allclose(coarse.eigen_bias_.loc[date], simulated, atol=0.15)
+
+    for bad in ({"eigen_scale": -0.1}, {"eigen_simulations": 0}, {"eigen_refresh": 0}, {"random_state": -1}):
+        with pytest.raises(ValueError, match="eigen_|random_state"):
+            FactorRiskModel(**MODEL, **bad)
+
+
+def test_eigenfactor_adjustment_removes_the_bias_of_hedged_factor_portfolios():
+    # 17 factors, scored from the 60th bar on: the correlations of the factors are estimated from few
+    # observations per parameter
+    panel, _ = simulate_factor_panel(n_dates=420, n_assets=200, n_industries=8, n_styles=8, seed=SEED)
+    wide = panel["ret"].unstack()
+    options = dict(style_factors=[f"style{k}" for k in range(8)], industry_col="industry", weight_col="mkt_cap")
+    bias = {}
+    for label, flag in (("adjusted", True), ("plain", False)):
+        fitted = FactorRiskModel(eigen_adjust=flag, **options).fit(panel)
+        bias[label] = evaluate_risk_model(fitted, wide, start=fitted.first_date(), step=2, n_random=20)["bias"]
+    adjusted, plain = bias["adjusted"], bias["plain"]
+    # the combinations of factors that look safest, and the portfolio an optimizer builds from them
+    assert plain["eigenfactors_low"] > 1.08
+    assert adjusted["eigenfactors_low"] < plain["eigenfactors_low"] - 0.05
+    assert adjusted["eigenfactors_low"] == pytest.approx(1.0, abs=0.15)
+    assert adjusted["min_variance"] < plain["min_variance"] - 0.03
+    assert adjusted["min_variance"] == pytest.approx(1.0, abs=0.12)
+    # the combinations that look riskiest are over-predicted without the adjustment
+    assert plain["eigenfactors_high"] < adjusted["eigenfactors_high"] < 1.05
+    # portfolios that are not chosen with the model do not depend on it
+    assert adjusted["equal_weight"] == pytest.approx(plain["equal_weight"], abs=0.04)
+    assert adjusted["random_long_short"] == pytest.approx(plain["random_long_short"], abs=0.01)
+
+
+# ---------------------------------------------------------------------------------------------------
 # Universe, missing data, listings and delistings
 # ---------------------------------------------------------------------------------------------------
 def test_estimation_universe_limits_the_regression_not_the_coverage(market, model, caps):
@@ -397,6 +509,62 @@ def test_new_listings_get_a_forecast_and_departed_assets_lose_it():
     assert final.shape == (92, 92) and np.linalg.eigvalsh(final.to_numpy()).min() > 0.0
     card = evaluate_risk_model(fitted, panel["ret"].unstack(), start=fitted.first_date(), n_random=20)
     assert card["bias"].between(0.8, 1.25).all()
+
+
+def _market_with_a_late_factor(kind, quiet=False):
+    """One factor starts on bar 150: 8 factors before, 9 after. Its first return is that of bar 151 (exposures are lagged)."""
+    panel, _ = simulate_factor_panel(n_dates=260, n_assets=150, n_industries=5, n_styles=3, seed=SEED)
+    panel = panel.copy()
+    dates = panel.index.get_level_values("date")
+    days = panel.index.levels[0]
+    if kind == "industry":      # the fifth industry is split off from the fourth
+        panel.loc[(dates < days[150]) & (panel["industry"] == "IND04"), "industry"] = "IND03"
+    else:                       # the third characteristic has no data yet
+        panel.loc[dates < days[150], "style2"] = np.nan
+    if quiet:                   # prices hardly move on the bar of the new factor's first return
+        panel.loc[dates == days[151], "ret"] *= 1e-6
+    return panel
+
+
+@pytest.mark.parametrize(
+    "kind, new, peers",
+    [("industry", "IND04", ["IND00", "IND01", "IND02", "IND03"]), ("style", "style2", ["style0", "style1"])],
+)
+def test_a_factor_that_starts_late_is_phased_in(kind, new, peers):
+    panel = _market_with_a_late_factor(kind, quiet=True)
+    fitted = FactorRiskModel(**MODEL).fit(panel)
+    days = fitted.dates_
+    assert fitted.factor_returns_[new].first_valid_index() == days[151]
+
+    def variances_and_correlations(bar):
+        cov = fitted.factor_covariance(days[bar])
+        var = pd.Series(np.diag(cov), index=cov.index)
+        return var, (cov / np.sqrt(np.outer(var, var)))[new].drop(new)
+
+    assert (fitted.factor_covariance(days[149])[new] == 0.0).all()
+    # as soon as assets load on it, the factor has the median variance of the established factors of its group
+    var, corr = variances_and_correlations(150)
+    assert var[new] == pytest.approx(var[peers].median(), rel=1e-9)
+    assert corr.abs().max() < 1e-9
+    # its own estimates take over in proportion to its history: 1/60 after the first return, half after 30
+    var, corr = variances_and_correlations(151)
+    assert var[new] == pytest.approx(59 / 60 * var[peers].median(), rel=1e-6)
+    assert corr.abs().max() < 1.001 / 60
+    assert variances_and_correlations(180)[1].abs().max() < 0.501
+
+    # The first return was almost zero. Taken as a variance forecast, it would make the next return look
+    # like a huge rise in volatility and the regime adjustment would rescale every factor for months.
+    for options in ({}, {"eigen_adjust": False}, {"bias_correction": False}, {"nw_lags": 2, "shrinkage": 0.2}):
+        other = FactorRiskModel(**MODEL, **options).fit(panel)
+        assert other.regime_multiplier_["factor"].iloc[150:].between(0.7, 1.5).all()
+        for bar in (150, 151, 152, 180, 210, 259):
+            assert np.linalg.eigvalsh(other.covariance(days[bar]).to_numpy()).min() > 0.0
+
+    # the portfolio that mimics the new factor has the right risk from its first day
+    mimic = pd.DataFrame({day: fitted.pure_factor_portfolios(day).loc[new] for day in days[150:]}).T.fillna(0.0)
+    card = evaluate_risk_model(fitted, panel["ret"].unstack(), start=days[150], portfolios={"new_factor": mimic}, n_random=10)
+    assert 0.85 < card.loc["new_factor", "bias"] < 1.25
+    assert card["bias"].between(0.75, 1.3).all()
 
 
 def test_dates_without_enough_assets_are_reported(market):
@@ -571,6 +739,40 @@ def test_scorecard_options(model, wide, caps):
         evaluate_risk_model(model, wide.stack())
     with pytest.raises(ValueError, match="models is empty"):
         compare_risk_models({}, wide)
+
+
+def test_scorecard_scores_eigenfactor_portfolios_of_factor_models(model, wide, caps):
+    start = wide.index[300]
+    card = evaluate_risk_model(model, wide, start=start, n_random=10)
+    rows = ["eigenfactors_low", "eigenfactors_high"]
+    assert (card.loc[rows, "n_obs"] == card.attrs["n_dates"]).all()
+    assert card.loc[rows, "bias"].between(0.8, 1.25).all()
+    # ranked by predicted factor risk
+    assert card.loc["eigenfactors_high", "predicted_vol"] > card.loc["eigenfactors_low", "predicted_vol"]
+    assert card.loc["eigenfactors_high", "realized_vol"] > card.loc["eigenfactors_low", "realized_vol"]
+
+    # only for factor models, only on request, and only when the tested assets hold the pure factor portfolios
+    sample = RollingCovariance(wide, "ledoit_wolf", window=200)
+    assert "eigenfactors_low" not in evaluate_risk_model(sample, wide, start=start, step=10, n_random=10).index
+    assert "eigenfactors_low" not in evaluate_risk_model(model, wide, start=start, step=10, n_random=10, eigenfactors=False).index
+    narrow = caps.rank(axis=1, ascending=False) <= 60
+    assert "eigenfactors_low" not in evaluate_risk_model(model, wide, start=start, step=10, n_random=10, universe=narrow).index
+    table = compare_risk_models({"factor": model, "sample": sample}, wide, start=start, step=10, n_random=10)
+    assert ("factor", "eigenfactors_low") in table.index and ("sample", "eigenfactors_low") not in table.index
+
+
+def test_scorecard_and_adjustment_follow_a_factor_that_appears_later():
+    panel = _market_with_a_late_factor("industry")
+    fitted = FactorRiskModel(**MODEL).fit(panel)
+    # the adjustment covers the factors with a full history: the new one joins with its 60th return
+    adjusted = fitted.eigen_bias_.notna().sum(axis=1)
+    assert adjusted.iloc[209] == 8 and adjusted.iloc[210] == 9
+    # two eigenfactors per third while there are 8 factors, three afterwards
+    card = evaluate_risk_model(fitted, panel["ret"].unstack(), start=fitted.first_date(), n_random=10)
+    rows = ["eigenfactors_low", "eigenfactors_high"]
+    assert np.isfinite(card.loc[rows].to_numpy()).all()
+    assert (card.loc[rows, "n_obs"] == card.attrs["n_dates"]).all()
+    assert card.loc[rows, "bias"].between(0.7, 1.4).all()
 
 
 def test_rolling_covariance_uses_only_the_window_up_to_the_date(wide):

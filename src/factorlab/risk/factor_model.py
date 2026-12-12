@@ -40,12 +40,18 @@ Estimation choices, with their sources:
   single factors: no combination of factors keeps less than a tenth of the
   variance of its estimated returns. Without the bound a short history can
   leave combinations of factors with no predicted risk at all.
-* An eigenfactor adjustment (after USE4; Menchero, Wang & Orr 2011) removes
+* An eigenfactor adjustment (after USE4; Menchero, Wang & Orr 2012) removes
   the bias an optimizer exploits. Sampling error spreads the eigenvalues of
   estimated correlations, so the combinations of factors that look safest are
   riskier than predicted. The bias of each eigenvalue is measured by
   simulating the estimator itself; eigenvalues are rescaled, eigenvectors and
   factor volatilities are kept.
+* A factor that starts later than the others (a new industry label, a style
+  that needs a year of prices) is phased in. From the day assets load on it,
+  it has the median variance of the established factors of its group and no
+  correlation with the others; its own estimates take over linearly over its
+  first ``min_history`` returns. Until then it stays out of the regime
+  adjustment and of the eigenfactor adjustment.
 
 All variances are per bar (daily for daily data). ``ann_factor`` is only used to
 report annualized volatilities.
@@ -302,7 +308,13 @@ class FactorRiskModel:
         ``max(20, 3 * number of factors)``.
     min_history : int, optional
         Regressions needed before a factor covariance is reported. Default
-        ``max(60, 2 * number of factors)``.
+        ``max(60, 2 * number of factors)``. A factor that starts later is
+        phased in over the same number of its own returns: its variance is
+        blended with the median variance of the established factors of its
+        group (industries or styles) and its correlations are shrunk towards
+        zero, both in proportion to the history it still lacks. A variance
+        from a handful of returns is no forecast, and in the regime
+        adjustment one such factor would rescale all the others.
     ann_factor : int
         Bars per year, for reporting.
 
@@ -324,7 +336,9 @@ class FactorRiskModel:
     eigen_bias_ : pd.DataFrame or None
         With ``eigen_adjust``: the volatility multiplier applied to each
         eigenvector of the factor correlations (dates x rank; rank 0 is the
-        smallest eigenvalue). Above 1 the adjustment added risk.
+        smallest eigenvalue). Above 1 the adjustment added risk. Only factors
+        with ``min_history`` returns of their own take part, so there are as
+        many values per date as such factors.
     """
 
     def __init__(
@@ -810,8 +824,24 @@ class FactorRiskModel:
             acc += np.clip(ratio, _EIGEN_CLIP ** -2, _EIGEN_CLIP ** 2).sum(axis=0)
         return np.clip(np.sqrt(acc / n_sims), 1.0 / _EIGEN_CLIP, _EIGEN_CLIP)
 
+    def _exposed(self, d: _Data, mode: str, spec_var: Optional[np.ndarray]) -> np.ndarray:
+        """Factors the estimation universe is exposed to at the close of each date (dates x factors)."""
+        out = np.zeros((len(d.dates), self._K), dtype=bool)
+        for t in range(len(d.dates)):
+            w = self._weights(d, t, mode, spec_var)
+            est = d.avail[t] & d.univ[t] & np.isfinite(w) & (w > 0.0)
+            if int(est.sum()) < self._min_assets:
+                continue
+            if self.market_factor:
+                out[t, 0] = True
+            if d.ind is not None:
+                out[t, self._ind_offset + np.unique(d.ind[t, est])] = True
+            if d.Z is not None:
+                out[t, self._style_offset + np.flatnonzero(d.style_active[t])] = True
+        return out
+
     def _factor_cov(
-        self, F: np.ndarray, ERR: Optional[np.ndarray], names: Sequence[str]
+        self, F: np.ndarray, ERR: Optional[np.ndarray], names: Sequence[str], exposed: Optional[np.ndarray] = None
     ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
         T, K = F.shape
         lv, lc, L = _decay(self.vol_half_life), _decay(self.corr_half_life), self.nw_lags
@@ -829,6 +859,13 @@ class FactorRiskModel:
         var_prev: Optional[np.ndarray] = None
         n_valid = 0
         last: Optional[np.ndarray] = None
+        # A factor that starts late (a new industry, a style that needs a year of prices) is phased in over
+        # its first `min_history` estimated returns: `cnt` counts them, `group` says who its peers are and
+        # `exposed` which factors assets load on before the first return is in.
+        cnt = np.zeros(K)
+        group = np.full(K, 2)                                   # styles
+        group[: self._style_offset] = 1                         # industries
+        group[: self._ind_offset] = 0                           # market
         # eigenfactor adjustment: simulated bias by eigen-rank, refreshed every few bars
         eig = np.full((T, K), np.nan) if self.eigen_adjust else None
         draws = _EigenDraws(names, self.eigen_simulations, self.random_state) if self.eigen_adjust else None
@@ -851,6 +888,7 @@ class FactorRiskModel:
                         den = lam_r * den + 1.0
                 Sv, Wv = lv * Sv + f0 ** 2, lv * Wv + mf
                 Sc, Wc = lc * Sc + np.outer(f0, f0), lc * Wc + np.outer(mf, mf)
+                cnt += mf
                 for l, (g0, mg) in enumerate(hist):
                     Gv[l], WGv[l] = lv * Gv[l] + f0 * g0, lv * WGv[l] + mf * mg
                     Gc[l], WGc[l] = lc * Gc[l] + np.outer(f0, g0), lc * WGc[l] + np.outer(mf, mg)
@@ -869,11 +907,13 @@ class FactorRiskModel:
                         lagged = ratio(Gc[l], WGc[l])
                         cov_u = cov_u + kern[l] * (lagged + lagged.T)
                     var_u = np.maximum(var_u, 0.25 * lag0_var)
+                    age = np.minimum(cnt / self._min_history, 1.0)
+                    full = age >= 1.0                           # factors with a full history of their own
                     base = cov_u
                     if draws is not None:
                         # Eigenfactor adjustment of the correlations of the estimated factor returns: their
                         # sampling error is what an optimizer exploits. Factor volatilities are not touched.
-                        idx = np.flatnonzero((Wv > 0.0) & (np.diag(cov_u) > 0.0) & (var_u > 0.0))
+                        idx = np.flatnonzero(full & (Wv > 0.0) & (np.diag(cov_u) > 0.0) & (var_u > 0.0))
                         if len(idx) >= 2:
                             block = np.ix_(idx, idx)
                             sd_u = np.sqrt(np.diag(cov_u)[idx])
@@ -898,7 +938,14 @@ class FactorRiskModel:
                     cov = base
                     if ERR is not None:
                         var = np.maximum(var_u - ratio(Qv, Wv), _MIN_VAR_RATIO * var_u)
-                        cov = base - _bounded_noise(base, ratio(Qc, Wc))
+                        noise = ratio(Qc, Wc)
+                        if full.all():
+                            cov = base - _bounded_noise(base, noise)
+                        else:
+                            # the few returns of a young factor must not decide the bound of the others
+                            cov = base - noise
+                            old = np.ix_(np.flatnonzero(full), np.flatnonzero(full))
+                            cov[old] = base[old] - _bounded_noise(base[old], noise[old])
                     dc = np.diag(cov).copy()
                     dc = np.maximum(dc, _MIN_VAR_RATIO * np.maximum(np.diag(cov_u), 0.0))
                     seen = (Wv > 0.0) & (dc > 0.0) & (var > 0.0)
@@ -906,6 +953,26 @@ class FactorRiskModel:
                     corr = cov / np.outer(sd_c, sd_c)
                     corr[~seen, :] = 0.0
                     corr[:, ~seen] = 0.0
+                    young = np.flatnonzero(seen & ~full)
+                    fresh = np.flatnonzero(exposed[t] & (cnt == 0.0)) if exposed is not None else young[:0]
+                    if len(young) or len(fresh):
+                        # One return says nothing about a variance or a correlation. A young factor's
+                        # correlations are shrunk towards zero and its variance towards the median of the
+                        # established factors of its group, in proportion to the history it still lacks.
+                        # A factor that assets already load on gets that median before its first return.
+                        a = np.where(seen & ~full, age, 1.0)
+                        shrunk = np.clip(corr, -1.0, 1.0) * np.outer(a, a)
+                        corr[young, :] = shrunk[young, :]
+                        corr[:, young] = shrunk[:, young]
+                        var = var.copy()
+                        ready = seen & full
+                        for j in np.concatenate([young, fresh]):
+                            peers = ready & (group == group[j])
+                            if not peers.any():
+                                peers = ready & (group != 0)
+                            if peers.any():
+                                var[j] = age[j] * var[j] + (1.0 - age[j]) * float(np.median(var[peers]))
+                                seen[j] = True
                     np.fill_diagonal(corr, 1.0)
                     corr = 0.5 * (corr + corr.T)
                     if self.shrinkage > 0.0:
@@ -918,8 +985,10 @@ class FactorRiskModel:
                     sd = np.sqrt(np.where(seen, var, 0.0))
                     last = np.outer(sd, sd) * corr
                     # The regime statistic compares estimated factor returns with the variance of estimated
-                    # factor returns, so it uses the forecast before the sampling-error correction.
-                    var_prev = np.where(seen, var_u, 0.0)
+                    # factor returns, so it uses the forecast before the sampling-error correction. Young
+                    # factors stay out of it: a return divided by a variance from a handful of bars has no
+                    # finite mean, and one such ratio would rescale every factor for months.
+                    var_prev = np.where(seen & full, var_u, 0.0)
             if last is not None:
                 mult[t] = num / den if lam_r is not None else 1.0
                 out[t] = last * mult[t]
@@ -972,7 +1041,7 @@ class FactorRiskModel:
         if mode == "inv_specific_var" or self.bias_correction:
             res = self._regress(d, mode, spec, want_err=self.bias_correction)
             spec, spec_mult = self._specific(d, res["E"], res["H"])
-        fcov, f_mult, eig = self._factor_cov(res["F"], res["ERR"], names)
+        fcov, f_mult, eig = self._factor_cov(res["F"], res["ERR"], names, self._exposed(d, mode, spec))
 
         self._d = d
         self._spec = spec
