@@ -865,7 +865,7 @@ factorlab/
 ### Running the Verification Suite
 
 ```bash
-# Run the complete 634-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
+# Run the complete 662-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
 # Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites
