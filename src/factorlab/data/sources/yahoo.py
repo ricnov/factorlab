@@ -29,6 +29,7 @@ import numpy as np
 import pandas as pd
 
 from factorlab.data.sources._http import DataSourceError
+from factorlab.data.sources._meta import SharedList
 from factorlab.data.universe.point_in_time import PointInTimeUniverse, _ns_index, _ts
 from factorlab.data.universe.survivorship import audit_survivorship
 
@@ -139,6 +140,7 @@ def fetch_yfinance_prices(
     on_bias: str = "warn",
     batch_size: int = 200,
     warmup_days: int = 120,
+    retry_missing: bool = True,
     **download_kwargs: Any,
 ) -> pd.DataFrame:
     """
@@ -164,6 +166,12 @@ def fetch_yfinance_prices(
         Extra calendar days downloaded before ``start`` (and then dropped) so
         that splits just before the window are known when share counts are
         put on a common basis.
+    retry_missing : bool
+        Ask once more, one ticker at a time, for symbols that came back
+        without prices. ``yfinance`` downloads in parallel and now and then
+        drops a live ticker ("database is locked", a rate limit), which
+        would otherwise look like a delisting. Set False to save the extra
+        requests when the list holds many names Yahoo no longer has.
     **download_kwargs
         Passed to ``yfinance.download``.
 
@@ -207,6 +215,15 @@ def fetch_yfinance_prices(
         batch = symbols[k:k + batch_size]
         raw = yf.download(batch, start=download_from, **options)
         pieces.append(yfinance_to_panel(raw, tickers=batch))
+    if retry_missing:
+        got = set().union(*(piece.index.get_level_values(1) for piece in pieces)) if pieces else set()
+        retry_options = dict(options, threads=False)
+        for symbol in [s for s in symbols if s not in got]:
+            try:
+                raw = yf.download([symbol], start=download_from, **retry_options)
+            except Exception:  # still unavailable: it stays in missing_tickers
+                continue
+            pieces.append(yfinance_to_panel(raw, tickers=[symbol]))
     panel = pd.concat(pieces).sort_index() if pieces else _empty_panel()
     panel = add_split_factor(panel)
     split_events = split_event_table(panel)
@@ -214,12 +231,13 @@ def fetch_yfinance_prices(
     panel = panel[(dates >= first) & (dates <= last)]
     panel = panel.reindex(columns=PRICE_COLUMNS)
     # Plain tuples rather than a DataFrame: pandas compares attrs with == when panels are combined.
-    panel.attrs["split_events"] = [
+    # A SharedList because pandas deep-copies attrs on every operation (see SharedList).
+    panel.attrs["split_events"] = SharedList(
         (d.strftime("%Y-%m-%d"), t, float(r)) for d, t, r in split_events.itertuples(index=False, name=None)
-    ]
+    )
 
     found = set(panel.index.get_level_values(1))
-    panel.attrs["missing_tickers"] = [s for s in symbols if s not in found]
+    panel.attrs["missing_tickers"] = SharedList(s for s in symbols if s not in found)
     if panel.empty:
         raise DataSourceError(
             "Yahoo Finance returned no prices for any requested ticker. Check the network and the symbols."

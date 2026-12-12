@@ -47,6 +47,7 @@ import numpy as np
 import pandas as pd
 
 from factorlab.data.sources._http import DataNotFoundError, DataSourceError, HttpClient
+from factorlab.data.sources._meta import SharedList
 from factorlab.data.universe.point_in_time import PointInTimeUniverse, _ns_index, _ns_series, _ts
 
 __all__ = [
@@ -928,8 +929,8 @@ class EdgarClient:
                 index=pd.MultiIndex.from_arrays([pd.DatetimeIndex([]), []], names=["date", "ticker"]),
                 columns=names, dtype=float,
             )
-        panel.attrs["unresolved"] = unresolved
-        panel.attrs["no_xbrl"] = no_xbrl
+        panel.attrs["unresolved"] = SharedList(unresolved)
+        panel.attrs["no_xbrl"] = SharedList(no_xbrl)
         if unresolved:
             warnings.warn(
                 f"{len(unresolved)} id(s) have no CIK in the SEC's current ticker list and get no fundamentals: "
