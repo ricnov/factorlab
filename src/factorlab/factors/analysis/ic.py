@@ -3,6 +3,43 @@ import numpy as np
 import pandas as pd
 
 
+def _ic_by_date(frame: pd.DataFrame, target: np.ndarray, method: str, min_names: int):
+    """
+    Cross-sectional correlation per date for every column of `frame`, without a Python loop over dates.
+
+    Returns the sorted dates and, per column, the IC and the number of valid pairs on each date.
+    Spearman is the Pearson correlation of average ranks, which is what `Series.corr(method="spearman")` computes.
+    """
+    codes, dates = pd.factorize(frame.index.get_level_values(0), sort=True)
+    n_dates = len(dates)
+    out = {}
+    for column in frame.columns:
+        values = frame[column].astype("float64").to_numpy()
+        ok = ~(np.isnan(values) | np.isnan(target))
+        group, x, y = codes[ok], values[ok], target[ok]
+        # A date where the factor or the return is the same for every name has no correlation.
+        flat = np.ones(n_dates, dtype=bool)
+        if len(group):
+            spread = pd.DataFrame({"x": x, "y": y}).groupby(group).agg(["min", "max"])
+            flat[spread.index.to_numpy()] = (spread[("x", "min")] == spread[("x", "max")]).to_numpy() | (
+                spread[("y", "min")] == spread[("y", "max")]
+            ).to_numpy()
+            if method == "spearman":
+                x = pd.Series(x).groupby(group).rank().to_numpy()
+                y = pd.Series(y).groupby(group).rank().to_numpy()
+        count = np.bincount(group, minlength=n_dates).astype("float64")
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x = x - (np.bincount(group, weights=x, minlength=n_dates) / count)[group]
+            y = y - (np.bincount(group, weights=y, minlength=n_dates) / count)[group]
+            sxx = np.bincount(group, weights=x * x, minlength=n_dates)
+            syy = np.bincount(group, weights=y * y, minlength=n_dates)
+            sxy = np.bincount(group, weights=x * y, minlength=n_dates)
+            ic = sxy / np.sqrt(sxx * syy)
+        ic[(count < int(min_names)) | flat | ~np.isfinite(ic)] = np.nan
+        out[column] = (np.clip(ic, -1.0, 1.0), count)
+    return dates, out
+
+
 def compute_ic(
     factor: Union[pd.Series, pd.DataFrame],
     forward_returns: Union[pd.Series, pd.DataFrame],
@@ -23,6 +60,16 @@ def compute_ic(
 
     aligned_r = r_s.reindex(f_df.index).astype("float64")
     out = {}
+    if method in {"spearman", "pearson"}:
+        # Same numbers as the per-date `Series.corr`, computed for all dates at once.
+        dates, by_col = _ic_by_date(f_df, aligned_r.to_numpy(dtype="float64"), method=method, min_names=3)
+        level_name = f_df.index.names[0]
+        for col, (ic, count) in by_col.items():
+            seen = count > 0
+            out[col] = pd.Series(ic[seen], index=pd.Index(dates[seen], name=level_name), dtype="float64")
+        res_df = pd.DataFrame(out)
+        return res_df.iloc[:, 0] if isinstance(factor, pd.Series) else res_df
+
     for col in f_df.columns:
         pair = pd.DataFrame({"f": f_df[col].astype("float64"), "r": aligned_r}).dropna()
         if pair.empty:
