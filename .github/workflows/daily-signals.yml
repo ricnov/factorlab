@@ -1,0 +1,83 @@
+name: daily-signals
+
+# Builds the daily signal report (examples/equities_etf_end_to_end_yfinance.py --daily) after the
+# US close on trading days. The "what is new" text is shown on the run page and the full HTML
+# report is attached to the run as the artifact "daily-signal-report".
+#
+# Each run compares itself with the previous one through reports/daily/signal_state.json, which
+# is carried from run to run in the Actions cache. GitHub drops a cache that is not used for
+# seven days; the next run then starts a new history and says so in the report.
+
+on:
+  schedule:
+    - cron: "30 22 * * 1-5"   # 22:30 UTC, Monday to Friday
+  workflow_dispatch:
+    inputs:
+      tickers:
+        description: "Comma-separated tickers (empty: the example's 20 stocks)"
+        required: false
+        default: ""
+      score:
+        description: "Column the stocks are ranked on"
+        required: false
+        default: "composite_alpha"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-signals
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+      - name: Restore the history of earlier runs
+        uses: actions/cache/restore@v4
+        with:
+          path: reports/daily/signal_state.json
+          key: daily-signal-state-${{ github.run_id }}
+          restore-keys: |
+            daily-signal-state-
+      - name: Build the report
+        env:
+          MPLBACKEND: Agg
+          # Optional repository secret "Your Name you@example.com": SEC EDGAR then supplies the
+          # fundamentals as first filed. Without it the run uses Yahoo's statements.
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          TICKERS: ${{ inputs.tickers }}
+          SCORE: ${{ inputs.score }}
+        run: |
+          args=(--daily --report-dir reports/daily --score "${SCORE:-composite_alpha}")
+          if [ -n "${TICKERS}" ]; then args+=(--tickers "${TICKERS}"); fi
+          python examples/equities_etf_end_to_end_yfinance.py "${args[@]}"
+      - name: Show what is new on the run page
+        if: always()
+        run: |
+          if [ -f reports/daily/whats_new.md ]; then
+            cat reports/daily/whats_new.md >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The report was not written. See the log of the step above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Keep the history for the next run
+        uses: actions/cache/save@v4
+        with:
+          path: reports/daily/signal_state.json
+          key: daily-signal-state-${{ github.run_id }}
+      - name: Attach the report
+        uses: actions/upload-artifact@v4
+        with:
+          name: daily-signal-report
+          path: reports/daily
+          retention-days: 90

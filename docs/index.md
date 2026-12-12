@@ -7,6 +7,7 @@
 
 example.ipynb
 free_data_layer.md
+daily_signal_report.md
 changelog.md
 contributing.md
 conduct.md

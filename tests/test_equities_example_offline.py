@@ -3,7 +3,8 @@ Offline tests of ``examples/equities_etf_end_to_end_yfinance.py`` on the simulat
 
 The live test of this example skips wherever Yahoo is unreachable. These run everywhere and pin
 down the properties a daily run depends on: the window reaches today, the cache refreshes, no
-fundamental is ever invented, and the survivorship warning is raised.
+fundamental is ever invented, the survivorship warning is raised, and each day's signal report
+compares itself with the day before.
 """
 from __future__ import annotations
 
@@ -266,7 +267,7 @@ def test_the_fixed_ticker_list_is_flagged_as_survivor_only(example):
 
 
 def test_the_whole_example_runs_offline(example, tmp_path, capsys):
-    """All ten stages on the simulated market, as `--offline` runs them."""
+    """All eleven stages on the simulated market, as `--offline --report-dir ...` runs them."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         out = example.run_end_to_end_yfinance_showcase(
@@ -278,6 +279,7 @@ def test_the_whole_example_runs_offline(example, tmp_path, capsys):
             verbose=True,
             yf_module=_yahoo(example, statement_history="yahoo"),
             as_of=TODAY,
+            report_dir=str(tmp_path / "report"),
         )
     printed = capsys.readouterr().out
     assert "SIMULATED DATA - NOT MARKET PRICES" in printed
@@ -297,4 +299,68 @@ def test_the_whole_example_runs_offline(example, tmp_path, capsys):
     assert np.isfinite(returns.to_numpy()).all()
     table = out["stage9_analytics"]["performance_table"]
     assert np.isfinite(table.loc[returns.columns, ["CAGR", "AnnVol", "Sharpe", "MaxDD"]].to_numpy()).all()
-    assert len(out["stage10_charts"]) >= 6 and all(Path(p).is_file() for p in out["stage10_charts"])
+    charts = [Path(p) for p in out["stage10_charts"]]
+    assert len(charts) == 19 and all(p.is_file() and p.stat().st_size > 5_000 for p in charts)
+    assert {"07_drawdowns.png", "13_quintile_returns.png", "14_factor_evidence.png", "16_weights_history.png",
+            "17_risk_contributions.png", "19_market_regime.png"} <= {p.name for p in charts}
+    weights = out["stage8_backtesting"]["weights"]
+    assert set(weights) == set(returns.columns) and set(weights["EqualWeighted"].columns) <= set(EQUITIES)
+
+    # Stage 11: the signal report for today, flagged as simulated and survivor-only.
+    monitor = out["stage11_signal_monitor"]
+    report = monitor["report"]
+    assert report.as_of == TODAY and report.previous_as_of is None and report.score_name == "composite_alpha"
+    assert len(report.evidence) == len(example.FACTOR_ALIASES) + 9 and len(example.FACTOR_ALIASES) == 40
+    assert report.evidence["last_date"].max() < pd.Timestamp(TODAY) - pd.Timedelta(days=21)      # 21 trading days not scored yet
+    warned = [item["text"] for item in report.news if item["level"] == "warning"]
+    assert len(warned) == 2 and warned[0].startswith("SIMULATED DATA") and warned[1].startswith("Survivor-only universe")
+    assert set(report.snapshot.index) == set(EQUITIES) and (report.snapshot["side"] == "long").sum() == 2
+    assert np.isfinite(monitor["signal_portfolio"]["net_sharpe"])
+    assert "[Stage 11] Daily signal report written to" in printed and "### What is new" in printed
+    page = Path(monitor["paths"]["html"]).read_text(encoding="utf-8")
+    assert "FactorLab daily signal report (simulated data)" in page and page.count("data:image/png;base64,") == 6
+
+
+def test_the_daily_run_compares_each_day_with_the_one_before(example, tmp_path):
+    """`--daily` on two consecutive days, then again on the second: what a cron job does."""
+    report_dir, cache_dir = tmp_path / "reports", tmp_path / "cache"
+
+    def run(today: str):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return example.run_end_to_end_yfinance_showcase(
+                equities=EQUITIES, start="2023-01-02", eval_start="2025-01-02", cache_dir=str(cache_dir), verbose=False,
+                yf_module=_yahoo(example, today=today), as_of=today, report_dir=str(report_dir), daily=True,
+            )
+
+    first = run("2026-12-10")
+    assert first["stage6_learning"] is None and first["stage8_backtesting"] is None and first["stage10_charts"] == []
+    monday = first["stage11_signal_monitor"]["report"]
+    assert monday.as_of == "2026-12-10" and monday.previous_as_of is None
+    assert any("First run" in item["text"] for item in monday.news)
+
+    second = run(TODAY)
+    tuesday = second["stage11_signal_monitor"]["report"]
+    assert tuesday.as_of == TODAY and tuesday.previous_as_of == "2026-12-10"         # the cache did not hide the new day
+    assert not any("First run" in item["text"] for item in tuesday.news)
+    assert not any(item["kind"] == "revision" for item in tuesday.news)               # the simulated history is never restated
+    assert "previous_run" in tuesday.changes
+    assert all(s["runs"] == 2 for s in tuesday.summary["streaks"].values()) or any(
+        item["kind"] == "factor" and item["level"] == "new" for item in tuesday.news
+    )
+
+    again = run(TODAY)["stage11_signal_monitor"]["report"]
+    assert again.previous_as_of == "2026-12-10" and again.summary["long"] == tuesday.summary["long"]
+    state = example.load_signal_state(report_dir / "signal_state.json")
+    assert [r["as_of"] for r in state["runs"]] == ["2026-12-10", TODAY]
+    assert {p.name for p in report_dir.iterdir()} == {
+        "latest.html", "signals_2026-12-10.html", f"signals_{TODAY}.html", "latest.json", "whats_new.md", "signal_state.json",
+    }
+
+    # Replaying yesterday from today's panel gives yesterday's ranking: nothing from today leaks into it.
+    replay = example.run_signal_monitor_stage(
+        second["panel"], ["sleeve_momentum", "sleeve_value", "sleeve_carry", "sleeve_quality", "sleeve_low_risk", "sleeve_reversal"],
+        second["stage7_risk"], second["spy_ret"], str(tmp_path / "replay"), data_notes=second["data_notes"], as_of="2026-12-10",
+    )["report"]
+    assert replay.as_of == "2026-12-10" and replay.summary["long"] == monday.summary["long"]
+    assert replay.summary["scores"] == pytest.approx(monday.summary["scores"], abs=1e-6)

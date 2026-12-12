@@ -92,11 +92,12 @@ def test_a_style_etf_without_data_stops_the_example_with_a_clear_error(monkeypat
 
 
 def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
-    """Runs all 10 stages of `run_end_to_end_yfinance_showcase` on live non-crypto `yfinance` US equities & ETFs."""
+    """Runs all 11 stages of `run_end_to_end_yfinance_showcase` on live non-crypto `yfinance` US equities & ETFs."""
     mod = _load_yfinance_example_module()
 
     cache_dir = tmp_path / "yf_cache"
     chart_dir = tmp_path / "yf_charts"
+    report_dir = tmp_path / "yf_report"
 
     # Execute live yfinance download first so genuine offline network sandboxes skip cleanly,
     # whereas any FactorLab pipeline / optimizer / analytics defect fails loudly.
@@ -130,13 +131,14 @@ def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
         atol=1e-10,
     )
 
-    # Run full 10-stage FactorLab showcase end-to-end
+    # Run full 11-stage FactorLab showcase end-to-end
     out = mod.run_end_to_end_yfinance_showcase(
         equities=TEST_US_EQUITIES,
         start="2023-01-01",
         eval_start="2025-01-02",
         end="2026-12-01",
         output_dir=str(chart_dir),
+        report_dir=str(report_dir),
         cache_dir=str(cache_dir),
         verbose=False,
     )
@@ -342,9 +344,39 @@ def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
     # Stage 10: Headless Publication-Quality PNG Charts
     # ------------------------------------------------------------------
     charts = out["stage10_charts"]
-    assert len(charts) == 6
+    assert len(charts) == 19
     for chart_path in charts:
         assert os.path.isfile(chart_path)
         assert os.path.getsize(chart_path) > 4096
         with open(chart_path, "rb") as fh:
             assert fh.read(8) == b"\x89PNG\r\n\x1a\n"
+
+    # ------------------------------------------------------------------
+    # Stage 11: Daily Signal Report (what is new since the previous run)
+    # ------------------------------------------------------------------
+    monitor = out["stage11_signal_monitor"]
+    report = monitor["report"]
+    last_day = out["panel"].index.get_level_values(0).max()
+    as_of = pd.Timestamp(report.as_of)
+    assert last_day - pd.Timedelta(days=7) <= as_of <= last_day and report.previous_as_of is None
+    # Every factor is scored against realised 21-day returns only: the last 21 trading days are not used.
+    evidence = report.evidence
+    assert len(evidence) == len(mod.FACTOR_ALIASES) + 9
+    assert evidence["last_date"].max() < last_day - pd.Timedelta(days=21)
+    tested = evidence[evidence["t_stat"].notna()]
+    assert len(tested) >= 20
+    assert np.isfinite(tested[["mean_ic", "t_stat", "p_value", "q_value"]].to_numpy()).all()
+    assert tested["q_value"].between(0.0, 1.0).all() and (tested["q_value"] >= tested["p_value"] - 1e-12).all()
+    # The static ticker list is survivors only, and the report must say so on every run.
+    warned = [item["text"] for item in report.news if item["level"] == "warning"]
+    assert any(text.startswith("Survivor-only universe") for text in warned)
+    assert not any(text.startswith("SIMULATED DATA") for text in warned)
+    assert set(report.snapshot.index) <= set(TEST_US_EQUITIES) and len(report.snapshot) >= 8
+    assert (report.snapshot["side"] == "long").sum() >= 1 and (report.snapshot["side"] == "short").sum() >= 1
+    assert np.isfinite(monitor["signal_portfolio"]["net_sharpe"])
+    for name in ("latest.html", "latest.json", "whats_new.md", "signal_state.json"):
+        assert (report_dir / name).is_file()
+    page = (report_dir / "latest.html").read_text(encoding="utf-8")
+    assert "What is new" in page and page.count("data:image/png;base64,") >= 5
+    state = mod.load_signal_state(report_dir / "signal_state.json")
+    assert [run["as_of"] for run in state["runs"]] == [report.as_of]
