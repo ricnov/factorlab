@@ -320,6 +320,51 @@ All options default to the original behaviour; turn them on for results you inte
 Diagnostics added to `results`: `frozen_weight`, `unfilled_turnover`, `rebalance_failures`, `optimizer_warnings`, `delistings`.
 Optimizers accept `max_leverage` to cap gross exposure after volatility targeting.
 
+#### Strategy-level cross-validation (`BacktestEngine.run_cpcv`)
+
+`run_backtest()` gives one path and one Sharpe ratio. For a strategy whose pipeline learns from data (an ML forecast, a PCA, a fixed-window IC combiner), `run_cpcv()` applies **Combinatorial Purged Cross-Validation** (López de Prado 2018, ch. 12) to the whole strategy and returns a distribution of out-of-sample Sharpe ratios.
+
+1. The dates are cut into `n_splits` groups. For every combination of `n_test_splits` test groups, the fitted pipeline steps are trained on the other groups and produce signals for the test groups. Leading steps that learn nothing (rolling features, ranks, the forward-return target) are computed once on the full sample, so rolling windows never straddle a removed test period.
+2. Training rows around each test group are purged, then embargoed. The default purge is `max(label horizon, 1) + signal_lag + (bars between rebalances - 1)`: a signal from the last test date is traded `signal_lag` bars later and held until the next rebalance, so that whole period must stay out of the training labels.
+3. The out-of-sample signals are stitched into $\varphi = \frac{k}{N}\binom{N}{k}$ full histories, and each one runs through the complete simulation with the engine's optimizer, cost models and execution options.
+
+| Argument | Effect |
+| :--- | :--- |
+| `n_splits=6, n_test_splits=2` | 15 fits and 5 paths. `10, 2` gives 45 fits and 9 paths. |
+| `purge_bars=None`, `embargo_pct=0.01` | Bars dropped from training on each side of a test group (default above), and the share of dates dropped after it. |
+| `log="median"` | With a `registry`: logs one trial per configuration, the path with the median Sharpe ratio. `"all"` logs every path, `None` nothing. |
+| `n_jobs=1`, `keep_results=False` | Worker processes for fits and simulations; keep each path's full results and stitched signals in `result.path_results`. |
+
+```python
+reg = TrialRegistry("research/ml_alpha", ann_factor=252)
+for alpha in (0.1, 1.0, 10.0):
+    engine = BacktestEngine(make_strategy(alpha), data, verbose=False, ann_factor=252,
+                            signal_lag=1, registry=reg, trial_params={"alpha": alpha})
+    cv = engine.run_cpcv(n_splits=6, n_test_splits=2)   # CPCVResult, also in engine.cpcv_
+    print(cv.summary())      # Sharpe mean / median / std / min / max across paths, share of paths <= 0
+    print(cv.path_stats)     # one row per path: Sharpe, gross Sharpe, return, vol, drawdown, turnover, PSR
+reg.summary()                # Deflated Sharpe Ratio across the configurations you tried
+```
+
+How to read it:
+
+- The paths share one price history and overlapping training sets. Their spread shows how much the result depends on the training sample; it is **not** a standard error of the Sharpe ratio.
+- CPCV models are also trained on data that comes after the test period, so a path is not a historical simulation. Use `run_cpcv()` to compare and tune strategies and a walk-forward run (`refit_every`) to report what was achievable in real time.
+- The registry receives one real path per configuration rather than the average of the paths: averaging imperfectly correlated paths lowers volatility but not the mean and would overstate the Sharpe ratio.
+- A pipeline without fitted steps has nothing to cross-validate; `run_cpcv()` then returns the single `run_backtest()` path with a warning.
+- Features of later training rows can still contain test-period prices when a feature window is longer than the purge plus the embargo. Raise `embargo_pct` if your model could exploit that.
+
+`examples/strategy_cpcv_calibration.py` checks the estimates on simulated panels where the true out-of-sample Sharpe ratio is known (10 assets, 750 bars, a 5-nearest-neighbour model on persistent characteristics and 5-day labels, daily rebalancing, no costs; 40 samples per case, standard error of each mean about 0.1):
+
+| Sharpe estimate | No skill (truth 0) | Skill (truth 1.22) | RMSE, no skill / skill |
+| :--- | :---: | :---: | :---: |
+| In sample | 15.33 | 15.99 | 15.34 / 14.78 |
+| Walk-forward, `refit_every=21` | -0.16 | 1.08 | 0.65 / 0.71 |
+| `run_cpcv(purge_bars=0, embargo_pct=0)` | 0.33 | 1.54 | 0.70 / 0.75 |
+| `run_cpcv()` | 0.03 | 1.26 | 0.62 / 0.66 |
+
+Without purging, CPCV is biased upward by about 0.3 Sharpe (paired difference 0.30, standard error 0.03); with the default purge it is unbiased within the simulation noise. Walk-forward is also unbiased within noise. CPCV does not make the estimate much more precise here: with 2.5 years of data the Sharpe ratio has a sampling error of about 0.65 whichever way it is measured. What it adds is an out-of-sample test over the whole sample and the spread across paths (0.41 on average).
+
 ---
 
 ### 5.11 Institutional Performance Analytics, Euler Attribution & Fama-MacBeth
@@ -350,6 +395,7 @@ The best of many backtests looks good even when none has skill. `TrialRegistry` 
 | Component | Description |
 | :--- | :--- |
 | `TrialRegistry(path=None, ann_factor=252)` | Logs each trial's returns and configuration (in memory, or on disk as `trials.json` plus one CSV per trial). A trial is identified by its name and parameters, so re-running a configuration (also on a longer sample) does not count twice; if the same name and parameters come back with different returns, the run is kept as a separate trial and a warning says the parameters do not tell them apart. `BacktestEngine(..., registry=reg)` logs every run automatically with a fingerprint of the strategy, optimizer, cost models, pipeline and execution options, and `factor_param_grid_search(..., registry=reg)` / `strategy_param_grid_search(..., registry=reg)` log every grid point. |
+| `registry.log_cpcv(result)` | Records a `run_cpcv()` result (done automatically when the engine has a `registry`): the median-Sharpe path as one trial, or every path with `which="all"`. |
 | `registry.summary()` | One row per trial: Sharpe, **PSR**, **DSR**, Romano-Wolf $p$-value and BHY $q$-value, with the effective number of trials, the expected maximum Sharpe of unskilled trials and **PBO** in `.attrs`. |
 | `effective_n_trials(returns_matrix, method="mc")` | Independent trials among correlated ones. Default `"mc"`: the number of independent trials with the same expected best Sharpe ratio, simulated from the correlation between trials. Also `"onc"` (cluster count, **López de Prado & Lewis 2019**), `"avg_corr"` (**Bailey & López de Prado 2014**) and `"raw"`. |
 | `deflated_sharpe_table`, `expected_max_sharpe` | Deflated Sharpe Ratio of every trial. The benchmark is the best Sharpe ratio expected from these trials if none had skill: simulated from their correlation by default, or the False Strategy Theorem formula with one of the trial counts above. `examples/trial_count_calibration.py` measures how close each choice is to the truth. |
@@ -600,10 +646,12 @@ factorlab/
 ├── examples/
 │   ├── equities_etf_end_to_end_yfinance.py   # 10-stage live yfinance US Equities & Style ETF showcase
 │   ├── crypto_multifactor_benchmark.py       # Digital-asset perpetuals & C-4 multi-factor benchmark
-│   └── free_equity_data_layer.py             # Survivorship-aware S&P 500 panel from free sources
+│   ├── trial_count_calibration.py            # Deflated Sharpe benchmark vs the realised best Sharpe of unskilled trials
+│   ├── free_equity_data_layer.py             # Survivorship-aware S&P 500 panel from free sources
+│   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
-│   ├── backtesting/                          # Event-driven causal BacktestEngine (with forward-target horizon purging)
+│   ├── backtesting/                          # Event-driven causal BacktestEngine (with forward-target horizon purging), strategy-level CPCV
 │   ├── core/                                 # BaseTransform, Pipeline, Rolling/ExpandingTransform, R2PCA
 │   ├── data/sources/                         # SEC EDGAR, Ken French, FRED, Yahoo, S&P 500 history, panel builder
 │   ├── data/universe/                        # LiquidityFilter, PointInTimeUniverse, UniverseFilter, survivorship audit
@@ -632,6 +680,7 @@ factorlab/
 │   ├── test_factorlab_methodology_v3.py      # Causal rolling OOS, Euler attribution, HERC & HAC methodology suite
 │   ├── test_factorlab_sota_2026_extensions.py # 2026 SOTA factors, Gerber, SJM, CDaR, BL, IPCA, RFF & IC combiner suite
 │   ├── test_engine_realism.py                # Delisting, universe, execution lag, fills, trade limits, failures, walk-forward refits
+│   ├── test_engine_cpcv.py                   # Strategy-level CPCV: purging, path assembly, leakage, registry logging
 │   ├── test_no_lookahead_factor_library.py   # Generic future-data perturbation test across the whole factor library
 │   ├── test_net_of_cost_factor_analysis.py   # IC decay, net-of-cost factor portfolios, cost sensitivity
 │   ├── test_overfitting_controls.py          # Effective trials, Deflated Sharpe, Sharpe difference test, TrialRegistry
