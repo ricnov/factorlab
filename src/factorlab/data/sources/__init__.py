@@ -14,6 +14,8 @@ Source                      What it provides
 ``fetch_sp500_universe``    S&P 500 membership through time, from Wikipedia
 ``load_us_equity_panel``    All of the above joined into a ``(date, ticker)``
                             panel, with a survivorship audit attached
+``SyntheticYahoo``          A simulated market with the ``yfinance`` interface,
+                            for offline runs and tests (not market data)
 ==========================  ====================================================
 """
 from factorlab.data.sources._http import DataNotFoundError, DataSourceError, HttpClient
@@ -42,6 +44,7 @@ from factorlab.data.sources.industries import (
     sic_to_industry,
 )
 from factorlab.data.sources.sp500 import fetch_sp500_universe, read_sp500_tables, sp500_universe
+from factorlab.data.sources.synthetic import SyntheticMarket, SyntheticYahoo, simulate_equity_market
 from factorlab.data.sources.yahoo import (
     PRICE_COLUMNS,
     add_split_factor,
@@ -51,6 +54,9 @@ from factorlab.data.sources.yahoo import (
 )
 
 __all__ = [
+    "SyntheticMarket",
+    "SyntheticYahoo",
+    "simulate_equity_market",
     "DataNotFoundError",
     "DataSourceError",
     "HttpClient",

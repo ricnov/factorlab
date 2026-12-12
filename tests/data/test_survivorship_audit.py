@@ -134,3 +134,25 @@ def test_rejects_panels_it_cannot_audit():
     panel = _panel({"A": ("2018-01-01", "2018-12-31")})
     with pytest.raises(ValueError):
         audit_survivorship(panel, price_col="nope")
+
+
+def test_a_report_in_attrs_does_not_slow_the_panel_down():
+    """pandas deep-copies attrs on every operation; the report and the split list are shared instead."""
+    import copy
+
+    from factorlab.data.sources._meta import SharedList
+
+    panel = _panel({"A": ("2020-01-01", "2020-12-31"), "B": ("2020-01-01", "2020-12-31")})
+    report = audit_survivorship(panel, on_bias="ignore")
+    assert copy.deepcopy(report) is report and copy.copy(report) is report
+    events = SharedList([("2020-06-01", "A", 2.0)])
+    assert copy.deepcopy(events) is events and events == [("2020-06-01", "A", 2.0)]
+
+    panel.attrs["survivorship"] = report
+    panel.attrs["split_events"] = events
+    # A frame selection, not panel["close"]: pandas 2 caches a column the first time it is read, together
+    # with the attrs the frame had at that moment.
+    derived = (panel[["close"]] * 2.0).groupby(level=0).mean()
+    assert derived.attrs["survivorship"] is report and derived.attrs["split_events"] is events
+    # Combining two panels compares their attrs with ==; that must not raise.
+    assert len(pd.concat([panel, panel])) == 2 * len(panel)
