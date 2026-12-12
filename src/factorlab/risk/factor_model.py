@@ -1,0 +1,988 @@
+"""
+Fundamental (characteristic-based) cross-sectional factor risk model.
+
+The model explains the cross-section of asset returns with a small number of
+factors whose loadings are observable characteristics:
+
+    r_t = B_{t-1} f_t + e_t            Cov_t(r) = B_t F_t B_t' + D_t
+
+``B`` holds the exposures (an optional market intercept, industry dummies and
+standardized style characteristics), ``f_t`` the factor returns estimated by one
+weighted cross-sectional regression per date, ``F_t`` their covariance and
+``D_t`` the diagonal matrix of specific variances.
+
+Everything is causal: a regression at date ``t`` uses exposures known at
+``t - exposure_lag``; every forecast "as of" a date uses factor and specific
+returns up to that date only; all standardization is cross-sectional. Fitting on
+a longer panel never changes the forecast of an earlier date.
+
+Estimation choices, with their sources:
+
+* Exposures are winsorized and standardized in each cross-section, centred on
+  the capitalization-weighted mean when capitalizations are given, so that the
+  market factor is the return of the cap-weighted estimation universe.
+* With a market factor and industries the regression is not identified; the
+  cap-weighted industry factor returns are constrained to sum to zero (Menchero,
+  Orr & Wang 2011, "The Barra US Equity Model (USE4)").
+* Regression weights are the square root of capitalization, equal, or the
+  inverse of the model's own lagged specific variance (two-stage weighted least
+  squares, Paleologo 2025, ch. 6).
+* The factor covariance is exponentially weighted with separate half-lives for
+  volatilities and correlations, optionally Newey-West adjusted, and corrected
+  for the sampling error of the estimated factor returns,
+  ``Var(f_hat) = F + E[P D P']`` (Paleologo 2025, sec. 6.3).
+* Specific variances are exponentially weighted, corrected for the degrees of
+  freedom the regression uses, blended with a cross-sectional estimate for
+  assets with a short history and shrunk towards the mean of their size group.
+* A volatility regime adjustment rescales both parts by the recent ratio of
+  realised to predicted cross-sectional variance (USE4).
+
+All variances are per bar (daily for daily data). ``ann_factor`` is only used to
+report annualized volatilities.
+"""
+from __future__ import annotations
+
+import warnings
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+__all__ = ["FactorRiskModel"]
+
+_PRE_CLIP = 5.0          # robust pre-clip of raw characteristics, in MAD-based standard deviations
+_MAX_LEVERAGE = 0.9      # cap on the regression leverage used in the degrees-of-freedom correction
+_Z_CLIP = 6.0            # cap on standardized specific returns in the regime statistic
+_REGIME_PRIOR = 20.0     # pseudo-observations at 1.0 that anchor the regime multiplier early in the sample
+_MIN_VAR_RATIO = 0.1     # a bias-corrected factor variance is never below this share of the uncorrected one
+
+
+def _decay(half_life: float) -> float:
+    return float(0.5 ** (1.0 / float(half_life)))
+
+
+def _zscore(x: np.ndarray, xu: np.ndarray, cap: Optional[np.ndarray]) -> np.ndarray:
+    """Standardize rows of ``x`` with the moments of ``xu`` (the same values, NaN outside the estimation universe)."""
+    mean = np.nanmean(xu, axis=1, keepdims=True)
+    std = np.nanstd(xu, axis=1, keepdims=True)
+    if cap is not None:
+        w = np.where(np.isfinite(xu) & np.isfinite(cap) & (cap > 0.0), cap, 0.0)
+        wsum = w.sum(axis=1, keepdims=True)
+        cap_mean = np.where(np.isfinite(xu), xu, 0.0) * w
+        cap_mean = cap_mean.sum(axis=1, keepdims=True) / np.where(wsum > 0.0, wsum, 1.0)
+        mean = np.where(wsum > 0.0, cap_mean, mean)
+    std = np.where(np.isfinite(std) & (std > 1e-12), std, np.nan)
+    return (x - mean) / std
+
+
+def _standardize(x: np.ndarray, univ: np.ndarray, cap: Optional[np.ndarray], clip: Optional[float]) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Cross-sectional winsorization and standardization of one characteristic.
+
+    Returns the z-scores (NaN where the characteristic is missing) and, per date, whether the
+    characteristic has enough variation in the estimation universe to be used as a factor.
+    """
+    x = np.where(np.isfinite(x), x, np.nan)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN cross-sections
+        xu = np.where(univ, x, np.nan)
+        if clip is not None:
+            med = np.nanmedian(xu, axis=1, keepdims=True)
+            mad = 1.4826 * np.nanmedian(np.abs(xu - med), axis=1, keepdims=True)
+            ok = np.isfinite(mad) & (mad > 0.0)
+            x = np.clip(x, np.where(ok, med - _PRE_CLIP * mad, -np.inf), np.where(ok, med + _PRE_CLIP * mad, np.inf))
+            xu = np.where(univ, x, np.nan)
+        z = _zscore(x, xu, cap)
+        if clip is not None:
+            z = np.clip(z, -float(clip), float(clip))
+            z = _zscore(z, np.where(univ, z, np.nan), cap)
+        active = (np.isfinite(np.where(univ, z, np.nan)).sum(axis=1) >= 3)
+    return z, active
+
+
+class _Data:
+    """Dense arrays of the fitted panel (dates x assets)."""
+
+    def __init__(self) -> None:
+        self.dates: pd.Index
+        self.assets: pd.Index
+        self.ret: np.ndarray
+        self.present: np.ndarray
+        self.univ: np.ndarray
+        self.cap: Optional[np.ndarray] = None
+        self.ind: Optional[np.ndarray] = None
+        self.ind_labels: List[str] = []
+        self.Z: Optional[np.ndarray] = None
+        self.style_active: Optional[np.ndarray] = None
+        self.avail: np.ndarray
+
+
+class FactorRiskModel:
+    """
+    Fundamental factor risk model estimated by cross-sectional regressions.
+
+    Parameters
+    ----------
+    style_factors : sequence of str
+        Columns of the panel holding the raw characteristics (momentum, value,
+        size, ...). They are standardized in each cross-section; missing values
+        get the neutral exposure 0.
+    industry_col : str, optional
+        Column with one industry (or sector, or country) label per row. Each
+        label becomes a factor with 0/1 exposures.
+    market_factor : bool
+        Add an intercept, the "market" factor every asset loads on with 1.
+    weight_col : str, optional
+        Column with the market capitalization. Used for the regression weights
+        (``sqrt`` of it), to centre the style exposures and to weight the
+        industry constraint.
+    universe_col : str, optional
+        Boolean column marking the estimation universe (for example the
+        ``in_universe`` flag of the equity data layer). Assets outside it are
+        not used to estimate factor returns but still get exposures, specific
+        returns and risk forecasts. Default: every row with a return.
+    return_col, price_col : str
+        Column with the asset's simple return over the bar. When it is absent,
+        returns are computed from ``price_col``.
+    exposure_lag : int
+        The regression at date ``t`` uses exposures of ``t - exposure_lag``.
+        Keep it >= 1 unless the characteristics are already lagged.
+    regression_weights : {"auto", "sqrt_cap", "equal", "inv_specific_var"}
+        ``"auto"`` is ``"sqrt_cap"`` when ``weight_col`` is given, else
+        ``"equal"``. ``"inv_specific_var"`` runs a first pass, then weights each
+        asset by the inverse of its lagged specific variance from that pass.
+    standardize : bool
+        ``False`` uses the style columns as they are (already standardized).
+    exposure_clip : float, optional
+        Winsorize standardized exposures at this many standard deviations.
+    return_clip : float, optional
+        Winsorize returns at this many robust standard deviations around the
+        cross-sectional median before estimating factor returns. Specific
+        returns are computed from the unclipped returns.
+    vol_half_life, corr_half_life : float
+        Half-lives, in bars, of the weights for factor volatilities and factor
+        correlations.
+    nw_lags : int
+        Newey-West lags for the factor covariance (0: none). Use about
+        ``h - 1`` when risk is predicted over ``h`` bars and factor returns are
+        autocorrelated; the result stays a per-bar covariance.
+    bias_correction : bool
+        Subtract the sampling-error covariance of the estimated factor returns.
+    shrinkage : float
+        Shrink factor correlations towards zero by this share (0: none).
+    specific_half_life : float
+        Half-life, in bars, for specific variances.
+    specific_nw_lags : int, optional
+        Newey-West lags for specific variances. Default: ``nw_lags``.
+    specific_min_obs : int
+        Observations after which an asset's own specific variance is used
+        alone. Before that it is blended with the cross-sectional median.
+    specific_shrinkage : float
+        Intensity of the shrinkage of specific volatilities towards the mean of
+        their size decile (0: none; USE4 uses 0.1).
+    dof_adjust : bool
+        Divide squared residuals by ``1 - h_i`` (the regression leverage) so
+        that specific variances are not understated in small universes.
+    regime_half_life : float, optional
+        Half-life of the volatility regime adjustment. ``None`` disables it.
+    min_assets : int, optional
+        Minimum number of assets in a cross-section for a regression. Default
+        ``max(20, 3 * number of factors)``.
+    min_history : int, optional
+        Regressions needed before a factor covariance is reported. Default
+        ``max(60, 2 * number of factors)``.
+    ann_factor : int
+        Bars per year, for reporting.
+
+    Attributes
+    ----------
+    factors_ : list of str
+        Factor names: ``"market"``, the industry labels, the style columns.
+    factor_returns_ : pd.DataFrame
+        Estimated factor returns (dates x factors).
+    specific_returns_ : pd.DataFrame
+        Specific returns (dates x assets).
+    r2_, n_obs_ : pd.Series
+        Weighted R-squared and number of assets of each regression. The
+        R-squared is descriptive only; do not select models with it.
+    t_stats_ : pd.DataFrame
+        t-statistics of the factor returns.
+    regime_multiplier_ : pd.DataFrame
+        Variance multipliers of the regime adjustment (``factor``, ``specific``).
+    """
+
+    def __init__(
+        self,
+        style_factors: Sequence[str] = (),
+        industry_col: Optional[str] = None,
+        market_factor: bool = True,
+        weight_col: Optional[str] = None,
+        universe_col: Optional[str] = None,
+        return_col: str = "ret",
+        price_col: str = "close",
+        exposure_lag: int = 1,
+        regression_weights: str = "auto",
+        standardize: bool = True,
+        exposure_clip: Optional[float] = 3.0,
+        return_clip: Optional[float] = 10.0,
+        vol_half_life: float = 84.0,
+        corr_half_life: float = 252.0,
+        nw_lags: int = 0,
+        bias_correction: bool = True,
+        shrinkage: float = 0.0,
+        specific_half_life: float = 84.0,
+        specific_nw_lags: Optional[int] = None,
+        specific_min_obs: int = 60,
+        specific_shrinkage: float = 0.1,
+        dof_adjust: bool = True,
+        regime_half_life: Optional[float] = 42.0,
+        min_assets: Optional[int] = None,
+        min_history: Optional[int] = None,
+        ann_factor: int = 252,
+    ):
+        self.style_factors = [str(c) for c in style_factors]
+        if len(set(self.style_factors)) != len(self.style_factors):
+            raise ValueError("style_factors contains duplicates.")
+        if not self.style_factors and industry_col is None and not market_factor:
+            raise ValueError("The model needs at least one factor: a style, industries or the market factor.")
+        if regression_weights not in {"auto", "sqrt_cap", "equal", "inv_specific_var"}:
+            raise ValueError("regression_weights must be 'auto', 'sqrt_cap', 'equal' or 'inv_specific_var'.")
+        if regression_weights == "sqrt_cap" and weight_col is None:
+            raise ValueError("regression_weights='sqrt_cap' needs weight_col.")
+        if int(exposure_lag) < 0:
+            raise ValueError("exposure_lag must be >= 0.")
+        for name, value in (("vol_half_life", vol_half_life), ("corr_half_life", corr_half_life),
+                            ("specific_half_life", specific_half_life)):
+            if not float(value) > 0.0:
+                raise ValueError(f"{name} must be > 0.")
+        if regime_half_life is not None and not float(regime_half_life) > 0.0:
+            raise ValueError("regime_half_life must be > 0 or None.")
+        if int(nw_lags) < 0 or (specific_nw_lags is not None and int(specific_nw_lags) < 0):
+            raise ValueError("Newey-West lags must be >= 0.")
+        if not 0.0 <= float(shrinkage) <= 1.0:
+            raise ValueError("shrinkage must be in [0, 1].")
+        if float(specific_shrinkage) < 0.0:
+            raise ValueError("specific_shrinkage must be >= 0.")
+        if int(specific_min_obs) < 1:
+            raise ValueError("specific_min_obs must be >= 1.")
+        for name, value in (("exposure_clip", exposure_clip), ("return_clip", return_clip)):
+            if value is not None and not float(value) > 0.0:
+                raise ValueError(f"{name} must be > 0 or None.")
+
+        self.industry_col = industry_col
+        self.market_factor = bool(market_factor)
+        self.weight_col = weight_col
+        self.universe_col = universe_col
+        self.return_col = return_col
+        self.price_col = price_col
+        self.exposure_lag = int(exposure_lag)
+        self.regression_weights = regression_weights
+        self.standardize = bool(standardize)
+        self.exposure_clip = None if exposure_clip is None else float(exposure_clip)
+        self.return_clip = None if return_clip is None else float(return_clip)
+        self.vol_half_life = float(vol_half_life)
+        self.corr_half_life = float(corr_half_life)
+        self.nw_lags = int(nw_lags)
+        self.bias_correction = bool(bias_correction)
+        self.shrinkage = float(shrinkage)
+        self.specific_half_life = float(specific_half_life)
+        self.specific_nw_lags = self.nw_lags if specific_nw_lags is None else int(specific_nw_lags)
+        self.specific_min_obs = int(specific_min_obs)
+        self.specific_shrinkage = float(specific_shrinkage)
+        self.dof_adjust = bool(dof_adjust)
+        self.regime_half_life = None if regime_half_life is None else float(regime_half_life)
+        self.min_assets = None if min_assets is None else int(min_assets)
+        self.min_history = None if min_history is None else int(min_history)
+        self.ann_factor = int(ann_factor)
+        self._fitted = False
+
+    # ------------------------------------------------------------------------------------------ data
+    def _prepare(self, panel: pd.DataFrame) -> _Data:
+        if not isinstance(panel, pd.DataFrame) or not isinstance(panel.index, pd.MultiIndex) or panel.index.nlevels != 2:
+            raise TypeError("panel must be a DataFrame indexed by (date, asset).")
+        needed = list(self.style_factors)
+        needed += [c for c in (self.industry_col, self.weight_col, self.universe_col) if c is not None]
+        has_ret = self.return_col in panel.columns
+        if not has_ret and self.price_col not in panel.columns:
+            raise ValueError(f"panel needs a '{self.return_col}' column of returns or a '{self.price_col}' column of prices.")
+        missing = [c for c in needed if c not in panel.columns]
+        if missing:
+            raise ValueError(f"panel is missing column(s): {missing}")
+        if panel.index.has_duplicates:
+            raise ValueError("panel has duplicate (date, asset) rows.")
+
+        d = _Data()
+        lvl_dates, lvl_assets = panel.index.get_level_values(0), panel.index.get_level_values(1)
+        d.dates = pd.Index(lvl_dates.unique()).sort_values()
+        d.assets = pd.Index(lvl_assets.unique()).sort_values()
+        di, ai = d.dates.get_indexer(lvl_dates), d.assets.get_indexer(lvl_assets)
+        T, N = len(d.dates), len(d.assets)
+        if T < 3 or N < 3:
+            raise ValueError(f"panel is too small for a factor model ({T} dates, {N} assets).")
+
+        def wide(values: Any, fill: Any = np.nan, dtype: Any = float) -> np.ndarray:
+            out = np.full((T, N), fill, dtype=dtype)
+            out[di, ai] = values
+            return out
+
+        d.present = wide(True, fill=False, dtype=bool)
+        if has_ret:
+            ret = wide(pd.to_numeric(panel[self.return_col], errors="coerce").to_numpy(dtype=float))
+        else:
+            px = wide(pd.to_numeric(panel[self.price_col], errors="coerce").to_numpy(dtype=float))
+            px = np.where(px > 0.0, px, np.nan)
+            ret = np.full((T, N), np.nan)
+            ret[1:] = px[1:] / px[:-1] - 1.0
+        d.ret = np.where(np.isfinite(ret), ret, np.nan)
+
+        if self.universe_col is not None:
+            flag = panel[self.universe_col]
+            flag = flag.where(flag.notna(), False).astype(bool).to_numpy()
+            d.univ = wide(flag, fill=False, dtype=bool)
+        else:
+            d.univ = d.present.copy()
+
+        if self.weight_col is not None:
+            cap = wide(pd.to_numeric(panel[self.weight_col], errors="coerce").to_numpy(dtype=float))
+            d.cap = np.where(np.isfinite(cap) & (cap > 0.0), cap, np.nan)
+
+        if self.industry_col is not None:
+            cat = pd.Categorical(panel[self.industry_col])
+            d.ind_labels = [str(c) for c in cat.categories]
+            if len(set(d.ind_labels)) != len(d.ind_labels):
+                raise ValueError("Industry labels are not unique once converted to text.")
+            d.ind = wide(np.asarray(cat.codes, dtype=np.int32), fill=-1, dtype=np.int32)
+
+        Ks = len(self.style_factors)
+        if Ks:
+            d.Z = np.zeros((T, N, Ks), dtype=np.float32)
+            d.style_active = np.zeros((T, Ks), dtype=bool)
+            for k, col in enumerate(self.style_factors):
+                raw = wide(pd.to_numeric(panel[col], errors="coerce").to_numpy(dtype=float))
+                if self.standardize:
+                    z, active = _standardize(raw, d.univ, d.cap, self.exposure_clip)
+                else:
+                    z = np.where(np.isfinite(raw), raw, np.nan)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", RuntimeWarning)
+                        active = np.nanstd(np.where(d.univ, z, np.nan), axis=1) > 1e-12
+                d.style_active[:, k] = active & np.isfinite(z).any(axis=1)
+                d.Z[:, :, k] = np.where(np.isfinite(z), z, 0.0)
+
+        d.avail = d.present.copy()
+        if d.ind is not None:
+            d.avail &= d.ind >= 0
+        return d
+
+    # ------------------------------------------------------------------------------------- regressions
+    def _weights(self, d: _Data, s: int, mode: str, spec_var: Optional[np.ndarray]) -> np.ndarray:
+        N = len(d.assets)
+        if mode == "sqrt_cap":
+            return np.sqrt(d.cap[s])
+        if mode == "inv_specific_var" and spec_var is not None:
+            v = spec_var[s]
+            ok = np.isfinite(v) & (v > 0.0)
+            if ok.sum() >= 5:
+                lo, hi = np.quantile(v[ok], [0.05, 0.95])
+                filled = np.where(ok, v, np.median(v[ok]))
+                return 1.0 / np.clip(filled, max(lo, 1e-300), max(hi, 1e-300))
+            return np.sqrt(d.cap[s]) if d.cap is not None else np.ones(N)
+        return np.ones(N)
+
+    def _cross_section(self, d: _Data, s: int, idx: np.ndarray, w: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """
+        Design matrix of the assets ``idx`` at date index ``s`` and the pure factor portfolios.
+
+        Returns ``X`` (n x k), ``cols`` (global indices of the k factors used) and ``P`` (k x n), the
+        matrix with ``f = P r``: row ``j`` is the portfolio with unit exposure to factor ``j`` and zero
+        exposure to the others, in the metric of the regression weights.
+        """
+        n = len(idx)
+        blocks: List[np.ndarray] = []
+        cols: List[int] = []
+        ind_pos: List[int] = []
+        ind_share: Optional[np.ndarray] = None
+        if self.market_factor:
+            blocks.append(np.ones((n, 1)))
+            cols.append(0)
+        if d.ind is not None:
+            codes = d.ind[s, idx]
+            present = np.unique(codes)
+            dummies = (codes[:, None] == present[None, :]).astype(float)
+            ind_pos = list(range(len(cols), len(cols) + len(present)))
+            blocks.append(dummies)
+            cols.extend((self._ind_offset + present).tolist())
+            capw = d.cap[s, idx] if d.cap is not None else np.ones(n)
+            capw = np.where(np.isfinite(capw) & (capw > 0.0), capw, 0.0)
+            ind_share = dummies.T @ (capw if capw.sum() > 0.0 else np.ones(n))
+            ind_share = ind_share / ind_share.sum()
+        if d.Z is not None:
+            act = np.flatnonzero(d.style_active[s])
+            if len(act):
+                blocks.append(d.Z[s][idx][:, act].astype(float))
+                cols.extend((self._style_offset + act).tolist())
+        X = np.hstack(blocks)
+        k = X.shape[1]
+
+        C: Optional[np.ndarray] = None
+        if self.market_factor and ind_pos:
+            # sum_j share_j f_industry_j = 0: express the largest industry through the others
+            last = int(np.argmax(ind_share))
+            drop = ind_pos[last]
+            keep = [i for i in range(k) if i != drop]
+            C = np.zeros((k, k - 1))
+            C[keep, np.arange(k - 1)] = 1.0
+            for j, pos in enumerate(ind_pos):
+                if j != last:
+                    C[drop, keep.index(pos)] = -ind_share[j] / ind_share[last]
+
+        sw = np.sqrt(w / w.mean())
+        A = (X @ C if C is not None else X) * sw[:, None]
+        gram = A.T @ A
+        scale = np.sqrt(np.maximum(np.diag(gram), 1e-300))
+        eig = np.linalg.eigvalsh(gram / np.outer(scale, scale))
+        if eig[0] > 1e-10 * eig[-1]:
+            Pg = np.linalg.solve(gram, A.T)
+        else:  # collinear exposures: minimum-norm solution
+            Pg = np.linalg.pinv(A)
+        Pg = Pg * sw[None, :]
+        P = C @ Pg if C is not None else Pg
+        return X, np.asarray(cols, dtype=int), P
+
+    def _regress(self, d: _Data, mode: str, spec_var: Optional[np.ndarray], want_err: bool) -> Dict[str, Any]:
+        T, N, K, lag = len(d.dates), len(d.assets), self._K, self.exposure_lag
+        F = np.full((T, K), np.nan)
+        E = np.full((T, N), np.nan)
+        H = np.zeros((T, N), dtype=np.float32)
+        TS = np.full((T, K), np.nan, dtype=np.float32)
+        R2 = np.full(T, np.nan)
+        NOBS = np.zeros(T, dtype=int)
+        ERR = np.zeros((T, K, K), dtype=np.float32) if (want_err and spec_var is not None) else None
+
+        for t in range(lag, T):
+            s = t - lag
+            r = d.ret[t]
+            usable = d.avail[s] & np.isfinite(r)
+            w_all = self._weights(d, s, mode, spec_var)
+            est = usable & d.univ[s] & np.isfinite(w_all) & (w_all > 0.0)
+            n = int(est.sum())
+            if n < self._min_assets:
+                continue
+            idx = np.flatnonzero(est)
+            w = w_all[idx]
+            X, cols, P = self._cross_section(d, s, idx, w)
+            if n <= X.shape[1]:
+                continue
+            y_raw = r[idx]
+            y = y_raw
+            if self.return_clip is not None:
+                med = np.median(y_raw)
+                mad = 1.4826 * np.median(np.abs(y_raw - med))
+                if mad > 0.0:
+                    y = np.clip(y_raw, med - self.return_clip * mad, med + self.return_clip * mad)
+            f = P @ y
+            F[t, cols] = f
+            E[t, idx] = y_raw - X @ f
+            H[t, idx] = np.clip(np.einsum("ik,ki->i", X, P), 0.0, 1.0)
+            NOBS[t] = n
+
+            wn = w / w.mean()
+            fit_res = y - X @ f
+            ybar = float(np.sum(wn * y) / n)
+            tss = float(np.sum(wn * (y - ybar) ** 2))
+            rss = float(np.sum(wn * fit_res ** 2))
+            R2[t] = 1.0 - rss / tss if tss > 0.0 else np.nan
+            dof = n - len(cols) + (1 if (self.market_factor and d.ind is not None) else 0)
+            if dof > 0:
+                var_f = (rss / dof) * np.einsum("ki,ki->k", P / wn[None, :], P)
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    TS[t, cols] = f / np.sqrt(var_f)
+
+            if ERR is not None:
+                dv = spec_var[s, idx]
+                good = np.isfinite(dv) & (dv > 0.0)
+                if good.any():
+                    dv = np.where(good, dv, np.median(dv[good]))
+                    ERR[t][np.ix_(cols, cols)] = (P * dv[None, :]) @ P.T
+
+            # assets outside the estimation universe still get a specific return
+            rest = np.flatnonzero(usable & ~est)
+            if len(rest):
+                B_rest = self._exposure_matrix(d, s, rest)
+                known = np.zeros(K, dtype=bool)
+                known[cols] = True
+                covered = ~np.any((B_rest != 0.0) & ~known[None, :], axis=1)
+                if covered.any():
+                    fr = np.where(np.isfinite(F[t]), F[t], 0.0)
+                    E[t, rest[covered]] = r[rest[covered]] - B_rest[covered] @ fr
+        return {"F": F, "E": E, "H": H, "TS": TS, "R2": R2, "NOBS": NOBS, "ERR": ERR}
+
+    def _exposure_matrix(self, d: _Data, t: int, pos: np.ndarray) -> np.ndarray:
+        B = np.zeros((len(pos), self._K))
+        if self.market_factor:
+            B[:, 0] = 1.0
+        if d.ind is not None:
+            codes = d.ind[t, pos]
+            ok = codes >= 0
+            B[np.flatnonzero(ok), self._ind_offset + codes[ok]] = 1.0
+        if d.Z is not None:
+            B[:, self._style_offset:] = d.Z[t, pos, :].astype(float) * d.style_active[t][None, :]
+        return B
+
+    # ----------------------------------------------------------------------------------- specific risk
+    def _specific(self, d: _Data, E: np.ndarray, H: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        T, N = E.shape
+        lam, L = _decay(self.specific_half_life), self.specific_nw_lags
+        S0, W = np.zeros(N), np.zeros(N)
+        G, prev = np.zeros((L, N)), np.zeros((L, N))
+        nobs = np.zeros(N, dtype=np.int32)
+        raw = np.full((T, N), np.nan)
+        count = np.zeros((T, N), dtype=np.int32)
+        adj = np.full((T, N), np.nan)   # residuals after the degrees-of-freedom correction
+        kern = [1.0 - (l + 1.0) / (L + 1.0) for l in range(L)]
+        for t in range(T):
+            m = np.isfinite(E[t])
+            if m.any():
+                ea = E[t, m]
+                if self.dof_adjust:
+                    ea = ea / np.sqrt(1.0 - np.minimum(H[t, m].astype(float), _MAX_LEVERAGE))
+                if self.return_clip is not None and len(ea) >= 5:
+                    # one extreme specific return (a takeover, a data error) should not set an asset's
+                    # predicted risk for months: cap it at return_clip robust cross-sectional deviations
+                    mad = 1.4826 * float(np.median(np.abs(ea - np.median(ea))))
+                    if mad > 0.0:
+                        ea = np.clip(ea, -self.return_clip * mad, self.return_clip * mad)
+                adj[t, m] = ea
+                S0[m] = lam * S0[m] + ea ** 2
+                W[m] = lam * W[m] + 1.0
+                nobs[m] += 1
+                for l in range(L):
+                    G[l, m] = lam * G[l, m] + ea * prev[l, m]
+                if L:
+                    prev[1:, m] = prev[:-1, m]
+                    prev[0, m] = ea
+            has = W > 0.0
+            var = np.where(has, S0 / np.where(has, W, 1.0), np.nan)
+            if L:
+                nw = S0 + 2.0 * sum(kern[l] * G[l] for l in range(L))
+                var = np.where(has, np.maximum(nw / np.where(has, W, 1.0), 0.25 * var), np.nan)
+            raw[t] = var
+            count[t] = nobs
+
+        # Blend short histories with the typical variance of assets of the same size, then shrink each
+        # volatility towards the mean of its size group (deciles of capitalization when it is known).
+        pre = np.full((T, N), np.nan)
+        q = self.specific_shrinkage
+        for t in range(T):
+            v = raw[t]
+            fin = np.isfinite(v) & (v > 0.0)
+            # only assets with a row on this date: a name that has left the panel neither gets a forecast
+            # nor enters the statistics of its size group
+            sel = np.flatnonzero(d.avail[t])
+            if len(sel) == 0 or not fin[sel].any():
+                continue
+            grp = np.zeros(len(sel), dtype=int)
+            wgt = np.ones(len(sel))
+            if d.cap is not None and len(sel) >= 20:
+                size = d.cap[t, sel]
+                known = np.isfinite(size)
+                if known.sum() >= 20:
+                    size = np.where(known, size, np.median(size[known]))
+                    rank = np.argsort(np.argsort(size, kind="mergesort"), kind="mergesort")
+                    grp = np.minimum((10 * rank) // len(sel), 9)
+                    wgt = size
+            vs, fs = v[sel], fin[sel]
+            full = fs & (count[t, sel] >= self.specific_min_obs)
+            base = full if full.sum() >= 5 else fs
+            overall = float(np.median(vs[base]))
+            struct = np.full(len(sel), overall)
+            for g in np.unique(grp):
+                in_g = base & (grp == g)
+                if in_g.sum() >= 3:
+                    struct[grp == g] = float(np.median(vs[in_g]))
+            gamma = np.clip(count[t, sel] / float(self.specific_min_obs), 0.0, 1.0)
+            out = np.where(fs, gamma * np.where(fs, vs, 0.0) + (1.0 - gamma) * struct, struct)
+            if q > 0.0 and len(sel) >= 20:
+                sd = np.sqrt(out)
+                wsum = np.bincount(grp, weights=wgt, minlength=10)
+                mean = np.bincount(grp, weights=wgt * sd, minlength=10) / np.where(wsum > 0.0, wsum, 1.0)
+                cnt = np.bincount(grp, minlength=10)
+                dev = sd - mean[grp]
+                delta = np.sqrt(np.bincount(grp, weights=dev ** 2, minlength=10) / np.maximum(cnt, 1))
+                shr = q * np.abs(dev) / (delta[grp] + q * np.abs(dev) + 1e-300)
+                out = (shr * mean[grp] + (1.0 - shr) * sd) ** 2
+            pre[t, sel] = out
+
+        # volatility regime adjustment: realised over predicted cross-sectional variance, exponentially weighted
+        mult = np.ones(T)
+        if self.regime_half_life is not None:
+            lam_r = _decay(self.regime_half_life)
+            num, den = _REGIME_PRIOR, _REGIME_PRIOR
+            for t in range(1, T):
+                ok = np.isfinite(adj[t]) & np.isfinite(pre[t - 1]) & (pre[t - 1] > 0.0) & (H[t] > 0.0)
+                if ok.sum() >= 5:
+                    z2 = np.minimum(adj[t, ok] ** 2 / pre[t - 1, ok], _Z_CLIP ** 2)
+                    if d.cap is not None:
+                        cw = d.cap[t - 1, ok]
+                        cw = np.where(np.isfinite(cw), cw, 0.0)
+                        b2 = float(np.sum(cw * z2) / cw.sum()) if cw.sum() > 0.0 else float(z2.mean())
+                    else:
+                        b2 = float(z2.mean())
+                    num = lam_r * num + b2
+                    den = lam_r * den + 1.0
+                mult[t] = num / den
+        return pre * mult[:, None], mult
+
+    # --------------------------------------------------------------------------------- factor covariance
+    def _factor_cov(self, F: np.ndarray, ERR: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+        T, K = F.shape
+        lv, lc, L = _decay(self.vol_half_life), _decay(self.corr_half_life), self.nw_lags
+        kern = [1.0 - (l + 1.0) / (L + 1.0) for l in range(L)]
+        Sv, Wv = np.zeros(K), np.zeros(K)
+        Sc, Wc = np.zeros((K, K)), np.zeros((K, K))
+        Gv, WGv = np.zeros((L, K)), np.zeros((L, K))
+        Gc, WGc = np.zeros((L, K, K)), np.zeros((L, K, K))
+        Qv, Qc = np.zeros(K), np.zeros((K, K))
+        hist: List[Tuple[np.ndarray, np.ndarray]] = []
+        out = np.full((T, K, K), np.nan)
+        mult = np.ones(T)
+        lam_r = _decay(self.regime_half_life) if self.regime_half_life is not None else None
+        num, den = _REGIME_PRIOR, _REGIME_PRIOR
+        var_prev: Optional[np.ndarray] = None
+        n_valid = 0
+        last: Optional[np.ndarray] = None
+
+        def ratio(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+            return np.where(b > 0.0, a / np.where(b > 0.0, b, 1.0), 0.0)
+
+        for t in range(T):
+            m = np.isfinite(F[t])
+            if m.any():
+                f0, mf = np.where(m, F[t], 0.0), m.astype(float)
+                if lam_r is not None and var_prev is not None:
+                    ok = m & (var_prev > 0.0)
+                    if ok.any():
+                        num = lam_r * num + float(np.mean(f0[ok] ** 2 / var_prev[ok]))
+                        den = lam_r * den + 1.0
+                Sv, Wv = lv * Sv + f0 ** 2, lv * Wv + mf
+                Sc, Wc = lc * Sc + np.outer(f0, f0), lc * Wc + np.outer(mf, mf)
+                for l, (g0, mg) in enumerate(hist):
+                    Gv[l], WGv[l] = lv * Gv[l] + f0 * g0, lv * WGv[l] + mf * mg
+                    Gc[l], WGc[l] = lc * Gc[l] + np.outer(f0, g0), lc * WGc[l] + np.outer(mf, mg)
+                if ERR is not None:
+                    err = ERR[t].astype(float)
+                    Qv, Qc = lv * Qv + np.diag(err), lc * Qc + err
+                if L:
+                    hist = [(f0, mf)] + hist[: L - 1]
+                n_valid += 1
+
+                if n_valid >= self._min_history:
+                    lag0_var = ratio(Sv, Wv)
+                    var_u, cov_u = lag0_var, ratio(Sc, Wc)
+                    for l in range(L):
+                        var_u = var_u + 2.0 * kern[l] * ratio(Gv[l], WGv[l])
+                        lagged = ratio(Gc[l], WGc[l])
+                        cov_u = cov_u + kern[l] * (lagged + lagged.T)
+                    var_u = np.maximum(var_u, 0.25 * lag0_var)
+                    var = var_u
+                    cov = cov_u
+                    if ERR is not None:
+                        var = np.maximum(var_u - ratio(Qv, Wv), _MIN_VAR_RATIO * var_u)
+                        cov = cov_u - ratio(Qc, Wc)
+                    dc = np.diag(cov).copy()
+                    dc = np.maximum(dc, _MIN_VAR_RATIO * np.maximum(np.diag(cov_u), 0.0))
+                    seen = (Wv > 0.0) & (dc > 0.0) & (var > 0.0)
+                    sd_c = np.sqrt(np.where(seen, dc, 1.0))
+                    corr = cov / np.outer(sd_c, sd_c)
+                    corr[~seen, :] = 0.0
+                    corr[:, ~seen] = 0.0
+                    np.fill_diagonal(corr, 1.0)
+                    corr = 0.5 * (corr + corr.T)
+                    if self.shrinkage > 0.0:
+                        corr = (1.0 - self.shrinkage) * corr + self.shrinkage * np.eye(K)
+                    evals, evecs = np.linalg.eigh(corr)
+                    if evals[0] < 1e-8:
+                        corr = (evecs * np.maximum(evals, 1e-8)) @ evecs.T
+                        dd = np.sqrt(np.diag(corr))
+                        corr = corr / np.outer(dd, dd)
+                    sd = np.sqrt(np.where(seen, var, 0.0))
+                    last = np.outer(sd, sd) * corr
+                    # The regime statistic compares estimated factor returns with the variance of estimated
+                    # factor returns, so it uses the forecast before the sampling-error correction.
+                    var_prev = np.where(seen, var_u, 0.0)
+            if last is not None:
+                mult[t] = num / den if lam_r is not None else 1.0
+                out[t] = last * mult[t]
+        return out, mult
+
+    # --------------------------------------------------------------------------------------------- fit
+    def fit(self, panel: pd.DataFrame) -> "FactorRiskModel":
+        """
+        Estimate the model on a ``(date, asset)`` panel.
+
+        The panel needs the return (or price) column, the style columns and,
+        when configured, the industry, capitalization and universe columns.
+        A row at date ``t`` holds the return over the bar ending at ``t`` and
+        the characteristics known at the close of ``t``.
+        """
+        d = self._prepare(panel)
+        J = len(d.ind_labels)
+        names: List[str] = (["market"] if self.market_factor else []) + list(d.ind_labels) + list(self.style_factors)
+        if len(set(names)) != len(names):
+            raise ValueError("Factor names collide: an industry label equals a style column or 'market'.")
+        self._ind_offset = 1 if self.market_factor else 0
+        self._style_offset = self._ind_offset + J
+        self._K = len(names)
+        self._min_assets = self.min_assets if self.min_assets is not None else max(20, 3 * self._K)
+        self._min_history = self.min_history if self.min_history is not None else max(60, 2 * self._K)
+
+        mode = self.regression_weights
+        if mode == "auto":
+            mode = "sqrt_cap" if d.cap is not None else "equal"
+        first_mode = mode if mode != "inv_specific_var" else ("sqrt_cap" if d.cap is not None else "equal")
+
+        res = self._regress(d, first_mode, None, want_err=False)
+        if not np.isfinite(res["F"]).any():
+            raise ValueError(
+                "No cross-sectional regression could be estimated: every date has fewer than "
+                f"{self._min_assets} assets with a return, exposures and a weight in the estimation universe."
+            )
+        n_dates = len(d.dates) - self.exposure_lag
+        n_missing = int(n_dates - np.isfinite(res["F"]).any(axis=1).sum())
+        if n_missing > 0.05 * n_dates:
+            warnings.warn(
+                f"FactorRiskModel: {n_missing} of {n_dates} dates have no cross-sectional regression (fewer than "
+                f"{self._min_assets} assets with a return, exposures and a regression weight in the estimation universe).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        spec, spec_mult = self._specific(d, res["E"], res["H"])
+        if mode == "inv_specific_var" or self.bias_correction:
+            res = self._regress(d, mode, spec, want_err=self.bias_correction)
+            spec, spec_mult = self._specific(d, res["E"], res["H"])
+        fcov, f_mult = self._factor_cov(res["F"], res["ERR"])
+
+        self._d = d
+        self._spec = spec
+        self._fcov = fcov
+        self._leverage = res["H"]
+        self._mode = mode
+        self.dates_ = d.dates
+        self.assets_ = d.assets
+        self.factors_ = names
+        self.factor_groups_ = {
+            "market": ["market"] if self.market_factor else [],
+            "industry": list(d.ind_labels),
+            "style": list(self.style_factors),
+        }
+        self.factor_returns_ = pd.DataFrame(res["F"], index=d.dates, columns=names)
+        self.specific_returns_ = pd.DataFrame(res["E"], index=d.dates, columns=d.assets)
+        self.t_stats_ = pd.DataFrame(res["TS"].astype(float), index=d.dates, columns=names)
+        self.r2_ = pd.Series(res["R2"], index=d.dates, name="r2")
+        self.n_obs_ = pd.Series(res["NOBS"], index=d.dates, name="n_obs")
+        self.regime_multiplier_ = pd.DataFrame({"factor": f_mult, "specific": spec_mult}, index=d.dates)
+        self._fitted = True
+        return self
+
+    # ----------------------------------------------------------------------------------------- queries
+    def _check(self) -> None:
+        if not self._fitted:
+            raise RuntimeError("FactorRiskModel must be fitted first.")
+
+    def _locate(self, date: Any) -> int:
+        self._check()
+        t = int(self.dates_.searchsorted(pd.Timestamp(date), side="right")) - 1
+        if t < 0:
+            raise ValueError(f"{pd.Timestamp(date).date()} is before the first date of the model ({self.dates_[0].date()}).")
+        return t
+
+    def _select(self, t: int, assets: Optional[Sequence[Any]], on_missing: str) -> Tuple[pd.Index, np.ndarray]:
+        if on_missing not in {"raise", "drop"}:
+            raise ValueError("on_missing must be 'raise' or 'drop'.")
+        d = self._d
+        if assets is None:
+            pos = np.flatnonzero(d.avail[t] & np.isfinite(self._spec[t]))
+            return d.assets[pos], pos
+        names = pd.Index(assets)
+        pos = d.assets.get_indexer(names)
+        ok = pos >= 0
+        ok[ok] = d.avail[t, pos[ok]] & np.isfinite(self._spec[t, pos[ok]])
+        if not ok.all():
+            if on_missing == "raise":
+                bad = [str(a) for a in names[~ok][:8]]
+                raise KeyError(
+                    f"{int((~ok).sum())} asset(s) have no exposures or specific risk on {self.dates_[t].date()}: {bad}. "
+                    "Pass on_missing='drop' to leave them out."
+                )
+            names, pos = names[ok], pos[ok]
+        return names, pos
+
+    def first_date(self) -> pd.Timestamp:
+        """First date with a factor covariance."""
+        self._check()
+        ok = np.flatnonzero(np.isfinite(self._fcov[:, 0, 0]))
+        if len(ok) == 0:
+            raise ValueError(f"The model has fewer than {self._min_history} regressions; no covariance is available.")
+        return self.dates_[int(ok[0])]
+
+    def factor_covariance(self, date: Any) -> pd.DataFrame:
+        """Factor covariance per bar, as of ``date`` (the latest model date not after it)."""
+        t = self._locate(date)
+        F = self._fcov[t]
+        if not np.isfinite(F[0, 0]):
+            raise ValueError(
+                f"No factor covariance on {self.dates_[t].date()}: the model needs {self._min_history} regressions "
+                "before it reports one (see min_history)."
+            )
+        return pd.DataFrame(F, index=self.factors_, columns=self.factors_)
+
+    def exposures(self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise") -> pd.DataFrame:
+        """Exposures (assets x factors) known at the close of ``date``."""
+        t = self._locate(date)
+        names, pos = self._select(t, assets, on_missing)
+        return pd.DataFrame(self._exposure_matrix(self._d, t, pos), index=names, columns=self.factors_)
+
+    def specific_variance(self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise") -> pd.Series:
+        """Specific variance per bar, as of ``date``."""
+        t = self._locate(date)
+        names, pos = self._select(t, assets, on_missing)
+        return pd.Series(self._spec[t, pos], index=names, name="specific_variance")
+
+    def factor_structure(
+        self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise"
+    ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
+        """``(B, F, d)`` as of ``date``: exposures, factor covariance and specific variances."""
+        t = self._locate(date)
+        F = self.factor_covariance(date)
+        names, pos = self._select(t, assets, on_missing)
+        B = pd.DataFrame(self._exposure_matrix(self._d, t, pos), index=names, columns=self.factors_)
+        return B, F, pd.Series(self._spec[t, pos], index=names, name="specific_variance")
+
+    def covariance(self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise") -> pd.DataFrame:
+        """Asset covariance per bar, ``B F B' + D``, as of ``date``."""
+        B, F, dvar = self.factor_structure(date, assets, on_missing)
+        b = B.to_numpy()
+        cov = b @ F.to_numpy() @ b.T
+        cov[np.diag_indices_from(cov)] += dvar.to_numpy()
+        return pd.DataFrame(cov, index=B.index, columns=B.index)
+
+    def precision(self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise") -> pd.DataFrame:
+        """Inverse of :meth:`covariance`, by the Woodbury identity (cheap for many assets)."""
+        B, F, dvar = self.factor_structure(date, assets, on_missing)
+        b, f, dv = B.to_numpy(), F.to_numpy(), dvar.to_numpy()
+        live = np.diag(f) > 0.0
+        b, f = b[:, live], f[np.ix_(live, live)]
+        bd = b / dv[:, None]
+        core = np.linalg.inv(f) + b.T @ bd
+        prec = np.diag(1.0 / dv) - bd @ np.linalg.solve(core, bd.T)
+        return pd.DataFrame(0.5 * (prec + prec.T), index=B.index, columns=B.index)
+
+    def pure_factor_portfolios(self, date: Any) -> pd.DataFrame:
+        """
+        Factor-mimicking portfolios implied by the regression, as of ``date`` (factors x assets).
+
+        The return of row ``j`` over the next bar is the estimate of factor ``j``'s return. A style
+        portfolio has unit exposure to its style, zero exposure to the other styles and to every
+        industry, and zero net weight. With a market factor and industries, the market portfolio is
+        fully invested with industries in the proportions of the constraint and no style exposure,
+        and an industry portfolio is long its industry and short the market. Only assets of the
+        estimation universe carry weight.
+        """
+        t = self._locate(date)
+        d = self._d
+        w_all = self._weights(d, t, self._mode, self._spec)
+        est = d.avail[t] & d.univ[t] & np.isfinite(w_all) & (w_all > 0.0)
+        idx = np.flatnonzero(est)
+        if len(idx) < self._min_assets:
+            raise ValueError(f"Fewer than {self._min_assets} assets in the estimation universe on {self.dates_[t].date()}.")
+        _, cols, P = self._cross_section(d, t, idx, w_all[idx])
+        out = pd.DataFrame(0.0, index=self.factors_, columns=d.assets[idx])
+        out.iloc[cols, :] = P
+        return out
+
+    def predicted_beta(self, date: Any, benchmark: pd.Series, assets: Optional[Sequence[Any]] = None) -> pd.Series:
+        """Beta of each asset to the portfolio ``benchmark`` (weights), as of ``date``."""
+        B, F, dvar = self.factor_structure(date, assets, "drop")
+        wb = benchmark.reindex(B.index).fillna(0.0).to_numpy(dtype=float)
+        if not np.any(wb != 0.0):
+            raise ValueError("benchmark has no weight on assets the model covers on that date.")
+        b, f = B.to_numpy(), F.to_numpy()
+        cov_wb = b @ (f @ (b.T @ wb)) + dvar.to_numpy() * wb
+        return pd.Series(cov_wb / float(wb @ cov_wb), index=B.index, name="beta")
+
+    def decompose(self, weights: pd.Series, date: Any, benchmark: Optional[pd.Series] = None) -> Dict[str, Any]:
+        """
+        Split the predicted risk of a portfolio into factor and specific parts.
+
+        Parameters
+        ----------
+        weights : pd.Series
+            Portfolio weights by asset.
+        benchmark : pd.Series, optional
+            Benchmark weights. When given, the active portfolio
+            ``weights - benchmark`` is decomposed (tracking error).
+
+        Returns
+        -------
+        dict
+            ``total_vol``, ``factor_vol``, ``specific_vol`` (annualized),
+            ``specific_share`` (of variance), ``exposures`` (portfolio exposure
+            to each factor), ``factor_contribution`` and ``asset_contribution``
+            (shares of total variance, each summing with the rest to 1),
+            ``group_contribution`` (market / industry / style / specific) and
+            ``uncovered`` (assets with weight the model has no forecast for).
+        """
+        h = weights.astype(float)
+        if benchmark is not None:
+            h = h.sub(benchmark.astype(float), fill_value=0.0)
+        h = h[h != 0.0]
+        if h.empty:
+            raise ValueError("The portfolio has no non-zero weight.")
+        B, F, dvar = self.factor_structure(date, list(h.index), "drop")
+        uncovered = [a for a in h.index if a not in B.index]
+        hv = h.reindex(B.index).to_numpy()
+        b, f, dv = B.to_numpy(), F.to_numpy(), dvar.to_numpy()
+        expo = b.T @ hv
+        fb = f @ expo
+        factor_var = float(expo @ fb)
+        spec_var = float(np.sum(hv ** 2 * dv))
+        total = factor_var + spec_var
+        if total <= 0.0:
+            raise ValueError("Predicted variance is zero.")
+        factor_contrib = pd.Series(expo * fb / total, index=self.factors_, name="factor_contribution")
+        asset_contrib = pd.Series(hv * (b @ fb + dv * hv) / total, index=B.index, name="asset_contribution")
+        groups = {g: float(factor_contrib.reindex(names).sum()) for g, names in self.factor_groups_.items() if names}
+        groups["specific"] = spec_var / total
+        ann = float(self.ann_factor)
+        return {
+            "date": self.dates_[self._locate(date)],
+            "total_vol": float(np.sqrt(total * ann)),
+            "factor_vol": float(np.sqrt(max(factor_var, 0.0) * ann)),
+            "specific_vol": float(np.sqrt(spec_var * ann)),
+            "specific_share": spec_var / total,
+            "exposures": pd.Series(expo, index=self.factors_, name="exposure"),
+            "factor_contribution": factor_contrib,
+            "asset_contribution": asset_contrib,
+            "group_contribution": pd.Series(groups, name="group_contribution"),
+            "uncovered": uncovered,
+        }
+
+    def summary(self) -> pd.DataFrame:
+        """One row per factor: annualized mean and volatility of its return, and how often it is significant."""
+        self._check()
+        fr, ts = self.factor_returns_, self.t_stats_
+        ann = float(self.ann_factor)
+        group = {name: g for g, names in self.factor_groups_.items() for name in names}
+        out = pd.DataFrame(
+            {
+                "group": pd.Series(group),
+                "n_obs": fr.notna().sum(),
+                "ann_return": fr.mean() * ann,
+                "ann_vol": fr.std() * np.sqrt(ann),
+                "mean_abs_t": ts.abs().mean(),
+                "share_abs_t_above_2": (ts.abs() > 2.0).sum() / ts.notna().sum().replace(0, np.nan),
+            }
+        ).reindex(self.factors_)
+        out.attrs["mean_r2"] = float(self.r2_.mean())
+        out.attrs["mean_n_assets"] = float(self.n_obs_[self.n_obs_ > 0].mean())
+        return out
