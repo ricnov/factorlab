@@ -135,27 +135,27 @@ Without a universe neither check can be made, so pass one. `fetch_yfinance_price
 
 ### Measured coverage
 
-S&P 500 members from Wikipedia's change log, 4 January 2010 to 11 December 2026, measured on 12 December 2026 with free keys and the default settings. 322 companies left the index in that period. A company is covered when it has prices on at least 90% of the business days it was a member, and partly covered when it has prices on fewer. The company names of 14 tickers downloaded from Tiingo were still waiting for its hourly allowance when this was measured (`RRD`, `RSH`, `SBNY`, `SEE`, `SHLD`, `SIVB`, `SRCL`, `SVU`, `SWN`, `TGNA`, `UA`, `WPX`, `X`, `XEC`); they are counted as without a price here.
+S&P 500 members from Wikipedia's change log, 4 January 2010 to 11 December 2026, measured on 12 December 2026 with free keys and the default settings. 322 companies left the index in that period. A company is covered when it has prices on at least 90% of the business days it was a member, and partly covered when it has prices on fewer.
 
 | Departed members (322) | Covered | Partly covered | No price |
 | :--- | ---: | ---: | ---: |
 | Yahoo Finance as it answers | 102 | 8 | 212 |
 | Yahoo Finance after the name check | 97 | 7 | 218 |
-| With Tiingo and Massive | 218 | 12 | 92 |
+| With Tiingo and Massive | 231 | 12 | 79 |
 
-Averaged over days, the share of index members with a price goes from 83.8% to 94.2%: from 65.7% to 83.1% in 2010, 76.4% to 91.4% in 2015, 89.9% to 97.6% in 2020 and 97.3% to 100.0% in 2025.
+Averaged over days, the share of index members with a price goes from 83.8% to 95.0%: from 65.7% to 84.9% in 2010, 76.4% to 92.4% in 2015, 89.9% to 98.1% in 2020 and 97.3% to 100.0% in 2025.
 
 **What the checks removed.** Of the 110 departed tickers Yahoo answers for, five are another company today (`KG`, `EP`, `SII`, `CPWR`, `GENZ`) and four are a single stale row (`AVB`, `EA`, `TECH`, `WBD`, all delisted in 2026; Tiingo has their full history). Tiingo files four tickers under another company (`LSI`, `MIL`, `CPWR`, `GENZ`). `AIV` is dropped at both by mistake, the one false alarm in about 160 names compared: `aliases={"AIV": "AIV"}` brings it back.
 
-**The 92 without a price.** By year of departure: 48 of the 73 that left in 2010 to 2014, 31 of 123 in 2015 to 2019, 13 of 126 since 2020. Tiingo's ticker file does not have 33 of them, has 15 only on other dates and lists 24 under a later holder; 5 failed the name check and 2 came back empty (`MDP`, `NYX`). About ten of those it does not have are companies that only changed ticker and still trade (`ADS`, `FBHS`, `GPS`, `HFC`, `WLTW`): pass `aliases=` to `fetch_sp500_universe` for those.
+**The 79 without a price.** By year of departure: 42 of the 73 that left in 2010 to 2014, 28 of 123 in 2015 to 2019, 9 of 126 since 2020. Tiingo's ticker file does not have 33 of them, has 15 only on other dates and lists 24 under a later holder; 5 failed the name check and 2 came back empty (`MDP`, `NYX`). About ten of those it does not have are companies that only changed ticker and still trade (`ADS`, `FBHS`, `GPS`, `HFC`, `WLTW`): pass `aliases=` to `fetch_sp500_universe` for those.
 
 **The 12 partly covered.** Tiingo's history is short for `BRCM`, `PCP`, `CVC`, `HOT`, `LLTC` and `HAR` (it starts on 4 January 2016) and for `DISCA`; `ANSS` comes from Massive's two years. `CPRI`, `DAY` and `UA` changed ticker while they were members, and their earlier prices sit under the old ticker. `SUN` is the one known error left in: 14 days of Sunoco LP under the ticker of Sunoco Inc, which the dates and the names both let through. `attrs["partial_tickers"]` lists these, and also current members whose ticker belonged to an earlier member (`DOW`, `DELL`, `CEG`, `SNDK`, `Q`): the membership history shows one ticker for two companies, and no source has the first.
 
-**Cost.** 153 price requests and 34 descriptions at Tiingo, about four hours of free allowance, once: everything is kept in the cache. About 110 name lookups at Yahoo, a minute or two, once a month.
+**Cost.** 153 price requests and 48 descriptions at Tiingo, about four hours of free allowance, once: everything is kept in the cache. About 110 name lookups at Yahoo, a minute or two, once a month.
 
 ### What is still not covered
 
-- **92 of the 322 departed S&P 500 members since 2010 (29%)**, and more before: reused tickers, and stocks delisted before Tiingo's coverage begins in earnest (Lehman Brothers, Bear Stearns and Enron have no prices). Results remain biased upwards by the missing names, by less than before. The audit states by how much.
+- **79 of the 322 departed S&P 500 members since 2010 (25%)**, and more before: reused tickers, and stocks delisted before Tiingo's coverage begins in earnest (Lehman Brothers, Bear Stearns and Enron have no prices). Results remain biased upwards by the missing names, by less than before. The audit states by how much.
 - **What a holder received after the last trade.** A stock's prices stop on its last trading day. For a takeover the last price is close to the offer. For a bankruptcy that continued off-exchange, Tiingo's history contains the loss itself: Silicon Valley Bank closed at 267.83 on 8 March 2023, was halted at 106.04 and reopened below one dollar. For a company that simply vanished, nothing says what was recovered.
 - **What the backtest does with a position whose prices have stopped** is decided by `BacktestEngine(max_stale_bars=..., delisting_return=...)`. The default write-off of 30% suits a failure and is far too harsh for a takeover, which is how most companies leave the S&P 500. `universe.metadata["removal_reason"]` holds Wikipedia's reason for each removal.
 - **Identity.** Sources are queried by ticker. The dates and the names catch a reused ticker in the cases described above. They cannot settle a ticker that passed from one index member to another (the membership history then shows one ticker for two companies), and they cannot prove that two series are the same company.
