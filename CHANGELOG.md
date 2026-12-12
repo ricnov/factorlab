@@ -11,6 +11,8 @@
 - `BacktestEngine.run_cpcv()`: Combinatorial Purged Cross-Validation of the whole strategy (`factorlab.backtesting.cpcv`). Fitted pipeline steps are retrained for every train/test split, the out-of-sample signals are stitched into complete paths and each path runs through the full simulation. Returns a `CPCVResult` with the per-path returns and the distribution of path Sharpe ratios. The default purge covers the label horizon, the signal lag and the holding period. `TrialRegistry.log_cpcv()` records the median-Sharpe path as one trial per configuration. `examples/strategy_cpcv_calibration.py` compares in-sample, walk-forward and CPCV estimates with a known truth.
 - Fix: `describe_backtest` no longer includes the random `target_id` / `feature_id` of pipeline steps, which made every re-run of a pipeline with a `Target` or `Feature` step a new trial.
 - Tests: engine realism, generic look-ahead test for the factor library, net-of-cost analysis, overfitting controls. GitHub Actions workflow.
+- Fixed: `fetch_sp500_universe` failed with "layout has changed" because Wikipedia moved the log of index additions and removals from "List of S&P 500 companies" to the article "Historical components of the S&P 500". The log is now read from that article when the list has none; `read_sp500_tables` accepts the second page as `changes_html`.
+- Fixed: `describe_backtest` included the random `feature_id` / `target_id` of library factors and targets in the fingerprint, so `TrialRegistry` counted every re-run of such a pipeline as a new trial.
 
 ## v0.1.0 (05/10/2022)
 
