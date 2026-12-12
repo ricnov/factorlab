@@ -1,10 +1,12 @@
 """
 S&P 500 membership through time, rebuilt from Wikipedia.
 
-The article "List of S&P 500 companies" carries today's constituents and a log
-of additions and removals. Rolling the current list back through that log
-gives the index as it stood on any past date, with the companies that were
-later removed (bankruptcies, takeovers, demotions) put back in.
+The article "List of S&P 500 companies" carries today's constituents, and the
+article "Historical components of the S&P 500" carries the log of additions
+and removals. The log used to be a second table of the list article; both
+layouts are read. Rolling the current list back through that log gives the
+index as it stood on any past date, with the companies that were later removed
+(bankruptcies, takeovers, demotions) put back in.
 
 Know its limits:
 
@@ -26,12 +28,20 @@ from typing import Any, List, Mapping, Optional, Tuple
 
 import pandas as pd
 
-from factorlab.data.sources._http import DataSourceError, HttpClient
+from factorlab.data.sources._http import DataNotFoundError, DataSourceError, HttpClient
 from factorlab.data.universe.point_in_time import PointInTimeUniverse, _ts
 
-__all__ = ["SP500_WIKIPEDIA_URL", "read_sp500_tables", "sp500_universe", "fetch_sp500_universe"]
+__all__ = [
+    "SP500_WIKIPEDIA_URL",
+    "SP500_CHANGES_WIKIPEDIA_URL",
+    "read_sp500_tables",
+    "sp500_universe",
+    "fetch_sp500_universe",
+]
 
 SP500_WIKIPEDIA_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+#: The log of additions and removals, which Wikipedia moved out of the list article.
+SP500_CHANGES_WIKIPEDIA_URL = "https://en.wikipedia.org/wiki/Historical_components_of_the_S%26P_500"
 
 
 def _clean_symbol(value: Any) -> Optional[str]:
@@ -56,9 +66,73 @@ def _flatten(columns: pd.Index) -> List[str]:
     return [str(c).strip().lower() for c in columns]
 
 
-def read_sp500_tables(html: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
+def _html_tables(html: str) -> List[pd.DataFrame]:
+    try:
+        return pd.read_html(io.StringIO(html))
+    except ImportError as exc:
+        raise DataSourceError("Reading the Wikipedia tables needs lxml (pip install lxml).") from exc
+    except ValueError:
+        return []  # a page without any table
+
+
+def _find_constituents(tables: List[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """Today's members: the table with a ``Symbol`` and a ``Security`` column."""
+    for table in tables:
+        names = _flatten(table.columns)
+        if "symbol" not in names or not any("security" in n for n in names):
+            continue
+        frame = table.copy()
+        frame.columns = names
+        added = next((n for n in names if "date" in n and "added" in n), None)
+        sector = next((n for n in names if "gics sector" in n), None)
+        return pd.DataFrame(
+            {
+                "ticker": frame["symbol"].map(_clean_symbol),
+                "name": frame[next(n for n in names if "security" in n)],
+                "date_added": _clean_dates(frame[added]) if added else pd.NaT,
+                "cik": frame["cik"] if "cik" in names else None,
+                "gics_sector": frame[sector] if sector else None,
+            }
+        ).dropna(subset=["ticker"]).reset_index(drop=True)
+    return None
+
+
+def _find_changes(tables: List[pd.DataFrame]) -> Optional[pd.DataFrame]:
+    """The change log: a table with a ticker column under ``Added`` and one under ``Removed``."""
+    for table in tables:
+        names = _flatten(table.columns)
+        added = next((n for n in names if "added" in n and ("ticker" in n or "symbol" in n)), None)
+        removed = next((n for n in names if "removed" in n and ("ticker" in n or "symbol" in n)), None)
+        if added is None or removed is None:
+            continue
+        frame = table.copy()
+        frame.columns = names
+        date_col = next((n for n in names if "date" in n), names[0])
+        reason = next((n for n in names if "reason" in n), None)
+        return pd.DataFrame(
+            {
+                "date": _clean_dates(frame[date_col]),
+                "added": frame[added].map(_clean_symbol),
+                "removed": frame[removed].map(_clean_symbol),
+                "reason": frame[reason] if reason else None,
+            }
+        ).dropna(subset=["date"]).reset_index(drop=True)
+    return None
+
+
+def read_sp500_tables(html: str, changes_html: Optional[str] = None) -> Tuple[pd.DataFrame, pd.DataFrame]:
     """
-    Extract the two tables of the Wikipedia article.
+    Extract today's constituents and the change log from the Wikipedia pages.
+
+    Parameters
+    ----------
+    html : str
+        The article "List of S&P 500 companies" (:data:`SP500_WIKIPEDIA_URL`).
+    changes_html : str, optional
+        The article "Historical components of the S&P 500"
+        (:data:`SP500_CHANGES_WIKIPEDIA_URL`), where the change log now lives.
+        Leave it out for a copy of the list article saved before the split,
+        which still holds both tables.
 
     Returns
     -------
@@ -67,52 +141,29 @@ def read_sp500_tables(html: str) -> Tuple[pd.DataFrame, pd.DataFrame]:
     changes : pd.DataFrame
         ``date``, ``added``, ``removed``, ``reason``.
     """
-    try:
-        tables = pd.read_html(io.StringIO(html))
-    except ImportError as exc:
-        raise DataSourceError("Reading the Wikipedia tables needs lxml (pip install lxml).") from exc
-    except ValueError as exc:
-        raise DataSourceError("No table found in the S&P 500 page.") from exc
-
-    constituents = changes = None
-    for table in tables:
-        names = _flatten(table.columns)
-        if constituents is None and "symbol" in names and any("security" in n for n in names):
-            frame = table.copy()
-            frame.columns = names
-            added = next((n for n in names if "date" in n and "added" in n), None)
-            sector = next((n for n in names if "gics sector" in n), None)
-            constituents = pd.DataFrame(
-                {
-                    "ticker": frame["symbol"].map(_clean_symbol),
-                    "name": frame[next(n for n in names if "security" in n)],
-                    "date_added": _clean_dates(frame[added]) if added else pd.NaT,
-                    "cik": frame["cik"] if "cik" in names else None,
-                    "gics_sector": frame[sector] if sector else None,
-                }
-            ).dropna(subset=["ticker"])
-        elif changes is None and any("added" in n for n in names) and any("removed" in n for n in names):
-            frame = table.copy()
-            frame.columns = names
-            date_col = next((n for n in names if "date" in n), names[0])
-            added = next((n for n in names if "added" in n and ("ticker" in n or "symbol" in n)), None)
-            removed = next((n for n in names if "removed" in n and ("ticker" in n or "symbol" in n)), None)
-            if added is None or removed is None:
-                continue
-            reason = next((n for n in names if "reason" in n), None)
-            changes = pd.DataFrame(
-                {
-                    "date": _clean_dates(frame[date_col]),
-                    "added": frame[added].map(_clean_symbol),
-                    "removed": frame[removed].map(_clean_symbol),
-                    "reason": frame[reason] if reason else None,
-                }
-            ).dropna(subset=["date"])
-    if constituents is None or changes is None:
+    tables = _html_tables(html)
+    constituents = _find_constituents(tables)
+    if constituents is None:
         raise DataSourceError(
-            "The S&P 500 page no longer has the expected constituents and changes tables; its layout has changed."
+            "The S&P 500 page no longer has the expected constituents table (Symbol, Security, ...); "
+            "its layout has changed."
         )
-    return constituents.reset_index(drop=True), changes.reset_index(drop=True)
+    if changes_html is not None:
+        changes = _find_changes(_html_tables(changes_html))
+        if changes is None:
+            raise DataSourceError(
+                "The page given as `changes_html` has no table of additions and removals "
+                "(a ticker column under 'Added' and one under 'Removed'); its layout has changed."
+            )
+        return constituents, changes
+    changes = _find_changes(tables)
+    if changes is None:
+        raise DataSourceError(
+            "The S&P 500 page has no table of additions and removals. Wikipedia moved that log to the article "
+            f"'Historical components of the S&P 500' ({SP500_CHANGES_WIKIPEDIA_URL}): pass that page as "
+            "`changes_html`, or call fetch_sp500_universe, which downloads both."
+        )
+    return constituents, changes
 
 
 def sp500_universe(
@@ -168,10 +219,37 @@ def fetch_sp500_universe(
     since ``start``. Request prices for ``universe.ever_members(...)`` and let
     the survivorship audit report which removed companies have none.
 
+    Two articles are read: the list of today's members, and the change log,
+    which Wikipedia moved to "Historical components of the S&P 500". The
+    second download is skipped when the list article carries the log itself.
+    Without a change log the function raises rather than return today's
+    members as if they had always been in the index.
+
     Wikipedia may turn away clients that do not identify themselves; in that
     case pass ``http=HttpClient(user_agent="your-app/1.0 (contact)")``.
     """
     client = http or HttpClient(user_agent="python-factorlab")
-    html = client.get_text(SP500_WIKIPEDIA_URL, max_age=float(max_age_days) * 86400.0)
-    constituents, changes = read_sp500_tables(html)
+    max_age = float(max_age_days) * 86400.0
+    tables = _html_tables(client.get_text(SP500_WIKIPEDIA_URL, max_age=max_age))
+    constituents = _find_constituents(tables)
+    if constituents is None:
+        raise DataSourceError(
+            f"{SP500_WIKIPEDIA_URL} no longer has the expected constituents table (Symbol, Security, ...); "
+            "its layout has changed."
+        )
+    changes = _find_changes(tables)
+    if changes is None:
+        try:
+            changes_html = client.get_text(SP500_CHANGES_WIKIPEDIA_URL, max_age=max_age)
+        except DataNotFoundError as exc:
+            raise DataSourceError(
+                f"The S&P 500 list has no change log and the article that held it ({SP500_CHANGES_WIKIPEDIA_URL}) "
+                "is gone; Wikipedia has moved the log of additions and removals again."
+            ) from exc
+        changes = _find_changes(_html_tables(changes_html))
+        if changes is None:
+            raise DataSourceError(
+                f"Neither {SP500_WIKIPEDIA_URL} nor {SP500_CHANGES_WIKIPEDIA_URL} has a table of additions and "
+                "removals (a ticker column under 'Added' and one under 'Removed'); the layout has changed."
+            )
     return sp500_universe(constituents, changes, as_of=pd.Timestamp(_dt.date.today()), start=_ts(start), aliases=aliases)

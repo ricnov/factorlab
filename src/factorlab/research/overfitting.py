@@ -528,7 +528,8 @@ def sharpe_difference_test(
 # ---------------------------------------------------------------------------------------------------
 # Trial registry
 # ---------------------------------------------------------------------------------------------------
-_SKIP_ATTRS = {"transform_id", "description", "estimators", "name"}
+# transform_id, target_id and feature_id are random per object, so they must not enter the fingerprint
+_SKIP_ATTRS = {"transform_id", "target_id", "feature_id", "description", "estimators", "name"}
 _PRIMITIVES = (bool, int, float, str, np.integer, np.floating)
 _MAX_DEPTH = 2
 _MAX_ITEMS = 32

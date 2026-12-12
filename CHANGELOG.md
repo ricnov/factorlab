@@ -9,6 +9,8 @@
 - `factorlab.factors.analysis`: `ic_decay`, `factor_portfolio_weights`, `net_factor_returns`, `cost_sensitivity`; `create_factor_tear_sheet` gains optional net-of-cost sections.
 - `factorlab.research`: `TrialRegistry`, `effective_n_trials`, `expected_max_sharpe`, `deflated_sharpe_table`, `sharpe_difference_test`, `describe_backtest`. The Deflated Sharpe benchmark is simulated from the correlation between trials by default; the ONC, average-correlation and raw trial counts remain available (`examples/trial_count_calibration.py` compares them). `factor_param_grid_search` and `strategy_param_grid_search` accept a `registry` and log the return series of every grid point.
 - Tests: engine realism, generic look-ahead test for the factor library, net-of-cost analysis, overfitting controls. GitHub Actions workflow.
+- Fixed: `fetch_sp500_universe` failed with "layout has changed" because Wikipedia moved the log of index additions and removals from "List of S&P 500 companies" to the article "Historical components of the S&P 500". The log is now read from that article when the list has none; `read_sp500_tables` accepts the second page as `changes_html`.
+- Fixed: `describe_backtest` included the random `feature_id` / `target_id` of library factors and targets in the fingerprint, so `TrialRegistry` counted every re-run of such a pipeline as a new trial.
 
 ## v0.1.0 (05/10/2022)
 

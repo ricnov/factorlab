@@ -19,13 +19,17 @@ from factorlab.data.sources import (
     fetch_yfinance_prices,
     load_us_equity_panel,
     market_cap,
+    fetch_sp500_universe,
     read_sp500_tables,
     sp500_universe,
     yfinance_to_panel,
 )
+from factorlab.data.sources.sp500 import SP500_CHANGES_WIKIPEDIA_URL, SP500_WIKIPEDIA_URL
 from factorlab.data.universe import PointInTimeUniverse, SurvivorshipBiasError, SurvivorshipBiasWarning
 from tests.data.free_data_fixtures import (
+    SP500_CHANGES_HTML,
     SP500_HTML,
+    SP500_LIST_HTML,
     FakeTransport,
     FakeYFinance,
     edgar_routes,
@@ -245,6 +249,66 @@ def test_sp500_history_is_rebuilt_from_the_wikipedia_tables():
     assert any("FB" in note for note in plain.notes)
     with pytest.raises(DataSourceError):
         read_sp500_tables("<html><body><table><tr><td>1</td></tr></table></body></html>")
+
+
+def test_sp500_change_log_is_read_from_its_own_article():
+    # Wikipedia moved the log of additions and removals out of the list article.
+    pytest.importorskip("lxml")
+    with pytest.raises(DataSourceError, match="Historical components"):
+        read_sp500_tables(SP500_LIST_HTML)                                           # the list alone has no log
+    constituents, changes = read_sp500_tables(SP500_LIST_HTML, changes_html=SP500_CHANGES_HTML)
+    assert constituents["ticker"].tolist() == ["ACME", "BRK-B", "META", "NEWCO"]
+    assert constituents["gics_sector"].tolist()[:2] == ["Information Technology", "Financials"]
+    assert constituents["date_added"].tolist()[0] == pd.Timestamp("1999-06-01")
+    assert changes["date"].tolist() == list(pd.to_datetime(
+        ["2022-06-30", "2021-03-22", "2013-12-23", "2010-02-16", "1998-07-01"]))
+    assert changes["added"].fillna("").tolist() == ["", "NEWCO", "FB", "BRK-B", "ANCIENT"]
+    assert changes["removed"].fillna("").tolist() == ["GONE", "OLDCO", "DEAD", "BNI", ""]
+
+    universe = sp500_universe(constituents, changes, as_of="2024-06-01", start="2000-01-01", aliases={"FB": "META"})
+    assert universe.members("2005-01-03") == ["ACME", "BNI", "DEAD", "GONE", "OLDCO"]
+    assert universe.members("2015-01-02") == ["ACME", "BRK-B", "GONE", "META", "OLDCO"]
+    assert universe.members("2022-06-29") == ["ACME", "BRK-B", "GONE", "META", "NEWCO"]
+    assert universe.members("2022-06-30") == ["ACME", "BRK-B", "META", "NEWCO"]         # removed, not replaced
+    assert set(universe.departed()) == {"BNI", "DEAD", "GONE", "OLDCO"} and not universe.is_survivor_only
+
+    # The old single-page layout and the split one describe the same index where they overlap.
+    old = sp500_universe(*read_sp500_tables(SP500_HTML), as_of="2024-06-01", start="2000-01-01", aliases={"FB": "META"})
+    for day in ("2005-01-03", "2012-01-03", "2022-01-03"):
+        assert [m for m in universe.members(day) if m != "GONE"] == old.members(day)
+    with pytest.raises(DataSourceError, match="changes_html"):
+        read_sp500_tables(SP500_LIST_HTML, changes_html=SP500_LIST_HTML)                # wrong page for the log
+
+
+def test_fetch_sp500_universe_follows_the_change_log_to_its_article():
+    pytest.importorskip("lxml")
+
+    def client(routes):
+        transport = FakeTransport({url: body.encode("utf-8") for url, body in routes.items()})
+        return HttpClient(user_agent="factorlab-tests", cache_dir=False, backoff=0.0, transport=transport), transport
+
+    http, transport = client({SP500_WIKIPEDIA_URL: SP500_LIST_HTML, SP500_CHANGES_WIKIPEDIA_URL: SP500_CHANGES_HTML})
+    universe = fetch_sp500_universe(start="2000-01-01", aliases={"FB": "META"}, http=http)
+    assert transport.calls == [SP500_WIKIPEDIA_URL, SP500_CHANGES_WIKIPEDIA_URL]
+    assert set(universe.departed()) == {"BNI", "DEAD", "GONE", "OLDCO"} and not universe.is_survivor_only
+    assert universe.members("2012-01-03") == ["ACME", "BRK-B", "DEAD", "GONE", "OLDCO"]
+    assert universe.metadata.loc["DEAD", "removal_reason"] == "Dead Inc filed for bankruptcy."
+
+    # A list article that still carries the log (the layout before the split) needs no second download.
+    http, transport = client({SP500_WIKIPEDIA_URL: SP500_HTML})
+    assert set(fetch_sp500_universe(start="2000-01-01", http=http).departed()) == {"BNI", "DEAD", "OLDCO"}
+    assert transport.calls == [SP500_WIKIPEDIA_URL]
+
+    # No change log anywhere: refuse instead of returning today's members as the whole history.
+    http, _ = client({SP500_WIKIPEDIA_URL: SP500_LIST_HTML})
+    with pytest.raises(DataSourceError, match="moved the log of additions and removals again"):
+        fetch_sp500_universe(http=http)
+    http, _ = client({SP500_WIKIPEDIA_URL: SP500_LIST_HTML, SP500_CHANGES_WIKIPEDIA_URL: SP500_LIST_HTML})
+    with pytest.raises(DataSourceError, match="Neither"):
+        fetch_sp500_universe(http=http)
+    http, _ = client({SP500_WIKIPEDIA_URL: SP500_CHANGES_HTML})
+    with pytest.raises(DataSourceError, match="constituents table"):
+        fetch_sp500_universe(http=http)
 
 
 # ----------------------------------------------------------------------- HTTP

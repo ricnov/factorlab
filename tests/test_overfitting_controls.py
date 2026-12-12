@@ -310,6 +310,25 @@ def test_fingerprint_sees_nested_settings_and_whether_data_was_supplied():
     json.dumps(d)
 
 
+def test_fingerprint_is_the_same_for_two_instances_of_a_library_factor_or_target():
+    # Every Feature, Factor and Target gets a random id when it is created; it must not make each run a new trial.
+    from factorlab.factors.library.trend import PriceMomentum
+    from factorlab.targets.forward_returns import ForwardReturns
+
+    f1, f2 = PriceMomentum(), PriceMomentum()
+    t1, t2 = ForwardReturns(horizon=5), ForwardReturns(horizon=5)
+    assert f1.feature_id != f2.feature_id and t1.target_id != t2.target_id
+    assert _describe_obj(f1) == _describe_obj(f2) and _describe_obj(t1) == _describe_obj(t2)
+    assert not {"feature_id", "target_id", "transform_id"} & (set(_describe_obj(f1)) | set(_describe_obj(t1)))
+    assert _describe_obj(ForwardReturns(horizon=10)) != _describe_obj(t1)   # real settings still tell trials apart
+
+    reg = TrialRegistry()
+    ret = pd.Series(np.random.default_rng(0).normal(0.0005, 0.01, 300), index=pd.bdate_range("2021-01-04", periods=300))
+    first = reg.log(ret, name="momentum", params={"factor": _describe_obj(f1), "target": _describe_obj(t1)})
+    again = reg.log(ret, name="momentum", params={"factor": _describe_obj(f2), "target": _describe_obj(t2)})
+    assert first == again and len(reg.trials) == 1
+
+
 def test_registry_summary_reports_selection_adjusted_statistics():
     reg = TrialRegistry(ann_factor=252)
     mat = _noise(12, seed=3)

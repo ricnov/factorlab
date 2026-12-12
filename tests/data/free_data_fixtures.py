@@ -473,3 +473,140 @@ SP500_HTML = """<html><body>
 </tbody></table>
 </body></html>
 """
+
+# Wikipedia has since moved the change log into an article of its own, "Historical components of the
+# S&P 500". The two pages below are written the way MediaWiki serves them: header rows are <th> rows
+# inside <tbody>, cells carry links and footnote marks, the list article has no change log any more and
+# the log has a trailing "Refs" column. One removal without a replacement (GONE) is added to the data.
+
+SP500_LIST_HTML = """<!DOCTYPE html>
+<html class="client-nojs"><body>
+<table class="box-Update plainlinks metadata ambox ambox-content" role="presentation"><tbody><tr>
+<td class="mbox-image">!</td><td class="mbox-text">This list is maintained by volunteers.</td></tr></tbody></table>
+<table class="wikitable sortable sticky-header" id="constituents" style="font-size: 100%;">
+<tbody><tr>
+<th><a href="/wiki/Ticker_symbol" title="Ticker symbol">Symbol</a>
+</th>
+<th>Security</th>
+<th><a href="/wiki/Global_Industry_Classification_Standard" title="GICS">GICS</a> Sector</th>
+<th>GICS Sub-Industry</th>
+<th>Headquarters Location</th>
+<th>Date added</th>
+<th><a href="/wiki/Central_Index_Key" title="Central Index Key">CIK</a></th>
+<th>Founded
+</th></tr>
+<tr>
+<td><a rel="nofollow" class="external text" href="https://www.nyse.com/quote/XNYS:ACME">ACME</a>
+</td>
+<td><a href="/wiki/Acme_Corp" title="Acme Corp">Acme Corp</a></td>
+<td>Information Technology</td>
+<td>Software</td>
+<td><a href="/wiki/Austin,_Texas" title="Austin, Texas">Austin, Texas</a></td>
+<td>1999-06-01 (1976-08-09)</td>
+<td>0000111111</td>
+<td>1980
+</td></tr>
+<tr>
+<td><a rel="nofollow" class="external text" href="https://www.nyse.com/quote/XNYS:BRK.B">BRK.B</a>
+</td>
+<td><a href="/wiki/Berkshire_Hathaway" title="Berkshire Hathaway">Berkshire Hathaway</a></td>
+<td>Financials</td>
+<td>Multi-Sector Holdings</td>
+<td><a href="/wiki/Omaha,_Nebraska" title="Omaha, Nebraska">Omaha, Nebraska</a></td>
+<td>2010-02-16</td>
+<td>0001067983</td>
+<td>1839
+</td></tr>
+<tr>
+<td><a rel="nofollow" class="external text" href="https://www.nasdaq.com/market-activity/stocks/meta">META</a>
+</td>
+<td><a href="/wiki/Meta_Platforms" title="Meta Platforms">Meta Platforms</a></td>
+<td>Communication Services</td>
+<td>Interactive Media &amp; Services</td>
+<td><a href="/wiki/Menlo_Park,_California" title="Menlo Park, California">Menlo Park, California</a></td>
+<td>2013-12-23</td>
+<td>0001326801</td>
+<td>2004
+</td></tr>
+<tr>
+<td><a rel="nofollow" class="external text" href="https://www.nyse.com/quote/XNYS:NEWCO">NEWCO</a>
+</td>
+<td><a href="/wiki/Newco" title="Newco">Newco Inc</a></td>
+<td>Industrials</td>
+<td>Machinery</td>
+<td><a href="/wiki/Dayton,_Ohio" title="Dayton, Ohio">Dayton, Ohio</a></td>
+<td>2021-03-22</td>
+<td>0000777777</td>
+<td>1950
+</td></tr>
+</tbody></table>
+<div class="reflist"><ol class="references"><li id="cite_note-1">S&amp;P U.S. Indices Methodology.</li></ol></div>
+</body></html>
+"""
+
+SP500_CHANGES_HTML = """<!DOCTYPE html>
+<html class="client-nojs"><body>
+<p>S&amp;P Dow Jones Indices updates the components of the S&amp;P 500 periodically.</p>
+<table class="wikitable sortable sticky-header-multi" id="changes" style="font-size: 100%;">
+<tbody><tr>
+<th rowspan="2">Effective Date</th>
+<th colspan="2">Added</th>
+<th colspan="2">Removed</th>
+<th rowspan="2">Reason</th>
+<th rowspan="2">Refs
+</th></tr>
+<tr>
+<th>Ticker</th>
+<th>Security</th>
+<th>Ticker</th>
+<th>Security
+</th></tr>
+<tr>
+<td>June 30, 2022</td>
+<td></td>
+<td></td>
+<td>GONE</td>
+<td><a href="/wiki/Gone_Co" title="Gone Co">Gone Co</a></td>
+<td>Market capitalization change.</td>
+<td>
+</td></tr>
+<tr>
+<td>March 22, 2021</td>
+<td>NEWCO</td>
+<td><a href="/wiki/Newco" title="Newco">Newco Inc</a></td>
+<td>OLDCO</td>
+<td>Oldco Corp</td>
+<td>Market capitalization change.</td>
+<td><sup id="cite_ref-12" class="reference"><a href="#cite_note-12"><span class="cite-bracket">&#91;</span>12<span class="cite-bracket">&#93;</span></a></sup>
+</td></tr>
+<tr>
+<td>December 23, 2013</td>
+<td>FB</td>
+<td>Facebook</td>
+<td>DEAD</td>
+<td>Dead Inc</td>
+<td>Dead Inc filed for bankruptcy.</td>
+<td>
+</td></tr>
+<tr>
+<td>February 16, 2010</td>
+<td>BRK.B</td>
+<td>Berkshire Hathaway</td>
+<td>BNI</td>
+<td>Burlington Northern</td>
+<td>Acquired by Berkshire Hathaway.</td>
+<td>
+</td></tr>
+<tr>
+<td>July 1, 1998</td>
+<td>ANCIENT</td>
+<td>Ancient Co</td>
+<td></td>
+<td></td>
+<td>Too old to trust.</td>
+<td>
+</td></tr>
+</tbody></table>
+<div class="reflist"><ol class="references"><li id="cite_note-12">S&amp;P Dow Jones Indices announcement.</li></ol></div>
+</body></html>
+"""
