@@ -9,6 +9,7 @@
 - `factorlab.factors.analysis`: `ic_decay`, `factor_portfolio_weights`, `net_factor_returns`, `cost_sensitivity`; `create_factor_tear_sheet` gains optional net-of-cost sections.
 - `factorlab.research`: `TrialRegistry`, `effective_n_trials`, `expected_max_sharpe`, `deflated_sharpe_table`, `sharpe_difference_test`, `describe_backtest`. The Deflated Sharpe benchmark is simulated from the correlation between trials by default; the ONC, average-correlation and raw trial counts remain available (`examples/trial_count_calibration.py` compares them). `factor_param_grid_search` and `strategy_param_grid_search` accept a `registry` and log the return series of every grid point.
 - Tests: engine realism, generic look-ahead test for the factor library, net-of-cost analysis, overfitting controls. GitHub Actions workflow.
+- Performance: the `BacktestEngine` bar loop runs on NumPy arrays and builds pandas objects only on rebalance bars; cost models skip the pandas alignment when current and target weights share an index; `EqualWeighted` and `SignalWeighted` no longer clean the whole lookback window to list their assets. A 10-year daily backtest on 500 names is about 14 times faster with monthly rebalancing and 5 times faster with daily rebalancing, with unchanged results (`tests/test_engine_bar_loop.py`, `benchmarks/bench_backtest_engine.py`).
 
 ## v0.1.0 (05/10/2022)
 
