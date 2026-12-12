@@ -521,7 +521,7 @@ The research charts share one colour system: a fixed categorical order of at mos
 
 ### 5.13 Free Equity Data Layer & Survivorship-Bias Controls
 
-Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything here uses free, key-less public sources and returns the library's `(date, ticker)` panel. No new dependency is required (HTTP uses the standard library; reading the Wikipedia tables needs `lxml`).
+Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything here uses free public sources and returns the library's `(date, ticker)` panel. Only the two sources of delisted prices, Tiingo and Massive, need an API key (free accounts). No new dependency is required (HTTP uses the standard library; reading the Wikipedia tables needs `lxml`).
 
 | Component | Source | What it gives |
 | :--- | :--- | :--- |
@@ -532,6 +532,9 @@ Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything he
 | `KenFrenchLibrary` | Ken French data library | Fama-French 3/5 factors, momentum, reversal, industry portfolios and industry definitions. CRSP-based, so free of survivorship bias: the natural benchmark. |
 | `FredClient` | FRED | Treasury yields and a per-period risk-free rate. |
 | `fetch_yfinance_prices` | Yahoo Finance | Daily OHLCV, dividends, splits and a `split_factor` that recovers the traded price. **Survivors only.** |
+| `TiingoClient` | Tiingo (free key, `TIINGO_API_KEY`) | Daily prices back to the 1960s **including delisted stocks**, with dividends and splits. Cannot serve a company whose ticker was later reused. 50 requests an hour; one request per ticker, cached. |
+| `MassiveClient` | Massive, formerly Polygon.io (free key, `MASSIVE_API_KEY`) | Daily prices of every US stock, delisted included, for the last two years; the list of delisted tickers; the whole market for one day in one request. 5 requests a minute. |
+| `fetch_delisting_aware_prices` / `delisting_aware_price_loader` | Yahoo, Tiingo, Massive | Yahoo first, then Tiingo and Massive for the stocks Yahoo no longer has. Drops prices of a later company that took over a ticker and records the source of every ticker. |
 | `load_us_equity_panel` / `build_equity_panel` | all of the above | One panel: prices, point-in-time fundamentals, split-consistent `mkt_cap`, `sic`, `industry`, `in_universe`, `rf`, with the survivorship audit attached. |
 
 **Survivorship bias is handled explicitly, never silently:**
@@ -551,13 +554,20 @@ panel = load_us_equity_panel(universe, "2015-01-01", edgar=edgar, risk_free=rf)
 # SurvivorshipBiasWarning: ... N of M departed members have no price ...
 print(panel.attrs["survivorship"].summary())
 
+# With TIINGO_API_KEY and MASSIVE_API_KEY set, most of the delisted members get their prices back:
+from factorlab.data.sources import delisting_aware_price_loader
+panel = load_us_equity_panel(universe, "2015-01-01", edgar=edgar, risk_free=rf,
+                             price_loader=delisting_aware_price_loader(universe))
+print(panel.attrs["source_counts"])                           # tickers per source, and still missing
+
 investable = panel[panel["in_universe"]]                      # each day's actual index members
 book_to_market = investable["book_equity"] / investable["mkt_cap"]
 ```
 
 **What free data cannot do, stated plainly:**
 
-- Yahoo Finance has no prices for most delisted companies. The universe and the fundamentals are survivorship-free; the *prices* are not, and the audit measures the gap. To close it, pass `price_loader=` a source that keeps delisted stocks.
+- Yahoo Finance has no prices for delisted companies: 212 of the 322 companies that left the S&P 500 since 2010. Tiingo's ticker file lists 141 of those, which leaves about a fifth of the departed members without prices (reused tickers, and stocks delisted before Tiingo's coverage begins). The audit measures what is left. Details and measurements: `docs/free_data_layer.md`.
+- A stock's prices stop on its last trading day. Only for bankruptcies that went on trading off-exchange do the prices contain the final loss.
 - The SEC's ticker list covers currently listed companies only, so dead companies are identified by CIK.
 - SIC codes are the codes on file today, not a history. XBRL fundamentals start in 2009-2011.
 - The Wikipedia change log is reliable from about 2000 and uses the tickers of the time.
@@ -797,7 +807,7 @@ factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
 │   ├── backtesting/                          # Event-driven causal BacktestEngine (with forward-target horizon purging), strategy-level CPCV
 │   ├── core/                                 # BaseTransform, Pipeline, Rolling/ExpandingTransform, R2PCA
-│   ├── data/sources/                         # SEC EDGAR, Ken French, FRED, Yahoo, S&P 500 history, panel builder
+│   ├── data/sources/                         # SEC EDGAR, Ken French, FRED, Yahoo, Tiingo, Massive, S&P 500 history, panel builder
 │   ├── data/universe/                        # LiquidityFilter, PointInTimeUniverse, UniverseFilter, survivorship audit
 │   ├── execution/                            # Causal holiday-aware Rebalancer
 │   ├── factors/
@@ -859,7 +869,8 @@ OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest \
 
 ```bash
 # Run the free data layer suite. The offline tests need no network; the live checks
-# compare the real services with public figures and need SEC_USER_AGENT for the SEC ones.
+# compare the real services with public figures and need SEC_USER_AGENT for the SEC ones,
+# TIINGO_API_KEY and MASSIVE_API_KEY for the delisted-price ones (skipped without them).
 SEC_USER_AGENT="Your Name you@example.com" pytest tests/data -v
 ```
 

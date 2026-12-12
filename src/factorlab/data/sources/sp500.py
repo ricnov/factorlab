@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import datetime as _dt
 import io
+import re
 from typing import Any, List, Mapping, Optional, Tuple
 
 import pandas as pd
@@ -44,13 +45,19 @@ SP500_WIKIPEDIA_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies
 SP500_CHANGES_WIKIPEDIA_URL = "https://en.wikipedia.org/wiki/Historical_components_of_the_S%26P_500"
 
 
+_SYMBOL = re.compile(r"[A-Z0-9]+(?:[.\-][A-Z0-9]+)*")
+
+
 def _clean_symbol(value: Any) -> Optional[str]:
     if value is None or (isinstance(value, float) and value != value):
         return None
     text = str(value).strip().upper()
     if not text or text in {"NAN", "NONE", "—", "-"}:
         return None
-    return text.replace(".", "-")  # BRK.B -> BRK-B, the form Yahoo and the SEC use
+    match = _SYMBOL.match(text)  # the page has stray characters after some symbols ("ITT |", "GOOG[5]")
+    if match is None:
+        return None
+    return match.group(0).replace(".", "-")  # BRK.B -> BRK-B, the form Yahoo and the SEC use
 
 
 def _clean_dates(values: pd.Series) -> pd.Series:
