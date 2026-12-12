@@ -566,7 +566,7 @@ book_to_market = investable["book_equity"] / investable["mkt_cap"]
 
 **What free data cannot do, stated plainly:**
 
-- Yahoo Finance has no prices for delisted companies: 212 of the 322 companies that left the S&P 500 since 2010. Tiingo's ticker file lists 141 of those, which leaves about a fifth of the departed members without prices (reused tickers, and stocks delisted before Tiingo's coverage begins). The audit measures what is left. Details and measurements: `docs/free_data_layer.md`.
+- Yahoo Finance has no prices for delisted companies: 212 of the 322 companies that left the S&P 500 since 2010. With Tiingo and Massive, 218 of the 322 have prices on at least 90% of the days they were members, 12 on fewer and 92 on none (reused tickers, and stocks delisted before Tiingo's coverage begins). Five tickers Yahoo answers for and four Tiingo answers for are another company today; they are recognised by the company name and left out. The audit measures what is left. Details and measurements: `docs/free_data_layer.md`.
 - A stock's prices stop on its last trading day. Only for bankruptcies that went on trading off-exchange do the prices contain the final loss.
 - The SEC's ticker list covers currently listed companies only, so dead companies are identified by CIK.
 - SIC codes are the codes on file today, not a history. XBRL fundamentals start in 2009-2011.

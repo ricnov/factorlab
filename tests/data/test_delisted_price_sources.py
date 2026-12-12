@@ -51,6 +51,7 @@ from tests.data.delisted_price_fixtures import (
     raw_history,
     taken_raw,
     tiingo_csv,
+    tiingo_metadata,
     tiingo_list_zip,
     tiingo_metadata_url,
     tiingo_name_check_routes,
@@ -499,6 +500,18 @@ def test_tiingo_name_check_respects_the_allowance_and_is_resumable(tmp_path):
     with pytest.warns(UserWarning, match="TAKEN"):
         panel = offline.fetch_prices(["DEADCO", "BUST", "TAKEN", "FALLEN"], START, END, universe=_named_universe(), on_bias="ignore")
     assert _described(offline) == ["FALLEN"] and sorted(set(panel.index.get_level_values(1))) == ["BUST", "DEADCO", "FALLEN"]
+
+    # A ticker that left the index and still trades: its description is kept for a month, and a kept one is free.
+    live_routes = dict(routes)
+    live_routes[tiingo_metadata_url("LIVECO")] = tiingo_metadata("LIVECO", "Liveco Inc", "2015-01-02", f"{TODAY:%Y-%m-%d}", "NASDAQ")
+    relegated = PointInTimeUniverse(pd.DataFrame({"id": ["LIVECO"], "start": ["2015-01-02"], "end": ["2018-05-08"]}),
+                                    name="one relegation", metadata=pd.DataFrame({"name": ["Liveco"]}, index=["LIVECO"]))
+    first = _tiingo(live_routes, cache_dir=tmp_path / "live")
+    first.fetch_prices(["LIVECO"], START, END, universe=relegated, on_bias="ignore")
+    assert _described(first) == ["LIVECO"]
+    second = _tiingo(live_routes, cache_dir=tmp_path / "live")
+    panel = second.fetch_prices(["LIVECO"], START, END, universe=relegated, on_bias="ignore", max_requests=0)
+    assert second.http.n_requests == 0 and list(panel.attrs["not_fetched"]) == [] and len(panel) > 1000
 
     # Over its allowance Tiingo may answer HTTP 200 with a message: that is not a description and is not kept.
     over = b'{"detail":"Error: You have run over your hourly request allocation. Please upgrade."}'
