@@ -1,3 +1,4 @@
+import numpy as np
 import pandas as pd
 from factorlab.portfolio.cost_models.base import CostModelBase
 
@@ -59,3 +60,51 @@ class FixedCommissionModel(CostModelBase):
         dollar_cost = fractional_cost * portfolio_value
 
         return dollar_cost
+
+
+class PerTradeCommissionModel(CostModelBase):
+    """
+    Broker-style commission charged per order, which dominates costs for small accounts:
+
+        fee_i = clip(max(rate * notional_i, per_share * shares_i), min_fee, max_fee_rate * notional_i)
+
+    for every asset actually traded. With `min_fee=1.0`, a $5,000 account rebalancing 20 names pays
+    about $20 (40 bp) per rebalance, which a proportional-rate model would report as almost nothing.
+    """
+
+    def __init__(
+        self,
+        min_fee: float = 1.0,
+        rate: float = 0.0,
+        per_share: float = 0.0,
+        max_fee_rate: float = None,
+        min_trade_notional: float = 1e-8,
+    ):
+        if min(min_fee, rate, per_share) < 0.0:
+            raise ValueError("min_fee, rate and per_share must be >= 0.")
+        if max_fee_rate is not None and max_fee_rate <= 0.0:
+            raise ValueError("max_fee_rate must be > 0 when specified.")
+        super().__init__(name="PerTradeCommissionModel")
+        self.min_fee = float(min_fee)
+        self.rate = float(rate)
+        self.per_share = float(per_share)
+        self.max_fee_rate = None if max_fee_rate is None else float(max_fee_rate)
+        self.min_trade_notional = float(min_trade_notional)
+
+    def compute_cost(self, current_weights: pd.Series, target_weights: pd.Series, prices: pd.Series, portfolio_value: float) -> float:
+        if portfolio_value <= 0.0:
+            return 0.0
+        aligned = pd.concat([current_weights, target_weights], axis=1).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+        notional = (aligned.iloc[:, 1] - aligned.iloc[:, 0]).abs() * float(portfolio_value)
+        traded = notional > self.min_trade_notional
+        if not traded.any():
+            return 0.0
+        fee = self.rate * notional
+        if self.per_share > 0.0 and isinstance(prices, pd.Series):
+            px = prices.reindex(notional.index).astype(float)
+            shares = (notional / px.where(px > 0.0)).fillna(0.0)
+            fee = np.maximum(fee, self.per_share * shares)
+        fee = np.maximum(fee, self.min_fee)
+        if self.max_fee_rate is not None:
+            fee = np.minimum(fee, self.max_fee_rate * notional)
+        return float(fee[traded].sum())

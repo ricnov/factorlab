@@ -285,6 +285,27 @@ Located in `factorlab.portfolio.cost_models`:
 
 ---
 
+
+#### Execution realism options (`BacktestEngine`)
+
+All options default to the original behaviour; turn them on for results you intend to trade.
+
+| Argument | Effect |
+| :--- | :--- |
+| `signal_lag=1` | Trades one bar after the signal is observed instead of at the same close. |
+| `fill="next_open"` | Fills at the next bar's open: held weights earn the overnight gap, new weights earn open-to-close. Needs an `open` column. |
+| `max_stale_bars=5, delisting_return=-0.30` | Writes off a held asset whose price has been missing for more than 5 bars at the given return, instead of freezing it at 0%. |
+| `tradable` column | Point-in-time universe membership. Assets flagged `False` get a zero target weight. |
+| `max_participation=0.05` + `adv` column | Caps each trade at 5% of dollar ADV; the remainder is retried at the next rebalance (`results["unfilled_turnover"]`). |
+| `min_trade_notional=50.0` | Skips trades below $50. Pair with `PerTradeCommissionModel(min_fee=1.0)` for small accounts. |
+| `refit_every=21, fit_window=None` | Walk-forward refit of stateful pipelines every 21 bars on past data only. Custom learned transforms declare `is_stateful = True`. |
+| `strict=True` | Raises on any rebalance error. Otherwise errors are listed in `results["rebalance_failures"]` and a `RuntimeWarning` is emitted. |
+
+Diagnostics added to `results`: `frozen_weight`, `unfilled_turnover`, `rebalance_failures`, `optimizer_warnings`, `delistings`.
+Optimizers accept `max_leverage` to cap gross exposure after volatility targeting.
+
+---
+
 ### 5.11 Institutional Performance Analytics, Euler Attribution & Fama-MacBeth
 
 Located in `factorlab.analytics` and `factorlab.research.sota`:

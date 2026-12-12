@@ -21,6 +21,7 @@ class PortfolioOptimizerBase(BaseTransform):
         ann_factor: int = 365,
         leverage: float = 1.0,
         normalize_weights: bool = True,
+        max_leverage: Optional[float] = None,
     ):
         super().__init__(
             name="PortfolioOptimizer",
@@ -33,6 +34,10 @@ class PortfolioOptimizerBase(BaseTransform):
         self.ann_factor = ann_factor
         self.leverage = leverage
         self.normalize_weights = bool(normalize_weights)
+        if max_leverage is not None and float(max_leverage) <= 0.0:
+            raise ValueError("max_leverage must be > 0 when specified.")
+        # Cap on gross exposure after volatility targeting (None = uncapped, the original behaviour)
+        self.max_leverage = None if max_leverage is None else float(max_leverage)
         self.estimators: Dict[str, Any] = {}
 
     @abstractmethod
@@ -199,6 +204,10 @@ class PortfolioOptimizerBase(BaseTransform):
             if current_vol > 1e-6:
                 scale = (self.vol_target / current_vol) * self.leverage
                 final_weights = target_weights * scale
+                if self.max_leverage is not None:
+                    gross_scaled = float(final_weights.abs().sum())
+                    if gross_scaled > self.max_leverage:
+                        final_weights = final_weights * (self.max_leverage / gross_scaled)
                 self._refresh_post_transform_diagnostics(final_weights)
                 return final_weights
             norm_mult = (target_budget / gross) if (self.normalize_weights and not preserve_net_hedge) else 1.0

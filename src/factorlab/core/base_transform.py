@@ -13,6 +13,11 @@ class BaseTransform(ABC):
     and prevention of look-ahead bias.
     """
 
+    # Declares whether `fit()` learns parameters from data (True), learns nothing (False), or is
+    # undeclared (None: BacktestEngine falls back to its heuristics). Learned transforms must set
+    # this to True so backtests fit them only on past data.
+    is_stateful: Optional[bool] = None
+
     def __init__(self, name: Optional[str] = None, description: Optional[str] = None):
         self.name = name or self.__class__.__name__
         self.description = description or ""

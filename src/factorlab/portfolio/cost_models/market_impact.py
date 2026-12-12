@@ -88,6 +88,7 @@ class SquareRootImpactModel(CostModelBase):
 
         self._current_vol: Optional[Union[float, pd.Series]] = None
         self._current_adv: Optional[Union[float, pd.Series]] = None
+        self._warned_default = False
 
     def update_market_state(
         self,
@@ -140,6 +141,25 @@ class SquareRootImpactModel(CostModelBase):
             return source.reindex(assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(default_val)
         raise TypeError(f"Unsupported market state type: {type(source)}")
 
+    def _warn_missing_inputs(self, traded: pd.Series, volatilities, adv, prices, date) -> None:
+        """Warns once when traded assets fall back to default volatility/ADV although data was supplied."""
+        if self._warned_default:
+            return
+        msgs = []
+        for label, override, state, stored, dflt in (
+            ("volatility", volatilities, self._current_vol, self.volatilities, self.default_volatility),
+            ("ADV", adv, self._current_adv, self.adv, self.default_adv),
+        ):
+            if override is None and state is None and stored is None:
+                continue
+            raw = self._resolve_vector(traded.index, override, state, stored, np.nan, prices, date)
+            n_miss = int((raw.isna() & (traded > 0.0)).sum())
+            if n_miss > 0:
+                msgs.append(f"{n_miss} traded asset(s) have no {label} data (default {dflt:g} used)")
+        if msgs:
+            self._warned_default = True
+            warn("SquareRootImpactModel: " + "; ".join(msgs) + ". This warning is shown once.", RuntimeWarning)
+
     def compute_cost(
         self,
         current_weights: pd.Series,
@@ -158,6 +178,7 @@ class SquareRootImpactModel(CostModelBase):
         if not (trade_notional > 0.0).any():
             return 0.0
 
+        self._warn_missing_inputs(trade_notional, volatilities, adv, prices, date)
         vol_vec = self._resolve_vector(
             trade_notional.index, volatilities, self._current_vol, self.volatilities,
             self.default_volatility, prices, date,

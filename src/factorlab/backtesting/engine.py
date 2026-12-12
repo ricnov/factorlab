@@ -15,7 +15,8 @@ Audit Passes 1-5 Fixes:
       * Validates `initial_capital > 0.0`.
 """
 
-from typing import Dict, Optional
+import warnings
+from typing import Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -34,7 +35,77 @@ class BacktestEngine:
         initial_capital: float = 1_000_000.0,
         verbose: bool = True,
         ann_factor: int = 365,
+        signal_lag: int = 0,
+        fill: str = "close",
+        max_stale_bars: Optional[int] = None,
+        delisting_return: float = -0.30,
+        tradable_col: str = "tradable",
+        max_participation: Optional[float] = None,
+        adv_col: str = "adv",
+        min_trade_notional: float = 0.0,
+        refit_every: Optional[int] = None,
+        fit_window: Optional[int] = None,
+        strict: bool = False,
     ):
+        """
+        Parameters (execution realism; all defaults reproduce the original engine behaviour)
+        ----------
+        signal_lag : int, default 0
+            Extra bars between signal observation and trading. 0 trades at the close that produced
+            the signal; 1 trades one bar later.
+        fill : {"close", "next_open"}, default "close"
+            "close" fills at the close of bar t-1. "next_open" fills at the open of bar t: held
+            weights earn the overnight return, new weights earn open-to-close. Requires an `open` column.
+        max_stale_bars : int, optional
+            If set, a held asset whose price has been missing for more than this many consecutive
+            bars is written off at `delisting_return` and its proceeds move to cash. If None,
+            positions with missing prices stay frozen (and a warning reports them).
+        delisting_return : float, default -0.30
+            Return applied to a written-off position (Shumway 1997 uses about -30% for
+            performance-related delistings).
+        tradable_col : str, default "tradable"
+            Optional boolean pipeline column with point-in-time universe membership. Assets flagged
+            False on the decision bar receive a zero target weight (forced exit).
+        max_participation : float, optional
+            Caps each trade at this fraction of `adv_col` (dollar average daily volume). The unfilled
+            remainder is retried on the next rebalance and reported in `results["unfilled_turnover"]`.
+        min_trade_notional : float, default 0.0
+            Trades smaller than this dollar amount are skipped (relevant for small accounts).
+        refit_every : int, optional
+            Walk-forward refit interval (in bars) for stateful pipelines. If None, a stateful
+            pipeline is fitted once on the warm-up window (original behaviour).
+        fit_window : int, optional
+            Rolling fit window in bars for walk-forward refits. None uses an expanding window.
+        strict : bool, default False
+            If True, any rebalance error raises instead of carrying weights forward.
+        """
+        if int(signal_lag) < 0:
+            raise ValueError("signal_lag must be >= 0.")
+        if fill not in {"close", "next_open"}:
+            raise ValueError("fill must be 'close' or 'next_open'.")
+        if max_stale_bars is not None and int(max_stale_bars) < 0:
+            raise ValueError("max_stale_bars must be >= 0 when specified.")
+        if not np.isfinite(float(delisting_return)) or float(delisting_return) < -1.0:
+            raise ValueError("delisting_return must be finite and >= -1.0.")
+        if max_participation is not None and float(max_participation) <= 0.0:
+            raise ValueError("max_participation must be > 0 when specified.")
+        if float(min_trade_notional) < 0.0:
+            raise ValueError("min_trade_notional must be >= 0.")
+        if refit_every is not None and int(refit_every) < 1:
+            raise ValueError("refit_every must be >= 1 when specified.")
+        if fit_window is not None and int(fit_window) < 2:
+            raise ValueError("fit_window must be >= 2 when specified.")
+        self.signal_lag = int(signal_lag)
+        self.fill = fill
+        self.max_stale_bars = None if max_stale_bars is None else int(max_stale_bars)
+        self.delisting_return = float(delisting_return)
+        self.tradable_col = tradable_col
+        self.max_participation = None if max_participation is None else float(max_participation)
+        self.adv_col = adv_col
+        self.min_trade_notional = float(min_trade_notional)
+        self.refit_every = None if refit_every is None else int(refit_every)
+        self.fit_window = None if fit_window is None else int(fit_window)
+        self.strict = bool(strict)
         if float(initial_capital) <= 0.0 or not np.isfinite(float(initial_capital)):
             raise ValueError(f"initial_capital must be finite and > 0, got {initial_capital}.")
         self.config = config
@@ -66,6 +137,11 @@ class BacktestEngine:
                     return True
             return False
 
+        declared = getattr(pipe, "is_stateful", None)
+        if declared is True:
+            return True
+        if declared is False:
+            return False
         cls_name = pipe.__class__.__name__
         if cls_name in {"RollingTransform", "ExpandingTransform"}:
             return False
@@ -173,6 +249,48 @@ class BacktestEngine:
                 causal_slices.append(curr_raw)
         return pd.concat(causal_slices, axis=0).reindex(self.data.index)
 
+    def _compute_walk_forward_pipeline(self, pipe) -> pd.DataFrame:
+        """
+        Walk-forward evaluation of a stateful pipeline: refit every `refit_every` bars on data strictly
+        before the block (expanding, or the last `fit_window` bars), purging the last `horizon` target
+        rows of each fit window, then transform the block out of sample.
+        """
+        is_mi = isinstance(self.data.index, pd.MultiIndex)
+        lvl0 = self.data.index.get_level_values(0) if is_mi else self.data.index
+        all_dates = lvl0.unique().sort_values()
+        n = len(all_dates)
+        opt_win = int(getattr(self.config.optimizer, "window_size", 1))
+        min_fit = min(max(opt_win, 2), n - 1)
+        step = int(self.refit_every)
+        target_horizons = self._collect_target_horizons(pipe)
+        pieces = []
+        self.refit_dates_: List[pd.Timestamp] = []
+        for b0 in range(min_fit, n, step):
+            b1 = min(b0 + step, n)
+            f0 = max(0, b0 - self.fit_window) if self.fit_window is not None else 0
+            fit_dates = all_dates[f0:b0]
+            fit_df = self.data.loc[lvl0.isin(fit_dates)]
+            cols_to_purge = [tc for tc, h in target_horizons.items() if h > 0 and tc in fit_df.columns]
+            if cols_to_purge:
+                fit_df = fit_df.copy()
+                f_lvl0 = fit_df.index.get_level_values(0) if is_mi else fit_df.index
+                for tc in cols_to_purge:
+                    h = target_horizons[tc]
+                    fit_df.loc[f_lvl0.isin(all_dates[max(f0, b0 - h) : b0]), tc] = np.nan
+            pipe.fit(fit_df)
+            self.refit_dates_.append(all_dates[b0])
+            hist = self.data.loc[lvl0 <= all_dates[b1 - 1]]
+            out = pipe.transform(hist)
+            o_lvl0 = out.index.get_level_values(0) if is_mi else out.index
+            if not pieces:
+                warm = out.loc[o_lvl0 < all_dates[b0]].copy()
+                if "signal" in warm.columns:
+                    warm["signal"] = np.nan
+                pieces.append(warm)
+            pieces.append(out.loc[(o_lvl0 >= all_dates[b0]) & (o_lvl0 <= all_dates[b1 - 1])])
+        res = pd.concat(pieces, axis=0)
+        return res.loc[~res.index.duplicated(keep="last")].reindex(self.data.index)
+
     def _compute_pipeline(self) -> pd.DataFrame:
         if self.verbose:
             print("--- Computing data pipeline... ---")
@@ -180,6 +298,8 @@ class BacktestEngine:
         if hasattr(pipe, "fit") and hasattr(pipe, "transform"):
             if not self._has_stateful_pipeline_steps(pipe):
                 self.pipeline = pipe.fit_transform(self.data)
+            elif self.refit_every is not None:
+                self.pipeline = self._compute_walk_forward_pipeline(pipe)
             else:
                 opt_win = int(getattr(self.config.optimizer, "window_size", 1))
                 is_mi = isinstance(self.data.index, pd.MultiIndex)
@@ -251,6 +371,26 @@ class BacktestEngine:
         if self.signals.empty or self.returns.empty or self.prices.empty:
             raise ValueError("Pipeline returned empty signals, returns, or prices.")
 
+        def _wide(col: str) -> pd.DataFrame:
+            if is_mi:
+                return self.pipeline[col].unstack().sort_index().reindex_like(self.returns)
+            return self.pipeline.loc[self.returns.index, [col]].rename(columns={col: self.returns.columns[0]})
+
+        self.opens = None
+        if self.fill == "next_open":
+            if "open" not in self.pipeline.columns:
+                raise ValueError("fill='next_open' requires an 'open' column in the pipeline output.")
+            self.opens = _wide("open").astype(float).replace([np.inf, -np.inf], np.nan)
+        self.adv = None
+        if self.max_participation is not None:
+            if self.adv_col not in self.pipeline.columns:
+                raise ValueError(f"max_participation requires a '{self.adv_col}' column (dollar ADV) in the pipeline output.")
+            self.adv = _wide(self.adv_col).astype(float).replace([np.inf, -np.inf], np.nan)
+        self.tradable = None
+        if self.tradable_col and self.tradable_col in self.pipeline.columns:
+            raw_tr = _wide(self.tradable_col)
+            self.tradable = raw_tr.where(raw_tr.notna(), False).astype(bool)
+
     def _initialize_state(self) -> None:
         self.dates = self.signals.index.intersection(self.returns.index).unique().sort_values()
         self.assets = self.returns.columns
@@ -266,6 +406,19 @@ class BacktestEngine:
         self.target_weights_df = pd.DataFrame(index=self.dates, columns=self.assets, dtype=float)
         self.costs = pd.Series(np.nan, index=self.dates, dtype=float)
         self.turnover = pd.Series(np.nan, index=self.dates, dtype=float)
+
+    def _apply_trade_limits(self, target_weights: pd.Series, date_ref: pd.Timestamp) -> tuple:
+        """Applies ADV participation caps and the minimum trade size. Returns (weights, unfilled_turnover)."""
+        delta = (target_weights - self.current_weights).astype(float)
+        wanted = delta.copy()
+        if self.max_participation is not None and self.adv is not None and self.market_value > 1e-12:
+            adv_row = self.adv.loc[date_ref].reindex(self.assets)
+            max_dw = (self.max_participation * adv_row / self.market_value).where(adv_row.notna(), np.inf)
+            delta = delta.clip(lower=-max_dw, upper=max_dw)
+        if self.min_trade_notional > 0.0:
+            small = (delta.abs() * self.market_value) < self.min_trade_notional
+            delta = delta.where(~small, 0.0)
+        return self.current_weights + delta, float((wanted - delta).abs().sum())
 
     def run_backtest(self) -> Dict[str, pd.DataFrame]:
         self._compute_pipeline()
@@ -291,9 +444,29 @@ class BacktestEngine:
             and freq_raw.strip().lower() in {"month_end", "monthly", "m", "me", "1m", "quarter_end", "quarterly", "q", "qe", "1q"}
         )
 
+        # Consecutive missing-price streak per asset (causal: streak at t uses prices <= t)
+        px_na = self.prices.reindex(self.dates).isna()
+        grp = (~px_na).cumsum()
+        stale_streak = pd.DataFrame(
+            {c: px_na[c].astype(int).groupby(grp[c]).cumsum() for c in px_na.columns}, index=px_na.index
+        ).reindex(columns=self.assets)
+
+        self.frozen_weight = pd.Series(np.nan, index=self.dates, dtype=float)
+        self.unfilled_turnover = pd.Series(np.nan, index=self.dates, dtype=float)
+        failures: Dict[pd.Timestamp, str] = {}
+        opt_warnings: Dict[pd.Timestamp, str] = {}
+        delistings: List[dict] = []
+        n_rebalances = 0
+        max_frozen_streak = 0
+
         for i, date_t in enumerate(trading_dates, start=min_start_index):
             date_t_minus_1 = self.dates[i - 1]
-            signal_series = self.signals.loc[date_t_minus_1]
+            sig_pos = i - 1 - self.signal_lag
+            signal_series = (
+                self.signals.loc[self.dates[sig_pos]]
+                if sig_pos >= 0
+                else pd.Series(np.nan, index=self.assets, dtype=float)
+            )
             prev_prices = self.prices.loc[date_t_minus_1]
             prev_mv = self.market_value
 
@@ -308,31 +481,82 @@ class BacktestEngine:
                 self.funding_pnl.loc[date_t] = 0.0
                 self.costs.loc[date_t] = 0.0
                 self.turnover.loc[date_t] = 0.0
+                self.frozen_weight.loc[date_t] = 0.0
+                self.unfilled_turnover.loc[date_t] = 0.0
                 continue
+
+            # Step 0: split the bar return into the part earned before the fill and the part earned after it
+            bar_rets = (
+                self.returns.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            )
+            if self.fill == "next_open":
+                open_t = self.opens.loc[date_t].reindex(self.assets)
+                close_t = self.prices.loc[date_t].reindex(self.assets)
+                intraday = (close_t / open_t.where(open_t > 0.0) - 1.0).replace([np.inf, -np.inf], np.nan)
+                post_rets = intraday.where((1.0 + intraday) > 1e-12).fillna(0.0)
+                pre_rets = ((1.0 + bar_rets) / (1.0 + post_rets) - 1.0).fillna(0.0)
+                exec_prices = open_t
+            else:
+                pre_rets = pd.Series(0.0, index=self.assets, dtype=float)
+                post_rets = bar_rets
+                exec_prices = prev_prices
+
+            # Written-off (delisted) positions: missing price for more than `max_stale_bars` bars
+            streak_prev = stale_streak.loc[date_t_minus_1]
+            held = self.current_weights.abs() > 1e-12
+            if held.any():
+                max_frozen_streak = max(max_frozen_streak, int(streak_prev[held].max()))
+            self.frozen_weight.loc[date_t] = float(self.current_weights[held & (streak_prev > 0)].abs().sum())
+            write_off = pd.Series(False, index=self.assets)
+            if self.max_stale_bars is not None:
+                write_off = held & (streak_prev > self.max_stale_bars)
+                if write_off.any():
+                    pre_rets = pre_rets.where(~write_off, 0.0)
+                    post_rets = post_rets.where(~write_off, self.delisting_return)
+                    for a_name in self.assets[write_off.to_numpy()]:
+                        delistings.append(
+                            {"date": date_t, "asset": a_name, "weight": float(self.current_weights[a_name]),
+                             "return": self.delisting_return}
+                        )
+
+            # Step 0b: pre-fill drift (overnight return when filling at the next open)
+            pre_gross = float((self.current_weights * pre_rets).sum())
+            if pre_gross != 0.0:
+                pre_denom = 1.0 + pre_gross
+                self.market_value = max(self.market_value * pre_denom, 0.0)
+                if pre_denom > 1e-12 and self.market_value > 1e-12:
+                    self.current_weights = (self.current_weights * (1.0 + pre_rets)) / pre_denom
+                else:
+                    self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
 
             # Step 1: Rebalance decision (if optimizer/rebalance fails, carry held weights forward so market P&L still accrues!)
             target_weights = self.current_weights.copy()
             execution_cost = 0.0
             daily_to = 0.0
+            unfilled = 0.0
             try:
                 fit_start_index = i - min_start_index
                 lookback_returns = self.returns.loc[self.dates[fit_start_index] : date_t_minus_1]
                 sched_date = date_t_minus_1 if is_period_end_freq else date_t
 
-                if (i == min_start_index) or rebalancer.is_rebalance_day(sched_date, self.dates):
+                if self.market_value > 1e-12 and ((i == min_start_index) or rebalancer.is_rebalance_day(sched_date, self.dates)):
+                    n_rebalances += 1
                     for em in exec_models:
                         if hasattr(em, "update_market_state"):
                             em.update_market_state(date=date_t_minus_1)
 
                     prev_rets = self.returns.loc[date_t_minus_1]
-                    # Freeze held positions that have missing/untradable execution prices on date_t_minus_1
-                    frozen_mask = prev_prices.isna() & (self.current_weights.abs() > 1e-12)
+                    # Freeze held positions that have missing/untradable execution prices
+                    frozen_mask = exec_prices.isna() & (self.current_weights.abs() > 1e-12)
                     frozen_weights = self.current_weights.loc[frozen_mask]
                     tradable_mask = (
-                        prev_prices.notna()
+                        exec_prices.notna()
+                        & prev_prices.notna()
                         & signal_series.notna()
                         & (prev_rets.notna() if prev_rets.notna().any() else True)
                     )
+                    if self.tradable is not None:
+                        tradable_mask = tradable_mask & self.tradable.loc[date_t_minus_1].reindex(self.assets).fillna(False)
                     tradable_cols = self.assets[tradable_mask]
 
                     if len(tradable_cols) == 0:
@@ -343,8 +567,14 @@ class BacktestEngine:
                         active_lookback = lookback_returns[tradable_cols]
                         active_signals = signal_series.reindex(tradable_cols)
                         active_curr_w = self.current_weights.reindex(tradable_cols).fillna(0.0)
-                        self.config.optimizer.fit(active_lookback)
-                        raw_tw = self.config.optimizer.transform(active_signals, active_curr_w)
+                        with warnings.catch_warnings(record=True) as caught:
+                            warnings.simplefilter("always")
+                            self.config.optimizer.fit(active_lookback)
+                            raw_tw = self.config.optimizer.transform(active_signals, active_curr_w)
+                        if caught:
+                            opt_warnings[date_t] = " | ".join(str(w.message) for w in caught)
+                            for w in caught:
+                                warnings.warn(w.message, w.category, stacklevel=2)
                         target_weights = (
                             raw_tw.reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
                         )
@@ -353,35 +583,41 @@ class BacktestEngine:
                             target_weights = target_weights * avail_scale
                             target_weights.loc[frozen_mask] = frozen_weights
 
+                    if self.max_participation is not None or self.min_trade_notional > 0.0:
+                        target_weights, unfilled = self._apply_trade_limits(target_weights, date_t_minus_1)
+
                     raw_exec_cost = sum(
                         float(
                             m.compute_cost(
                                 current_weights=self.current_weights,
                                 target_weights=target_weights,
-                                prices=prev_prices,
+                                prices=exec_prices,
                                 portfolio_value=self.market_value,
                             )
                         )
                         for m in exec_models
                     )
-                    execution_cost = float(raw_exec_cost) if np.isfinite(float(raw_exec_cost)) else 0.0
-                    execution_cost = min(max(execution_cost, 0.0), self.market_value)
+                    if not np.isfinite(float(raw_exec_cost)):
+                        raise FloatingPointError(f"Non-finite execution cost ({raw_exec_cost}).")
+                    execution_cost = min(max(float(raw_exec_cost), 0.0), self.market_value)
                     daily_to = float((target_weights - self.current_weights).abs().sum())
             except Exception as exc:
+                if self.strict:
+                    raise
+                failures[date_t] = f"{type(exc).__name__}: {exc}"
                 if self.verbose:
                     print(f"\nWarning on date {date_t} during rebalance: {exc}. Carrying held weights forward.")
                 target_weights = self.current_weights.copy()
                 execution_cost = 0.0
                 daily_to = 0.0
+                unfilled = 0.0
 
             # Step 2: Deduct pure execution costs and accrue market + per-bar funding P&L
             mv_after_cost = max(self.market_value - execution_cost, 0.0)
             self.current_weights = target_weights
             self.target_weights_df.loc[date_t] = target_weights
 
-            asset_rets = (
-                self.returns.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
-            )
+            asset_rets = post_rets
             fund_rates = (
                 self.funding_rate.loc[date_t].reindex(self.assets).astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
             )
@@ -399,19 +635,23 @@ class BacktestEngine:
             model_fund_ret = (-model_fund_cost / mv_after_cost) if mv_after_cost > 1e-12 else 0.0
 
             fund_ret = col_fund_ret + model_fund_ret
-            gross_ret = price_ret + fund_ret
-            trading_pnl = mv_after_cost * gross_ret
+            post_gross = price_ret + fund_ret
+            gross_ret = (1.0 + pre_gross) * (1.0 + post_gross) - 1.0
+            trading_pnl = mv_after_cost * post_gross
             fund_dollar = mv_after_cost * fund_ret
 
             self.market_value = max(mv_after_cost + trading_pnl, 0.0)
             net_pnl = self.market_value - prev_mv
             net_ret = (self.market_value / prev_mv - 1.0) if prev_mv > 1e-12 else 0.0
 
-            denom = 1.0 + gross_ret
+            denom = 1.0 + post_gross
             if denom > 1e-12 and self.market_value > 1e-12:
                 self.current_weights = (self.current_weights * (1.0 + asset_rets)) / denom
             else:
                 self.current_weights = pd.Series(0.0, index=self.assets, dtype=float)
+            if write_off.any():
+                # Residual value of written-off positions is realised as cash
+                self.current_weights = self.current_weights.where(~write_off, 0.0)
 
             self.portfolio_return.loc[date_t] = net_ret
             self.gross_return.loc[date_t] = gross_ret
@@ -421,6 +661,7 @@ class BacktestEngine:
             self.weights.loc[date_t] = self.current_weights
             self.costs.loc[date_t] = execution_cost
             self.turnover.loc[date_t] = daily_to
+            self.unfilled_turnover.loc[date_t] = unfilled
 
         self.results["account_value"] = self.account_value.dropna()
         self.results["returns"] = self.portfolio_return.dropna()
@@ -431,6 +672,27 @@ class BacktestEngine:
         self.results["target_weights"] = self.target_weights_df.dropna(how="all")
         self.results["t-costs"] = self.costs.dropna()
         self.results["turnover"] = self.turnover.dropna()
+        self.results["frozen_weight"] = self.frozen_weight.dropna()
+        self.results["unfilled_turnover"] = self.unfilled_turnover.dropna()
+        self.results["rebalance_failures"] = pd.Series(failures, dtype=object, name="rebalance_failures")
+        self.results["optimizer_warnings"] = pd.Series(opt_warnings, dtype=object, name="optimizer_warnings")
+        self.results["delistings"] = pd.DataFrame(delistings, columns=["date", "asset", "weight", "return"])
+        self.n_rebalances_ = n_rebalances
+
+        if failures:
+            warnings.warn(
+                f"BacktestEngine: {len(failures)} of {n_rebalances} rebalances failed and carried weights forward "
+                f"at zero cost. See results['rebalance_failures'] or pass strict=True.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        if self.max_stale_bars is None and max_frozen_streak > 5:
+            warnings.warn(
+                f"BacktestEngine: a held position had no price for {max_frozen_streak} consecutive bars and stayed "
+                f"frozen at a 0% return. Set max_stale_bars (and delisting_return) to write off delisted assets.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
         self.gross_exposure = self.results["weights"].abs().sum(axis=1)
         self.net_exposure = self.results["weights"].sum(axis=1)
