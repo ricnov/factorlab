@@ -528,7 +528,8 @@ def sharpe_difference_test(
 # ---------------------------------------------------------------------------------------------------
 # Trial registry
 # ---------------------------------------------------------------------------------------------------
-_SKIP_ATTRS = {"transform_id", "description", "estimators", "name"}
+# transform_id, target_id and feature_id are random per object, so they must not enter the fingerprint
+_SKIP_ATTRS = {"transform_id", "target_id", "feature_id", "description", "estimators", "name"}
 _PRIMITIVES = (bool, int, float, str, np.integer, np.floating)
 _MAX_DEPTH = 2
 _MAX_ITEMS = 32
@@ -813,17 +814,78 @@ class TrialRegistry:
         res = getattr(engine, "results", None) or {}
         if "returns" not in res or len(res["returns"]) == 0:
             raise ValueError("Run engine.run_backtest() before logging it.")
-        eng_ann = getattr(engine, "ann_factor", None)
+        self._check_ann_factor(getattr(engine, "ann_factor", None))
+        merged = {"backtest": describe_backtest(engine), **(dict(params) if params else {})}
+        return self.log(res["returns"], name=name or getattr(engine.config, "name", None), params=merged, tags=tags, notes=notes)
+
+    def _check_ann_factor(self, eng_ann: Optional[int]) -> None:
         if eng_ann is not None and int(eng_ann) != self.ann_factor and not self._warned_ann:
             self._warned_ann = True
             warnings.warn(
                 f"TrialRegistry: the engine annualizes with {int(eng_ann)} periods per year and the registry with "
                 f"{self.ann_factor}; registry statistics use {self.ann_factor}. This warning is shown once.",
                 RuntimeWarning,
-                stacklevel=2,
+                stacklevel=3,
             )
-        merged = {"backtest": describe_backtest(engine), **(dict(params) if params else {})}
-        return self.log(res["returns"], name=name or getattr(engine.config, "name", None), params=merged, tags=tags, notes=notes)
+
+    def log_cpcv(
+        self,
+        result: Any,
+        name: Optional[str] = None,
+        params: Optional[Dict[str, Any]] = None,
+        tags: Optional[List[str]] = None,
+        notes: str = "",
+        which: str = "median",
+    ) -> Union[str, List[str]]:
+        """
+        Records the outcome of `BacktestEngine.run_cpcv()` (a `CPCVResult`).
+
+        which="median" (default) logs one trial: the path with the median Sharpe ratio. One configuration
+        then counts as one trial, and its return series is a full out-of-sample backtest, so the Sharpe
+        ratio, PSR and DSR of the registry mean the same as for a `run_backtest()` trial. The average of
+        the path returns is deliberately not used: averaging imperfectly correlated paths lowers the
+        volatility but not the mean, which would overstate the Sharpe ratio.
+
+        which="all" logs every path as its own trial (named "<name> [path i]") and returns their ids.
+        The trial count then includes the paths; with the default "mc" benchmark the Deflated Sharpe
+        Ratio accounts for their high correlation and is only slightly stricter.
+
+        The trial is identified by the engine fingerprint, the CPCV settings and `params`.
+        """
+        if which not in {"median", "all"}:
+            raise ValueError("which must be 'median' or 'all'.")
+        paths = getattr(result, "paths", None)
+        if not isinstance(paths, pd.DataFrame) or paths.shape[1] == 0:
+            raise ValueError("result must be the CPCVResult returned by BacktestEngine.run_cpcv().")
+        self._check_ann_factor(getattr(result, "ann_factor", None))
+        merged = {**dict(getattr(result, "fingerprint", {}) or {}), **(dict(params) if params else {})}
+        nm = name or getattr(result, "name", None) or None
+        if not dict(getattr(result, "config", {}) or {}).get("fitted", True):
+            # Nothing was cross-validated: the single path is an ordinary backtest and is logged as one
+            return self.log(paths.iloc[:, 0], name=nm, params=merged, tags=tags, notes=notes)
+        all_tags = sorted({str(t) for t in (tags or [])} | {"cpcv"})
+        stats = result.summary()
+        dist = (
+            f"CPCV, {int(stats['n_paths'])} paths from {int(stats['n_fits'])} fits: path Sharpe mean "
+            f"{stats['sharpe_mean']:.2f}, std {stats['sharpe_std']:.2f}, min {stats['sharpe_min']:.2f}, "
+            f"max {stats['sharpe_max']:.2f}."
+        )
+        if which == "median":
+            pid = result.representative_path
+            text = f"{notes} {dist} Logged path {pid} (median Sharpe).".strip()
+            return self.log(paths[pid], name=nm, params=merged, tags=all_tags, notes=text)
+        ids = []
+        for pid in paths.columns:
+            ids.append(
+                self.log(
+                    paths[pid],
+                    name=f"{nm or 'cpcv'} [path {pid}]",
+                    params={**merged, "cpcv_path": int(pid)},
+                    tags=all_tags,
+                    notes=f"{notes} {dist}".strip(),
+                )
+            )
+        return ids
 
     def remove(self, trial_id: str) -> None:
         """Deletes a trial. Only remove entries logged by mistake: dropping losers defeats the purpose."""

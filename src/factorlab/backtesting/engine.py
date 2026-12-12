@@ -734,3 +734,76 @@ class BacktestEngine:
             "total_t_costs": total_costs,
             "periods": float(len(daily_returns)),
         }
+
+    def run_cpcv(
+        self,
+        n_splits: int = 6,
+        n_test_splits: int = 2,
+        embargo_pct: float = 0.01,
+        purge_bars: Optional[int] = None,
+        log: Optional[str] = "median",
+        n_jobs: int = 1,
+        keep_results: bool = False,
+    ):
+        """
+        Combinatorial Purged Cross-Validation of the whole strategy (Lopez de Prado 2018, ch. 12).
+
+        The dates are cut into `n_splits` groups. For every combination of `n_test_splits` test groups the
+        fitted steps of the data pipeline are trained on the remaining groups (purged and embargoed) and
+        produce signals for the test groups. The out-of-sample signals are stitched into
+        `(n_test_splits / n_splits) * C(n_splits, n_test_splits)` complete histories, and each one is run
+        through the full simulation with this engine's optimizer, costs and execution options. The
+        result is a distribution of out-of-sample Sharpe ratios instead of the single path of
+        `run_backtest()`.
+
+        Parameters
+        ----------
+        n_splits, n_test_splits : int, default 6 and 2
+            Number of date groups and of test groups per split. The defaults give 15 fits and 5 paths;
+            10 and 2 give 45 fits and 9 paths.
+        embargo_pct : float, default 0.01
+            Share of the dates dropped from training after each test group, on top of the purge.
+        purge_bars : int, optional
+            Bars dropped from training on each side of every test group. Default: the longest label
+            horizon declared in the pipeline (at least 1) + `signal_lag` + the bars between two
+            rebalances - 1, so that no training label overlaps the period in which test-group signals
+            earn their P&L.
+        log : {"median", "all", None}, default "median"
+            What to record when the engine has a `registry`. "median" logs one trial, the path with the
+            median Sharpe ratio, so one configuration counts as one trial in the Deflated Sharpe Ratio.
+            "all" logs every path as its own trial. None logs nothing.
+        n_jobs : int, default 1
+            Worker processes (joblib) for the fits and the path simulations.
+        keep_results : bool, default False
+            Keep the full `run_backtest()` output (weights, costs, diagnostics) and the stitched
+            out-of-sample signals of every path in `result.path_results`.
+
+        Returns
+        -------
+        factorlab.backtesting.cpcv.CPCVResult, also stored in `self.cpcv_`. `result.paths` holds the net
+        returns of every path, `result.path_stats` their statistics and `result.summary()` the
+        distribution of the path Sharpe ratios.
+
+        Notes
+        -----
+        - `self.results` is not touched; `refit_every` and `fit_window` are ignored.
+        - A pipeline without fitted steps has nothing to cross-validate: the single `run_backtest()`
+          path is returned with a warning.
+        - Paths share data and overlapping training sets, so the spread of their Sharpe ratios measures
+          sensitivity to the training sample and is not a standard error. Models are also trained on
+          data after the test period: use CPCV to compare and tune strategies, and a walk-forward run
+          (`refit_every`) to report what was achievable in real time.
+        """
+        from factorlab.backtesting.cpcv import run_strategy_cpcv
+
+        self.cpcv_ = run_strategy_cpcv(
+            self,
+            n_splits=n_splits,
+            n_test_splits=n_test_splits,
+            embargo_pct=embargo_pct,
+            purge_bars=purge_bars,
+            log=log,
+            n_jobs=n_jobs,
+            keep_results=keep_results,
+        )
+        return self.cpcv_
