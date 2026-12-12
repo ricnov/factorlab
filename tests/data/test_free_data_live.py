@@ -25,6 +25,7 @@ import pytest
 
 from factorlab.data.sources import (
     FF12_DEFINITIONS,
+    DataQuotaError,
     DataSourceError,
     EdgarClient,
     FredClient,
@@ -53,6 +54,8 @@ def _live(call):
     """Run a network call; skip when the host is unreachable, fail on anything else."""
     try:
         return call()
+    except DataQuotaError as exc:
+        pytest.skip(f"the provider's free allowance is used up for now: {exc}")
     except DataSourceError as exc:
         if any(token in str(exc).lower() for token in _UNREACHABLE):
             pytest.skip(f"data host unreachable from this environment: {exc}")

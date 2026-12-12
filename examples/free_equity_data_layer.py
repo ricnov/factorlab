@@ -15,11 +15,17 @@ The audit in step 5 is the point of the exercise. Yahoo Finance has no prices fo
 most companies that were delisted, so a part of the historical index is missing.
 The panel says so explicitly instead of pretending the survivors are the index.
 
+With ``--delisted-prices`` the stocks Yahoo no longer has are asked from Tiingo and
+Massive, which keep delisted stocks (free API keys in TIINGO_API_KEY and
+MASSIVE_API_KEY). Tiingo allows 50 requests an hour, so a long history fills up
+over a few runs; each run continues from the cache and the audit shows what is left.
+
 Usage
 -----
   export SEC_USER_AGENT="Your Name you@example.com"     # the SEC requires this of automated clients
   python3 examples/free_equity_data_layer.py --start 2018-01-01
   python3 examples/free_equity_data_layer.py --start 2018-01-01 --max-names 60   # quick look
+  python3 examples/free_equity_data_layer.py --start 2018-01-01 --delisted-prices
 """
 
 from __future__ import annotations
@@ -35,6 +41,7 @@ from factorlab.data.sources import (
     EdgarClient,
     FredClient,
     KenFrenchLibrary,
+    delisting_aware_price_loader,
     fetch_sp500_universe,
     load_us_equity_panel,
 )
@@ -51,6 +58,7 @@ def build_panel(
     price_loader: Optional[Callable[..., pd.DataFrame]] = None,
     max_names: Optional[int] = None,
     cache_dir: Optional[str] = None,
+    delisted_prices: bool = False,
 ) -> Dict[str, Any]:
     """Run the six steps and return the panel, the audit and the benchmark comparison."""
     last = pd.Timestamp(end) if end is not None else pd.Timestamp.today().normalize()
@@ -73,6 +81,9 @@ def build_panel(
     fred = fred or FredClient(cache_dir=cache_dir)
     french = french or KenFrenchLibrary(cache_dir=cache_dir)
     risk_free = fred.risk_free_rate(start, last.strftime("%Y-%m-%d"))
+    if price_loader is None and delisted_prices:
+        # Yahoo first, then Tiingo and Massive for the members Yahoo has no prices for.
+        price_loader = delisting_aware_price_loader(universe)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", SurvivorshipBiasWarning)       # printed in full below instead
         warnings.filterwarnings("ignore", message=".*no CIK in the SEC's current ticker list.*")
@@ -84,6 +95,10 @@ def build_panel(
     report = panel.attrs["survivorship"]
     print()
     print(report.summary())
+    if panel.attrs.get("source_counts"):
+        print(f"Tickers by price source: {dict(panel.attrs['source_counts'])}")
+        if panel.attrs.get("not_fetched"):
+            print(f"  {len(panel.attrs['not_fetched'])} more are waiting for Tiingo's hourly allowance: run again later.")
 
     # Step 6: book-to-market from filing-dated book equity and split-consistent market cap,
     # kept only on the days a company was actually in the index.
@@ -119,9 +134,12 @@ def main() -> None:
     parser.add_argument("--max-names", type=int, default=None, help="limit the number of companies, for a quick run")
     parser.add_argument("--cache-dir", default=None, help="where downloads are cached (default: ~/.cache/factorlab)")
     parser.add_argument("--output", default=None, help="write the panel to this .csv.gz file")
+    parser.add_argument("--delisted-prices", action="store_true",
+                        help="ask Tiingo and Massive for the stocks Yahoo no longer has (needs their API keys)")
     args = parser.parse_args()
 
-    result = build_panel(args.start, args.end, max_names=args.max_names, cache_dir=args.cache_dir)
+    result = build_panel(args.start, args.end, max_names=args.max_names, cache_dir=args.cache_dir,
+                         delisted_prices=args.delisted_prices)
     panel = result["panel"]
     numeric = panel.select_dtypes(include=[np.number])
     print()
