@@ -134,7 +134,9 @@ S&P 500 members from Wikipedia's change log, 4 January 2010 to 11 December 2026,
 
 Tiingo's file lists 141 of the 212 stocks Yahoo lacks: 137 under their own ticker and 4 under a bankruptcy ticker. Its coverage improves with time: it has 27 of the 61 that left in 2010 to 2014, 66 of the 94 that left in 2015 to 2019, and 48 of the 57 that left since 2020. Of the 71 it cannot serve, 23 are reused tickers and 48 are not in its file, about ten of them companies that only changed ticker and still trade (pass `aliases=` to `fetch_sp500_universe` for those).
 
-These counts say a stock has prices, not that every day is there. One of the first 37 downloaded (`DISCA`) came back with a few weeks instead of its history. The audit's per-date coverage shows such holes.
+The Tiingo rows are counted from its ticker file. The free allowance of 50 requests an hour spreads the download itself over three hours. With 87 of the 141 downloaded, 124 of the 322 departed members were still without a price (39%) and the average share of index members with a price on a given day had risen from 84.0% to 92.8%.
+
+These counts say a stock has prices, not that every day is there. Three of the first 87 downloaded came back with part of their history: `DISCA` has a few weeks, `LLTC` and `HAR` start in 2016. The audit's per-date coverage shows such holes.
 
 ### What is still not covered
 
