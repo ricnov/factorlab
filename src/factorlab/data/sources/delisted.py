@@ -28,7 +28,7 @@ from __future__ import annotations
 import datetime as _dt
 import os
 import warnings
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import pandas as pd
 
@@ -57,6 +57,33 @@ def _found(panel: pd.DataFrame) -> set:
     return set(panel.index.get_level_values(1).astype(str)) if len(panel) else set()
 
 
+def _span_share(lo: Any, hi: Any, window: Tuple[pd.Timestamp, pd.Timestamp], days: pd.DatetimeIndex) -> float:
+    """Share of the business days of ``window`` that fall between ``lo`` and ``hi`` (either may be missing)."""
+    need = int(days.searchsorted(window[1], side="right") - days.searchsorted(window[0], side="left"))
+    if need <= 0:
+        return 1.0
+    lo = window[0] if pd.isna(lo) else max(pd.Timestamp(lo), window[0])
+    hi = window[1] if pd.isna(hi) else min(pd.Timestamp(hi), window[1])
+    return max(int(days.searchsorted(hi, side="right") - days.searchsorted(lo, side="left")), 0) / need
+
+
+def _needed_day_share(panel: pd.DataFrame, windows: Mapping[str, Tuple[pd.Timestamp, pd.Timestamp]],
+                      days: pd.DatetimeIndex) -> Dict[str, float]:
+    """For each ticker of ``panel``, the share of the business days it is needed on which it has a price."""
+    if not len(panel):
+        return {}
+    priced = panel["close"].notna().to_numpy()
+    table = pd.DataFrame({"date": panel.index.get_level_values(0)[priced],
+                          "ticker": panel.index.get_level_values(1)[priced].astype(str)})
+    out: Dict[str, float] = {}
+    for ticker, dates in table.groupby("ticker", sort=False)["date"]:
+        lo, hi = windows.get(ticker, (days[0], days[-1]))
+        need = int(days.searchsorted(hi, side="right") - days.searchsorted(lo, side="left"))
+        have = int(((dates >= lo) & (dates <= hi)).sum())
+        out[ticker] = min(have / need, 1.0) if need > 0 else 1.0
+    return out
+
+
 def fetch_delisting_aware_prices(
     tickers: Iterable[str],
     start: Any,
@@ -71,6 +98,7 @@ def fetch_delisting_aware_prices(
     max_tiingo_requests: Optional[int] = None,
     max_gap_days: int = 45,
     verify_names: bool = True,
+    min_coverage: float = 0.9,
 ) -> pd.DataFrame:
     """
     Daily prices from Yahoo Finance, with Tiingo and Massive filling in the stocks Yahoo no longer has.
@@ -83,11 +111,10 @@ def fetch_delisting_aware_prices(
     start, end : date-like
         First and last date wanted (``end`` inclusive, default today).
     universe : PointInTimeUniverse, optional
-        Membership history. Strongly recommended: a ticker then counts as
-        covered only when it has a price on dates it was a member, and prices
-        of a later company that took over the ticker are dropped. Without it
-        a ticker is passed on to the next source only when it has no price at
-        all.
+        Membership history. Strongly recommended: a ticker is then judged on
+        the dates it was a member, and prices of a later company that took
+        over the ticker are dropped. Without it every ticker is judged on
+        the whole window.
     tiingo, massive : client, False or None
         ``None`` (default) uses the source when its API key is set in the
         environment (``TIINGO_API_KEY``, ``MASSIVE_API_KEY``). ``False``
@@ -123,6 +150,14 @@ def fetch_delisting_aware_prices(
         in ``aliases`` is taken at your word, also when mapped to itself
         (``{"AIV": "AIV"}``).
 
+    min_coverage : float
+        A ticker with prices on less than this share of the business days it
+        is needed is looked up at the next source as well, and the source
+        with the most of those days is kept. Yahoo keeps a single stale row
+        for a stock delisted in the last months, which would otherwise pass
+        for covered. ``0`` passes a ticker on only when it has no price at
+        all.
+
     Returns
     -------
     pd.DataFrame
@@ -143,7 +178,12 @@ def fetch_delisting_aware_prices(
         ``ticker_aliases``
             Served by Tiingo under another symbol (``{"SIVB": "SIVBQ"}``).
         ``not_fetched``
-            Left out because Tiingo's allowance ran out; run again later.
+            Left out, or left with partial prices, because Tiingo's allowance
+            ran out; run again later.
+        ``partial_tickers``
+            ``{ticker: share}`` for the tickers that have prices on less than
+            ``min_coverage`` of the business days they are needed, whatever
+            the source.
         ``split_events``, ``survivorship``
             As for :func:`fetch_yfinance_prices`.
 
@@ -189,8 +229,10 @@ def fetch_delisting_aware_prices(
         mismatches = _wrong_company_at_yahoo(_found(base), universe, first, aliases, max_gap_days)
         if mismatches:
             base = base[~base.index.get_level_values(1).isin(set(mismatches))]
-    pieces = [base] if len(base) else []
+    pieces: List[Tuple[str, pd.DataFrame]] = [(first_source, base)] if len(base) else []
     sources: Dict[str, str] = {t: first_source for t in _found(base)}
+    days = pd.bdate_range(first, last)
+    share = _needed_day_share(base, windows, days)
     recycled: set = set(mismatches)
     aliases_used: Dict[str, str] = {}
     not_fetched: List[str] = []
@@ -198,13 +240,38 @@ def fetch_delisting_aware_prices(
     def _gaps() -> List[str]:
         return [s for s in symbols if s not in sources]
 
+    def _thin() -> List[str]:
+        return [s for s in symbols if s in sources and share.get(s, 0.0) < min_coverage]
+
+    def _adopt(name: str, extra: pd.DataFrame) -> None:
+        """Take from ``extra`` the tickers no source had yet, and those it covers on more of their needed days."""
+        offered = _needed_day_share(extra, windows, days)
+        taken = {t for t in _found(extra) if t not in sources or offered.get(t, 0.0) > share.get(t, 0.0)}
+        if taken:
+            pieces.append((name, extra[extra.index.get_level_values(1).isin(taken)]))
+            sources.update({t: name for t in taken})
+            share.update({t: offered.get(t, 0.0) for t in taken})
+
     # ----------------------------------------------------------------- Tiingo
-    if tiingo and _gaps():
+    ask = _gaps()
+    if tiingo and _thin():
+        # A second look costs a request, so it is asked only where Tiingo's public list promises more days.
+        try:
+            listed = tiingo.availability(_thin(), first, last, universe=universe, aliases=aliases)
+        except DataSourceError:
+            listed = None
+        if listed is not None:
+            for ticker, row in listed[listed["request_as"] != ""].iterrows():
+                promised = _span_share(row["listing_start"], row["listing_end"], windows[ticker], days)
+                if promised > share.get(ticker, 0.0) + 0.02:
+                    ask.append(ticker)
+    if tiingo and ask:
+        ask = [s for s in symbols if s in set(ask)]
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)  # reported once, below, for the combined panel
                 extra = tiingo.fetch_prices(
-                    _gaps(), first, last, universe=universe, on_bias="ignore", aliases=aliases, on_quota=on_quota,
+                    ask, first, last, universe=universe, on_bias="ignore", aliases=aliases, on_quota=on_quota,
                     max_requests=max_tiingo_requests, max_gap_days=max_gap_days, verify_names=verify_names,
                 )
         except DataQuotaError:
@@ -212,32 +279,36 @@ def fetch_delisting_aware_prices(
         except DataSourceError as exc:
             warnings.warn(f"Tiingo could not be used ({exc}); continuing without it.", UserWarning, stacklevel=2)
         else:
-            if len(extra):
-                pieces.append(extra)
-                sources.update({t: "tiingo" for t in _found(extra)})
+            _adopt("tiingo", extra)
             recycled.update(extra.attrs.get("recycled_tickers", []))
             aliases_used.update(extra.attrs.get("ticker_aliases", {}))
             mismatches.update(extra.attrs.get("name_mismatches", {}))
             not_fetched = list(extra.attrs.get("not_fetched", []))
 
     # ---------------------------------------------------------------- Massive
-    if massive and _gaps():
+    ask = _gaps()
+    if massive:
+        reach = getattr(massive, "first_date", None)
+        ask += [t for t in _thin() if _span_share(reach, None, windows[t], days) > share.get(t, 0.0) + 0.02]
+    if massive and ask:
+        ask = [s for s in symbols if s in set(ask)]
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore", UserWarning)
-                extra = massive.fetch_prices(_gaps(), first, last, universe=universe, on_bias="ignore",
+                extra = massive.fetch_prices(ask, first, last, universe=universe, on_bias="ignore",
                                              max_gap_days=max_gap_days)
         except DataSourceError as exc:
             warnings.warn(f"Massive could not be used ({exc}); continuing without it.", UserWarning, stacklevel=2)
         else:
-            if len(extra):
-                pieces.append(extra)
-                sources.update({t: "massive" for t in _found(extra)})
+            _adopt("massive", extra)
             recycled.update(extra.attrs.get("recycled_tickers", []))
 
-    if not pieces:
+    # A ticker first found at one source and then, more fully, at another is taken from the fuller one only.
+    kept = [piece[piece.index.get_level_values(1).map(sources.get) == name] for name, piece in pieces]
+    kept = [piece for piece in kept if len(piece)]
+    if not kept:
         raise DataSourceError("No source returned a price for any requested ticker. Check the network and the symbols.")
-    panel = pd.concat(pieces).sort_index() if len(pieces) > 1 else pieces[0].sort_index()
+    panel = pd.concat(kept).sort_index() if len(kept) > 1 else kept[0].sort_index()
     panel = panel.reindex(columns=PRICE_COLUMNS)
 
     counts = pd.Series(sources).value_counts().to_dict()
@@ -251,11 +322,12 @@ def fetch_delisting_aware_prices(
     panel.attrs["recycled_tickers"] = SharedList(sorted(recycled - set(sources)))
     panel.attrs["name_mismatches"] = SharedDict({k: v for k, v in mismatches.items() if k not in sources})
     panel.attrs["ticker_aliases"] = SharedDict({k: v for k, v in aliases_used.items() if sources.get(k) == "tiingo"})
-    panel.attrs["not_fetched"] = SharedList(s for s in not_fetched if s not in sources)
+    panel.attrs["not_fetched"] = SharedList(s for s in not_fetched if sources.get(s) != "tiingo")
+    panel.attrs["partial_tickers"] = SharedDict({s: round(share.get(s, 0.0), 4) for s in _thin()})
     if panel.attrs["not_fetched"]:
         left = list(panel.attrs["not_fetched"])
         warnings.warn(
-            f"{len(left)} ticker(s) were not fetched from Tiingo because its allowance ran out "
+            f"{len(left)} ticker(s) are missing or partial because Tiingo's allowance ran out "
             f"({', '.join(left[:10])}{', ...' if len(left) > 10 else ''}). What was fetched is cached; run again "
             "later to continue.",
             UserWarning,

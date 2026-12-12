@@ -714,6 +714,42 @@ def test_fallback_checks_the_company_behind_a_departed_ticker_at_every_source(mo
     assert dict(kept.attrs["price_sources"])["TAKEN"] == "yahoo" and sorted(fake.name_calls) == ["FALLEN", "TAKEN"]
 
 
+def test_fallback_looks_further_when_the_first_source_has_only_a_stale_row(monkeypatch):
+    # Yahoo keeps the last trading day of a stock delisted a few months ago (AVB, EA, TECH and WBD on 12 Dec 2026):
+    # one row, on a date the stock was a member, which is not coverage.
+    fake = FakeYFinance(_yahoo_frame({"DEADCO": deadco_raw().iloc[[-1]]}))
+    monkeypatch.setitem(sys.modules, "yfinance", fake)
+    universe = _universe()
+    ids = ["LIVECO", "DEADCO"]
+    tiingo = _tiingo()
+    panel = fetch_delisting_aware_prices(ids, START, END, universe=universe, tiingo=tiingo, massive=False, on_bias="ignore")
+    assert dict(panel.attrs["price_sources"]) == {"LIVECO": "yahoo", "DEADCO": "tiingo"}
+    dead = panel.xs("DEADCO", level=1)
+    assert dead.index.min() == START and dead.index.max() == pd.Timestamp("2021-06-18") and len(dead) > 1300
+    assert not panel.index.duplicated().any() and dict(panel.attrs["partial_tickers"]) == {}
+
+    # Without a second source the row stays, and the panel says how little it is.
+    alone = fetch_delisting_aware_prices(ids, START, END, universe=universe, tiingo=False, massive=False, on_bias="ignore")
+    assert dict(alone.attrs["price_sources"])["DEADCO"] == "yahoo" and len(alone.xs("DEADCO", level=1)) == 1
+    assert list(alone.attrs["partial_tickers"]) == ["DEADCO"] and alone.attrs["partial_tickers"]["DEADCO"] < 0.01
+    # min_coverage=0 is the old rule: any price counts, and Tiingo is not asked.
+    old_rule = _tiingo()
+    kept = fetch_delisting_aware_prices(ids, START, END, universe=universe, tiingo=old_rule, massive=False,
+                                        on_bias="ignore", min_coverage=0.0)
+    assert dict(kept.attrs["price_sources"])["DEADCO"] == "yahoo" and old_rule.http.n_requests == 0
+
+    # No request is spent where Tiingo's public list promises nothing more than what is already there.
+    routes = tiingo_routes()
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("supported_tickers.csv",
+                         "ticker,exchange,assetType,priceCurrency,startDate,endDate\nDEADCO,NYSE,Stock,USD,2021-06-01,2021-06-18\n")
+    routes[TIINGO_TICKER_LIST_URL] = buffer.getvalue()
+    frugal = _tiingo(routes)
+    kept = fetch_delisting_aware_prices(ids, START, END, universe=universe, tiingo=frugal, massive=False, on_bias="ignore")
+    assert dict(kept.attrs["price_sources"])["DEADCO"] == "yahoo" and frugal.http._transport.calls == [TIINGO_TICKER_LIST_URL]
+
+
 def test_fallback_uses_massive_for_a_reused_ticker_inside_its_window(fake_yf):
     universe = PointInTimeUniverse(
         pd.DataFrame({"id": ["LIVECO", "DEADCO", "SWAP", "NEWONLY"], "start": ["2015-01-02"] * 4,
