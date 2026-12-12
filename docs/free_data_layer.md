@@ -109,11 +109,12 @@ panel.attrs["source_counts"]       # tickers from yahoo, tiingo, massive, and st
 panel.attrs["price_sources"]       # {ticker: source}
 panel.attrs["recycled_tickers"]    # ticker reused: no source could serve the old company
 panel.attrs["name_mismatches"]     # {ticker: (name in the index, name at the source)}: another company, left out
+panel.attrs["partial_tickers"]     # {ticker: share of its member days with a price}, where under 90%
 panel.attrs["not_fetched"]         # left for the next run because Tiingo's allowance ran out
 print(panel.attrs["survivorship"].summary())
 ```
 
-`fetch_delisting_aware_prices` does the work. It asks Yahoo for everything, then Tiingo for the tickers that have no Yahoo price on the dates they were index members, then Massive for what is still missing. Each ticker comes from one source for the whole window. All three are put on the same conventions (`close` restated for splits, `adj_close` for splits and dividends, `close * split_factor` the traded price); checked against Yahoo on Apple, Tiingo's close differs by more than 0.01% on one day in twelve years (30 September 2015, by 0.3%) and Massive's on none in two; the twelve-year total return from Tiingo's and Yahoo's `adj_close` is the same to the fourth digit.
+`fetch_delisting_aware_prices` does the work. It asks Yahoo for everything, then Tiingo for the tickers Yahoo does not cover on the dates they were index members, then Massive for what is still missing. A ticker counts as covered when it has prices on at least 90% of the business days it was a member (`min_coverage`). Any price at all is not enough: Yahoo keeps one stale row, the last trading day, for a stock delisted in the last months. Where two sources have a ticker, the one with more of its member days is kept, and each ticker comes from one source for the whole window. All three are put on the same conventions (`close` restated for splits, `adj_close` for splits and dividends, `close * split_factor` the traded price); checked against Yahoo on Apple, Tiingo's close differs by more than 0.01% on one day in twelve years (30 September 2015, by 0.3%) and Massive's on none in two; the twelve-year total return from Tiingo's and Yahoo's `adj_close` is the same to the fourth digit.
 
 **Keeping the wrong company out.** Exchanges hand a dead company's ticker to a new one, and a source asked for a ticker answers with whoever holds it today. Two checks keep the newcomer out. Both need a `PointInTimeUniverse`, and both are applied to Yahoo's answers as well as Tiingo's.
 

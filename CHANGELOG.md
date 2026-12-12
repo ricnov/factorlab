@@ -28,6 +28,7 @@
 - `HttpClient`: `rate_limit=(n, seconds)` for allowances stated per minute; `DataSourceError.status` carries the HTTP status; new `DataQuotaError`.
 - Fixed: a ticker that Yahoo or Tiingo files under its holder of today, with that holder's own unbroken price history, was taken for the company that held it while in the index (S&P 500 since 2010: `KG`, `EP`, `SII`, `CPWR`, `GENZ` at Yahoo, `LSI` at Tiingo). `fetch_delisting_aware_prices` and `TiingoClient.fetch_prices` now compare the company name the source gives with the name in the universe for every departed ticker that still has prices (`verify_names=True`), drop the ticker when they disagree and list it in `attrs["name_mismatches"]`. `fetch_sp500_universe` keeps the names of former members from the change log; new `fetch_yfinance_names` and `names_agree`.
 - Fixed: Tiingo repeats the last price of some delisted stocks with zero volume after the last trade (a year of it for `MHS`). `TiingoClient.daily` cuts those rows.
+- Fixed: Yahoo keeps a single stale row for a stock delisted in the last months, which passed for coverage, so the other sources were never asked. `fetch_delisting_aware_prices(min_coverage=0.9)` looks a ticker up at the next source when it has prices on less than that share of the business days it is needed, keeps the fuller source and lists what stays partial in `attrs["partial_tickers"]`.
 - Fixed: `fetch_sp500_universe` kept stray characters that Wikipedia leaves on some symbols (`"ITT |"`), producing ids no price source knows.
 
 ## v0.1.0 (05/10/2022)
