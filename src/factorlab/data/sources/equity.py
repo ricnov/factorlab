@@ -1,0 +1,358 @@
+"""
+Assemble the free sources into one research panel.
+
+:func:`build_equity_panel` joins prices, point-in-time fundamentals, industry
+codes, universe membership and the risk-free rate into the ``(date, ticker)``
+panel the rest of FactorLab consumes. :func:`load_us_equity_panel` does the
+downloading as well.
+
+Both always finish with a survivorship audit. A panel whose prices cover only
+survivors is returned, because it is still useful, but never silently: a
+:class:`SurvivorshipBiasWarning` spells out what is missing (or an error is
+raised with ``on_bias="raise"``), and the report travels with the panel in
+``panel.attrs["survivorship"]``.
+"""
+from __future__ import annotations
+
+from typing import Any, Callable, Iterable, Optional, Sequence, Union
+
+import numpy as np
+import pandas as pd
+
+from factorlab.data.sources.edgar import EdgarClient
+from factorlab.data.sources.industries import sic_to_industry
+from factorlab.data.sources.yahoo import fetch_yfinance_prices, split_event_table
+from factorlab.data.universe.point_in_time import PointInTimeUniverse, _ns_index, _ts
+from factorlab.data.universe.survivorship import audit_survivorship
+
+__all__ = ["DEFAULT_PANEL_FIELDS", "market_cap", "build_equity_panel", "load_us_equity_panel"]
+
+#: Fundamentals fetched by :func:`load_us_equity_panel` unless told otherwise.
+DEFAULT_PANEL_FIELDS = (
+    "shares_outstanding",
+    "weighted_shares",
+    "book_equity",
+    "total_assets",
+    "total_liabilities",
+    "revenue",
+    "gross_profit",
+    "operating_income",
+    "net_income",
+    "operating_cash_flow",
+    "capex",
+)
+
+PriceLoader = Callable[[Sequence[str], Any, Any], pd.DataFrame]
+
+
+def _check_panel(panel: pd.DataFrame, what: str) -> None:
+    if not isinstance(panel.index, pd.MultiIndex) or panel.index.nlevels != 2:
+        raise ValueError(f"{what} must be indexed by a two-level (date, ticker) MultiIndex.")
+
+
+def _split_frame(split_events: Any) -> pd.DataFrame:
+    """Accept split events as a ``date, ticker, ratio`` frame or as a list of such tuples."""
+    if isinstance(split_events, pd.DataFrame):
+        frame = split_events[["date", "ticker", "ratio"]].copy()
+    else:
+        frame = pd.DataFrame(list(split_events or []), columns=["date", "ticker", "ratio"])
+    frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.as_unit("ns") if len(frame) else pd.Series(dtype="datetime64[ns]")
+    frame["ticker"] = frame["ticker"].astype(str)
+    frame["ratio"] = pd.to_numeric(frame["ratio"], errors="coerce")
+    return frame
+
+
+def _future_split_product(split_events: Any, tickers: np.ndarray, dates: np.ndarray) -> np.ndarray:
+    """For each (ticker, date): product of that ticker's split ratios dated strictly after the date."""
+    out = np.ones(len(tickers), dtype=float)
+    split_events = _split_frame(split_events)
+    if split_events.empty:
+        return out
+    events = split_events.dropna(subset=["date", "ratio"])
+    events = events[events["ratio"] > 0.0].sort_values(["ticker", "date"], kind="mergesort")
+    stamps = dates.astype("datetime64[ns]")
+    positions = pd.Series(np.arange(len(tickers))).groupby(tickers).indices
+    for ticker, group in events.groupby("ticker", sort=False):
+        rows = positions.get(str(ticker))
+        if rows is None or len(rows) == 0:
+            continue
+        when = group["date"].to_numpy().astype("datetime64[ns]")
+        suffix = np.append(np.cumprod(group["ratio"].to_numpy(dtype=float)[::-1])[::-1], 1.0)
+        asked = stamps[rows]
+        position = np.searchsorted(when, asked, side="right")
+        out[rows] = np.where(np.isnat(asked), np.nan, suffix[position])
+    return out
+
+
+def market_cap(
+    panel: pd.DataFrame,
+    split_events: Optional[Any] = None,
+    price_col: str = "close",
+    shares_col: str = "shares_outstanding",
+    fallback_shares_col: Optional[str] = "weighted_shares",
+) -> pd.Series:
+    """
+    Point-in-time market capitalisation: traded price times shares outstanding.
+
+    The subtlety is share splits. Yahoo's ``close`` is restated for every
+    split up to today, while a share count from a filing is as reported on its
+    date. Multiplying the two is wrong by the split ratio for every date
+    before a split. Here the reported share count is first restated for the
+    splits that happened *after its own date*, which puts price and shares on
+    the same basis and gives exactly ``price traded x shares outstanding``,
+    using nothing that was unknown on the day.
+
+    Parameters
+    ----------
+    panel : pd.DataFrame
+        ``(date, ticker)`` panel with a split-adjusted ``price_col`` (not
+        dividend-adjusted), ``shares_col`` and, ideally,
+        ``<shares_col>_period_end`` (the date of the share count). Without the
+        date column the share count is taken to be as of each row's date.
+    split_events : pd.DataFrame or list of tuples, optional
+        ``date``, ``ticker``, ``ratio``. Defaults to the splits found in the
+        panel's ``splits`` column.
+    fallback_shares_col : str, optional
+        Used where ``shares_col`` is missing. Companies with several share
+        classes often report no single cover-page share count; the weighted
+        average share count of the latest period is the usual stand-in.
+    """
+    _check_panel(panel, "panel")
+    for column in (price_col, shares_col):
+        if column not in panel.columns:
+            raise ValueError(f"panel has no '{column}' column.")
+    if split_events is None:
+        split_events = split_event_table(panel)
+    tickers = panel.index.get_level_values(1).astype(str).to_numpy()
+    row_dates = _ns_index(panel.index.get_level_values(0)).to_numpy()
+
+    def _restated(column: str) -> pd.Series:
+        shares = panel[column].astype(float)
+        asof_col = f"{column}_period_end"
+        if asof_col in panel.columns:
+            asof = pd.to_datetime(panel[asof_col], errors="coerce").to_numpy().astype("datetime64[ns]")
+        else:
+            asof = row_dates
+        return shares * _future_split_product(split_events, tickers, asof)
+
+    shares = _restated(shares_col)
+    if fallback_shares_col and fallback_shares_col in panel.columns:
+        shares = shares.where(shares.notna() & (shares > 0.0), _restated(fallback_shares_col))
+    cap = panel[price_col].astype(float) * shares.where(shares > 0.0)
+    return cap.rename("mkt_cap")
+
+
+def build_equity_panel(
+    prices: pd.DataFrame,
+    fundamentals: Optional[pd.DataFrame] = None,
+    universe: Optional[PointInTimeUniverse] = None,
+    sic: Optional[pd.Series] = None,
+    industry_scheme: str = "ff12",
+    industry_definitions: Optional[pd.DataFrame] = None,
+    risk_free: Optional[pd.Series] = None,
+    split_events: Optional[Any] = None,
+    adjust_prices: bool = True,
+    on_bias: str = "warn",
+) -> pd.DataFrame:
+    """
+    Join prices, fundamentals, industries, membership and the risk-free rate.
+
+    Parameters
+    ----------
+    prices : pd.DataFrame
+        ``(date, ticker)`` price panel as returned by
+        :func:`fetch_yfinance_prices` (``close`` split-adjusted, ``adj_close``
+        split- and dividend-adjusted).
+    fundamentals : pd.DataFrame, optional
+        ``(date, ticker)`` point-in-time fundamentals from
+        :meth:`EdgarClient.fundamentals`. Left-joined on the price rows, so
+        nothing is filled forward or backward here.
+    universe : PointInTimeUniverse, optional
+        Adds the boolean ``in_universe`` column. Rows outside membership are
+        kept (signals often need the history from before a stock joined);
+        filter on the flag, or use :class:`UniverseFilter`, when forming
+        portfolios.
+    sic : pd.Series, optional
+        SIC code per ticker; adds ``sic`` and ``industry``.
+    industry_scheme, industry_definitions
+        See :func:`factorlab.data.sources.industries.sic_to_industry`.
+    risk_free : pd.Series, optional
+        Per-period risk-free return indexed by date; adds ``rf``. Each trading
+        day takes the latest value on or before it.
+    split_events : pd.DataFrame or list of tuples, optional
+        Split history for :func:`market_cap`. Defaults to
+        ``prices.attrs["split_events"]``, then to the ``splits`` column.
+    adjust_prices : bool
+        When True (default) ``open``, ``high``, ``low`` and ``close`` are put
+        on a total-return basis (scaled by ``adj_close / close``), which is
+        what return, momentum and volatility transforms expect. The price
+        that actually traded stays available as ``close_unadj``.
+    on_bias : {"warn", "raise", "ignore"}
+        Reaction to the survivorship audit.
+
+    Returns
+    -------
+    pd.DataFrame
+        Price columns, ``close_unadj``, ``dollar_volume``, the fundamentals,
+        ``mkt_cap`` (when a share count is present), ``in_universe``, ``sic``,
+        ``industry`` and ``rf`` as requested. The audit is in
+        ``attrs["survivorship"]``.
+    """
+    _check_panel(prices, "prices")
+    if "close" not in prices.columns:
+        raise ValueError("prices has no 'close' column.")
+    if split_events is None:
+        split_events = prices.attrs.get("split_events")
+
+    panel = prices.copy()
+    panel.index = pd.MultiIndex.from_arrays(
+        [_ns_index(panel.index.get_level_values(0)), panel.index.get_level_values(1).astype(str)],
+        names=["date", "ticker"],
+    )
+    panel = panel[~panel.index.duplicated(keep="last")].sort_index()
+    report = audit_survivorship(panel, universe, price_col="close", on_bias="ignore")
+
+    split_close = panel["close"].astype(float)
+    factor = panel["split_factor"].astype(float) if "split_factor" in panel.columns else 1.0
+    panel["close_unadj"] = split_close * factor
+    if "volume" in panel.columns:
+        panel["dollar_volume"] = split_close * panel["volume"].astype(float)
+
+    if fundamentals is not None and len(fundamentals.columns):
+        _check_panel(fundamentals, "fundamentals")
+        extra = fundamentals.copy()
+        extra.index = pd.MultiIndex.from_arrays(
+            [_ns_index(extra.index.get_level_values(0)), extra.index.get_level_values(1).astype(str)],
+            names=["date", "ticker"],
+        )
+        clash = [c for c in extra.columns if c in panel.columns]
+        if clash:
+            raise ValueError(f"fundamentals and prices share column name(s): {clash}")
+        panel = panel.join(extra[~extra.index.duplicated(keep="last")], how="left")
+        if "shares_outstanding" in panel.columns:
+            working = panel.assign(close=split_close)
+            panel["mkt_cap"] = market_cap(working, split_events=split_events)
+        panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end")])
+
+    if adjust_prices and "adj_close" in panel.columns:
+        ratio = (panel["adj_close"].astype(float) / split_close.where(split_close > 0.0)).replace([np.inf, -np.inf], np.nan)
+        ratio = ratio.fillna(1.0)
+        for column in ("open", "high", "low", "close"):
+            if column in panel.columns:
+                panel[column] = panel[column].astype(float) * ratio
+
+    tickers = panel.index.get_level_values(1)
+    if universe is not None:
+        panel["in_universe"] = universe.mask(panel.index).to_numpy()
+    if sic is not None:
+        codes = pd.to_numeric(pd.Series(sic), errors="coerce")
+        codes.index = codes.index.astype(str)
+        codes = codes[~codes.index.duplicated(keep="last")]
+        panel["sic"] = codes.reindex(tickers).to_numpy(dtype=float)
+        industry = sic_to_industry(codes, scheme=industry_scheme, definitions=industry_definitions)
+        panel["industry"] = industry.reindex(tickers).to_numpy(dtype=object)
+    if risk_free is not None:
+        rate = pd.Series(risk_free).dropna()
+        rate.index = _ns_index(rate.index)
+        rate = rate[~rate.index.duplicated(keep="last")].sort_index()
+        days = panel.index.get_level_values(0).unique().sort_values()
+        aligned = rate.reindex(rate.index.union(days)).ffill().reindex(days)
+        panel["rf"] = aligned.reindex(panel.index.get_level_values(0)).to_numpy(dtype=float)
+
+    panel.attrs = {k: v for k, v in prices.attrs.items() if k != "survivorship"}
+    panel.attrs["survivorship"] = report
+    report.emit(on_bias, stacklevel=2)
+    return panel
+
+
+def load_us_equity_panel(
+    universe: Union[PointInTimeUniverse, Iterable[str]],
+    start: Any,
+    end: Optional[Any] = None,
+    edgar: Optional[EdgarClient] = None,
+    fields: Optional[Sequence[str]] = DEFAULT_PANEL_FIELDS,
+    industry_scheme: Optional[str] = "ff12",
+    industry_definitions: Optional[pd.DataFrame] = None,
+    risk_free: Optional[pd.Series] = None,
+    price_loader: Optional[PriceLoader] = None,
+    adjust_prices: bool = True,
+    on_bias: str = "warn",
+    progress: bool = False,
+) -> pd.DataFrame:
+    """
+    Download and assemble a US equity research panel from free sources.
+
+    Parameters
+    ----------
+    universe : PointInTimeUniverse or iterable of str
+        Who was investable when. A plain list of tickers is accepted but is
+        treated for what it is, a survivor-only list, and triggers the
+        warning. Prices are requested for *every* asset that was ever a
+        member between ``start`` and ``end``, including those that left.
+    start, end : date-like
+        Panel window (``end`` defaults to today).
+    edgar : EdgarClient, optional
+        Needed for fundamentals and SIC industries. Without it the panel has
+        prices only.
+    fields : sequence of str, optional
+        Fundamental fields (see ``DEFAULT_CONCEPTS``). ``None`` skips them.
+    industry_scheme : str, optional
+        ``"ff12"``, ``"division"`` or, with ``industry_definitions``, any
+        Fama-French scheme. ``None`` skips industries.
+    risk_free : pd.Series, optional
+        Per-period risk-free return, e.g. ``FredClient().risk_free_rate()`` or
+        ``KenFrenchLibrary().risk_free()``.
+    price_loader : callable, optional
+        ``loader(tickers, start, end) -> (date, ticker) panel`` with at least
+        ``close``. Plug in a source that keeps delisted stocks here; the
+        default is Yahoo Finance, which does not.
+    on_bias : {"warn", "raise", "ignore"}
+        Reaction to the survivorship audit.
+
+    Returns
+    -------
+    pd.DataFrame
+        See :func:`build_equity_panel`.
+    """
+    if not isinstance(universe, PointInTimeUniverse):
+        universe = PointInTimeUniverse.static(universe, name="static ticker list")
+    last = _ts(end) if end is not None else pd.Timestamp.today().normalize()
+    ids = universe.ever_members(start=start, end=last)
+    if not ids:
+        raise ValueError("The universe has no member between start and end.")
+
+    if price_loader is None:
+        # Ids that are bare CIK numbers are companies with no ticker today: Yahoo cannot have them,
+        # so they are not requested. The audit below still counts them as missing.
+        symbols = [i for i in ids if not (i.isdigit() and len(i) == 10)]
+        if not symbols:
+            raise ValueError("None of the universe's ids is a ticker; rename CIK ids to tickers or pass price_loader.")
+        prices = fetch_yfinance_prices(symbols, start, last, universe=universe, on_bias="ignore")
+    else:
+        prices = price_loader(ids, start, last)
+    _check_panel(prices, "The price loader's result")
+    trading_days = _ns_index(prices.index.get_level_values(0)).unique().sort_values()
+
+    fundamentals = None
+    sic = None
+    if edgar is not None:
+        if fields:
+            fundamentals = edgar.fundamentals(
+                ids, trading_days, fields=list(fields),
+                period_end_for=[f for f in ("shares_outstanding", "weighted_shares") if f in fields],
+                progress=progress,
+            )
+        if industry_scheme is not None:
+            sic = edgar.sic_codes(ids)
+
+    return build_equity_panel(
+        prices,
+        fundamentals=fundamentals,
+        universe=universe,
+        sic=sic,
+        industry_scheme=industry_scheme or "ff12",
+        industry_definitions=industry_definitions,
+        risk_free=risk_free,
+        adjust_prices=adjust_prices,
+        on_bias=on_bias,
+    )
