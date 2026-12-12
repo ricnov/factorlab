@@ -40,6 +40,7 @@ import datetime as _dt
 import io
 import json
 import os
+import time
 import urllib.parse
 import warnings
 import zipfile
@@ -86,6 +87,8 @@ _LIST_COLUMNS = ["ticker", "exchange", "asset_type", "currency", "start", "end"]
 # Exchange labels Tiingo gives to listings on the main US exchanges. A "Q" bankruptcy ticker trades elsewhere.
 _MAIN_EXCHANGES = frozenset({"NYSE", "NASDAQ", "NYSE ARCA", "NYSE MKT", "NYSE NAT", "AMEX", "BATS"})
 _QUOTA_WORDS = ("request allocation", "run over", "symbol requests", "rate limit")
+#: Seconds the description of a ticker that still trades is reused (30 days).
+_DESCRIPTION_MAX_AGE = 30 * 86400.0
 
 
 def parse_tiingo_ticker_list(payload: bytes) -> pd.DataFrame:
@@ -374,6 +377,13 @@ class TiingoClient:
             return record
         return None
 
+    def _has_description(self, ticker: str) -> bool:
+        """True when :meth:`metadata` would answer from the cache, without a request."""
+        if self._cached_metadata(ticker) is not None:
+            return True
+        path = self.http.cache_path(self._metadata_url(ticker))
+        return path is not None and path.is_file() and time.time() - path.stat().st_mtime < _DESCRIPTION_MAX_AGE
+
     def metadata(self, ticker: str) -> Dict[str, Any]:
         """
         Name, exchange and price dates Tiingo reports for a ticker.
@@ -386,7 +396,7 @@ class TiingoClient:
         if cached is not None:
             return cached
         url = self._metadata_url(ticker)
-        text = self._get_text(url, max_age=30 * 86400.0)
+        text = self._get_text(url, max_age=_DESCRIPTION_MAX_AGE)
         try:
             record = dict(json.loads(text))
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
@@ -495,7 +505,7 @@ class TiingoClient:
         spent = 0
         for position, symbol in enumerate(doubtful):
             ticker = str(request_as[symbol])
-            if budget is not None and spent >= budget and self._cached_metadata(ticker) is None:
+            if budget is not None and spent >= budget and not self._has_description(ticker):
                 unverified.append(symbol)
                 continue
             before = self.http.n_requests
