@@ -188,7 +188,10 @@ class FactorRiskModel:
         A shorter half-life follows a change in the level of volatility
         sooner and is noisier in calm markets; compare settings with
         :func:`~factorlab.risk.evaluation.evaluate_risk_model` over calm and
-        stressed periods separately.
+        stressed periods separately. The default of 21 bars (42 until
+        December 2026) was chosen on S&P 500 stocks, 2016 to 2026: against 42
+        it was better in every period on one-day forecasts and equal overall
+        at a one-month horizon (``examples/factor_risk_model_real_prices.py``).
     min_assets : int, optional
         Minimum number of assets in a cross-section for a regression. Default
         ``max(20, 3 * number of factors)``.
@@ -239,7 +242,7 @@ class FactorRiskModel:
         specific_min_obs: int = 60,
         specific_shrinkage: float = 0.1,
         dof_adjust: bool = True,
-        regime_half_life: Optional[float] = 42.0,
+        regime_half_life: Optional[float] = 21.0,
         min_assets: Optional[int] = None,
         min_history: Optional[int] = None,
         ann_factor: int = 252,

@@ -159,6 +159,7 @@ What it shows, in short (the full reading is in README section 7.5):
   is 2.23 in the Covid crash and 0.69 in the twenty months after it.
 - A shorter `regime_half_life` is better in every period on one-day forecasts. In the backtest 21 days brings
   the Covid crash from 4.2% to 3.5% against the 3% limit and costs 0.2 points in the twenty months after it.
+  This run made 21 the library default; it was 42 before.
 - 24 of the 221 companies that left the index since 2016 have no price at any free source: 20 takeovers or
   mergers and 4 dropped after their value collapsed (DO, ESV, FTR, MNK).
 """
@@ -188,7 +189,7 @@ ANN = 252
 START = "2013-01-01"                       # first price: three years before the first forecast
 FIRST_FORECAST = "2015-12-31"              # the first return scored is the one of 4 January 2016
 WINDOW = 504                               # bars of the rolling covariances
-HALF_LIVES = (42.0, 21.0, 10.0)            # regime_half_life of the factor model; 42 is the library default
+HALF_LIVES = (42.0, 21.0, 10.0)            # regime_half_life of the factor model; 21 is the library default
 ROLLING = {"sample covariance": "covariance", "Ledoit-Wolf": "ledoit_wolf", "QIS shrinkage": "qis_covariance"}
 TESTS = {"random_long_short": "random long-short portfolios", "cap_weight": "capitalization-weighted index",
          "min_variance": "minimum-variance portfolio"}
