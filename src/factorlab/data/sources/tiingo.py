@@ -40,11 +40,12 @@ import datetime as _dt
 import io
 import json
 import os
+import time
 import urllib.parse
 import warnings
 import zipfile
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, Union
 
 import pandas as pd
 
@@ -52,11 +53,14 @@ from factorlab.data.sources._http import DataNotFoundError, DataQuotaError, Data
 from factorlab.data.sources._meta import SharedDict, SharedList
 from factorlab.data.sources._prices import (
     clean_symbols,
+    drop_untraded_tail,
     is_cik_id,
     keep_needed_security,
+    names_agree,
     need_windows,
     raw_bars_to_panel,
     set_split_events,
+    unbroken_until,
 )
 from factorlab.data.sources.yahoo import PRICE_COLUMNS, _empty_panel
 from factorlab.data.universe.point_in_time import PointInTimeUniverse, _ns_index, _ts
@@ -83,6 +87,8 @@ _LIST_COLUMNS = ["ticker", "exchange", "asset_type", "currency", "start", "end"]
 # Exchange labels Tiingo gives to listings on the main US exchanges. A "Q" bankruptcy ticker trades elsewhere.
 _MAIN_EXCHANGES = frozenset({"NYSE", "NASDAQ", "NYSE ARCA", "NYSE MKT", "NYSE NAT", "AMEX", "BATS"})
 _QUOTA_WORDS = ("request allocation", "run over", "symbol requests", "rate limit")
+#: Seconds the description of a ticker that still trades is reused (30 days).
+_DESCRIPTION_MAX_AGE = 30 * 86400.0
 
 
 def parse_tiingo_ticker_list(payload: bytes) -> pd.DataFrame:
@@ -353,15 +359,58 @@ class TiingoClient:
         return "outside", served
 
     # ----------------------------------------------------------------- prices
-    def metadata(self, ticker: str) -> Dict[str, Any]:
-        """Name, exchange and price dates Tiingo reports for a ticker (one request, cached for 30 days)."""
-        url = f"{TIINGO_API_URL}/tiingo/daily/{urllib.parse.quote(str(ticker).strip().upper())}"
-        text = self._get_text(url, max_age=30 * 86400.0)
+    def _metadata_url(self, ticker: str) -> str:
+        return f"{TIINGO_API_URL}/tiingo/daily/{urllib.parse.quote(str(ticker).strip().upper())}"
+
+    def _cached_metadata(self, ticker: str) -> Optional[Dict[str, Any]]:
+        """The stored description of a ticker that had stopped trading when it was downloaded, else ``None``."""
+        path = self.http.cache_path(self._metadata_url(ticker))
+        if path is None or not path.is_file():
+            return None
         try:
-            return dict(json.loads(text))
+            record = dict(json.loads(path.read_text(encoding="utf-8", errors="replace")))
+        except (json.JSONDecodeError, TypeError, ValueError):
+            return None
+        last = pd.to_datetime(record.get("endDate"), errors="coerce")
+        downloaded = pd.Timestamp(path.stat().st_mtime, unit="s")
+        if "ticker" in record and pd.notna(last) and last < downloaded - pd.Timedelta(days=self.dead_after_days):
+            return record
+        return None
+
+    def _has_description(self, ticker: str) -> bool:
+        """True when :meth:`metadata` would answer from the cache, without a request."""
+        if self._cached_metadata(ticker) is not None:
+            return True
+        path = self.http.cache_path(self._metadata_url(ticker))
+        return path is not None and path.is_file() and time.time() - path.stat().st_mtime < _DESCRIPTION_MAX_AGE
+
+    def metadata(self, ticker: str) -> Dict[str, Any]:
+        """
+        Name, exchange and price dates Tiingo reports for a ticker.
+
+        One request. The answer is cached for 30 days, and for good once the
+        ticker has stopped trading. The name is that of the security the
+        price endpoint serves, which is how a reused ticker is recognised.
+        """
+        cached = self._cached_metadata(ticker)
+        if cached is not None:
+            return cached
+        url = self._metadata_url(ticker)
+        text = self._get_text(url, max_age=_DESCRIPTION_MAX_AGE)
+        try:
+            record = dict(json.loads(text))
         except (json.JSONDecodeError, TypeError, ValueError) as exc:
             self._discard(url)
+            if any(word in text.lower() for word in _QUOTA_WORDS):
+                raise DataQuotaError(f"Tiingo answered: {text.strip()[:300]}") from exc
             raise DataSourceError(f"Tiingo returned no usable description of {ticker!r}.") from exc
+        if "ticker" not in record:
+            self._discard(url)  # an error message, not a description
+            detail = str(record.get("detail", record))[:300]
+            if any(word in detail.lower() for word in _QUOTA_WORDS):
+                raise DataQuotaError(f"Tiingo answered: {detail}")
+            raise DataSourceError(f"Tiingo returned no usable description of {ticker!r}: {detail}")
+        return record
 
     def _price_url(self, ticker: str) -> str:
         query = urllib.parse.urlencode({"startDate": self.history_start.strftime("%Y-%m-%d"), "format": "csv",
@@ -379,6 +428,9 @@ class TiingoClient:
 
         The whole history is fetched in one request and cached; ``start`` and
         ``end`` only cut the result. An unknown ticker gives an empty frame.
+        Rows after the last day with a trade are cut: Tiingo goes on repeating
+        the last price of some delisted stocks with a volume of zero, for a
+        few days and sometimes for months.
         Columns: see :func:`parse_tiingo_prices`.
         """
         url = self._price_url(ticker)
@@ -387,7 +439,7 @@ class TiingoClient:
         if not refresh and path is not None and path.is_file():
             # The history of a ticker that had already stopped trading when it was downloaded cannot change.
             try:
-                cached = parse_tiingo_prices(path.read_text(encoding="utf-8", errors="replace"))
+                cached = drop_untraded_tail(parse_tiingo_prices(path.read_text(encoding="utf-8", errors="replace")))
             except DataSourceError:
                 cached = None
             if cached is not None and len(cached):
@@ -400,7 +452,7 @@ class TiingoClient:
             except DataNotFoundError:
                 text = ""
             try:
-                frame = parse_tiingo_prices(text)
+                frame = drop_untraded_tail(parse_tiingo_prices(text))
             except DataSourceError as exc:
                 self._discard(url)  # never keep serving an error message from the cache
                 if any(word in str(exc).lower() for word in _QUOTA_WORDS):
@@ -411,6 +463,68 @@ class TiingoClient:
         if end is not None:
             frame = frame[frame.index <= _ts(end)]
         return frame
+
+    def _verify_names(
+        self,
+        frames: Mapping[str, pd.DataFrame],
+        request_as: pd.Series,
+        universe: Optional[PointInTimeUniverse],
+        first: pd.Timestamp,
+        trusted: set,
+        max_gap_days: int,
+        budget: Optional[int],
+        on_quota: str,
+    ) -> Tuple[Dict[str, Tuple[str, str]], List[str], int]:
+        """
+        Compare names for the tickers whose dates leave the company in doubt (see ``fetch_prices``).
+
+        Returns the mismatches ``{ticker: (wanted, served)}``, the tickers
+        that could not be checked because the allowance ran out, and the
+        number of requests spent.
+        """
+        names = getattr(universe, "metadata", None)
+        if names is None or "name" not in names.columns:
+            return {}, [], 0
+        wanted = names["name"].dropna().astype(str).to_dict()
+        today = pd.Timestamp(_dt.date.today())
+        member_until = need_windows(list(frames), min(first, today), today, universe)
+        grace = pd.Timedelta(days=int(max_gap_days))
+        doubtful = []
+        for symbol, frame in frames.items():
+            if frame is None or frame.empty or symbol in trusted or not wanted.get(symbol, "").strip():
+                continue
+            left = member_until[symbol][1]
+            run_end = unbroken_until(frame.index, left, max_gap_days)
+            goes_on = run_end is not None and run_end > left + grace
+            guessed = str(request_as[symbol]) != symbol.upper()
+            if goes_on or guessed:
+                doubtful.append(symbol)
+
+        mismatches: Dict[str, Tuple[str, str]] = {}
+        unverified: List[str] = []
+        spent = 0
+        for position, symbol in enumerate(doubtful):
+            ticker = str(request_as[symbol])
+            if budget is not None and spent >= budget and not self._has_description(ticker):
+                unverified.append(symbol)
+                continue
+            before = self.http.n_requests
+            try:
+                served = self.metadata(ticker).get("name")
+            except DataNotFoundError:
+                served = None
+            except DataQuotaError as exc:
+                if on_quota == "raise":
+                    raise DataQuotaError(
+                        f"{exc} The prices are fetched and cached; {len(doubtful) - position} company name(s) are "
+                        "left to check. Run again once the allowance is back, or pass on_quota='warn'."
+                    ) from exc
+                unverified.extend(doubtful[position:])
+                break
+            spent += self.http.n_requests - before
+            if not names_agree(wanted[symbol], served, ticker=symbol):
+                mismatches[symbol] = (wanted[symbol], str(served))
+        return mismatches, unverified, spent
 
     def fetch_prices(
         self,
@@ -425,6 +539,7 @@ class TiingoClient:
         max_requests: Optional[int] = None,
         max_gap_days: int = 45,
         refresh: bool = False,
+        verify_names: bool = True,
     ) -> pd.DataFrame:
         """
         Daily prices from Tiingo as a ``(date, ticker)`` panel, delisted stocks included.
@@ -459,6 +574,20 @@ class TiingoClient:
             :func:`factorlab.data.sources._prices.keep_needed_security`).
         refresh : bool
             Download again even when cached.
+        verify_names : bool
+            Compare company names where the dates cannot tell whether Tiingo
+            serves the company you asked for. Tiingo files a ticker under its
+            latest holder, with that holder's whole history, so a company
+            renamed into a dead company's ticker shows an unbroken series
+            across the dead company's years. The check runs for a ticker whose
+            prices go on, without a pause, for more than ``max_gap_days``
+            after it left the universe, and for one found under a guessed
+            bankruptcy symbol. It needs ``universe.metadata["name"]`` (the
+            S&P 500 universe has it), costs one request per ticker checked
+            (cached for good once the ticker is dead), and drops the ticker
+            when :func:`factorlab.data.sources._prices.names_agree` says no.
+            A ticker you list in ``aliases`` is taken at your word, also when
+            mapped to itself (``{"X": "X"}``).
 
         Returns
         -------
@@ -466,10 +595,11 @@ class TiingoClient:
             Columns :data:`factorlab.data.sources.yahoo.PRICE_COLUMNS`, on the
             same conventions as :func:`fetch_yfinance_prices`. ``attrs`` holds
             ``missing_tickers`` (requested, no prices), ``recycled_tickers``
-            (ticker reused, old company not served), ``ticker_aliases``
-            (served under another symbol), ``not_fetched`` (allowance ran
-            out), ``availability`` counts, ``split_events`` and the
-            ``survivorship`` report.
+            (ticker reused, old company not served), ``name_mismatches``
+            (``{ticker: (name in the universe, name at Tiingo)}``, dropped by
+            the name check), ``ticker_aliases`` (served under another
+            symbol), ``not_fetched`` (allowance ran out), ``availability``
+            counts, ``split_events`` and the ``survivorship`` report.
         """
         if on_quota not in ("raise", "warn"):
             raise ValueError("on_quota must be 'raise' or 'warn'.")
@@ -505,6 +635,16 @@ class TiingoClient:
                 not_fetched.extend(to_fetch.index[position:])
                 break
 
+        mismatches: Dict[str, Tuple[str, str]] = {}
+        if verify_names and frames:
+            mismatches, unverified, spent = self._verify_names(
+                frames, to_fetch["request_as"], universe, first, {str(k).strip() for k in (aliases or {})}, max_gap_days,
+                None if max_requests is None else max_requests - spent, on_quota,
+            )
+            for symbol in list(mismatches) + unverified:
+                frames.pop(symbol, None)
+            not_fetched.extend(unverified)
+
         panel = raw_bars_to_panel(frames)
         dates = panel.index.get_level_values(0)
         panel = panel[(dates >= first) & (dates <= last)]
@@ -513,12 +653,13 @@ class TiingoClient:
         panel = panel.reindex(columns=PRICE_COLUMNS) if len(panel) else _empty_panel()
 
         found = set(panel.index.get_level_values(1))
-        recycled = sorted(set(plan.index[plan["status"] == "recycled"]) | (set(wrong_security) - found))
+        recycled = sorted(set(plan.index[plan["status"] == "recycled"]) | (set(wrong_security) - found) | set(mismatches))
         alias_rows = plan[plan["status"] == "alias"]
         set_split_events(panel)
         panel.attrs["source"] = "tiingo"
         panel.attrs["missing_tickers"] = SharedList(s for s in symbols if s not in found)
         panel.attrs["recycled_tickers"] = SharedList(recycled)
+        panel.attrs["name_mismatches"] = SharedDict(mismatches)
         panel.attrs["ticker_aliases"] = SharedDict(
             {symbol: request_as for symbol, request_as in alias_rows["request_as"].items() if symbol in found}
         )
@@ -529,6 +670,16 @@ class TiingoClient:
                 f"Tiingo: {len(not_fetched)} of {len(to_fetch)} ticker(s) were not fetched because the allowance "
                 f"ran out or max_requests was reached ({', '.join(not_fetched[:10])}"
                 f"{', ...' if len(not_fetched) > 10 else ''}). What was fetched is cached; run again later to continue.",
+                UserWarning,
+                stacklevel=2,
+            )
+        if mismatches:
+            shown = "; ".join(f"{t}: wanted {a!r}, Tiingo has {b!r}" for t, (a, b) in list(mismatches.items())[:5])
+            warnings.warn(
+                f"Tiingo: {len(mismatches)} ticker(s) were dropped because the company Tiingo files under the "
+                f"ticker is not the one in the universe ({shown}{'; ...' if len(mismatches) > 5 else ''}). The "
+                "full list is in attrs['name_mismatches']. Where the names are one company after all, pass "
+                "aliases={ticker: ticker}.",
                 UserWarning,
                 stacklevel=2,
             )

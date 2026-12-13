@@ -309,7 +309,30 @@ table["bias"].unstack("test")        # 1.0 is calibrated; above 1 the risk was u
 table.attrs["precision"]             # minimum-variance realised volatility and bias, Mahalanobis distance
 ```
 
-A bias statistic pooled over a volatility shock can hide errors that offset each other (too low in the shock, too high after it), so score calm and stressed periods separately with `start` and `end`.
+A bias statistic pooled over a volatility shock can hide errors that offset each other (too low in the shock, too high after it), so score calm and stressed periods separately. `periods` does it in one pass over the forecasts:
+
+```python
+table = compare_risk_models(
+    models, returns, start="2015-12-31", caps=caps,
+    periods={"Covid crash": ("2020-02-20", "2020-04-30"), "2022": ("2022-01-03", "2022-12-30"),
+             "calm": [("2015-12-31", "2020-02-19"), ("2023-01-03", None)]},      # a period may have several spans
+)
+table["bias"].unstack("period")      # index (model, test); the column "all" is the whole test
+```
+
+Period bounds are forecast dates, both included. On the S&P 500 the factor model's bias statistic for the cap-weighted index is 0.97 over 2016 to 2026, made of 2.2 in the Covid crash and 0.7 in the twenty months after it (section 7.5).
+
+#### Style Characteristics (`style_characteristics`)
+
+`factorlab.risk.characteristics.style_characteristics(panel)` computes the raw characteristics a fundamental risk model is usually given, from a `(date, ticker)` panel of the free data layer: `size` (log capitalization), `beta` and `residual_volatility` (rolling regression on the cap-weighted return of the universe), `momentum` (12 months skipping the last), `reversal` (one month), `liquidity` (log annualized turnover), `book_to_price` and `earnings_yield`. Each value uses data up to its own date only; `FactorRiskModel` standardizes and lags them. Characteristics whose inputs are missing from the panel are left out by default.
+
+```python
+from factorlab.risk.characteristics import STYLE_CHARACTERISTICS, style_characteristics
+
+panel = panel.join(style_characteristics(panel, universe_col="in_universe"))
+model = FactorRiskModel(style_factors=[c for c in STYLE_CHARACTERISTICS if c in panel], industry_col="industry",
+                        weight_col="mkt_cap", universe_col="in_universe").fit(panel)
+```
 
 ---
 
@@ -547,7 +570,7 @@ Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything he
 | `fetch_yfinance_prices` | Yahoo Finance | Daily OHLCV, dividends, splits and a `split_factor` that recovers the traded price. **Survivors only.** |
 | `TiingoClient` | Tiingo (free key, `TIINGO_API_KEY`) | Daily prices back to the 1960s **including delisted stocks**, with dividends and splits. Cannot serve a company whose ticker was later reused. 50 requests an hour; one request per ticker, cached. |
 | `MassiveClient` | Massive, formerly Polygon.io (free key, `MASSIVE_API_KEY`) | Daily prices of every US stock, delisted included, for the last two years; the list of delisted tickers; the whole market for one day in one request. 5 requests a minute. |
-| `fetch_delisting_aware_prices` / `delisting_aware_price_loader` | Yahoo, Tiingo, Massive | Yahoo first, then Tiingo and Massive for the stocks Yahoo no longer has. Drops prices of a later company that took over a ticker and records the source of every ticker. |
+| `fetch_delisting_aware_prices` / `delisting_aware_price_loader` | Yahoo, Tiingo, Massive | Yahoo first, then Tiingo and Massive for the stocks Yahoo no longer has. Drops prices of a later company that took over a ticker, by the dates and by the company name, and records the source of every ticker. |
 | `load_us_equity_panel` / `build_equity_panel` | all of the above | One panel: prices, point-in-time fundamentals, split-consistent `mkt_cap`, `sic`, `industry`, `in_universe`, `rf`, with the survivorship audit attached. |
 
 **Survivorship bias is handled explicitly, never silently:**
@@ -579,7 +602,7 @@ book_to_market = investable["book_equity"] / investable["mkt_cap"]
 
 **What free data cannot do, stated plainly:**
 
-- Yahoo Finance has no prices for delisted companies: 212 of the 322 companies that left the S&P 500 since 2010. Tiingo's ticker file lists 141 of those, which leaves about a fifth of the departed members without prices (reused tickers, and stocks delisted before Tiingo's coverage begins). The audit measures what is left. Details and measurements: `docs/free_data_layer.md`.
+- Yahoo Finance has no prices for delisted companies: 212 of the 322 companies that left the S&P 500 since 2010. With Tiingo and Massive, 231 of the 322 have prices on at least 90% of the days they were members, 12 on fewer and 79 on none (reused tickers, and stocks delisted before Tiingo's coverage begins). Five tickers Yahoo answers for and four Tiingo answers for are another company today; they are recognised by the company name and left out. The audit measures what is left. Details and measurements: `docs/free_data_layer.md`.
 - A stock's prices stop on its last trading day. Only for bankruptcies that went on trading off-exchange do the prices contain the final loss.
 - The SEC's ticker list covers currently listed companies only, so dead companies are identified by CIK.
 - SIC codes are the codes on file today, not a history. XBRL fundamentals start in 2009-2011.
@@ -803,6 +826,49 @@ Default run. The bias statistic is 1.00 for a calibrated forecast and above 1 wh
 
 In a calm market every forecast is calibrated on random portfolios, and only the factor model is calibrated on the minimum-variance portfolio, the one an optimizer builds. Around the shock the factor model lags by weeks (too low during, too high after) and the rolling windows hardly react; a shorter `regime_half_life` closes most of the gap in this stylized shock. The simulated returns follow a factor structure with the factors the model is given, so the example checks the estimation, not whether those factors describe real stocks.
 
+### 7.5 Factor Risk Model on Real S&P 500 Prices
+
+`examples/factor_risk_model_real_prices.py` asks what section 7.4 cannot: is the model calibrated on real stocks, where the factors only approximate what drives returns? It builds the point-in-time S&P 500 since 2013 from free sources (members from Wikipedia's change log, prices from Yahoo Finance and, for delisted stocks, Tiingo, share counts, book equity, earnings and SIC codes from the SEC), fits the `FactorRiskModel` on 12 industries and the eight characteristics of `style_characteristics`, and scores one-day-ahead forecasts on 2,752 dates from January 2016 to December 2026 with `evaluate_risk_model(periods=...)`. It then trades a plain composite signal weekly against the capitalization-weighted index with `ConstrainedMeanVarianceOptimizer` under a 3% tracking-error limit.
+
+```bash
+python3 examples/factor_risk_model_real_prices.py              # about 25 minutes the first time, 8 with a warm cache
+python3 examples/factor_risk_model_real_prices.py --offline    # the same code on a simulated market, 1 minute
+```
+
+Bias statistic by period, about 490 stocks per date. 1.00 is calibrated; above 1 the risk was under-predicted:
+
+| Test portfolio | Risk forecast | All | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cap-weighted index | `FactorRiskModel` (default, 42 days) | 0.97 | 0.95 | 2.23 | 0.69 | 1.15 | 0.90 | 1.74 | 0.83 |
+|  | `regime_half_life=21` | 0.95 | 0.95 | 1.99 | 0.71 | 1.14 | 0.89 | 1.67 | 0.83 |
+|  | `regime_half_life=10` | 0.95 | 0.95 | 1.75 | 0.72 | 1.15 | 0.88 | 1.61 | 0.82 |
+|  | Ledoit-Wolf, 504 days | 1.09 | 1.06 | 3.64 | 0.61 | 1.31 | 0.78 | 2.65 | 0.81 |
+|  | QIS shrinkage, 504 days | 1.09 | 1.06 | 3.59 | 0.60 | 1.32 | 0.79 | 2.65 | 0.80 |
+| Random long-short | `FactorRiskModel` (default, 42 days) | 1.06 | 1.08 | 1.51 | 0.95 | 1.04 | 1.06 | 1.05 | 1.06 |
+|  | `regime_half_life=21` | 1.06 | 1.08 | 1.33 | 0.98 | 1.03 | 1.06 | 1.04 | 1.06 |
+|  | `regime_half_life=10` | 1.06 | 1.09 | 1.18 | 1.00 | 1.03 | 1.05 | 1.05 | 1.07 |
+|  | Ledoit-Wolf, 504 days | 1.05 | 1.04 | 2.24 | 0.91 | 0.97 | 0.99 | 1.18 | 1.12 |
+|  | QIS shrinkage, 504 days | 1.05 | 1.03 | 2.27 | 0.92 | 0.97 | 0.99 | 1.18 | 1.12 |
+| Minimum variance | `FactorRiskModel` (default, 42 days) | 1.02 | 1.00 | 2.54 | 0.90 | 1.09 | 0.95 | 1.54 | 0.83 |
+|  | `regime_half_life=21` | 1.01 | 1.00 | 2.30 | 0.92 | 1.09 | 0.94 | 1.47 | 0.83 |
+|  | `regime_half_life=10` | 1.00 | 1.00 | 2.05 | 0.93 | 1.10 | 0.94 | 1.40 | 0.82 |
+|  | Ledoit-Wolf, 504 days | 2.76 | 2.62 | 8.42 | 1.91 | 2.89 | 2.79 | 3.70 | 2.07 |
+|  | QIS shrinkage, 504 days | 2.04 | 1.67 | 6.88 | 1.58 | 1.98 | 1.60 | 3.30 | 2.38 |
+
+Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
+
+| Realised tracking error (limit 3%) | All | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| default, 42 days | 2.98% | 2.81% | 4.23% | 3.11% | 2.91% | 3.10% | 3.14% | 2.89% |
+| `regime_half_life=21` | 2.99% | 2.81% | 3.46% | 3.27% | 2.91% | 3.10% | 3.19% | 2.89% |
+| `regime_half_life=10` | 3.00% | 2.81% | 3.14% | 3.31% | 2.94% | 3.11% | 3.33% | 2.91% |
+
+- **Calm markets.** The factor model is calibrated on every test, the minimum-variance portfolio included. The rolling covariances under-predict the risk of the portfolio optimized on them by a factor 1.6 to 2.9 in every period: 490 stocks and 504 days leave too few observations per parameter (the sample covariance is not shown; its figure is above 35). The factor model's minimum-variance portfolio has a predicted volatility of 12.3% and a realised one of 12.2%; Ledoit-Wolf predicts 4.9% and realises 12.8%.
+- **Crashes.** No forecast is calibrated through one. In the Covid crash the default model under-predicted the risk of the index 2.2 times and the rolling windows 3.6 times, and in the twenty months after it the same forecasts were 30% to 40% too high. The 0.97 over eleven years is the average of those errors, which is why the scorecard is read by period.
+- **`regime_half_life`.** 21 or 10 days instead of the default 42 is better or equal in every period on one-day forecasts, and in the backtest the Covid crash runs at 3.5% or 3.1% instead of 4.2% against the 3% limit, at no cost in calm periods. At a 21-day horizon the gain in the crash remains and 10 days costs 0.01 to 0.03 of QLIKE in calm periods. On this evidence 21 is the better setting for daily to weekly horizons; the library default is still 42.
+- **What the adjustment cannot do.** It is one multiple for all factors. Long-short portfolios, where the market cancels, come out at 1.2 to 1.5 in the crash; the index, which is almost only the market factor, at 1.8 to 2.2, and it stays over-predicted afterwards whatever the half-life. A separate adjustment for the market factor is the natural next step.
+- **Survivorship.** Since 2016, 98.5% of the member-days of the index have a price (95.2% in 2016, 99% and more from 2020); 32 of the 221 companies that left the index have none, 12 of them only until Tiingo's hourly allowance has served them. The missing companies are mostly takeovers. The run prints these figures each time.
+
 ---
 
 ## 8. Repository Structure & Test Suite
@@ -815,6 +881,7 @@ factorlab/
 │   ├── trial_count_calibration.py            # Deflated Sharpe benchmark vs the realised best Sharpe of unskilled trials
 │   ├── free_equity_data_layer.py             # Survivorship-aware S&P 500 panel from free sources
 │   ├── factor_risk_model_calibration.py      # Factor risk model vs rolling covariances on a market with a known covariance
+│   ├── factor_risk_model_real_prices.py      # The same scorecard and backtest on the point-in-time S&P 500 (or --offline)
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
@@ -833,7 +900,7 @@ factorlab/
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, Composite
 │   │   └── optimization/                     # 15 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, constrained MVO, ...)
 │   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report)
-│   ├── risk/                                 # FactorRiskModel, risk-model scorecard, simulated factor panel
+│   ├── risk/                                 # FactorRiskModel, style characteristics, risk-model scorecard, simulated factor panel
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
 │   ├── strategy/                             # Declarative Strategy configuration
@@ -855,6 +922,9 @@ factorlab/
 │   ├── test_factor_risk_model.py             # Factor risk model against a simulated truth, scorecard, causality
 │   ├── test_constrained_mvo.py               # Tracking-error, factor, group and turnover constraints, relaxation, engine run
 │   ├── test_factor_risk_model_example.py     # Smoke test of the calibration example
+│   ├── test_factor_risk_model_real_prices_example.py # Real-price example offline, and its data repairs on known cases
+│   ├── test_style_characteristics.py         # Style characteristics against per-asset references, causality
+│   ├── test_risk_model_periods.py            # Scorecard by period
 │   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
 │   ├── test_research_charts.py               # Research charts and their colour rules
 │   ├── test_signal_monitor.py                # Factor evidence, snapshot, what-is-new logic, state file, HTML report
@@ -865,7 +935,7 @@ factorlab/
 ### Running the Verification Suite
 
 ```bash
-# Run the complete 662-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
+# Run the complete 697-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
 # Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites

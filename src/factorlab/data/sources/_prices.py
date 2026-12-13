@@ -8,6 +8,8 @@ so that panels from the three sources can be stacked.
 """
 from __future__ import annotations
 
+import re
+import unicodedata
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 import numpy as np
@@ -24,8 +26,11 @@ __all__ = [
     "split_factor_after",
     "total_return_close",
     "raw_bars_to_panel",
+    "drop_untraded_tail",
     "need_windows",
     "keep_needed_security",
+    "unbroken_until",
+    "names_agree",
     "set_split_events",
 ]
 
@@ -135,6 +140,25 @@ def raw_bars_to_panel(frames: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
     return pd.concat(pieces).sort_index()
 
 
+def drop_untraded_tail(frame: pd.DataFrame) -> pd.DataFrame:
+    """
+    Cut the rows that follow the last day with a trade.
+
+    Some sources go on repeating the last price of a delisted stock, with a
+    volume of zero, for days or months after it stopped trading. Those rows
+    are not prices anyone could trade at, and they make the stock look alive.
+    A frame without a single day of positive volume is returned unchanged:
+    the source then has no volume for that security and there is nothing to
+    go by.
+    """
+    if frame.empty or "volume" not in frame.columns:
+        return frame
+    traded = np.flatnonzero(pd.to_numeric(frame["volume"], errors="coerce").to_numpy(dtype=float) > 0.0)
+    if not len(traded) or traded[-1] == len(frame) - 1:
+        return frame
+    return frame.iloc[: traded[-1] + 1]
+
+
 def need_windows(
     ids: Iterable[str],
     start: pd.Timestamp,
@@ -208,6 +232,94 @@ def keep_needed_security(
     keep[order] = keep_sorted
     dropped = sorted(set(t) - set(t[keep_sorted]))
     return panel[keep], dropped
+
+
+def unbroken_until(dates: Any, after: Any, max_gap_days: int = 45) -> Optional[pd.Timestamp]:
+    """
+    Last date of the unbroken run of prices that is under way on ``after``.
+
+    ``dates`` are the days a ticker has a price. Starting from the last one
+    on or before ``after``, the run goes on until more than ``max_gap_days``
+    calendar days pass without a price. ``None`` when there is no price on or
+    before ``after``.
+    """
+    index = _ns_index(pd.DatetimeIndex(dates)).sort_values()
+    start = int(index.searchsorted(pd.Timestamp(after), side="right")) - 1
+    if start < 0:
+        return None
+    run = index[start:]
+    pauses = np.flatnonzero(np.diff(run.to_numpy()) > np.timedelta64(int(max_gap_days), "D"))
+    return run[pauses[0]] if len(pauses) else run[-1]
+
+
+#: Words that say nothing about which company a name refers to.
+_LEGAL_WORDS = frozenset(
+    "inc incorporated corp corporation co company companies cos ltd limited plc lp llc sa nv ag se spa holdings "
+    "holding group the class cl common stock shares ordinary adr ads trust new old and of com de".split()
+)
+#: Words shared by many unrelated companies: a match on these alone proves nothing.
+_COMMON_WORDS = frozenset(
+    "first american united national general international global financial energy resources technologies "
+    "technology systems industries bank bancorp capital partners services solutions health healthcare "
+    "pharmaceuticals communications entertainment properties realty enterprises worldwide brands products "
+    "stores data power electric gas oil petroleum insurance life north south east west northern southern "
+    "eastern western pacific atlantic us usa america acquisition".split()
+)
+
+
+def _name_words(name: Any) -> List[str]:
+    """Lower-case words of a company name, without punctuation, legal forms and share-class letters."""
+    text = unicodedata.normalize("NFKD", str(name)).encode("ascii", "ignore").decode("ascii").lower()
+    text = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", text)          # remarks in brackets, footnote markers
+    text = re.sub(r"[.'`]", "", text.replace("&", " and "))    # R.R. -> rr, Macy's -> macys
+    words: List[str] = []
+    letters = ""
+    for word in re.sub(r"[^a-z0-9]+", " ", text).split() + [""]:
+        if len(word) == 1 and word.isalpha():
+            letters += word                                    # "r r donnelley" -> "rr donnelley"
+            continue
+        if len(letters) > 1:
+            words.append(letters)
+        letters = ""
+        if word and word not in _LEGAL_WORDS:
+            words.append(word)
+    return words
+
+
+def names_agree(expected: Any, served: Any, ticker: Optional[str] = None) -> bool:
+    """
+    Whether two company names can be the same company.
+
+    A check for the case a ticker cannot settle: a price source that files a
+    reused ticker under its latest holder. The names agree when, legal forms
+    aside, one is the beginning of the other or they share a word that is not
+    in everyday use across company names ("Steel" counts, "First" or "Energy"
+    do not). With ``ticker``, a served name that contains the ticker itself
+    also agrees: companies rename themselves after a ticker they have long
+    held (Allegheny Technologies is "ATI Inc." today, Consol Energy "CNX
+    Resources"). When either name is empty there is nothing to compare and
+    the answer is ``True``.
+
+    It is a screen, not proof: a company renamed after it left your universe
+    can fail it, and two different companies sharing a rare word pass it.
+    """
+    if expected is None or served is None or pd.isna(expected) or pd.isna(served):
+        return True
+    a, b = _name_words(expected), _name_words(served)
+    if not a or not b:
+        return True
+    symbol = re.sub(r"[^a-z0-9]", "", str(ticker).lower()) if ticker is not None else ""
+    if len(symbol) >= 2 and symbol not in _COMMON_WORDS and symbol in b:
+        return True
+    joined_a, joined_b = "".join(a), "".join(b)
+    if joined_a == joined_b:
+        return True
+    if min(len(joined_a), len(joined_b)) >= 4 and (joined_a.startswith(joined_b) or joined_b.startswith(joined_a)):
+        return True
+    rare_a, rare_b = set(a) - _COMMON_WORDS, set(b) - _COMMON_WORDS
+    if rare_a and rare_b:
+        return bool(rare_a & rare_b)
+    return set(a) <= set(b) or set(b) <= set(a)
 
 
 def set_split_events(panel: pd.DataFrame) -> None:

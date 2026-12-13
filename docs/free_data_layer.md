@@ -108,42 +108,57 @@ panel = load_us_equity_panel(universe, "2015-01-01", price_loader=delisting_awar
 panel.attrs["source_counts"]       # tickers from yahoo, tiingo, massive, and still missing
 panel.attrs["price_sources"]       # {ticker: source}
 panel.attrs["recycled_tickers"]    # ticker reused: no source could serve the old company
+panel.attrs["name_mismatches"]     # {ticker: (name in the index, name at the source)}: another company, left out
+panel.attrs["partial_tickers"]     # {ticker: share of its member days with a price}, where under 90%
 panel.attrs["not_fetched"]         # left for the next run because Tiingo's allowance ran out
 print(panel.attrs["survivorship"].summary())
 ```
 
-`fetch_delisting_aware_prices` does the work. It asks Yahoo for everything, then Tiingo for the tickers that have no Yahoo price on the dates they were index members, then Massive for what is still missing. Each ticker comes from one source for the whole window. All three are put on the same conventions (`close` restated for splits, `adj_close` for splits and dividends, `close * split_factor` the traded price); checked against Yahoo on Apple, Tiingo's close differs by more than 0.01% on one day in twelve years (30 September 2015, by 0.3%) and Massive's on none in two; the twelve-year total return from Tiingo's and Yahoo's `adj_close` is the same to the fourth digit.
+`fetch_delisting_aware_prices` does the work. It asks Yahoo for everything, then Tiingo for the tickers Yahoo does not cover on the dates they were index members, then Massive for what is still missing. A ticker counts as covered when it has prices on at least 90% of the business days it was a member (`min_coverage`). Any price at all is not enough: Yahoo keeps one stale row, the last trading day, for a stock delisted in the last months. Where two sources have a ticker, the one with more of its member days is kept, and each ticker comes from one source for the whole window. All three are put on the same conventions (`close` restated for splits, `adj_close` for splits and dividends, `close * split_factor` the traded price); checked against Yahoo on Apple, Tiingo's close differs by more than 0.01% on one day in twelve years (30 September 2015, by 0.3%) and Massive's on none in two; the twelve-year total return from Tiingo's and Yahoo's `adj_close` is the same to the fourth digit.
 
-**Keeping the wrong company out.** Exchanges hand a dead company's ticker to a new one. `S` was Sprint until 2020 and is SentinelOne today, and a source asked for `S` returns SentinelOne. With a `PointInTimeUniverse` every ticker is tied to the dates it was a member: a price series that only begins after the company left, or that resumes after a pause of more than 45 days, is treated as another security and dropped. This applies to Yahoo's answers too. Without a universe the check cannot be made, so pass one.
+**Keeping the wrong company out.** Exchanges hand a dead company's ticker to a new one, and a source asked for a ticker answers with whoever holds it today. Two checks keep the newcomer out. Both need a `PointInTimeUniverse`, and both are applied to Yahoo's answers as well as Tiingo's.
 
-**Tiingo's allowance.** `TiingoClient.availability(tickers, start, end, universe=universe)` reads Tiingo's public ticker file and says, without spending a request, which tickers it can serve, which it serves under another symbol and which were reused. One request then fetches a ticker's whole history. It is cached, for good once the ticker has stopped trading, so a ticker costs one request ever and a later backtest over other dates costs nothing. When the hourly allowance runs out the run continues with what it has, lists the rest in `attrs["not_fetched"]` and warns; running again an hour later picks up from the cache. The S&P 500 since 2010 needs about 140 Tiingo requests, three hours of allowance spread over as many runs.
+- **Dates.** `S` was Sprint until 2020 and is SentinelOne today. Every ticker is tied to the dates it was a member: a price series that only begins after the company left, or that resumes after a pause of more than 45 days, is another security and is dropped.
+- **Names.** Dates say nothing when the newcomer brings a price history of its own. `KG` was King Pharmaceuticals until Pfizer bought it in 2011, and Yahoo answers with Kestrel Group, prices from 2010 included. `LSI` was LSI Corporation until Avago bought it in 2014, and Tiingo answers with Life Storage, which traded under another ticker through LSI's years. So for every ticker that has left the universe and still has prices, the company name the source gives is compared with `universe.metadata["name"]` (the S&P 500 universe takes it from Wikipedia's change log), and the ticker is dropped from that source when the two share nothing. `attrs["name_mismatches"]` lists what was dropped, with both names.
 
-**Bankruptcies.** A bankrupt company usually continues off-exchange under its ticker with a `Q` added, and Tiingo files the whole history under the new symbol: Silicon Valley Bank is `SIVBQ`. When a ticker is unknown, the same ticker with a `Q` is tried, provided it is a stock listed off the main exchanges with prices on the dates needed. The matches are reported in `attrs["ticker_aliases"]`. Other renames need `aliases={"FRC": "FRCB"}`.
+The name comparison (`names_agree`) is a screen, not proof. A company renamed after it left the index can fail it: Aimco is "Apartment Investment and Management Company" at Yahoo. Keep such a ticker with `aliases={"AIV": "AIV"}`; a ticker you list in `aliases` is taken at your word. `verify_names=False` switches the check off. It costs one request per ticker checked: at Yahoo about 110 for the S&P 500 since 2010, kept for a month; at Tiingo about 50 out of its hourly allowance, kept for good once the ticker is dead.
+
+Without a universe neither check can be made, so pass one. `fetch_yfinance_prices` on its own applies neither. `fetch_delisting_aware_prices` works without API keys and applies both to Yahoo's answers.
+
+**Tiingo's allowance.** `TiingoClient.availability(tickers, start, end, universe=universe)` reads Tiingo's public ticker file and says, without spending a request, which tickers it can serve, which it serves under another symbol and which were reused. One request then fetches a ticker's whole history. It is cached, for good once the ticker has stopped trading, so a ticker costs one request ever and a later backtest over other dates costs nothing. When the hourly allowance runs out the run continues with what it has, lists the rest in `attrs["not_fetched"]` and warns; running again an hour later picks up from the cache. The S&P 500 since 2010 needs about 200 Tiingo requests (150 price histories and 50 company names), four hours of allowance spread over as many runs.
+
+**Bankruptcies.** A bankrupt company usually continues off-exchange under its ticker with a `Q` added, and Tiingo files the whole history under the new symbol: Silicon Valley Bank is `SIVBQ`. When a ticker is unknown, the same ticker with a `Q` is tried, provided it is a stock listed off the main exchanges with prices on the dates needed. The matches are reported in `attrs["ticker_aliases"]` and go through the name check. Other renames need `aliases={"FRC": "FRCB"}`.
+
+**Rows after the last trade.** Tiingo goes on repeating the last price of some delisted stocks with a volume of zero: for a few days in most cases, for a year after Medco's takeover in 2012. `TiingoClient.daily` cuts the rows that follow the last day with a trade, so a stock's prices stop when it stopped trading.
 
 **What Massive adds.** Two years is too short for a backtest, so Massive is the last resort: it serves the stocks whose ticker was reused within those two years (Ansys, `ANSS`, in the S&P 500), which Tiingo cannot. `MassiveClient.grouped_daily(date)` returns every US stock for one day in a single request and caches it for good. Calling it once per trading day builds a price history that keeps every stock whatever happens to it later, which no free source offers for the past. `MassiveClient.tickers(active=False)` lists delisted tickers with their last trading day.
 
 ### Measured coverage
 
-S&P 500 members from Wikipedia's change log, 4 January 2010 to 11 December 2026, measured on 12 December 2026 with free keys. "Departed" are the 322 companies that left the index in that period; a company counts as covered when it has a price on dates it was a member.
+S&P 500 members from Wikipedia's change log, 4 January 2010 to 11 December 2026, measured on 12 December 2026 with free keys and the default settings. 322 companies left the index in that period. A company is covered when it has prices on at least 90% of the business days it was a member, and partly covered when it has prices on fewer.
 
-| Departed members without any price | Count | Share |
-| :--- | ---: | ---: |
-| Yahoo Finance alone | 212 of 322 | 66% |
-| With Tiingo, as listed in its public ticker file | 71 of 322 | 22% |
-| With Tiingo and Massive | 70 of 322 | 22% |
+| Departed members (322) | Covered | Partly covered | No price |
+| :--- | ---: | ---: | ---: |
+| Yahoo Finance as it answers | 102 | 8 | 212 |
+| Yahoo Finance after the name check | 97 | 7 | 218 |
+| With Tiingo and Massive | 231 | 12 | 79 |
 
-Tiingo's file lists 141 of the 212 stocks Yahoo lacks: 137 under their own ticker and 4 under a bankruptcy ticker. Its coverage improves with time: it has 27 of the 61 that left in 2010 to 2014, 66 of the 94 that left in 2015 to 2019, and 48 of the 57 that left since 2020. Of the 71 it cannot serve, 23 are reused tickers and 48 are not in its file, about ten of them companies that only changed ticker and still trade (pass `aliases=` to `fetch_sp500_universe` for those).
+Averaged over days, the share of index members with a price goes from 83.8% to 95.0%: from 65.7% to 84.9% in 2010, 76.4% to 92.4% in 2015, 89.9% to 98.1% in 2020 and 97.3% to 100.0% in 2025.
 
-The Tiingo rows are counted from its ticker file. The free allowance of 50 requests an hour spreads the download itself over three hours. With 87 of the 141 downloaded, 124 of the 322 departed members were still without a price (39%) and the average share of index members with a price on a given day had risen from 84.0% to 92.8%.
+**What the checks removed.** Of the 110 departed tickers Yahoo answers for, five are another company today (`KG`, `EP`, `SII`, `CPWR`, `GENZ`) and four are a single stale row (`AVB`, `EA`, `TECH`, `WBD`, all delisted in 2026; Tiingo has their full history). Tiingo files four tickers under another company (`LSI`, `MIL`, `CPWR`, `GENZ`). `AIV` is dropped at both by mistake, the one false alarm in about 160 names compared: `aliases={"AIV": "AIV"}` brings it back.
 
-These counts say a stock has prices, not that every day is there. Three of the first 87 downloaded came back with part of their history: `DISCA` has a few weeks, `LLTC` and `HAR` start in 2016. The audit's per-date coverage shows such holes.
+**The 79 without a price.** By year of departure: 42 of the 73 that left in 2010 to 2014, 28 of 123 in 2015 to 2019, 9 of 126 since 2020. Tiingo's ticker file does not have 33 of them, has 15 only on other dates and lists 24 under a later holder; 5 failed the name check and 2 came back empty (`MDP`, `NYX`). About ten of those it does not have are companies that only changed ticker and still trade (`ADS`, `FBHS`, `GPS`, `HFC`, `WLTW`): pass `aliases=` to `fetch_sp500_universe` for those.
+
+**The 12 partly covered.** Tiingo's history is short for `BRCM`, `PCP`, `CVC`, `HOT`, `LLTC` and `HAR` (it starts on 4 January 2016) and for `DISCA`; `ANSS` comes from Massive's two years. `CPRI`, `DAY` and `UA` changed ticker while they were members, and their earlier prices sit under the old ticker. `SUN` is the one known error left in: 14 days of Sunoco LP under the ticker of Sunoco Inc, which the dates and the names both let through. `attrs["partial_tickers"]` lists these, and also current members whose ticker belonged to an earlier member (`DOW`, `DELL`, `CEG`, `SNDK`, `Q`): the membership history shows one ticker for two companies, and no source has the first.
+
+**Cost.** 153 price requests and 48 descriptions at Tiingo, about four hours of free allowance, once: everything is kept in the cache. About 110 name lookups at Yahoo, a minute or two, once a month.
 
 ### What is still not covered
 
-- **About a fifth of departed S&P 500 members since 2010**, and more before: reused tickers, and stocks delisted before Tiingo's coverage begins in earnest (Lehman Brothers, Bear Stearns and Enron have no prices). Results remain biased upwards by the missing names, by less than before. The audit states by how much.
+- **79 of the 322 departed S&P 500 members since 2010 (25%)**, and more before: reused tickers, and stocks delisted before Tiingo's coverage begins in earnest (Lehman Brothers, Bear Stearns and Enron have no prices). Results remain biased upwards by the missing names, by less than before. The audit states by how much.
 - **What a holder received after the last trade.** A stock's prices stop on its last trading day. For a takeover the last price is close to the offer. For a bankruptcy that continued off-exchange, Tiingo's history contains the loss itself: Silicon Valley Bank closed at 267.83 on 8 March 2023, was halted at 106.04 and reopened below one dollar. For a company that simply vanished, nothing says what was recovered.
 - **What the backtest does with a position whose prices have stopped** is decided by `BacktestEngine(max_stale_bars=..., delisting_return=...)`. The default write-off of 30% suits a failure and is far too harsh for a takeover, which is how most companies leave the S&P 500. `universe.metadata["removal_reason"]` holds Wikipedia's reason for each removal.
-- **Identity.** Sources are queried by ticker. The membership dates and the 45-day rule catch a reused ticker; they cannot prove that two series are the same company.
+- **Identity.** Sources are queried by ticker. The dates and the names catch a reused ticker in the cases described above. They cannot settle a ticker that passed from one index member to another (the membership history then shows one ticker for two companies), and they cannot prove that two series are the same company.
 
 ## Limits of free data
 
@@ -165,4 +180,4 @@ These counts say a stock has prices, not that every day is there. Three of the f
 - **Licences.** Tiingo's free data is for internal use and Massive's free plan for personal, non-professional use. Keep what you download in the local cache; do not commit it to a public repository.
 - **Cache.** Downloads are cached in `~/.cache/factorlab` (override with `FACTORLAB_CACHE_DIR` or `cache_dir=`). Finished quarters of the filing index, the price history of a delisted stock and finished days of Massive's market file are kept permanently; company data is refreshed daily.
 - **Reproducibility.** Yahoo re-adjusts history after each split and dividend, and the French library is revised. Save the panel with your results when they must be reproducible.
-- **Tests.** `pytest tests/data` runs 111 offline tests on fixtures written in each service's real layout, plus 9 live checks against the services themselves that are skipped when a host is unreachable. The Tiingo and Massive checks are skipped unless their API keys are set.
+- **Tests.** `pytest tests/data` runs 118 offline tests on fixtures written in each service's real layout, plus 9 live checks against the services themselves that are skipped when a host is unreachable. The Tiingo and Massive checks are skipped unless their API keys are set.

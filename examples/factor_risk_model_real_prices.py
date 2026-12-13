@@ -1,0 +1,922 @@
+"""
+The factor risk model on real prices: S&P 500 with point-in-time membership
+    examples/factor_risk_model_real_prices.py
+
+`examples/factor_risk_model_calibration.py` checks the risk model on a simulated market, where the true
+covariance is known but the factors are the very ones the model is given. This example asks the open
+question: is the model calibrated on real stocks, with factors that only approximate what drives them?
+
+1. Panel. Every company that was in the S&P 500 since 2013 (Wikipedia's change log), with prices from
+   Yahoo Finance and, for the stocks Yahoo no longer has, from Tiingo (`fetch_delisting_aware_prices`);
+   share counts, book equity and earnings as filed with the SEC (`EdgarClient`, point in time);
+   12 Fama-French industries from the SIC code; eight style characteristics (`style_characteristics`:
+   size, beta, residual volatility, momentum, reversal, liquidity, book-to-price, earnings yield).
+   The survivorship that remains is measured and printed, never assumed away.
+
+2. Scorecard. One-day-ahead covariance forecasts from the last trading day of 2015 onwards, scored with
+   `evaluate_risk_model(periods=...)`: the `FactorRiskModel` with three half-lives of its volatility regime
+   adjustment, and the sample, Ledoit-Wolf and QIS covariances of a rolling 504-day window. A bias
+   statistic of 1 means predicted and realised risk agree; above 1 the risk was under-predicted. The
+   statistic is shown by period, because a figure pooled over a crash and the calm after it averages two
+   opposite errors.
+
+3. Backtest. A plain composite signal (momentum, earnings yield, low residual volatility) is traded
+   weekly against the capitalization-weighted index by `ConstrainedMeanVarianceOptimizer` with a 3%
+   tracking-error limit, industries within 3% and names within 1% of the benchmark and a 10% turnover cap.
+   The signal is not the point (it earns nothing after 2016). The question is whether the realised
+   tracking error matches the limit and the model's forecast for the weights that were held.
+
+Run:  python examples/factor_risk_model_real_prices.py              (everything; about 25 minutes the first time)
+      python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
+      python examples/factor_risk_model_real_prices.py --help
+
+Keys and network. Yahoo, Wikipedia and data.sec.gov need no account. `TIINGO_API_KEY` (free) adds the
+delisted stocks: 50 requests an hour, so the first complete run takes about four hours of allowance and
+continues from the cache each time (`--tiingo-requests N` caps one run). `MASSIVE_API_KEY` (free) is used
+for its ticker reference, which maps the tickers of departed companies to their SEC number; without it
+departed companies get no share count and drop out of the tests. The SEC asks automated clients to name
+themselves: set `SEC_USER_AGENT` to your own name and e-mail address. Everything downloaded is cached
+under `FACTORLAB_CACHE_DIR` (default `~/.cache/factorlab`, about 3 GB, most of it SEC filings data), and
+the assembled panel next to it. Vendor data stays there: do not commit it.
+
+Result of the run of 12 December 2026 (prices to 11 December 2026, Tiingo from the cache only; about 8 minutes once
+the panel is cached). Twelve departed tickers were still waiting for Tiingo's hourly allowance.
+
+    1. Survivorship since 04 January 2016
+       724 companies were in the index, 221 have left it. 32 of those have no price at all and 35 lack some of their member
+       days.
+       Member-days with a price: 98.55% (worst day 93.2%); with price, capitalization and industry: 98.36%. Missing: 20,085 of
+       1,385,352 member-days.
+       year         2016   2017   2018   2019   2020   2021   2022   2023   2024   2025   2026
+       priced      95.2%  96.9%  97.7%  98.5%  99.0%  98.9%  98.9%  99.4%  99.8%  99.9% 100.0%
+       usable      95.2%  96.7%  97.5%  98.0%  98.6%  98.5%  98.6%  99.3%  99.8%  99.9% 100.0%
+       Largest gaps (member-days): ANSS 2031, SEE 2003, DISCA 1578, SIVB 1256, INFO 1195, XEC 1047, STI 990, APC 906, NFX 785,
+       SRCL 735, CA 717, MON 611
+       another company under the ticker at every source: LSI
+       not fetched yet (Tiingo allowance): DOW, OGN, SBNY, SEE, SIVB, SRCL, SWN, TGNA, UA, WPX, X, XEC
+       partial prices: BRCM, CVC, DAY, DELL, DISCA, DOW, HAR, HOT, LLTC, PCP, Q, SNDK, UA
+
+    2. Scorecard: 2752 forecast dates. Bias statistic: 1.00 is calibrated, above 1 the risk was under-predicted.
+       Forecast dates per period: 2016-Feb 2020 1040, Covid crash 50, May 2020-2021 422, 2022 251, 2023-Mar 2025 562, Tariff
+       shock 42, Jun 2025 on 385
+
+       Bias statistic, random long-short portfolios
+                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d      1.06           1.08         1.51           0.95    1.04           1.06          1.05         1.06
+       factor model, regime 21d      1.06           1.08         1.33           0.98    1.03           1.06          1.04         1.06
+       factor model, regime 10d      1.06           1.09         1.18           1.00    1.03           1.05          1.05         1.07
+       sample covariance             1.07           1.04         2.30           0.93    0.98           1.00          1.19         1.13
+       Ledoit-Wolf                   1.05           1.04         2.24           0.91    0.97           0.99          1.18         1.12
+       QIS shrinkage                 1.05           1.03         2.27           0.92    0.97           0.99          1.18         1.12
+
+       Bias statistic, capitalization-weighted index
+                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d      0.97           0.95         2.23           0.69    1.15           0.90          1.74         0.83
+       factor model, regime 21d      0.95           0.95         1.99           0.71    1.14           0.89          1.67         0.83
+       factor model, regime 10d      0.95           0.95         1.75           0.72    1.15           0.88          1.61         0.82
+       sample covariance             1.07           1.03         3.53           0.59    1.29           0.77          2.57         0.78
+       Ledoit-Wolf                   1.09           1.06         3.64           0.61    1.31           0.78          2.65         0.81
+       QIS shrinkage                 1.09           1.06         3.59           0.60    1.32           0.79          2.65         0.80
+
+       Bias statistic, minimum-variance portfolio
+                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d      1.02           1.00         2.54           0.90    1.09           0.95          1.54         0.83
+       factor model, regime 21d      1.01           1.00         2.30           0.92    1.09           0.94          1.47         0.83
+       factor model, regime 10d      1.00           1.00         2.05           0.93    1.10           0.94          1.40         0.82
+       sample covariance           118.60          35.83       176.58          61.13   72.40          93.87        157.60       264.11
+       Ledoit-Wolf                   2.76           2.62         8.42           1.91    2.89           2.79          3.70         2.07
+       QIS shrinkage                 2.04           1.67         6.88           1.58    1.98           1.60          3.30         2.38
+
+       QLIKE loss, random long-short portfolios (lower is better)
+                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d     1.434          1.415        2.137          1.457   1.382          1.401         1.641        1.428
+       factor model, regime 21d     1.422          1.409        1.857          1.440   1.372          1.397         1.640        1.427
+       factor model, regime 10d     1.408          1.399        1.634          1.413   1.361          1.390         1.649        1.426
+       sample covariance            1.496          1.435        4.206          1.514   1.383          1.408         1.719        1.466
+       Ledoit-Wolf                  1.491          1.434        3.980          1.519   1.383          1.408         1.715        1.461
+       QIS shrinkage                1.493          1.433        4.104          1.516   1.383          1.407         1.711        1.461
+
+       QLIKE loss, capitalization-weighted index (lower is better)
+                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d     1.844          1.924        4.406          1.792   1.372          1.601         3.773        1.806
+       factor model, regime 21d     1.805          1.899        3.670          1.729   1.362          1.593         3.602        1.793
+       factor model, regime 10d     1.767          1.874        2.963          1.672   1.362          1.587         3.400        1.771
+       sample covariance            2.152          2.136       10.246          1.945   1.555          1.802         6.387        1.807
+       Ledoit-Wolf                  2.166          2.148       10.972          1.913   1.576          1.794         6.705        1.783
+       QIS shrinkage                2.162          2.144       10.635          1.930   1.581          1.789         6.722        1.789
+
+       Whole test period: realised and predicted volatility of the minimum-variance portfolio, Mahalanobis
+       distance (1 is ideal), and the share of calendar quarters with a bias statistic between 0.8 and 1.2 (Q).
+                                   min-var realised  min-var predicted  Mahalanobis  Q long-short  Q index  Q min-var
+       factor model, regime 42d               0.122              0.123        1.088         0.932    0.386      0.636
+       factor model, regime 21d               0.122              0.124        1.087         0.955    0.455      0.636
+       factor model, regime 10d               0.122              0.123        1.087         0.977    0.455      0.659
+       sample covariance                      0.697              0.011      127.888         0.795    0.227      0.000
+       Ledoit-Wolf                            0.128              0.049        2.751         0.795    0.227      0.000
+       QIS shrinkage                          0.121              0.061        1.355         0.795    0.227      0.091
+
+    3. Backtest: tracking-error limit 3%, industries within 3% and names within 1% of the benchmark, turnover cap 10% per
+    rebalance.
+
+       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.10
+                             days  predicted TE  realised TE   bias
+       all                   2751         2.94%        2.98%   1.01
+       2016-Feb 2020         1039         2.85%        2.81%   0.99
+       Covid crash             50         3.24%        4.23%   1.26
+       May 2020-2021          422         3.02%        3.11%   1.03
+       2022                   251         2.99%        2.91%   0.97
+       2023-Mar 2025          562         2.98%        3.10%   1.03
+       Tariff shock            42         2.97%        3.14%   1.09
+       Jun 2025 on            385         3.00%        2.89%   0.97
+
+       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.06
+                             days  predicted TE  realised TE   bias
+       all                   2751         2.94%        2.99%   1.02
+       2016-Feb 2020         1039         2.83%        2.81%   1.00
+       Covid crash             50         3.26%        3.46%   1.04
+       May 2020-2021          422         3.02%        3.27%   1.08
+       2022                   251         2.99%        2.91%   0.97
+       2023-Mar 2025          562         2.98%        3.10%   1.03
+       Tariff shock            42         2.96%        3.19%   1.11
+       Jun 2025 on            385         3.00%        2.89%   0.97
+
+       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.04
+                             days  predicted TE  realised TE   bias
+       all                   2751         2.93%        3.00%   1.02
+       2016-Feb 2020         1039         2.80%        2.81%   1.01
+       Covid crash             50         3.25%        3.14%   0.95
+       May 2020-2021          422         3.03%        3.31%   1.09
+       2022                   251         2.99%        2.94%   0.99
+       2023-Mar 2025          562         2.98%        3.11%   1.03
+       Tariff shock            42         2.95%        3.33%   1.19
+       Jun 2025 on            385         3.00%        2.91%   0.98
+
+What it shows, in short (the full reading is in README section 7.5):
+
+- The factor model is calibrated in calm markets on every test, the minimum-variance portfolio included (1.00).
+  The rolling covariances are not: with 490 stocks and 504 days they under-predict the risk of the portfolio
+  optimized on them by a factor 2 to 3, and the sample covariance is unusable.
+- No forecast is calibrated through a crash. The figure pooled over eleven years hides it: 0.97 for the index
+  is 2.23 in the Covid crash and 0.69 in the twenty months after it.
+- A shorter `regime_half_life` is better or equal in every period, on one-day forecasts and in the backtest.
+"""
+
+from __future__ import annotations
+
+import argparse
+import multiprocessing
+import os
+import pickle
+import sys
+import time
+import warnings
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from factorlab.backtesting import BacktestEngine
+from factorlab.backtesting.cpcv import PrecomputedPipeline
+from factorlab.portfolio.optimization import ConstrainedMeanVarianceOptimizer
+from factorlab.risk import FactorRiskModel, RollingCovariance, evaluate_risk_model, simulate_factor_panel
+from factorlab.risk.characteristics import STYLE_CHARACTERISTICS, style_characteristics
+from factorlab.strategy.strategy import Strategy
+
+ANN = 252
+START = "2013-01-01"                       # first price: three years before the first forecast
+FIRST_FORECAST = "2015-12-31"              # the first return scored is the one of 4 January 2016
+WINDOW = 504                               # bars of the rolling covariances
+HALF_LIVES = (42.0, 21.0, 10.0)            # regime_half_life of the factor model; 42 is the library default
+ROLLING = {"sample covariance": "covariance", "Ledoit-Wolf": "ledoit_wolf", "QIS shrinkage": "qis_covariance"}
+TESTS = {"random_long_short": "random long-short portfolios", "cap_weight": "capitalization-weighted index",
+         "min_variance": "minimum-variance portfolio"}
+# Periods of the scorecard, by forecast date (both ends included). The two stress windows are short on purpose.
+PERIODS = {
+    "2016-Feb 2020": ("2015-12-31", "2020-02-19"),
+    "Covid crash": ("2020-02-20", "2020-04-30"),
+    "May 2020-2021": ("2020-05-01", "2021-12-31"),
+    "2022": ("2022-01-03", "2022-12-30"),
+    "2023-Mar 2025": ("2023-01-03", "2025-03-31"),
+    "Tariff shock": ("2025-04-01", "2025-05-30"),
+    "Jun 2025 on": ("2025-06-02", None),
+}
+TE_LIMIT, GROUP_LIMIT, ACTIVE_LIMIT, TURNOVER_CAP, IC = 0.03, 0.03, 0.01, 0.10, 0.05
+
+# ---- what the data sources get wrong, found while building this panel (December 2026) ---------------------------
+# Companies that changed ticker and still trade: Wikipedia's change log has the old symbol.
+RENAMED = {"ADS": "BFH", "FBHS": "FBIN", "GPS": "GAP", "HFC": "DINO", "WLTW": "WTW", "DWDP": "DD", "ARNC": "HWM"}
+# Ticker at Tiingo when it differs (First Republic), and a company the name check wrongly rejects (Aimco).
+PRICE_ALIASES = {"FRC": "FRCB", "AIV": "AIV"}
+# SEC number (CIK) of departed companies that Massive's reference files under a later holder of the ticker, or not
+# at all. Each was checked against the company name data.sec.gov returns for it.
+MANUAL_CIK = {
+    "FRX": "0000038074", "LLL": "0001056239", "XL": "0000875159", "BBBY": "0000886158", "CMCSK": "0001166691",
+    "OGN": "0001821825", "ENDP": "0001593034", "DISCK": "0001437107", "DISCA": "0001437107", "AET": "0001122304",
+    "BCR": "0000009892", "RTN": "0001047122", "CVC": "0001053112", "ALXN": "0000899866", "LVLT": "0000794323",
+    "PETM": "0000863157", "SNI": "0001430602", "YHOO": "0001011006",
+}
+# Companies that re-registered with the SEC under a new number (holding-company reorganizations, mergers): the
+# filings before the change are under the old one. Without them Exxon, Disney or BlackRock have no share count.
+PREDECESSOR_CIKS = {
+    "XOM": ["0000034088"], "DIS": ["0001001039"], "BLK": ["0001364742"], "CI": ["0000701221"],
+    "AVGO": ["0001649338", "0001441634"], "MDT": ["0000064670"], "WBA": ["0000104207"], "APA": ["0000006769"],
+    "XRX": ["0000108772"], "VTRS": ["0001623613", "0000069499"], "DINO": ["0000048039"], "ICE": ["0001174746"],
+    "FTI": ["0001135152"],
+}
+# No SIC code at the SEC: Altaba (the former Yahoo) is filed as an investment company, First Republic and
+# Signature Bank filed with the FDIC.
+SIC_OVERRIDES = {"YHOO": 7370.0, "FRC": 6022.0, "SBNY": 6022.0}
+FUNDAMENTALS = ["shares_outstanding", "weighted_shares", "book_equity", "net_income", "total_assets"]
+GENERIC_AGENT = "python-factorlab"
+
+
+def say(*parts: Any) -> None:
+    print(*parts, flush=True)
+
+
+# ====================================================================================================================
+# 1. The panel
+# ====================================================================================================================
+def undo_double_adjustment(prices: pd.DataFrame, tolerance: float = 0.05) -> Tuple[pd.DataFrame, List[tuple]]:
+    """
+    Repair total-return prices where a spin-off was adjusted twice.
+
+    Yahoo records some spin-offs both as a split and as a dividend. `close` is divided by the split ratio,
+    and `adj_close` then takes the dividend off as well, against a price the split has already reduced
+    (Danaher and Fortive, 5 July 2016: +61% instead of +3.6%). On a split day where the return of
+    `adj_close` and the return of `close` plus dividend differ by more than `tolerance`, the earlier
+    `adj_close` values are rescaled so that the day shows the return of the split-adjusted price. Returns
+    the repaired panel and the list of `(date, ticker, return before, return after)`.
+    """
+    need = {"close", "adj_close", "dividends", "splits"}
+    if not need <= set(prices.columns):
+        return prices, []
+    close, adj = prices["close"].unstack(), prices["adj_close"].unstack()
+    paid, split = prices["dividends"].unstack().fillna(0.0), prices["splits"].unstack().fillna(0.0)
+    r_adj, r_px = adj / adj.shift(1) - 1.0, close / close.shift(1) - 1.0
+    r_div = (close + paid) / close.shift(1) - 1.0
+    flagged = (((r_adj - r_div).abs() > tolerance) & (split != 0.0)).stack()
+    fixes: List[Tuple[Any, str, float, float]] = []
+    for when, ticker in flagged[flagged].index:
+        before, after = float(r_adj.loc[when, ticker]), float(r_px.loc[when, ticker])
+        adj.loc[adj.index < when, ticker] *= (1.0 + before) / (1.0 + after)
+        fixes.append((when, ticker, before, after))
+    if fixes:
+        prices = prices.copy()
+        prices["adj_close"] = adj.stack(future_stack=True).reindex(prices.index).to_numpy()
+    return prices, fixes
+
+
+def clean_share_counts(shares: pd.DataFrame) -> Tuple[pd.DataFrame, int, int]:
+    """
+    Undo unit errors in share counts and drop values far from a stock's usual level.
+
+    `shares` is dates x tickers on one split basis, so a company's count moves slowly. A value within a
+    factor 3 of the ticker's median times a power of 1000 was filed in thousands or millions and is
+    rescaled; what is still more than a factor 6 from the median is dropped. Returns the cleaned frame
+    and the number of values rescaled and dropped.
+    """
+    with np.errstate(divide="ignore", invalid="ignore"):
+        logs = np.log(shares.where(shares > 0.0))
+    typical = logs.median(axis=0)
+    off = logs - typical
+    power = (off / np.log(1000.0)).round()
+    unit = (power != 0) & ((off - power * np.log(1000.0)).abs() < np.log(3.0))
+    logs = logs.where(~unit, logs - power * np.log(1000.0))
+    far = (logs - typical).abs() > np.log(6.0)
+    return np.exp(logs.where(~far)), int(unit.sum().sum()), int(far.sum().sum())
+
+
+def on_split_basis(reported: pd.DataFrame, split_events: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFrame:
+    """Share counts as reported on each date -> today's split basis (multiplied by every later split ratio)."""
+    out = reported.reindex(reported.index.union(days)).sort_index().ffill().reindex(days)
+    for ticker, events in split_events[split_events["ticker"].isin(out.columns)].groupby("ticker"):
+        for when, ratio in zip(pd.to_datetime(events["date"]), events["ratio"]):
+            out.loc[days < when, ticker] *= float(ratio)
+    return out
+
+
+def split_share_classes(cap: pd.Series, company: pd.Series, member: pd.Series) -> pd.Series:
+    """
+    Divide a company's capitalization between its share classes in the index.
+
+    `cap`, `company` (one id per company, e.g. the CIK) and `member` are aligned on `(date, ticker)`.
+    Alphabet is in the index as GOOG and GOOGL and each row carries the whole company; the two would count
+    twice in a benchmark. Only member rows share: a renamed company can appear under two tickers of which
+    one is a member at a time, and the other must not halve it.
+    """
+    counted = cap.notna() & member.astype(bool) & company.notna()
+    n = counted.groupby([cap.index.get_level_values(0), company]).transform("sum")
+    several = counted & (n > 1)
+    out = cap.copy()
+    out[several] = cap[several] / n[several]
+    return out
+
+
+def match_ciks(
+    tickers: Iterable[str],
+    wikipedia: pd.Series,
+    last_price: pd.Series,
+    member_end: pd.Series,
+    end: Any,
+    active: Optional[pd.DataFrame] = None,
+    delisted: Optional[pd.DataFrame] = None,
+    manual: Optional[Mapping[str, str]] = None,
+    symbols: Optional[Mapping[str, str]] = None,
+    max_days: int = 45,
+) -> pd.DataFrame:
+    """
+    SEC number (CIK) for each ticker that has prices.
+
+    Today's index members take the CIK in Wikipedia's constituents table. A departed company that still
+    trades takes it from Massive's list of active tickers. A delisted one takes the entry of Massive's
+    delisted list whose last trading day is within `max_days` of the stock's last price or of the day it
+    left the index: a ticker is reused, and the date is what tells the companies apart. `manual` wins over
+    Massive. Returns a frame indexed by ticker with `cik` (None when not found) and `how`.
+    """
+    end = pd.Timestamp(end)
+    manual, symbols = dict(manual or {}), dict(symbols or {})
+    live = None if active is None else active[active["cik"].notna()].drop_duplicates("ticker").set_index("ticker")["cik"]
+    dead = None if delisted is None else delisted[delisted["cik"].notna()]
+    rows = []
+    for ticker in tickers:
+        row: Dict[str, Any] = {"ticker": ticker, "cik": None, "how": "not found"}
+        seen = last_price.get(ticker)
+        dotted = ticker.replace("-", ".")
+        if ticker in wikipedia.index and pd.notna(wikipedia[ticker]):
+            row.update(cik=f"{int(wikipedia[ticker]):010d}", how="wikipedia")
+        elif pd.isna(seen):
+            row.update(how="no price")
+        elif ticker in manual:
+            row.update(cik=manual[ticker], how="manual")
+        elif live is not None and dotted in live.index and (end - seen).days < 10:
+            row.update(cik=str(live[dotted]).zfill(10), how="massive active")
+        elif dead is not None:
+            found = dead[dead["ticker"].isin([dotted, ticker, symbols.get(ticker, ticker)])]
+            dated = found[found["delisted"].notna()]
+            if len(dated):
+                anchors = [d for d in (seen, member_end.get(ticker)) if pd.notna(d)]
+                gap = pd.concat([(dated["delisted"] - d).abs().dt.days for d in anchors], axis=1).min(axis=1)
+                if gap.min() <= max_days:
+                    row.update(cik=str(dated.loc[gap.idxmin(), "cik"]).zfill(10), how="massive delisted")
+            elif len(found) == 1:
+                row.update(cik=str(found.iloc[0]["cik"]).zfill(10), how="massive delisted, undated")
+        rows.append(row)
+    return pd.DataFrame(rows, columns=["ticker", "cik", "how"]).set_index("ticker")
+
+
+def membership(intervals: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFrame:
+    """Dates x ids, True while the id is in the index (`intervals`: `PointInTimeUniverse.to_frame()`)."""
+    ids = sorted(intervals["id"].unique())
+    member = pd.DataFrame(False, index=days, columns=ids)
+    for _, row in intervals.iterrows():
+        until = row["end"] if pd.notna(row["end"]) else days[-1] + pd.Timedelta(days=1)
+        member.loc[(days >= row["start"]) & (days < until), row["id"]] = True
+    return member
+
+
+def survivorship(panel: pd.DataFrame, intervals: pd.DataFrame, since: Any) -> Dict[str, Any]:
+    """
+    How much of the index is missing from the panel since `since`.
+
+    "Priced" is a member-day with a price, "usable" one that also has a capitalization and an industry
+    (what the risk model needs). `by_year` has the yearly means, `missing` the member-days without a
+    price per ticker.
+    """
+    days = panel.index.get_level_values(0).unique().sort_values()
+    member = membership(intervals, days).loc[pd.Timestamp(since):]
+    ids = member.columns
+    priced = panel["close"].unstack().reindex(index=member.index, columns=ids).notna()
+    usable = (panel["mkt_cap"].notna() & panel["industry"].notna()).unstack()
+    usable = usable.reindex(index=member.index, columns=ids).fillna(False).astype(bool)
+    ever = member.any(axis=0)
+    departed = ever & ~member.iloc[-1]
+    has_price = (member & priced).any(axis=0)
+    share_priced = (member & priced).sum(axis=1) / member.sum(axis=1)
+    share_usable = (member & usable).sum(axis=1) / member.sum(axis=1)
+    lost = (member & ~priced).sum(axis=0)
+    by_year = pd.DataFrame({"members": member.sum(axis=1), "priced": share_priced, "usable": share_usable})
+    return {
+        "since": pd.Timestamp(since), "ever_members": int(ever.sum()), "departed": int(departed.sum()),
+        "departed_without_price": int((departed & ~has_price).sum()),
+        "departed_partly_priced": int((departed & has_price & (lost > 0)).sum()),
+        "member_days": int(member.sum().sum()), "member_days_missing": int(lost.sum()),
+        "priced": float(1.0 - lost.sum() / member.sum().sum()), "priced_worst_day": float(share_priced.min()),
+        "usable": float((member & usable).sum().sum() / member.sum().sum()),
+        "by_year": by_year.groupby(by_year.index.year).mean(), "missing": lost[lost > 0].sort_values(ascending=False),
+    }
+
+
+def _by_ticker(by_cik: pd.DataFrame, cik_of: pd.Series) -> pd.DataFrame:
+    """`(date, CIK)` rows -> `(date, ticker)` rows; a company with two share classes appears under both."""
+    pairs = pd.DataFrame({"ticker": cik_of.index.to_numpy(), "cik": cik_of.to_numpy()})
+    flat = by_cik.reset_index().rename(columns={"ticker": "cik"})
+    return flat.merge(pairs, on="cik").drop(columns="cik").set_index(["date", "ticker"]).sort_index()
+
+
+def _yahoo_share_counts(tickers: Sequence[str], start: Any, end: Any) -> pd.DataFrame:
+    """Yahoo's history of shares outstanding (dates x tickers, as reported; it starts around 2015)."""
+    import yfinance as yf
+
+    columns = {}
+    for ticker in tickers:
+        series = None
+        for _ in range(3):
+            try:
+                series = yf.Ticker(ticker).get_shares_full(start=f"{pd.Timestamp(start):%Y-%m-%d}",
+                                                           end=f"{pd.Timestamp(end):%Y-%m-%d}")
+                break
+            except Exception:                      # noqa: BLE001 (Yahoo fails in many ways; the fallback is optional)
+                time.sleep(1.0)
+        if series is not None and len(series):
+            series = series[~series.index.duplicated(keep="last")]
+            index = pd.DatetimeIndex(series.index).tz_localize(None).normalize()
+            columns[ticker] = pd.Series(series.to_numpy(dtype=float), index=index).groupby(level=0).last()
+        time.sleep(0.2)
+    return pd.DataFrame(columns)
+
+
+def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_requests: Optional[int] = None,
+                refresh: bool = False) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Download and assemble the S&P 500 research panel. Returns `(panel, info)`.
+
+    `panel` is indexed by `(date, ticker)` with total-return `close`, `ret`, `mkt_cap`, `in_universe`,
+    `industry`, the fundamentals and the style characteristics. `info` records where every figure came
+    from: price source per ticker, tickers without prices, repairs made, and the index membership intervals.
+    The result is cached once a day; `refresh=True` rebuilds it.
+    """
+    from factorlab.data.sources import (EdgarClient, MassiveClient, build_equity_panel, fetch_delisting_aware_prices,
+                                        fetch_sp500_universe)
+    from factorlab.data.sources._http import default_cache_dir
+
+    last = pd.Timestamp(end) if end else pd.Timestamp.today().normalize()
+    store = default_cache_dir() / "examples" / f"sp500_risk_panel_{start}_{last:%Y-%m-%d}.pkl"
+    if store.exists() and not refresh:
+        with open(store, "rb") as handle:
+            return pickle.load(handle)
+    started = time.time()
+
+    # ---- members and prices
+    universe = fetch_sp500_universe(start=start, aliases=RENAMED)
+    ids = universe.ever_members(start=start, end=last)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        # massive=False: its free plan has two years of prices, and each ticker costs a slow request
+        prices = fetch_delisting_aware_prices(ids, start, last, universe=universe, massive=False, on_bias="ignore",
+                                              aliases=PRICE_ALIASES, max_tiingo_requests=max_tiingo_requests)
+    info: Dict[str, Any] = {key: (dict(value) if hasattr(value, "items") else list(value))
+                            for key, value in prices.attrs.items()
+                            if key in ("price_sources", "source_counts", "missing_tickers", "recycled_tickers",
+                                       "name_mismatches", "ticker_aliases", "not_fetched", "partial_tickers")}
+    splits = pd.DataFrame(prices.attrs.get("split_events"))
+    splits.columns = ["date", "ticker", "ratio"][: splits.shape[1]]
+    prices.attrs = {}
+    prices, info["double_adjustments"] = undo_double_adjustment(prices)
+    prices.attrs["split_events"] = splits
+    days = prices.index.get_level_values(0).unique().sort_values()
+    say(f"   prices: {info['source_counts']}, {len(days)} days ({time.time() - started:.0f}s)")
+
+    # ---- SEC number of every priced company
+    flat = prices["close"].reset_index()
+    intervals = universe.to_frame()
+    active = delisted = None
+    if os.environ.get("MASSIVE_API_KEY") or os.environ.get("POLYGON_API_KEY"):
+        massive = MassiveClient(max_age_days=30.0)
+        delisted, active = massive.tickers(active=False), massive.tickers(active=True)
+    else:
+        say("   no MASSIVE_API_KEY: departed companies outside MANUAL_CIK get no share count")
+    ciks = match_ciks(ids, universe.metadata["cik"].dropna(), flat.groupby("ticker")["date"].max(),
+                      intervals.groupby("id")["end"].max(), last, active=active, delisted=delisted,
+                      manual=MANUAL_CIK, symbols=info.get("ticker_aliases"))
+    info["cik"] = ciks
+    cik_of = ciks.loc[ciks["cik"].notna() & (ciks["how"] != "no price"), "cik"]
+    cik_of = cik_of[cik_of.index.isin(set(flat["ticker"]))]
+
+    # ---- fundamentals and industry codes, by SEC number
+    edgar = EdgarClient(user_agent=os.environ.get("SEC_USER_AGENT") or GENERIC_AGENT, requests_per_second=5.0,
+                        max_age_days=30.0)
+    wanted = dict(fields=FUNDAMENTALS, period_end_for=["shares_outstanding", "weighted_shares"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        companies = sorted(set(cik_of))
+        profiles = edgar.company_profiles(companies)
+        filed = edgar.fundamentals(companies, days, **wanted)
+        info["no_xbrl"] = sorted(cik_of.index[cik_of.isin(list(filed.attrs.get("no_xbrl", [])))])
+        filed.attrs = {}
+        fundamentals = _by_ticker(filed, cik_of)
+        earlier = []
+        for ticker, old in PREDECESSOR_CIKS.items():
+            if ticker not in cik_of.index:
+                continue
+            for cik in old:                          # the first number listed is the most recent predecessor
+                piece = edgar.fundamentals([cik], days, **wanted)
+                piece.attrs = {}
+                if len(piece):
+                    earlier.append(_by_ticker(piece, pd.Series({ticker: cik})))
+        for piece in earlier:
+            fundamentals = fundamentals.combine_first(piece[fundamentals.columns])
+    sic = profiles["sic"].reindex(cik_of.to_numpy()).set_axis(cik_of.index)
+    for ticker, code in SIC_OVERRIDES.items():
+        if ticker in sic.index and pd.isna(sic[ticker]):
+            sic[ticker] = code
+    say(f"   SEC: {len(companies)} companies, {int(sic.notna().sum())} of {len(sic)} tickers with a SIC code "
+        f"({time.time() - started:.0f}s)")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        panel = build_equity_panel(prices, fundamentals=fundamentals.sort_index(), universe=universe, sic=sic,
+                                   industry_scheme="ff12", on_bias="ignore")
+    panel.attrs = {}
+
+    # ---- capitalization: split-adjusted price x cleaned share count on the same basis
+    names = panel.index.get_level_values(1).unique().sort_values()
+    price = prices["close"].astype(float).reindex(panel.index).unstack().reindex(index=days, columns=names)
+    member = panel["in_universe"].astype(bool).unstack().reindex(index=days, columns=names).fillna(False).astype(bool)
+    raw = (panel["mkt_cap"] / prices["close"].astype(float).reindex(panel.index)).unstack().reindex(index=days, columns=names)
+    filed_shares, rescaled, dropped = clean_share_counts(raw)
+    filed_shares = filed_shares.ffill(limit=300).where(price.notna())
+    info["share_counts"] = {"rescaled": rescaled, "dropped": dropped, "yahoo_whole_history": [], "yahoo_gaps": []}
+
+    # Yahoo's share counts for stocks that still trade and have member-days without a capitalization: companies with
+    # several share classes (Visa, Berkshire), or whose history sits with a predecessor not listed above.
+    recent = flat.groupby("ticker")["date"].max().reindex(names) >= last - pd.Timedelta(days=10)
+    short = (member & price.notna() & filed_shares.isna()).sum(axis=0)
+    ask = [t for t in names if short[t] >= 21 and recent[t] and info["price_sources"].get(t) == "yahoo"]
+    shares = filed_shares.copy()
+    if ask:
+        reported = _yahoo_share_counts(ask, pd.Timestamp(start) - pd.Timedelta(days=200), last + pd.Timedelta(days=1))
+        if len(reported.columns):
+            yahoo = on_split_basis(reported, splits, days).rolling(126, min_periods=1).median()
+            yahoo = clean_share_counts(yahoo)[0].ffill().bfill()         # before Yahoo's first value: that value
+            for ticker in yahoo.columns:
+                both = filed_shares[ticker].notna() & yahoo[ticker].notna()
+                ratio = np.nan
+                if both.sum() > 20:
+                    ratio = float(np.exp(np.log(filed_shares[ticker][both] / yahoo[ticker][both]).median()))
+                if np.isfinite(ratio) and not 0.5 < ratio < 2.0:
+                    # the SEC figure counts something else (one share class): Yahoo for the whole history
+                    shares[ticker] = yahoo[ticker].where(price[ticker].notna())
+                    info["share_counts"]["yahoo_whole_history"].append(ticker)
+                else:
+                    gap = shares[ticker].isna() & yahoo[ticker].notna() & price[ticker].notna()
+                    shares.loc[gap, ticker] = yahoo.loc[gap, ticker]
+                    info["share_counts"]["yahoo_gaps"].append(ticker)
+    panel["mkt_cap"] = (price * shares).stack(future_stack=True).reindex(panel.index)
+    panel["cik"] = cik_of.reindex(panel.index.get_level_values(1)).to_numpy()
+    panel["mkt_cap"] = split_share_classes(panel["mkt_cap"], panel["cik"], panel["in_universe"])
+
+    # ---- style characteristics and returns
+    panel = panel.join(style_characteristics(panel, universe_col="in_universe"))
+    total = panel["close"].unstack()
+    panel["ret"] = (total / total.shift(1) - 1.0).stack(future_stack=True).reindex(panel.index)
+    info["membership"] = intervals
+    info["built"] = pd.Timestamp.now()
+    say(f"   panel: {len(panel):,} rows, {len(names)} tickers ({time.time() - started:.0f}s)")
+    store.parent.mkdir(parents=True, exist_ok=True)
+    with open(store, "wb") as handle:
+        pickle.dump((panel, info), handle)
+    return panel, info
+
+
+def simulated_panel(n_dates: int = 700, n_assets: int = 80, seed: int = 1,
+                    window: int = 252) -> Tuple[pd.DataFrame, List[str], dict]:
+    """A simulated market for `--offline`: volatility doubles for a quarter of the test period."""
+    test = n_dates - window
+    panel, truth = simulate_factor_panel(n_dates=n_dates, n_assets=n_assets, n_industries=6, n_styles=3, seed=seed,
+                                         regime=(window + 2 * test // 5, test // 4, 2.0), t_dof=5, ic=IC)
+    dates = panel.index.get_level_values(0).unique()
+    shock = np.flatnonzero(truth["vol_scale"].to_numpy() > 1.0)
+    periods = {"calm": (dates[window], dates[shock[0] - 2]), "shock": (dates[shock[0] - 1], dates[shock[-1] - 1]),
+               "after": (dates[shock[-1]], None)}
+    return panel, [c for c in panel.columns if c.startswith("style")], periods
+
+
+# ====================================================================================================================
+# 2. The scorecard
+# ====================================================================================================================
+def wide_inputs(panel: pd.DataFrame, window: int) -> Dict[str, pd.DataFrame]:
+    """Dates x tickers frames the tests need. `eligible`: index members with a capitalization, an industry and a
+    full window of returns, so that the rolling covariances and the factor model are scored on the same stocks."""
+    returns, caps = panel["ret"].unstack(), panel["mkt_cap"].unstack()
+    usable = caps.notna() & panel["industry"].unstack().reindex_like(returns).notna()
+    if "in_universe" in panel.columns:
+        usable &= panel["in_universe"].astype(bool).unstack().reindex_like(returns).fillna(False).astype(bool)
+    full = returns.notna().rolling(window).sum() >= window
+    return {"returns": returns, "caps": caps, "usable": usable, "eligible": usable & full}
+
+
+def factor_settings(panel: pd.DataFrame, styles: Sequence[str]) -> Dict[str, Any]:
+    return dict(style_factors=list(styles), industry_col="industry", weight_col="mkt_cap", return_col="ret",
+                universe_col="in_universe" if "in_universe" in panel.columns else None)
+
+
+def quarters(first: Any, last: Any) -> Dict[str, Tuple[pd.Timestamp, pd.Timestamp]]:
+    return {f"Q:{q}": (q.start_time, q.end_time.normalize()) for q in pd.period_range(first, last, freq="Q")}
+
+
+_SHARED: Dict[str, Any] = {}          # inputs of the worker processes (inherited on fork, never pickled)
+
+
+def _score(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any]]:
+    s = _SHARED
+    kind, spec = s["specs"][name]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if kind == "factor":
+            model = FactorRiskModel(**s["settings"], regime_half_life=spec).fit(s["panel"])
+        else:
+            model = RollingCovariance(s["wide"]["returns"], spec, window=s["window"])
+        table = evaluate_risk_model(model, s["wide"]["returns"], start=s["first"], end=s["last"], step=s["horizon"],
+                                    horizon=s["horizon"], universe=s["wide"]["eligible"], caps=s["wide"]["caps"],
+                                    n_random=s["n_random"], periods=s["periods"])
+    extra = dict(table.attrs["periods"])
+    table.attrs = {}
+    return name, table, extra
+
+
+def _run(function: Any, names: Sequence[str], processes: int) -> list:
+    if processes > 1 and len(names) > 1 and "fork" in multiprocessing.get_all_start_methods():
+        with multiprocessing.get_context("fork").Pool(min(processes, len(names))) as pool:
+            return pool.map(function, names)
+    return [function(name) for name in names]
+
+
+def scorecard(panel: pd.DataFrame, styles: Sequence[str], periods: Mapping[str, Any], window: int = WINDOW,
+              first: Any = None, last: Any = None, half_lives: Sequence[float] = HALF_LIVES,
+              rolling: Mapping[str, str] = ROLLING, horizon: int = 1, n_random: int = 100,
+              processes: int = 1) -> pd.DataFrame:
+    """
+    Score the factor model (one per `regime_half_life`) and the rolling covariances, by period.
+
+    Returns a frame indexed by `(model, period, test)`; the period `"all"` is the whole test. Quarters are
+    scored too (periods `"Q:2020Q1"`, ...). `.attrs["precision"]` has the Mahalanobis statistics and
+    `.attrs["n_dates"]` the forecast dates per period.
+    """
+    wide = wide_inputs(panel, window)
+    dates = wide["returns"].index
+    first = pd.Timestamp(first) if first is not None else dates[window]
+    last = pd.Timestamp(last) if last is not None else dates[-1 - horizon]
+    specs: Dict[str, Tuple[str, Any]] = {f"factor model, regime {h:g}d": ("factor", float(h)) for h in half_lives}
+    specs.update({name: ("rolling", estimator) for name, estimator in rolling.items()})
+    _SHARED.update(panel=panel, wide=wide, specs=specs, settings=factor_settings(panel, styles), window=window,
+                   first=first, last=last, horizon=horizon, n_random=n_random,
+                   periods={**dict(periods), **quarters(first, last)})
+    try:
+        done = _run(_score, list(specs), processes)
+    finally:
+        _SHARED.clear()
+    card = pd.concat({name: table for name, table, _ in done}, names=["model"])
+    card.attrs["precision"] = pd.DataFrame({(name, period): {"Mahalanobis mean": values["mahalanobis_mean"]}
+                                            for name, _, extra in done for period, values in extra.items()}).T
+    card.attrs["n_dates"] = {period: values["n_dates"] for period, values in done[0][2].items()}
+    return card
+
+
+def by_period(card: pd.DataFrame, test: str, column: str, periods: Sequence[str]) -> pd.DataFrame:
+    """Models x periods table of one column of the scorecard for one test portfolio."""
+    table = card[column].xs(test, level="test").unstack("period")
+    return table.reindex(index=card.index.get_level_values("model").unique(), columns=["all", *periods])
+
+
+def quarters_in_band(card: pd.DataFrame, test: str, low: float = 0.8, high: float = 1.2) -> pd.Series:
+    """Share of calendar quarters whose bias statistic lies between `low` and `high`, per model."""
+    bias = card["bias"].xs(test, level="test").unstack("period")
+    bias = bias[[c for c in bias.columns if str(c).startswith("Q:")]]
+    share = ((bias > low) & (bias < high)).sum(axis=1) / bias.notna().sum(axis=1)
+    return share.reindex(card.index.get_level_values("model").unique())
+
+
+# ====================================================================================================================
+# 3. The backtest
+# ====================================================================================================================
+def _zscore(frame: pd.DataFrame, mask: pd.DataFrame) -> pd.DataFrame:
+    x = frame.where(mask)
+    x = x.clip(lower=x.quantile(0.02, axis=1), upper=x.quantile(0.98, axis=1), axis=0)
+    return x.sub(x.mean(axis=1), axis=0).div(x.std(axis=1), axis=0)
+
+
+def composite_signal(panel: pd.DataFrame, usable: pd.DataFrame) -> pd.Series:
+    """Equal-weighted z-scores of 12-1 momentum, earnings yield and low residual volatility among usable members."""
+    parts = [_zscore(panel["momentum"].unstack(), usable), _zscore(panel["earnings_yield"].unstack(), usable),
+             -_zscore(panel["residual_volatility"].unstack(), usable)]
+    total = _zscore(sum(part.fillna(0.0) for part in parts), usable).where(usable)
+    return total.stack(future_stack=True).reindex(panel.index)
+
+
+def backtest(panel: pd.DataFrame, styles: Sequence[str], half_life: float, first_trade: Any,
+             rebal_freq: str = "w", window: int = WINDOW) -> Dict[str, Any]:
+    """
+    Trade `signal` against the capitalization-weighted benchmark of usable members with a tracking-error limit.
+
+    Returns `daily` (per day: active return, the model's tracking-error forecast for the weights held,
+    benchmark and portfolio return, turnover, holdings) and the counts of rebalances, relaxed limits and
+    failures. A stock that stops trading while held is written off at its last price (`delisting_return=0`):
+    almost every departure here is a takeover, where the last price is close to what the holder received.
+    """
+    wide = wide_inputs(panel, window)
+    returns, usable = wide["returns"], wide["usable"]
+    data = panel[["close", "ret", "industry", "mkt_cap"]].copy()
+    data["signal"] = panel["signal"] if "signal" in panel.columns else composite_signal(panel, usable)
+    data["tradable"] = usable.stack(future_stack=True).reindex(data.index).fillna(False).astype(bool)
+    benchmark = wide["caps"].where(usable)
+    benchmark = benchmark.div(benchmark.sum(axis=1), axis=0).fillna(0.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = FactorRiskModel(**factor_settings(panel, styles), regime_half_life=half_life).fit(panel)
+    dates = returns.index
+    optimizer = ConstrainedMeanVarianceOptimizer(
+        risk_model=model, benchmark=benchmark, tracking_error=TE_LIMIT, groups=panel["industry"],
+        group_bounds={"*": (-GROUP_LIMIT, GROUP_LIMIT)}, max_active_weight=ACTIVE_LIMIT, max_turnover=TURNOVER_CAP,
+        ic=IC, fully_invested=True, risk_aversion=1.0, window_size=int(dates.searchsorted(pd.Timestamp(first_trade))),
+    )
+    strategy = Strategy("active", PrecomputedPipeline(data), optimizer, rebal_freq=rebal_freq)
+    engine = BacktestEngine(strategy, data, verbose=False, ann_factor=ANN, max_stale_bars=3, delisting_return=0.0)
+    started = time.time()
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        result = engine.run_backtest()
+
+    held = result["target_weights"]                     # the weights that earn the return of each row's date
+    rows = []
+    for day in held.index[1:]:                          # the first day only builds the portfolio
+        before = dates[dates.get_loc(day) - 1]
+        r, b = returns.loc[day], benchmark.loc[before]
+        traded = r.notna()
+        active = held.loc[day] - b
+        active = active[active != 0.0]
+        B, F, d = model.factor_structure(before, list(active.index), on_missing="drop")
+        a = active.reindex(B.index).to_numpy()
+        tilt = B.to_numpy().T @ a
+        variance = float(tilt @ F.to_numpy() @ tilt + np.sum(a * a * d.to_numpy()))
+        rows.append({"date": day, "forecast_date": before, "predicted_te": np.sqrt(variance * ANN),
+                     "holdings": int((held.loc[day] > 1e-6).sum()),
+                     "benchmark_return": float((b[traded] * r[traded]).sum() / b[traded].sum())})
+    daily = pd.DataFrame(rows).set_index("date")
+    daily["portfolio_return"] = result["returns"].reindex(daily.index)
+    daily["active_return"] = daily["portfolio_return"] - daily["benchmark_return"]
+    daily["turnover"] = result["turnover"].reindex(daily.index) / 2.0
+    return {"daily": daily, "rebalances": engine.n_rebalances_, "relaxed": len(result["optimizer_warnings"]),
+            "failed": len(result["rebalance_failures"]), "written_off": len(result["delistings"]),
+            "seconds": time.time() - started}
+
+
+def tracking_error_table(daily: pd.DataFrame, periods: Mapping[str, Any]) -> pd.DataFrame:
+    """Realised against predicted tracking error by period (`periods` are forecast dates, as in the scorecard)."""
+    made = daily["forecast_date"]                       # a forecast made on day t is scored on the return of the next bar
+    rows = {}
+    for name, (first, last) in {"all": (None, None), **dict(periods)}.items():
+        inside = pd.Series(True, index=daily.index)
+        if first is not None:
+            inside &= made >= pd.Timestamp(first)
+        if last is not None:
+            inside &= made <= pd.Timestamp(last)
+        part = daily[inside]
+        if len(part) < 2:
+            continue
+        z = part["active_return"] / (part["predicted_te"] / np.sqrt(ANN))
+        rows[name] = {"days": len(part), "predicted TE": float(np.sqrt((part["predicted_te"] ** 2).mean())),
+                      "realised TE": float(part["active_return"].std() * np.sqrt(ANN)), "bias": float(z.std()),
+                      "turnover per year": float(part["turnover"].mean() * ANN), "holdings": float(part["holdings"].mean())}
+    return pd.DataFrame(rows).T
+
+
+_BACKTEST: Dict[str, Any] = {}
+
+
+def _backtest(name: str) -> Tuple[str, Dict[str, Any]]:
+    b = _BACKTEST
+    return name, backtest(b["panel"], b["styles"], b["half_lives"][name], b["first_trade"], b["rebal_freq"], b["window"])
+
+
+# ====================================================================================================================
+# Printing and the command line
+# ====================================================================================================================
+def print_survivorship(report: Dict[str, Any], info: Mapping[str, Any]) -> None:
+    say(f"\n1. Survivorship since {report['since']:%d %B %Y}")
+    say(f"   {report['ever_members']} companies were in the index, {report['departed']} have left it. "
+        f"{report['departed_without_price']} of those have no price at all and "
+        f"{report['departed_partly_priced']} lack some of their member days.")
+    say(f"   Member-days with a price: {report['priced']:.2%} (worst day {report['priced_worst_day']:.1%}); "
+        f"with price, capitalization and industry: {report['usable']:.2%}.")
+    say(f"   Missing: {report['member_days_missing']:,} of {report['member_days']:,} member-days.")
+    table = report["by_year"]
+    say("   year      " + "".join(f"{year:>7d}" for year in table.index))
+    say("   priced    " + "".join(f"{value:>7.1%}" for value in table["priced"]))
+    say("   usable    " + "".join(f"{value:>7.1%}" for value in table["usable"]))
+    worst = report["missing"].head(10)
+    say("   Largest gaps (member-days): " + ", ".join(f"{ticker} {int(n)}" for ticker, n in worst.items()))
+    for key, label in (("name_mismatches", "another company under the ticker at every source"),
+                       ("not_fetched", "not fetched yet (Tiingo allowance)"), ("partial_tickers", "partial prices")):
+        if info.get(key):
+            say(f"   {label}: {', '.join(sorted(info[key]))}")
+
+
+def print_grid(title: str, table: pd.DataFrame, fmt: str = "{:.2f}") -> None:
+    width = max(len(str(name)) for name in table.index) + 2
+    cells = [max(len(str(column)), 6) + 2 for column in table.columns]
+    say(f"\n   {title}")
+    say("   " + " " * width + "".join(f"{str(column):>{cell}s}" for column, cell in zip(table.columns, cells)))
+    for name, row in table.iterrows():
+        say("   " + f"{name:<{width}s}" + "".join(f"{fmt.format(value):>{cell}s}" for value, cell in zip(row, cells)))
+
+
+def print_scorecard(card: pd.DataFrame, periods: Sequence[str]) -> None:
+    n = card.attrs["n_dates"]
+    say(f"\n2. Scorecard: {n['all']} forecast dates. Bias statistic: 1.00 is calibrated, above 1 the risk was under-predicted.")
+    counts = [f"{period} {n[period]}" for period in periods if period in n]
+    say("   Forecast dates per period: " + ", ".join(counts[:4]) + ("," if len(counts) > 4 else ""))
+    if len(counts) > 4:
+        say("   " + ", ".join(counts[4:]))
+    for test, label in TESTS.items():
+        print_grid(f"Bias statistic, {label}", by_period(card, test, "bias", periods))
+    for test in ("random_long_short", "cap_weight"):
+        print_grid(f"QLIKE loss, {TESTS[test]} (lower is better)", by_period(card, test, "qlike", periods), "{:.3f}")
+    whole = pd.DataFrame({
+        "min-var realised": by_period(card, "min_variance", "realized_vol", [])["all"],
+        "min-var predicted": by_period(card, "min_variance", "predicted_vol", [])["all"],
+        "Mahalanobis": card.attrs["precision"].xs("all", level=1)["Mahalanobis mean"],
+        "Q long-short": quarters_in_band(card, "random_long_short"),
+        "Q index": quarters_in_band(card, "cap_weight"),
+        "Q min-var": quarters_in_band(card, "min_variance"),
+    })
+    print_grid("Whole test period: realised and predicted volatility of the minimum-variance portfolio, Mahalanobis\n"
+               "   distance (1 is ideal), and the share of calendar quarters with a bias statistic between 0.8 and 1.2 (Q).",
+               whole, "{:.3f}")
+
+
+def print_backtests(runs: Mapping[str, Dict[str, Any]], periods: Mapping[str, Any]) -> None:
+    say(f"\n3. Backtest: tracking-error limit {TE_LIMIT:.0%}, industries within {GROUP_LIMIT:.0%} and names within "
+        f"{ACTIVE_LIMIT:.0%} of the benchmark, turnover cap {TURNOVER_CAP:.0%} per rebalance.")
+    for name, run in runs.items():
+        table = tracking_error_table(run["daily"], periods)
+        daily = run["daily"]
+        ir = daily["active_return"].mean() / daily["active_return"].std() * np.sqrt(ANN)
+        say(f"\n   {name}: {run['rebalances']} rebalances ({run['relaxed']} with relaxed limits, {run['failed']} failed), "
+            f"{run['written_off']} holdings written off, information ratio {ir:+.2f}, {run['seconds']:.0f}s")
+        say("   " + " " * 20 + f"{'days':>6s}{'predicted TE':>14s}{'realised TE':>13s}{'bias':>7s}")
+        for period, row in table.iterrows():
+            say("   " + f"{period:<20s}{int(row['days']):>6d}{row['predicted TE']:>14.2%}{row['realised TE']:>13.2%}"
+                f"{row['bias']:>7.2f}")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--offline", action="store_true", help="run on a simulated market (no network, about a minute)")
+    parser.add_argument("--start", default=START, help="first price date (default %(default)s)")
+    parser.add_argument("--end", default=None, help="last price date (default today)")
+    parser.add_argument("--first-forecast", default=FIRST_FORECAST, help="first forecast date (default %(default)s)")
+    parser.add_argument("--window", type=int, default=None, help="bars of the rolling covariances (default 504; 252 offline)")
+    parser.add_argument("--horizon", type=int, default=1,
+                        help="forecast horizon in bars; forecasts are then scored every HORIZON bars")
+    parser.add_argument("--tiingo-requests", type=int, default=None, help="cap on Tiingo requests in this run (0: cache only)")
+    parser.add_argument("--refresh", action="store_true", help="rebuild the panel even if today's copy is cached")
+    parser.add_argument("--skip-backtest", action="store_true")
+    parser.add_argument("--backtest-half-lives", type=float, nargs="*", default=None,
+                        help="regime half-lives to backtest (default: all)")
+    parser.add_argument("--processes", type=int, default=min(4, os.cpu_count() or 1),
+                        help="worker processes (default %(default)s)")
+    parser.add_argument("--n-dates", type=int, default=700, help="offline: days simulated")
+    parser.add_argument("--n-assets", type=int, default=80, help="offline: stocks simulated")
+    parser.add_argument("--seed", type=int, default=1, help="offline: seed")
+    args = parser.parse_args(argv)
+    started = time.time()
+    out: Dict[str, Any] = {}
+
+    if args.offline:
+        window = args.window or 252
+        panel, styles, periods = simulated_panel(args.n_dates, args.n_assets, args.seed, window)
+        dates = panel.index.get_level_values(0).unique()
+        first = dates[window]
+        say(f"Simulated market: {args.n_dates} days, {args.n_assets} stocks, volatility doubles in the period 'shock'.")
+    else:
+        window = args.window or WINDOW
+        say("Building the S&P 500 panel (cached once a day)")
+        panel, info = build_panel(args.start, args.end, args.tiingo_requests, args.refresh)
+        styles = [c for c in STYLE_CHARACTERISTICS if c in panel.columns]
+        periods, first = PERIODS, pd.Timestamp(args.first_forecast)
+        dates = panel.index.get_level_values(0).unique()
+        report = survivorship(panel, info["membership"], dates[dates.searchsorted(first) + 1])
+        print_survivorship(report, info)
+        out.update(info=info, survivorship=report)
+
+    card = scorecard(panel, styles, periods, window=window, first=first, horizon=args.horizon, processes=args.processes)
+    print_scorecard(card, list(periods))
+    out.update(panel=panel, scorecard=card)
+
+    if not args.skip_backtest:
+        wanted = args.backtest_half_lives if args.backtest_half_lives is not None else list(HALF_LIVES)
+        names = {f"regime {h:g}d": float(h) for h in wanted}
+        _BACKTEST.update(panel=panel, styles=styles, half_lives=names, window=window,
+                         first_trade=dates[dates.searchsorted(first) + 1], rebal_freq="d" if args.offline else "w")
+        try:
+            out["backtests"] = dict(_run(_backtest, list(names), args.processes))
+        finally:
+            _BACKTEST.clear()
+        print_backtests(out["backtests"], periods)
+    say(f"\nDone in {time.time() - started:.0f}s")
+    return out
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
