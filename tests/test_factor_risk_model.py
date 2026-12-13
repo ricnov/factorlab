@@ -775,6 +775,25 @@ def test_scorecard_and_adjustment_follow_a_factor_that_appears_later():
     assert card.loc[rows, "bias"].between(0.7, 1.4).all()
 
 
+def test_scorecard_by_period_scores_the_eigenfactor_portfolios_of_each_period():
+    panel = _market_with_a_late_factor("industry")
+    fitted = FactorRiskModel(**MODEL).fit(panel)
+    wide_returns, days = panel["ret"].unstack(), fitted.dates_
+    # the eigenfactor families are two portfolios wide in the first period and three in the second
+    periods = {"eight factors": (fitted.first_date(), days[149]), "nine factors": (days[150], None)}
+    card = evaluate_risk_model(fitted, wide_returns, start=fitted.first_date(), n_random=10, periods=periods)
+    assert list(card.index.get_level_values("period").unique()) == ["all", *periods]
+    for name, (first, last) in periods.items():
+        alone = evaluate_risk_model(fitted, wide_returns, start=first, end=last, n_random=10)
+        part = card.xs(name, level="period")
+        assert list(part.index) == list(alone.index) and {"eigenfactors_low", "eigenfactors_high"} <= set(part.index)
+        assert np.allclose(part.to_numpy(dtype=float), alone.to_numpy(dtype=float), rtol=1e-9, atol=0.0)
+        assert card.attrs["periods"][name]["n_dates"] == alone.attrs["n_dates"]
+    without = evaluate_risk_model(fitted, wide_returns, start=fitted.first_date(), n_random=10, periods=periods, eigenfactors=False)
+    assert not without.index.get_level_values("test").str.startswith("eigenfactors").any()
+    assert np.allclose(without.to_numpy(dtype=float), card.loc[without.index].to_numpy(dtype=float))
+
+
 def test_rolling_covariance_uses_only_the_window_up_to_the_date(wide):
     rolling = RollingCovariance(wide, estimator="covariance", window=100)
     date = wide.index[200]

@@ -71,7 +71,7 @@ the panel is cached). Twelve departed tickers were still waiting for Tiingo's ho
 
        Bias statistic, capitalization-weighted index
                                       all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d      0.97           0.95         2.23           0.69    1.15           0.90          1.74         0.83
+       factor model, regime 42d      0.97           0.95         2.23           0.69    1.15           0.89          1.74         0.83
        factor model, regime 21d      0.95           0.95         1.99           0.71    1.14           0.89          1.67         0.83
        factor model, regime 10d      0.95           0.95         1.75           0.72    1.15           0.88          1.61         0.82
        sample covariance             1.07           1.03         3.53           0.59    1.29           0.77          2.57         0.78
@@ -80,27 +80,27 @@ the panel is cached). Twelve departed tickers were still waiting for Tiingo's ho
 
        Bias statistic, minimum-variance portfolio
                                       all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d      1.02           1.00         2.54           0.90    1.09           0.95          1.54         0.83
-       factor model, regime 21d      1.01           1.00         2.30           0.92    1.09           0.94          1.47         0.83
-       factor model, regime 10d      1.00           1.00         2.05           0.93    1.10           0.94          1.40         0.82
+       factor model, regime 42d      0.98           0.96         2.45           0.85    1.05           0.91          1.49         0.79
+       factor model, regime 21d      0.97           0.96         2.22           0.88    1.05           0.90          1.43         0.79
+       factor model, regime 10d      0.96           0.95         1.98           0.89    1.06           0.90          1.35         0.79
        sample covariance           118.60          35.83       176.58          61.13   72.40          93.87        157.60       264.11
        Ledoit-Wolf                   2.76           2.62         8.42           1.91    2.89           2.79          3.70         2.07
        QIS shrinkage                 2.04           1.67         6.88           1.58    1.98           1.60          3.30         2.38
 
        QLIKE loss, random long-short portfolios (lower is better)
                                       all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d     1.434          1.415        2.137          1.457   1.382          1.401         1.641        1.428
-       factor model, regime 21d     1.422          1.409        1.857          1.440   1.372          1.397         1.640        1.427
-       factor model, regime 10d     1.408          1.399        1.634          1.413   1.361          1.390         1.649        1.426
+       factor model, regime 42d     1.434          1.415        2.141          1.457   1.382          1.401         1.641        1.428
+       factor model, regime 21d     1.422          1.409        1.860          1.440   1.373          1.397         1.640        1.427
+       factor model, regime 10d     1.408          1.399        1.636          1.414   1.362          1.390         1.649        1.426
        sample covariance            1.496          1.435        4.206          1.514   1.383          1.408         1.719        1.466
        Ledoit-Wolf                  1.491          1.434        3.980          1.519   1.383          1.408         1.715        1.461
        QIS shrinkage                1.493          1.433        4.104          1.516   1.383          1.407         1.711        1.461
 
        QLIKE loss, capitalization-weighted index (lower is better)
                                       all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d     1.844          1.924        4.406          1.792   1.372          1.601         3.773        1.806
-       factor model, regime 21d     1.805          1.899        3.670          1.729   1.362          1.593         3.602        1.793
-       factor model, regime 10d     1.767          1.874        2.963          1.672   1.362          1.587         3.400        1.771
+       factor model, regime 42d     1.844          1.924        4.406          1.792   1.372          1.601         3.772        1.806
+       factor model, regime 21d     1.805          1.899        3.671          1.729   1.362          1.593         3.602        1.793
+       factor model, regime 10d     1.767          1.874        2.964          1.672   1.362          1.587         3.400        1.771
        sample covariance            2.152          2.136       10.246          1.945   1.555          1.802         6.387        1.807
        Ledoit-Wolf                  2.166          2.148       10.972          1.913   1.576          1.794         6.705        1.783
        QIS shrinkage                2.162          2.144       10.635          1.930   1.581          1.789         6.722        1.789
@@ -108,9 +108,9 @@ the panel is cached). Twelve departed tickers were still waiting for Tiingo's ho
        Whole test period: realised and predicted volatility of the minimum-variance portfolio, Mahalanobis
        distance (1 is ideal), and the share of calendar quarters with a bias statistic between 0.8 and 1.2 (Q).
                                    min-var realised  min-var predicted  Mahalanobis  Q long-short  Q index  Q min-var
-       factor model, regime 42d               0.122              0.123        1.088         0.932    0.386      0.636
-       factor model, regime 21d               0.122              0.124        1.087         0.955    0.455      0.636
-       factor model, regime 10d               0.122              0.123        1.087         0.977    0.455      0.659
+       factor model, regime 42d               0.122              0.129        1.086         0.932    0.386      0.568
+       factor model, regime 21d               0.122              0.129        1.085         0.955    0.455      0.568
+       factor model, regime 10d               0.122              0.128        1.085         0.977    0.455      0.614
        sample covariance                      0.697              0.011      127.888         0.795    0.227      0.000
        Ledoit-Wolf                            0.128              0.049        2.751         0.795    0.227      0.000
        QIS shrinkage                          0.121              0.061        1.355         0.795    0.227      0.091
@@ -118,42 +118,42 @@ the panel is cached). Twelve departed tickers were still waiting for Tiingo's ho
     3. Backtest: tracking-error limit 3%, industries within 3% and names within 1% of the benchmark, turnover cap 10% per
     rebalance.
 
-       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.10
+       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.09
+                             days  predicted TE  realised TE   bias
+       all                   2751         2.95%        2.97%   1.00
+       2016-Feb 2020         1039         2.85%        2.81%   0.99
+       Covid crash             50         3.23%        4.18%   1.24
+       May 2020-2021          422         3.02%        3.09%   1.02
+       2022                   251         2.99%        2.89%   0.96
+       2023-Mar 2025          562         2.98%        3.08%   1.03
+       Tariff shock            42         2.96%        3.08%   1.07
+       Jun 2025 on            385         3.00%        2.86%   0.96
+
+       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.04
                              days  predicted TE  realised TE   bias
        all                   2751         2.94%        2.98%   1.01
-       2016-Feb 2020         1039         2.85%        2.81%   0.99
-       Covid crash             50         3.24%        4.23%   1.26
-       May 2020-2021          422         3.02%        3.11%   1.03
-       2022                   251         2.99%        2.91%   0.97
-       2023-Mar 2025          562         2.98%        3.10%   1.03
-       Tariff shock            42         2.97%        3.14%   1.09
-       Jun 2025 on            385         3.00%        2.89%   0.97
+       2016-Feb 2020         1039         2.83%        2.80%   0.99
+       Covid crash             50         3.25%        3.46%   1.04
+       May 2020-2021          422         3.02%        3.25%   1.07
+       2022                   251         2.99%        2.89%   0.97
+       2023-Mar 2025          562         2.98%        3.09%   1.03
+       Tariff shock            42         2.96%        3.11%   1.09
+       Jun 2025 on            385         3.00%        2.86%   0.96
 
-       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.06
+       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.03
                              days  predicted TE  realised TE   bias
-       all                   2751         2.94%        2.99%   1.02
-       2016-Feb 2020         1039         2.83%        2.81%   1.00
-       Covid crash             50         3.26%        3.46%   1.04
-       May 2020-2021          422         3.02%        3.27%   1.08
-       2022                   251         2.99%        2.91%   0.97
+       all                   2751         2.93%        2.98%   1.02
+       2016-Feb 2020         1039         2.81%        2.80%   1.00
+       Covid crash             50         3.24%        3.10%   0.94
+       May 2020-2021          422         3.03%        3.29%   1.09
+       2022                   251         2.99%        2.92%   0.98
        2023-Mar 2025          562         2.98%        3.10%   1.03
-       Tariff shock            42         2.96%        3.19%   1.11
+       Tariff shock            42         2.94%        3.25%   1.16
        Jun 2025 on            385         3.00%        2.89%   0.97
-
-       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.04
-                             days  predicted TE  realised TE   bias
-       all                   2751         2.93%        3.00%   1.02
-       2016-Feb 2020         1039         2.80%        2.81%   1.01
-       Covid crash             50         3.25%        3.14%   0.95
-       May 2020-2021          422         3.03%        3.31%   1.09
-       2022                   251         2.99%        2.94%   0.99
-       2023-Mar 2025          562         2.98%        3.11%   1.03
-       Tariff shock            42         2.95%        3.33%   1.19
-       Jun 2025 on            385         3.00%        2.91%   0.98
 
 What it shows, in short (the full reading is in README section 7.5):
 
-- The factor model is calibrated in calm markets on every test, the minimum-variance portfolio included (1.00).
+- The factor model is calibrated in calm markets on every test, the minimum-variance portfolio included (0.96).
   The rolling covariances are not: with 490 stocks and 504 days they under-predict the risk of the portfolio
   optimized on them by a factor 2 to 3, and the sample covariance is unusable.
 - No forecast is calibrated through a crash. The figure pooled over eleven years hides it: 0.97 for the index
