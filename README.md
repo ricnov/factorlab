@@ -826,35 +826,35 @@ Bias statistic by period, about 490 stocks per date. 1.00 is calibrated; above 1
 
 | Test portfolio | Risk forecast | All | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cap-weighted index | `FactorRiskModel` (default, 42 days) | 0.97 | 0.95 | 2.23 | 0.69 | 1.15 | 0.90 | 1.74 | 0.83 |
+| Cap-weighted index | `FactorRiskModel` (default, 42 days) | 0.97 | 0.95 | 2.23 | 0.69 | 1.15 | 0.89 | 1.74 | 0.83 |
 |  | `regime_half_life=21` | 0.95 | 0.95 | 1.99 | 0.71 | 1.14 | 0.89 | 1.67 | 0.83 |
 |  | `regime_half_life=10` | 0.95 | 0.95 | 1.75 | 0.72 | 1.15 | 0.88 | 1.61 | 0.82 |
 |  | Ledoit-Wolf, 504 days | 1.09 | 1.06 | 3.64 | 0.61 | 1.31 | 0.78 | 2.65 | 0.81 |
 |  | QIS shrinkage, 504 days | 1.09 | 1.06 | 3.59 | 0.60 | 1.32 | 0.79 | 2.65 | 0.80 |
-| Random long-short | `FactorRiskModel` (default, 42 days) | 1.06 | 1.08 | 1.51 | 0.95 | 1.04 | 1.06 | 1.05 | 1.06 |
-|  | `regime_half_life=21` | 1.06 | 1.08 | 1.33 | 0.98 | 1.03 | 1.06 | 1.04 | 1.06 |
-|  | `regime_half_life=10` | 1.06 | 1.09 | 1.18 | 1.00 | 1.03 | 1.05 | 1.05 | 1.07 |
-|  | Ledoit-Wolf, 504 days | 1.05 | 1.04 | 2.24 | 0.91 | 0.97 | 0.99 | 1.18 | 1.12 |
-|  | QIS shrinkage, 504 days | 1.05 | 1.03 | 2.27 | 0.92 | 0.97 | 0.99 | 1.18 | 1.12 |
-| Minimum variance | `FactorRiskModel` (default, 42 days) | 1.02 | 1.00 | 2.54 | 0.90 | 1.09 | 0.95 | 1.54 | 0.83 |
+| Random long-short | `FactorRiskModel` (default, 42 days) | 1.06 | 1.08 | 1.55 | 0.93 | 1.04 | 1.06 | 1.02 | 1.04 |
+|  | `regime_half_life=21` | 1.05 | 1.08 | 1.37 | 0.96 | 1.03 | 1.05 | 1.00 | 1.05 |
+|  | `regime_half_life=10` | 1.06 | 1.08 | 1.20 | 0.98 | 1.03 | 1.05 | 1.01 | 1.05 |
+|  | Ledoit-Wolf, 504 days | 1.06 | 1.03 | 2.30 | 0.89 | 0.99 | 1.00 | 1.15 | 1.12 |
+|  | QIS shrinkage, 504 days | 1.06 | 1.03 | 2.34 | 0.90 | 0.99 | 1.00 | 1.15 | 1.12 |
+| Minimum variance | `FactorRiskModel` (default, 42 days) | 1.02 | 1.00 | 2.55 | 0.90 | 1.09 | 0.95 | 1.54 | 0.83 |
 |  | `regime_half_life=21` | 1.01 | 1.00 | 2.30 | 0.92 | 1.09 | 0.94 | 1.47 | 0.83 |
 |  | `regime_half_life=10` | 1.00 | 1.00 | 2.05 | 0.93 | 1.10 | 0.94 | 1.40 | 0.82 |
-|  | Ledoit-Wolf, 504 days | 2.76 | 2.62 | 8.42 | 1.91 | 2.89 | 2.79 | 3.70 | 2.07 |
-|  | QIS shrinkage, 504 days | 2.04 | 1.67 | 6.88 | 1.58 | 1.98 | 1.60 | 3.30 | 2.38 |
+|  | Ledoit-Wolf, 504 days | 2.78 | 2.65 | 8.46 | 1.91 | 2.92 | 2.79 | 3.70 | 2.07 |
+|  | QIS shrinkage, 504 days | 2.05 | 1.68 | 6.93 | 1.59 | 2.01 | 1.62 | 3.30 | 2.38 |
 
 Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 
 | Realised tracking error (limit 3%) | All | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| default, 42 days | 2.98% | 2.81% | 4.23% | 3.11% | 2.91% | 3.10% | 3.14% | 2.89% |
-| `regime_half_life=21` | 2.99% | 2.81% | 3.46% | 3.27% | 2.91% | 3.10% | 3.19% | 2.89% |
-| `regime_half_life=10` | 3.00% | 2.81% | 3.14% | 3.31% | 2.94% | 3.11% | 3.33% | 2.91% |
+| default, 42 days | 2.98% | 2.80% | 4.22% | 3.11% | 2.89% | 3.09% | 3.14% | 2.89% |
+| `regime_half_life=21` | 2.99% | 2.80% | 3.48% | 3.27% | 2.89% | 3.10% | 3.19% | 2.89% |
+| `regime_half_life=10` | 2.99% | 2.79% | 3.16% | 3.32% | 2.92% | 3.11% | 3.34% | 2.91% |
 
-- **Calm markets.** The factor model is calibrated on every test, the minimum-variance portfolio included. The rolling covariances under-predict the risk of the portfolio optimized on them by a factor 1.6 to 2.9 in every period: 490 stocks and 504 days leave too few observations per parameter (the sample covariance is not shown; its figure is above 35). The factor model's minimum-variance portfolio has a predicted volatility of 12.3% and a realised one of 12.2%; Ledoit-Wolf predicts 4.9% and realises 12.8%.
-- **Crashes.** No forecast is calibrated through one. In the Covid crash the default model under-predicted the risk of the index 2.2 times and the rolling windows 3.6 times, and in the twenty months after it the same forecasts were 30% to 40% too high. The 0.97 over eleven years is the average of those errors, which is why the scorecard is read by period.
-- **`regime_half_life`.** 21 or 10 days instead of the default 42 is better or equal in every period on one-day forecasts, and in the backtest the Covid crash runs at 3.5% or 3.1% instead of 4.2% against the 3% limit, at no cost in calm periods. At a 21-day horizon the gain in the crash remains and 10 days costs 0.01 to 0.03 of QLIKE in calm periods. On this evidence 21 is the better setting for daily to weekly horizons; the library default is still 42.
-- **What the adjustment cannot do.** It is one multiple for all factors. Long-short portfolios, where the market cancels, come out at 1.2 to 1.5 in the crash; the index, which is almost only the market factor, at 1.8 to 2.2, and it stays over-predicted afterwards whatever the half-life. A separate adjustment for the market factor is the natural next step.
-- **Survivorship.** Since 2016, 98.5% of the member-days of the index have a price (95.2% in 2016, 99% and more from 2020); 32 of the 221 companies that left the index have none, 12 of them only until Tiingo's hourly allowance has served them. The missing companies are mostly takeovers. The run prints these figures each time.
+- **Calm markets.** The factor model is calibrated on every test, the minimum-variance portfolio included. The rolling covariances under-predict the risk of the portfolio optimized on them by a factor 1.6 to 2.9 in every calm period: 490 stocks and 504 days leave too few observations per parameter (the sample covariance is not shown; its figure is above 40 in every period). The factor model's minimum-variance portfolio has a predicted volatility of 12.4% and a realised one of 12.2%; Ledoit-Wolf predicts 4.9% and realises 12.9%.
+- **Crashes.** No forecast is calibrated through one. In the Covid crash the default model under-predicted the risk of the index 2.2 times and the rolling windows 3.6 times, and in the twenty months after it realised risk was 30% to 40% below the same forecasts. The 0.97 over eleven years is the average of those errors, which is why the scorecard is read by period.
+- **`regime_half_life`.** 21 or 10 days instead of the default 42 is better in every period on one-day forecasts. In the backtest the Covid crash runs at 3.5% or 3.2% instead of 4.2% against the 3% limit, and the twenty months after it at 3.3% instead of 3.1%. At a 21-day horizon (131 forecasts) 21 days and 42 are equal overall on long-short portfolios: 21 gains in the crash and costs 0.005 to 0.02 of QLIKE in calm periods, where 10 days costs 0.02 to 0.05. On this evidence 21 is the better setting for daily to weekly horizons; the library default is still 42.
+- **What the adjustment cannot do.** It is one multiple for all factors. Long-short portfolios, where the market cancels, come out at 1.20 to 1.55 in the crash; the index, which is almost only the market factor, at 1.75 to 2.23, and it stays over-predicted afterwards whatever the half-life. A separate adjustment for the market factor is the natural next step.
+- **Survivorship.** Since 2016, 99.0% of the member-days of the index have a price (96.2% in 2016, 99.4% and more from 2020). 24 of the 221 companies that left the index have none at any free source: 20 takeovers or mergers and 4 dropped after their value collapsed (DO, ESV, FTR, MNK); 35 more lack part of their member days. The run prints these figures each time.
 
 ---
 
