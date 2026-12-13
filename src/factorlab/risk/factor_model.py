@@ -274,7 +274,10 @@ class FactorRiskModel:
         A shorter half-life follows a change in the level of volatility
         sooner and is noisier in calm markets; compare settings with
         :func:`~factorlab.risk.evaluation.evaluate_risk_model` over calm and
-        stressed periods separately.
+        stressed periods separately. The default of 21 bars (42 until
+        December 2026) was chosen on S&P 500 stocks, 2016 to 2026: against 42
+        it was better in every period on one-day forecasts and equal overall
+        at a one-month horizon (``examples/factor_risk_model_real_prices.py``).
     eigen_adjust : bool
         Apply the eigenfactor adjustment. Sampling error spreads the
         eigenvalues of an estimated correlation matrix: the combinations of
@@ -293,9 +296,10 @@ class FactorRiskModel:
     eigen_scale : float
         Share of the simulated bias that is applied: 0 switches the adjustment
         off, 1 applies it as simulated. Real returns are neither normal nor
-        stationary, so the simulation tends to understate the bias (USE4
-        reports that 1.4 removed it fully on US equities). Values above 1
-        amplify only the corrections that add risk.
+        stationary, so the simulation tends to understate the bias: the USE4
+        notes report that 1.4 removed it fully for eigenfactors of US
+        equities, and USE4 itself applies the simulated bias unscaled.
+        Values above 1 amplify only the corrections that add risk.
     eigen_simulations : int
         Simulated histories per refresh.
     eigen_refresh : int
@@ -365,7 +369,7 @@ class FactorRiskModel:
         specific_min_obs: int = 60,
         specific_shrinkage: float = 0.1,
         dof_adjust: bool = True,
-        regime_half_life: Optional[float] = 42.0,
+        regime_half_life: Optional[float] = 21.0,
         eigen_adjust: bool = True,
         eigen_scale: float = 1.0,
         eigen_simulations: int = 50,

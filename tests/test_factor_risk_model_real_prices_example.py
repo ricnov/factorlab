@@ -58,7 +58,7 @@ def test_scorecard_has_every_model_period_and_test(example, run):
 
 
 def test_periods_show_what_the_pooled_figure_hides(example, run):
-    # 20 seeds of this configuration, default half-life: 1.23 to 1.38 in the shock, 0.59 to 0.69 after it.
+    # 20 seeds of this configuration, 42-day half-life: 1.23 to 1.38 in the shock, 0.59 to 0.69 after it.
     # With 10 days: 0.77 to 0.93 after the shock, closer to 1 on every seed.
     bias = example.by_period(run["scorecard"], "random_long_short", "bias", ["calm", "shock", "after"])
     slow, fast = bias.loc["factor model, regime 42d"], bias.loc["factor model, regime 10d"]

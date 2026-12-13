@@ -30,8 +30,8 @@ Result of the default run (760 days, 150 stocks, seed 1, 504-day window; about 1
 
                                  random long-short portfolios    minimum-variance portfolio        whole test period
                                      all   calm  shock  after       all   calm  shock  after     min-var vol  Mahalanobis
-    factor model                    0.98   1.01   1.25   0.69      0.96   0.97   1.26   0.66           21.3%         0.98
-    factor model, 10-day regime     1.00   1.01   1.06   0.92      0.96   0.97   1.06   0.86           21.3%         1.00
+    factor model                    0.98   1.01   1.15   0.79      0.96   0.98   1.16   0.78           21.1%         0.97
+    factor model, 10-day regime     1.00   1.01   1.06   0.92      0.97   0.98   1.07   0.90           21.1%         1.00
     sample                          1.23   1.01   1.82   0.87      1.86   1.46   2.90   1.24           26.7%         2.34
     Ledoit-Wolf                     1.22   1.01   1.80   0.86      1.73   1.38   2.67   1.15           24.5%         1.90
     QIS shrinkage                   1.22   1.00   1.81   0.86      1.61   1.28   2.48   1.10           23.7%         1.58
@@ -41,7 +41,7 @@ Result of the default run (760 days, 150 stocks, seed 1, 504-day window; about 1
 
                                           true tracking error         realised         expected    expected
                                           all   calm  shock  after          TE    active return          IR
-    factor risk model                    4.0%   4.1%   5.2%   2.8%        3.9%            12.1%        3.00
+    factor risk model                    4.0%   4.1%   4.8%   3.2%        3.9%            12.1%        3.02
     factor risk model, 10-day regime     4.1%   4.1%   4.5%   3.7%        4.0%            12.1%        2.99
     Ledoit-Wolf covariance               5.1%   4.1%   7.6%   3.6%        4.8%            13.0%        2.56
 
@@ -52,19 +52,21 @@ What it shows:
   a 150 x 150 matrix estimated from 504 days is too optimistic about the portfolio that is optimized on it
   (for the sample covariance theory gives 1 / (1 - 150/504) = 1.42). The factor model's minimum-variance
   portfolio is also the least risky: 21% against 24% to 27%.
-- Shock. Every forecast is too low. The factor model adapts within weeks and under-predicts by 25%; the
+- Shock. Every forecast is too low. The factor model adapts within weeks and under-predicts by 15%; the
   rolling windows hardly move and under-predict by 80%. After the shock the factor model stays too high
-  for a while (0.69). Its 0.98 for the whole period is the average of the two errors, not a sign that it
+  for a while (0.79). Its 0.98 for the whole period is the average of the two errors, not a sign that it
   was right throughout. The faster reaction comes from the exponential weights and the regime adjustment,
   not from the factor structure.
-- `regime_half_life` is the lever. With 10 days instead of the default 42 the bias statistic is 1.06 in the
-  shock and 0.92 after it, at no visible cost in the calm period. This shock is a clean step in the level
-  of every volatility, the case the adjustment is built for. Real volatility moves less cleanly, so compare
-  the two settings with the scorecard on real prices before changing the default.
+- `regime_half_life` is the lever. With 10 days instead of the default 21 the bias statistic is 1.06 in the
+  shock and 0.92 after it, at no visible cost in the calm period; with 42 days, the default until December
+  2026, it is 1.25 and 0.69. This shock is a clean step in the level of every volatility, the case the
+  adjustment is built for. Real volatility moves less cleanly: on real S&P 500 prices 10 days loses
+  accuracy at a one-month horizon in calm periods, which is why the default is 21 and not 10
+  (`examples/factor_risk_model_real_prices.py`).
 - Backtest. In the calm period all three portfolios run at the limit (4.1%): the signal and the limits
   shape the portfolio, the choice of covariance matters little. In the shock the Ledoit-Wolf portfolio
-  runs at 7.6%, the factor model at 5.2%, or 4.5% with the faster regime adjustment. After the shock the
-  default model leaves risk budget unused (2.8%).
+  runs at 7.6%, the factor model at 4.8%, or 4.5% with the faster regime adjustment. After the shock the
+  default model leaves risk budget unused (3.2%).
 - Speed. A rebalance takes about 40 ms with the factor form of the risk and about 250 ms with the dense
   covariance.
 
@@ -88,7 +90,7 @@ from factorlab.strategy.strategy import Strategy
 
 ANN, IC = 252, 0.05
 TRACKING_ERROR, GROUP_LIMIT, ACTIVE_LIMIT, TURNOVER_CAP = 0.04, 0.02, 0.03, 0.10
-FAST_REGIME = 10.0          # half-life, in days, of a faster volatility regime adjustment (the default is 42)
+FAST_REGIME = 10.0          # half-life, in days, of a faster volatility regime adjustment (the default is 21)
 FAST = f"{FAST_REGIME:.0f}-day regime"
 PERIODS = ("all", "calm", "shock", "after")
 TESTS = {"random_long_short": "random L/S", "min_variance": "min-var"}

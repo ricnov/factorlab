@@ -257,7 +257,7 @@ A characteristic-based cross-sectional risk model written inside FactorLab, with
 | **Factor covariance** | Exponentially weighted with separate half-lives for volatilities and correlations (`vol_half_life`, `corr_half_life`), optional Newey-West lags (`nw_lags`) and correlation shrinkage (`shrinkage`), corrected for the sampling error of the estimated factor returns, $\operatorname{Var}(\hat{\mathbf{f}}) = \mathbf{F} + \mathbb{E}[\mathbf{P}\mathbf{D}\mathbf{P}^{\top}]$ (**Paleologo 2025**). The correction is bounded in every direction: no factor and no combination of factors keeps less than 10% of the variance of its estimated returns. |
 | **Eigenfactor adjustment** | Sampling error spreads the eigenvalues of estimated correlations, so the combinations of factors that look safest are riskier than predicted, and an optimizer loads on those. The bias of each eigenvalue is measured by simulating the model's own estimator (**Menchero, Wang & Orr 2012**, USE4), the eigenvalues are rescaled and the eigenvectors kept. It acts on the correlations only, so the volatility forecast of every single factor is unchanged (`eigen_adjust`, on by default; `eigen_scale`, `eigen_simulations`, `eigen_refresh`, `random_state`). |
 | **Specific risk** | Exponentially weighted, corrected for the degrees of freedom the regression uses, blended with a cross-sectional estimate for short histories and shrunk towards the mean of the size decile. |
-| **Regime adjustment** | Both parts are rescaled by the recent ratio of realised to predicted cross-sectional variance, the volatility regime adjustment of USE4 (`regime_half_life`, 42 bars by default; a shorter value reacts faster to a volatility shock). |
+| **Regime adjustment** | Both parts are rescaled by the recent ratio of realised to predicted cross-sectional variance, the volatility regime adjustment of USE4 (`regime_half_life`, 21 bars by default; a shorter value reacts faster to a volatility shock and is noisier in calm markets). |
 | **Factors that start late** | A new industry label, or a style that needs a year of prices, has no history when it appears. From the day assets load on it, the factor has the median variance of the established factors of its group and no correlation with the others; its own estimates take over linearly over its first `min_history` returns (60 by default). Until then it stays out of the regime adjustment and of the eigenfactor adjustment. |
 | **Universe** | `universe_col` (for example the `in_universe` flag of the free data layer) restricts the regressions. Assets outside it still get exposures and forecasts; names that left the panel get none. |
 
@@ -827,8 +827,8 @@ Default run. The bias statistic is 1.00 for a calibrated forecast and above 1 wh
 
 | Risk forecast | Min-var bias, calm | L/S bias, calm | L/S bias, shock | L/S bias, after | True TE, calm | True TE, shock | True TE, after |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `FactorRiskModel` | 0.97 | 1.01 | 1.25 | 0.69 | 4.1% | 5.2% | 2.8% |
-| `FactorRiskModel(regime_half_life=10)` | 0.97 | 1.01 | 1.06 | 0.92 | 4.1% | 4.5% | 3.7% |
+| `FactorRiskModel` | 0.98 | 1.01 | 1.15 | 0.79 | 4.1% | 4.8% | 3.2% |
+| `FactorRiskModel(regime_half_life=10)` | 0.98 | 1.01 | 1.06 | 0.92 | 4.1% | 4.5% | 3.7% |
 | Sample covariance, 504 days | 1.46 | 1.01 | 1.82 | 0.87 | | | |
 | Ledoit-Wolf, 504 days | 1.38 | 1.01 | 1.80 | 0.86 | 4.1% | 7.6% | 3.6% |
 | QIS shrinkage, 504 days | 1.28 | 1.00 | 1.81 | 0.86 | | | |
@@ -848,36 +848,36 @@ Bias statistic by period, about 490 stocks per date. 1.00 is calibrated; above 1
 
 | Test portfolio | Risk forecast | All | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Cap-weighted index | `FactorRiskModel` (default, 42 days) | 0.97 | 0.95 | 2.23 | 0.69 | 1.15 | 0.89 | 1.74 | 0.83 |
-|  | `regime_half_life=21` | 0.95 | 0.95 | 1.99 | 0.71 | 1.14 | 0.89 | 1.67 | 0.83 |
+| Cap-weighted index | `regime_half_life=42` | 0.97 | 0.95 | 2.23 | 0.69 | 1.15 | 0.89 | 1.74 | 0.83 |
+|  | `regime_half_life=21` (default) | 0.95 | 0.95 | 1.99 | 0.71 | 1.14 | 0.89 | 1.67 | 0.83 |
 |  | `regime_half_life=10` | 0.95 | 0.95 | 1.75 | 0.72 | 1.15 | 0.88 | 1.61 | 0.82 |
 |  | Ledoit-Wolf, 504 days | 1.09 | 1.06 | 3.64 | 0.61 | 1.31 | 0.78 | 2.65 | 0.81 |
 |  | QIS shrinkage, 504 days | 1.09 | 1.06 | 3.59 | 0.60 | 1.32 | 0.79 | 2.65 | 0.80 |
-| Random long-short | `FactorRiskModel` (default, 42 days) | 1.06 | 1.08 | 1.51 | 0.95 | 1.04 | 1.06 | 1.05 | 1.06 |
-|  | `regime_half_life=21` | 1.06 | 1.08 | 1.33 | 0.98 | 1.03 | 1.06 | 1.04 | 1.06 |
-|  | `regime_half_life=10` | 1.06 | 1.09 | 1.18 | 1.00 | 1.03 | 1.05 | 1.05 | 1.07 |
-|  | Ledoit-Wolf, 504 days | 1.05 | 1.04 | 2.24 | 0.91 | 0.97 | 0.99 | 1.18 | 1.12 |
-|  | QIS shrinkage, 504 days | 1.05 | 1.03 | 2.27 | 0.92 | 0.97 | 0.99 | 1.18 | 1.12 |
-| Minimum variance | `FactorRiskModel` (default, 42 days) | 0.98 | 0.96 | 2.45 | 0.85 | 1.05 | 0.91 | 1.49 | 0.79 |
-|  | `regime_half_life=21` | 0.97 | 0.96 | 2.22 | 0.88 | 1.05 | 0.90 | 1.43 | 0.79 |
-|  | `regime_half_life=10` | 0.96 | 0.95 | 1.98 | 0.89 | 1.06 | 0.90 | 1.35 | 0.79 |
-|  | Ledoit-Wolf, 504 days | 2.76 | 2.62 | 8.42 | 1.91 | 2.89 | 2.79 | 3.70 | 2.07 |
-|  | QIS shrinkage, 504 days | 2.04 | 1.67 | 6.88 | 1.58 | 1.98 | 1.60 | 3.30 | 2.38 |
+| Random long-short | `regime_half_life=42` | 1.06 | 1.08 | 1.55 | 0.93 | 1.04 | 1.06 | 1.02 | 1.04 |
+|  | `regime_half_life=21` (default) | 1.05 | 1.08 | 1.37 | 0.96 | 1.03 | 1.05 | 1.00 | 1.05 |
+|  | `regime_half_life=10` | 1.06 | 1.08 | 1.20 | 0.98 | 1.03 | 1.05 | 1.01 | 1.05 |
+|  | Ledoit-Wolf, 504 days | 1.06 | 1.03 | 2.30 | 0.89 | 0.99 | 1.00 | 1.15 | 1.12 |
+|  | QIS shrinkage, 504 days | 1.06 | 1.03 | 2.34 | 0.90 | 0.99 | 1.00 | 1.15 | 1.12 |
+| Minimum variance | `regime_half_life=42` | 1.02 | 1.00 | 2.55 | 0.90 | 1.09 | 0.95 | 1.54 | 0.83 |
+|  | `regime_half_life=21` (default) | 1.01 | 1.00 | 2.30 | 0.92 | 1.09 | 0.94 | 1.47 | 0.83 |
+|  | `regime_half_life=10` | 1.00 | 1.00 | 2.05 | 0.93 | 1.10 | 0.94 | 1.40 | 0.82 |
+|  | Ledoit-Wolf, 504 days | 2.78 | 2.65 | 8.46 | 1.91 | 2.92 | 2.79 | 3.70 | 2.07 |
+|  | QIS shrinkage, 504 days | 2.05 | 1.68 | 6.93 | 1.59 | 2.01 | 1.62 | 3.30 | 2.38 |
 
 Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 
 | Realised tracking error (limit 3%) | All | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| default, 42 days | 2.97% | 2.81% | 4.18% | 3.09% | 2.89% | 3.08% | 3.08% | 2.86% |
-| `regime_half_life=21` | 2.98% | 2.80% | 3.46% | 3.25% | 2.89% | 3.09% | 3.11% | 2.86% |
-| `regime_half_life=10` | 2.98% | 2.80% | 3.10% | 3.29% | 2.92% | 3.10% | 3.25% | 2.89% |
+| `regime_half_life=42` | 2.98% | 2.80% | 4.22% | 3.11% | 2.89% | 3.09% | 3.14% | 2.89% |
+| `regime_half_life=21` (default) | 2.99% | 2.80% | 3.48% | 3.27% | 2.89% | 3.10% | 3.19% | 2.89% |
+| `regime_half_life=10` | 2.99% | 2.79% | 3.16% | 3.32% | 2.92% | 3.11% | 3.34% | 2.91% |
 
-- **Calm markets.** The factor model is calibrated on every test, the minimum-variance portfolio included. The rolling covariances under-predict the risk of the portfolio optimized on them by a factor 1.6 to 2.9 in every period: 490 stocks and 504 days leave too few observations per parameter (the sample covariance is not shown; its figure is above 35). The factor model's minimum-variance portfolio has a predicted volatility of 12.9% and a realised one of 12.2%; Ledoit-Wolf predicts 4.9% and realises 12.8%.
-- **Crashes.** No forecast is calibrated through one. In the Covid crash the default model under-predicted the risk of the index 2.2 times and the rolling windows 3.6 times, and in the twenty months after it the same forecasts were 30% to 40% too high. The 0.97 over eleven years is the average of those errors, which is why the scorecard is read by period.
-- **`regime_half_life`.** 21 or 10 days instead of the default 42 is better or equal in every period on one-day forecasts, and in the backtest the Covid crash runs at 3.5% or 3.1% instead of 4.2% against the 3% limit, at no cost in calm periods. At a 21-day horizon the gain in the crash remains and 10 days costs 0.01 to 0.03 of QLIKE in calm periods. On this evidence 21 is the better setting for daily to weekly horizons; the library default is still 42.
-- **What the adjustment cannot do.** It is one multiple for all factors. Long-short portfolios, where the market cancels, come out at 1.2 to 1.5 in the crash; the index, which is almost only the market factor, at 1.8 to 2.2, and it stays over-predicted afterwards whatever the half-life. A separate adjustment for the market factor is the natural next step.
+- **Calm markets.** The factor model is calibrated on every test, the minimum-variance portfolio included. The rolling covariances under-predict the risk of the portfolio optimized on them by a factor 1.6 to 2.9 in every calm period: 490 stocks and 504 days leave too few observations per parameter (the sample covariance is not shown; its figure is above 40 in every period). The factor model's minimum-variance portfolio has a predicted volatility of 12.4% and a realised one of 12.2%; Ledoit-Wolf predicts 4.9% and realises 12.9%.
+- **Crashes.** No forecast is calibrated through one. In the Covid crash the factor model with a 42-day half-life under-predicted the risk of the index 2.2 times and the rolling windows 3.6 times, and in the twenty months after it realised risk was 30% to 40% below the same forecasts. The 0.97 over eleven years is the average of those errors, which is why the scorecard is read by period.
+- **`regime_half_life`.** 21 or 10 days instead of 42, the default when this was run, is better in every period on one-day forecasts. In the backtest the Covid crash runs at 3.5% or 3.2% instead of 4.2% against the 3% limit, and the twenty months after it at 3.3% instead of 3.1%. At a 21-day horizon (131 forecasts) 21 days and 42 are equal overall on long-short portfolios: 21 gains in the crash and costs 0.005 to 0.02 of QLIKE in calm periods, where 10 days costs 0.02 to 0.05. On this evidence 21 is the better setting for daily to weekly horizons, and it is the library default since this run.
+- **What the adjustment cannot do.** It is one multiple for all factors. Long-short portfolios, where the market cancels, come out at 1.20 to 1.55 in the crash; the index, which is almost only the market factor, at 1.75 to 2.23, and it stays over-predicted afterwards whatever the half-life. A separate adjustment for the market factor is the natural next step.
 - **Eigenfactor adjustment.** With three to fourteen years of history it moves only the minimum-variance rows: 1.02 without it and 0.98 with it over the whole test, 1.00 and 0.96 in the calm years, 2.54 and 2.45 in the Covid crash. The realised tracking error of the backtest is equal or up to 0.06 percentage points lower in every period. It earns its place while a model is young (section 5.7): in the first year of forecasts the same portfolio is under-predicted by about a fifth without it.
-- **Survivorship.** Since 2016, 98.5% of the member-days of the index have a price (95.2% in 2016, 99% and more from 2020); 32 of the 221 companies that left the index have none, 12 of them only until Tiingo's hourly allowance has served them. The missing companies are mostly takeovers. The run prints these figures each time.
+- **Survivorship.** Since 2016, 99.0% of the member-days of the index have a price (96.2% in 2016, 99.4% and more from 2020). 24 of the 221 companies that left the index have none at any free source: 20 takeovers or mergers and 4 dropped after their value collapsed (DO, ESV, FTR, MNK); 35 more lack part of their member days. The run prints these figures each time.
 
 ---
 
