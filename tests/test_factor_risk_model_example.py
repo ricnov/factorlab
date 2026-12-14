@@ -3,7 +3,8 @@ Smoke test of ``examples/factor_risk_model_calibration.py`` on a small simulated
 
 The example is the one place where the simulator, the factor risk model, the scorecard, the constrained
 optimizer and the backtest engine run together, so this guards the whole chain. The thresholds were
-checked on 20 seeds of this configuration.
+checked on seeds 1 to 20 of this configuration with the model's defaults (21-day regime half-life,
+eigenfactor adjustment on); the ranges in the comments are from those runs.
 """
 from __future__ import annotations
 
@@ -54,9 +55,9 @@ def test_scorecard_covers_every_model_and_period(example, run):
 def test_factor_model_wins_the_tests_an_optimizer_depends_on(run):
     card, precision = run["scorecard"], run["scorecard"].attrs["precision"]
     min_var = card[("min-var", "all")]
-    assert 0.7 < min_var["factor model"] < 1.6                          # 20 seeds: 0.98 to 1.39
+    assert 0.7 < min_var["factor model"] < 1.6                          # 20 seeds: 0.89 to 1.28
     assert min_var["factor model"] < min_var["sample"] - 0.3            # sample covariance: 1.82 to 2.53
-    assert precision.loc["factor model", "Mahalanobis mean"] < 1.4      # 1.02 to 1.19, the ideal is 1
+    assert precision.loc["factor model", "Mahalanobis mean"] < 1.4      # 0.95 to 1.09, the ideal is 1
     assert precision.loc["sample", "Mahalanobis mean"] > 2.0            # 2.49 to 2.81
 
     # every forecast lags the shock: the bias statistic is highest while volatility is doubled
@@ -67,7 +68,7 @@ def test_factor_model_wins_the_tests_an_optimizer_depends_on(run):
 
 def test_faster_regime_adjustment_reacts_sooner_to_the_shock(example, run):
     shock = run["scorecard"][("random L/S", "shock")]
-    assert 1.0 < shock[f"factor model, {example.FAST}"] < shock["factor model"]     # 20 seeds: 1.16 to 1.31 against 1.35 to 1.49
+    assert 1.0 < shock[f"factor model, {example.FAST}"] < shock["factor model"]     # 20 seeds: 1.16 to 1.31 against 1.27 to 1.41
 
     true_te = run["backtests"]["true TE shock"]
     assert true_te[f"factor risk model, {example.FAST}"] < true_te["factor risk model"]
@@ -82,8 +83,8 @@ def test_backtest_keeps_the_risk_budget_with_the_factor_model(example, run):
 
     model, rolling = table.loc["factor risk model"], table.loc["Ledoit-Wolf covariance"]
     limit = example.TRACKING_ERROR
-    assert 0.85 * limit < model["true TE all"] < 1.25 * limit           # 20 seeds: 3.96% to 4.54% for a 4% limit
-    assert model["true TE all"] < rolling["true TE all"]                # lower by 0.24 to 0.67 points
+    assert 0.85 * limit < model["true TE all"] < 1.25 * limit           # 20 seeds: 3.9% to 4.4% for a 4% limit
+    assert model["true TE all"] < rolling["true TE all"]                # lower by 0.41 to 0.78 points
     assert model["true TE shock"] > model["true TE calm"]
     assert (table["turnover per day"] <= example.TURNOVER_CAP + 1e-3).all()
     assert (table["expected active return"] > 0).all()

@@ -21,6 +21,12 @@ precision matrix:
   so its bias statistic is the hardest test.
 * **Mahalanobis distance**: ``r' S^-1 r / n`` has mean 1 and, for normal
   returns, variance ``2 / n`` when the whole covariance matrix is right.
+* **Eigenfactor portfolios** (factor models only): the model's pure factor
+  portfolios combined along the eigenvectors of its factor covariance, in
+  thirds by predicted factor risk (Menchero, Wang & Orr 2012). The lowest
+  third holds the hedged combinations of factors an optimizer prefers; a bias
+  statistic above 1 there means their risk is under-predicted even when every
+  single factor is forecast well.
 
 R-squared of the cross-sectional regressions is deliberately absent: it rises
 with every added factor, useful or not, and says nothing about the forecast.
@@ -122,6 +128,31 @@ class RollingCovariance:
         return cov.reindex(index=covered, columns=covered)
 
 
+def _eigenfactor_portfolios(model: Any, date: Any, assets: pd.Index) -> Optional[np.ndarray]:
+    """
+    Weights (portfolios x ``assets``) of the model's eigenfactor portfolios, by ascending predicted factor variance.
+
+    ``None`` when the model has no factor structure on ``date`` or when ``assets`` misses more than
+    5% of the weight of the pure factor portfolios (a test universe narrower than the estimation
+    universe): the portfolios would no longer follow the eigenvectors.
+    """
+    try:
+        pure = model.pure_factor_portfolios(date)
+        fcov = model.factor_covariance(date)
+    except (ValueError, KeyError):
+        return None
+    pure = pure.reindex(index=fcov.index)
+    kept = pure.reindex(columns=assets).fillna(0.0).to_numpy(dtype=float)
+    total = float(np.abs(pure.to_numpy(dtype=float)).sum())
+    if not total > 0.0 or float(np.abs(kept).sum()) < 0.95 * total:
+        return None
+    _, vecs = np.linalg.eigh(fcov.to_numpy(dtype=float))
+    weights = vecs.T @ kept
+    gross = np.abs(weights).sum(axis=1)
+    weights = weights[gross > 1e-8 * gross.max()]     # combinations of factors the model has no estimate for
+    return weights if len(weights) >= 3 else None
+
+
 def _covariance_of(model: Any, date: Any, assets: Sequence[Any]) -> Optional[pd.DataFrame]:
     try:
         if hasattr(model, "covariance"):
@@ -176,6 +207,7 @@ def evaluate_risk_model(
     min_assets: int = 10,
     ann_factor: int = 252,
     periods: Optional[Mapping[str, Any]] = None,
+    eigenfactors: bool = True,
 ) -> pd.DataFrame:
     """
     Score the covariance forecasts of ``model`` out of sample.
@@ -219,6 +251,14 @@ def evaluate_risk_model(
         stressed windows. Choose them by the calendar, not by the size of the
         returns: selecting dates on realised volatility makes every forecast
         look too low.
+    eigenfactors : bool
+        Score eigenfactor portfolios when ``model`` is a factor model, that is
+        when it has ``pure_factor_portfolios(date)`` and
+        ``factor_covariance(date)``. The rows ``eigenfactors_low`` and
+        ``eigenfactors_high`` hold the third of the eigenfactors with the
+        lowest and with the highest predicted factor risk. They are left out
+        on dates where the tested assets miss more than 5% of the weight of
+        the pure factor portfolios.
 
     Returns
     -------
@@ -268,6 +308,11 @@ def evaluate_risk_model(
     rr: Dict[str, list] = {k: [] for k in single}
     fam_r: Dict[str, list] = {"random_long_only": [], "random_long_short": []}
     fam_v: Dict[str, list] = {"random_long_only": [], "random_long_short": []}
+    # eigenfactor portfolios: their number can change over time and they can be missing on some dates
+    eigen = bool(eigenfactors) and hasattr(model, "pure_factor_portfolios") and hasattr(model, "factor_covariance")
+    eig_r: Dict[str, list] = {"eigenfactors_low": [], "eigenfactors_high": []} if eigen else {}
+    eig_v: Dict[str, list] = {"eigenfactors_low": [], "eigenfactors_high": []} if eigen else {}
+    eig_when: List[int] = []
     maha, n_used = [], []
     when: Dict[str, list] = {k: [] for k in single}      # date position of each observation, per series
     fam_when: List[int] = []
@@ -335,10 +380,28 @@ def evaluate_risk_model(
             fam_v[name].append(((W @ cov) * W).sum(axis=1))
         fam_when.append(t)
 
+        we = _eigenfactor_portfolios(model, dates[t], cov_df.index) if eigen else None
+        if we is not None:
+            third = len(we) // 3
+            for name, W in (("eigenfactors_low", we[:third]), ("eigenfactors_high", we[len(we) - third:])):
+                eig_r[name].append(W @ r)
+                eig_v[name].append(((W @ cov) * W).sum(axis=1))
+            eig_when.append(t)
+
     ann = float(ann_factor) / float(horizon)
+
+    def pad(rows: list) -> np.ndarray:
+        # the number of eigenfactors can change with the number of factors the model has estimated
+        width = max(len(row) for row in rows)
+        out = np.full((len(rows), width), np.nan)
+        for i, row in enumerate(rows):
+            out[i, : len(row)] = row
+        return out
 
     def summarize(ret: np.ndarray, var: np.ndarray) -> Dict[str, float]:
         # ret, var: (n_dates, n_portfolios)
+        if np.isnan(ret).any():
+            return summarize_ragged(ret, var)
         zz = ret / np.sqrt(var)
         bias = zz.std(axis=0, ddof=1) if zz.shape[0] > 1 else np.full(zz.shape[1], np.nan)
         real = (ret ** 2).mean(axis=0)
@@ -353,12 +416,37 @@ def evaluate_risk_model(
             "n_obs": float(zz.shape[0]),
         }
 
-    order = ["equal_weight", "cap_weight", *custom, "random_long_only", "random_long_short", "min_variance"]
+    def summarize_ragged(ret: np.ndarray, var: np.ndarray) -> Dict[str, float]:
+        # the same statistics when some portfolios are missing on some dates (NaN)
+        zz = ret / np.sqrt(var)
+        count = np.isfinite(zz).sum(axis=0)
+        use = count > 1
+        bias = np.full(zz.shape[1], np.nan)
+        bias[use] = np.nanstd(zz[:, use], axis=0, ddof=1)
+        real = np.full(zz.shape[1], np.nan)
+        real[use] = np.nanmean(ret[:, use] ** 2, axis=0)
+        mse = np.full(zz.shape[1], np.nan)
+        mse[use] = np.nanmean((ret[:, use] ** 2 - var[:, use]) ** 2, axis=0) / np.where(real[use] > 0.0, real[use] ** 2, np.nan)
+        return {
+            "bias": float(np.nanmean(bias)),
+            "bias_abs_dev": float(np.nanmean(np.abs(bias - 1.0))),
+            "qlike": qlike(ret, var),
+            "mse": float(np.nanmean(mse)),
+            "predicted_vol": float(np.sqrt(np.nanmean(var) * ann)),
+            "realized_vol": float(np.sqrt(np.nanmean(real) * ann)),
+            "n_obs": float(zz.shape[0]),
+        }
+
+    order = ["equal_weight", "cap_weight", *custom, "random_long_only", "random_long_short",
+             "eigenfactors_low", "eigenfactors_high", "min_variance"]
     series = {name: (np.asarray(when[name], dtype=int), np.asarray(rr[name], dtype=float)[:, None],
                      np.asarray(pv[name], dtype=float)[:, None]) for name in single if len(z[name])}
     for name in fam_r:
         if len(fam_r[name]):
             series[name] = (np.asarray(fam_when, dtype=int), np.vstack(fam_r[name]), np.vstack(fam_v[name]))
+    for name in eig_r:
+        if len(eig_r[name]):
+            series[name] = (np.asarray(eig_when, dtype=int), pad(eig_r[name]), pad(eig_v[name]))
     maha_t, maha_v, n_v = np.asarray(maha_when, dtype=int), np.asarray(maha, dtype=float), np.asarray(n_used, dtype=float)
 
     def table(inside: Optional[np.ndarray]) -> Optional[pd.DataFrame]:
