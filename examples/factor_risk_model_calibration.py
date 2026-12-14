@@ -30,8 +30,8 @@ Result of the default run (760 days, 150 stocks, seed 1, 504-day window; about 1
 
                                  random long-short portfolios    minimum-variance portfolio        whole test period
                                      all   calm  shock  after       all   calm  shock  after     min-var vol  Mahalanobis
-    factor model                    0.98   1.01   1.15   0.79      0.96   0.98   1.16   0.78           21.1%         0.97
-    factor model, 10-day regime     1.00   1.01   1.06   0.92      0.97   0.98   1.07   0.90           21.1%         1.00
+    factor model                    0.98   1.01   1.15   0.79      0.95   0.97   1.15   0.75           21.3%         0.96
+    factor model, 10-day regime     1.00   1.01   1.06   0.92      0.96   0.97   1.06   0.86           21.3%         1.00
     sample                          1.23   1.01   1.82   0.87      1.86   1.46   2.90   1.24           26.7%         2.34
     Ledoit-Wolf                     1.22   1.01   1.80   0.86      1.73   1.38   2.67   1.15           24.5%         1.90
     QIS shrinkage                   1.22   1.00   1.81   0.86      1.61   1.28   2.48   1.10           23.7%         1.58
