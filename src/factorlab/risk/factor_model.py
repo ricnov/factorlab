@@ -6,8 +6,9 @@ factors whose loadings are observable characteristics:
 
     r_t = B_{t-1} f_t + e_t            Cov_t(r) = B_t F_t B_t' + D_t
 
-``B`` holds the exposures (an optional market intercept, industry dummies and
-standardized style characteristics), ``f_t`` the factor returns estimated by one
+``B`` holds the exposures (an optional market intercept, industry dummies,
+optionally country dummies, and standardized style characteristics), ``f_t`` the
+factor returns estimated by one
 weighted cross-sectional regression per date, ``F_t`` their covariance and
 ``D_t`` the diagonal matrix of specific variances.
 
@@ -23,7 +24,11 @@ Estimation choices, with their sources:
   market factor is the return of the cap-weighted estimation universe.
 * With a market factor and industries the regression is not identified; the
   cap-weighted industry factor returns are constrained to sum to zero (Menchero,
-  Orr & Wang 2011, "The Barra US Equity Model (USE4)").
+  Orr & Wang 2011, "The Barra US Equity Model (USE4)"). Countries, when given,
+  are a second group of 0/1 factors with the same constraint of their own, as
+  in the Barra global models: the market factor is then the cap-weighted
+  estimation universe, and every industry and country factor a return relative
+  to it.
 * Regression weights are the square root of capitalization, equal, or the
   inverse of the model's own lagged specific variance (two-stage weighted least
   squares, Paleologo 2025, ch. 6).
@@ -51,7 +56,9 @@ Estimation choices, with their sources:
   it has the median variance of the established factors of its group and no
   correlation with the others; its own estimates take over linearly over its
   first ``min_history`` returns. Until then it stays out of the regime
-  adjustment and of the eigenfactor adjustment.
+  adjustment and of the eigenfactor adjustment. A factor that has had no
+  return for more than ``min_history`` regressions (a label that was folded
+  away) is forgotten, and phased in again if it comes back.
 
 All variances are per bar (daily for daily data). ``ann_factor`` is only used to
 report annualized volatilities.
@@ -184,6 +191,19 @@ def _standardize(x: np.ndarray, univ: np.ndarray, cap: Optional[np.ndarray], cli
     return z, active
 
 
+class _Group:
+    """One group of 0/1 factors (industries, countries): a label code per (date, asset), -1 where the label is missing."""
+
+    __slots__ = ("kind", "column", "labels", "codes", "offset")
+
+    def __init__(self, kind: str, column: str, labels: List[str], codes: np.ndarray) -> None:
+        self.kind = kind            # "industry" or "country"
+        self.column = column
+        self.labels = labels
+        self.codes = codes
+        self.offset = 0             # index of the group's first factor, set when the model is fitted
+
+
 class _Data:
     """Dense arrays of the fitted panel (dates x assets)."""
 
@@ -194,8 +214,7 @@ class _Data:
         self.present: np.ndarray
         self.univ: np.ndarray
         self.cap: Optional[np.ndarray] = None
-        self.ind: Optional[np.ndarray] = None
-        self.ind_labels: List[str] = []
+        self.groups: List[_Group] = []
         self.Z: Optional[np.ndarray] = None
         self.style_active: Optional[np.ndarray] = None
         self.avail: np.ndarray
@@ -212,14 +231,17 @@ class FactorRiskModel:
         size, ...). They are standardized in each cross-section; missing values
         get the neutral exposure 0.
     industry_col : str, optional
-        Column with one industry (or sector, or country) label per row. Each
-        label becomes a factor with 0/1 exposures.
+        Column with one industry (or sector) label per row. Each label becomes
+        a factor with 0/1 exposures. The labels may change over time (a
+        reclassification, or industries folded point in time with
+        :func:`~factorlab.risk.groups.fold_thin_groups`): a label that is new
+        gets a factor that is phased in.
     market_factor : bool
         Add an intercept, the "market" factor every asset loads on with 1.
     weight_col : str, optional
         Column with the market capitalization. Used for the regression weights
         (``sqrt`` of it), to centre the style exposures and to weight the
-        industry constraint.
+        industry and country constraints.
     universe_col : str, optional
         Boolean column marking the estimation universe (for example the
         ``in_universe`` flag of the equity data layer). Assets outside it are
@@ -315,17 +337,32 @@ class FactorRiskModel:
         ``max(60, 2 * number of factors)``. A factor that starts later is
         phased in over the same number of its own returns: its variance is
         blended with the median variance of the established factors of its
-        group (industries or styles) and its correlations are shrunk towards
+        group (industries, countries or styles) and its correlations are shrunk towards
         zero, both in proportion to the history it still lacks. A variance
         from a handful of returns is no forecast, and in the regime
         adjustment one such factor would rescale all the others.
     ann_factor : int
         Bars per year, for reporting.
+    country_col : str, optional
+        Column with one country label per row, for a universe that spans
+        several countries. Each label becomes a factor with 0/1 exposures,
+        next to the industries: a stock then loads on the market, on its
+        industry and on its country. The cap-weighted country factor returns
+        are constrained to sum to zero, like the industry ones, so a country
+        factor is the return of the country relative to the market, net of
+        the industries and styles of its stocks. A label with few stocks
+        gives a noisy factor: fold thin countries first
+        (:func:`~factorlab.risk.groups.fold_thin_groups`). Rows without a
+        label are left out, as for industries.
 
     Attributes
     ----------
     factors_ : list of str
-        Factor names: ``"market"``, the industry labels, the style columns.
+        Factor names: ``"market"``, the industry labels, the country labels,
+        the style columns.
+    factor_groups_ : dict
+        Factor names by group: ``"market"``, ``"industry"``, ``"country"``
+        (only with ``country_col``) and ``"style"``.
     factor_returns_ : pd.DataFrame
         Estimated factor returns (dates x factors).
     specific_returns_ : pd.DataFrame
@@ -378,12 +415,15 @@ class FactorRiskModel:
         min_assets: Optional[int] = None,
         min_history: Optional[int] = None,
         ann_factor: int = 252,
+        country_col: Optional[str] = None,
     ):
         self.style_factors = [str(c) for c in style_factors]
         if len(set(self.style_factors)) != len(self.style_factors):
             raise ValueError("style_factors contains duplicates.")
-        if not self.style_factors and industry_col is None and not market_factor:
-            raise ValueError("The model needs at least one factor: a style, industries or the market factor.")
+        if not self.style_factors and industry_col is None and country_col is None and not market_factor:
+            raise ValueError("The model needs at least one factor: a style, industries, countries or the market factor.")
+        if country_col is not None and country_col == industry_col:
+            raise ValueError("industry_col and country_col name the same column.")
         if regression_weights not in {"auto", "sqrt_cap", "equal", "inv_specific_var"}:
             raise ValueError("regression_weights must be 'auto', 'sqrt_cap', 'equal' or 'inv_specific_var'.")
         if regression_weights == "sqrt_cap" and weight_col is None:
@@ -415,6 +455,7 @@ class FactorRiskModel:
             raise ValueError("random_state must be >= 0.")
 
         self.industry_col = industry_col
+        self.country_col = country_col
         self.market_factor = bool(market_factor)
         self.weight_col = weight_col
         self.universe_col = universe_col
@@ -451,7 +492,7 @@ class FactorRiskModel:
         if not isinstance(panel, pd.DataFrame) or not isinstance(panel.index, pd.MultiIndex) or panel.index.nlevels != 2:
             raise TypeError("panel must be a DataFrame indexed by (date, asset).")
         needed = list(self.style_factors)
-        needed += [c for c in (self.industry_col, self.weight_col, self.universe_col) if c is not None]
+        needed += [c for c in (self.industry_col, self.country_col, self.weight_col, self.universe_col) if c is not None]
         has_ret = self.return_col in panel.columns
         if not has_ret and self.price_col not in panel.columns:
             raise ValueError(f"panel needs a '{self.return_col}' column of returns or a '{self.price_col}' column of prices.")
@@ -496,12 +537,14 @@ class FactorRiskModel:
             cap = wide(pd.to_numeric(panel[self.weight_col], errors="coerce").to_numpy(dtype=float))
             d.cap = np.where(np.isfinite(cap) & (cap > 0.0), cap, np.nan)
 
-        if self.industry_col is not None:
-            cat = pd.Categorical(panel[self.industry_col])
-            d.ind_labels = [str(c) for c in cat.categories]
-            if len(set(d.ind_labels)) != len(d.ind_labels):
-                raise ValueError("Industry labels are not unique once converted to text.")
-            d.ind = wide(np.asarray(cat.codes, dtype=np.int32), fill=-1, dtype=np.int32)
+        for kind, column in (("industry", self.industry_col), ("country", self.country_col)):
+            if column is None:
+                continue
+            cat = pd.Categorical(panel[column])
+            labels = [str(c) for c in cat.categories]
+            if len(set(labels)) != len(labels):
+                raise ValueError(f"{kind.capitalize()} labels are not unique once converted to text.")
+            d.groups.append(_Group(kind, column, labels, wide(np.asarray(cat.codes, dtype=np.int32), fill=-1, dtype=np.int32)))
 
         Ks = len(self.style_factors)
         if Ks:
@@ -520,8 +563,8 @@ class FactorRiskModel:
                 d.Z[:, :, k] = np.where(np.isfinite(z), z, 0.0)
 
         d.avail = d.present.copy()
-        if d.ind is not None:
-            d.avail &= d.ind >= 0
+        for group in d.groups:
+            d.avail &= group.codes >= 0
         return d
 
     # ------------------------------------------------------------------------------------- regressions
@@ -550,22 +593,23 @@ class FactorRiskModel:
         n = len(idx)
         blocks: List[np.ndarray] = []
         cols: List[int] = []
-        ind_pos: List[int] = []
-        ind_share: Optional[np.ndarray] = None
+        constrained: List[Tuple[List[int], np.ndarray]] = []   # design columns and cap shares of each constrained group
         if self.market_factor:
             blocks.append(np.ones((n, 1)))
             cols.append(0)
-        if d.ind is not None:
-            codes = d.ind[s, idx]
+        for number, group in enumerate(d.groups):
+            codes = group.codes[s, idx]
             present = np.unique(codes)
             dummies = (codes[:, None] == present[None, :]).astype(float)
-            ind_pos = list(range(len(cols), len(cols) + len(present)))
+            pos = list(range(len(cols), len(cols) + len(present)))
             blocks.append(dummies)
-            cols.extend((self._ind_offset + present).tolist())
-            capw = d.cap[s, idx] if d.cap is not None else np.ones(n)
-            capw = np.where(np.isfinite(capw) & (capw > 0.0), capw, 0.0)
-            ind_share = dummies.T @ (capw if capw.sum() > 0.0 else np.ones(n))
-            ind_share = ind_share / ind_share.sum()
+            cols.extend((group.offset + present).tolist())
+            if self.market_factor or number > 0:
+                # the dummies of a group add up to the intercept (the market factor, or the first group)
+                capw = d.cap[s, idx] if d.cap is not None else np.ones(n)
+                capw = np.where(np.isfinite(capw) & (capw > 0.0), capw, 0.0)
+                share = dummies.T @ (capw if capw.sum() > 0.0 else np.ones(n))
+                constrained.append((pos, share / share.sum()))
         if d.Z is not None:
             act = np.flatnonzero(d.style_active[s])
             if len(act):
@@ -575,16 +619,17 @@ class FactorRiskModel:
         k = X.shape[1]
 
         C: Optional[np.ndarray] = None
-        if self.market_factor and ind_pos:
-            # sum_j share_j f_industry_j = 0: express the largest industry through the others
-            last = int(np.argmax(ind_share))
-            drop = ind_pos[last]
-            keep = [i for i in range(k) if i != drop]
-            C = np.zeros((k, k - 1))
-            C[keep, np.arange(k - 1)] = 1.0
-            for j, pos in enumerate(ind_pos):
-                if j != last:
-                    C[drop, keep.index(pos)] = -ind_share[j] / ind_share[last]
+        if constrained:
+            # sum_j share_j f_j = 0 within each group: express its largest member through the others
+            drops = [pos[int(np.argmax(share))] for pos, share in constrained]
+            keep = [i for i in range(k) if i not in drops]
+            C = np.zeros((k, len(keep)))
+            C[keep, np.arange(len(keep))] = 1.0
+            for (pos, share), drop in zip(constrained, drops):
+                last = pos.index(drop)
+                for j, member in enumerate(pos):
+                    if j != last:
+                        C[drop, keep.index(member)] = -share[j] / share[last]
 
         sw = np.sqrt(w / w.mean())
         A = (X @ C if C is not None else X) * sw[:, None]
@@ -642,7 +687,7 @@ class FactorRiskModel:
             tss = float(np.sum(wn * (y - ybar) ** 2))
             rss = float(np.sum(wn * fit_res ** 2))
             R2[t] = 1.0 - rss / tss if tss > 0.0 else np.nan
-            dof = n - len(cols) + (1 if (self.market_factor and d.ind is not None) else 0)
+            dof = n - len(cols) + self._n_constraints
             if dof > 0:
                 var_f = (rss / dof) * np.einsum("ki,ki->k", P / wn[None, :], P)
                 with np.errstate(divide="ignore", invalid="ignore"):
@@ -671,10 +716,10 @@ class FactorRiskModel:
         B = np.zeros((len(pos), self._K))
         if self.market_factor:
             B[:, 0] = 1.0
-        if d.ind is not None:
-            codes = d.ind[t, pos]
+        for group in d.groups:
+            codes = group.codes[t, pos]
             ok = codes >= 0
-            B[np.flatnonzero(ok), self._ind_offset + codes[ok]] = 1.0
+            B[np.flatnonzero(ok), group.offset + codes[ok]] = 1.0
         if d.Z is not None:
             B[:, self._style_offset:] = d.Z[t, pos, :].astype(float) * d.style_active[t][None, :]
         return B
@@ -838,8 +883,8 @@ class FactorRiskModel:
                 continue
             if self.market_factor:
                 out[t, 0] = True
-            if d.ind is not None:
-                out[t, self._ind_offset + np.unique(d.ind[t, est])] = True
+            for group in d.groups:
+                out[t, group.offset + np.unique(group.codes[t, est])] = True
             if d.Z is not None:
                 out[t, self._style_offset + np.flatnonzero(d.style_active[t])] = True
         return out
@@ -867,9 +912,8 @@ class FactorRiskModel:
         # its first `min_history` estimated returns: `cnt` counts them, `group` says who its peers are and
         # `exposed` which factors assets load on before the first return is in.
         cnt = np.zeros(K)
-        group = np.full(K, 2)                                   # styles
-        group[: self._style_offset] = 1                         # industries
-        group[: self._ind_offset] = 0                           # market
+        idle = np.zeros(K)                                      # regressions in a row without a return of the factor
+        group = np.asarray(self._peer_group, dtype=int)        # 0 market, then one number per group of 0/1 factors, styles last
         # eigenfactor adjustment: simulated bias by eigen-rank, refreshed every few bars
         eig = np.full((T, K), np.nan) if self.eigen_adjust else None
         draws = _EigenDraws(names, self.eigen_simulations, self.random_state) if self.eigen_adjust else None
@@ -885,6 +929,22 @@ class FactorRiskModel:
             m = np.isfinite(F[t])
             if m.any():
                 f0, mf = np.where(m, F[t], 0.0), m.astype(float)
+                idle = np.where(m, 0.0, idle + 1.0)
+                gone = np.flatnonzero((idle > self._min_history) & (cnt > 0.0))
+                if len(gone):
+                    # A factor without a return for longer than `min_history` regressions (a label that was
+                    # folded away, an industry that lost its stocks) is forgotten. Its old estimates would
+                    # otherwise stay in the correlations of the others for ever, and decide its risk on the
+                    # day it comes back; when it does, it is phased in like any new factor.
+                    cnt[gone] = 0.0
+                    Sv[gone], Wv[gone], Qv[gone] = 0.0, 0.0, 0.0
+                    Gv[:, gone], WGv[:, gone] = 0.0, 0.0
+                    for mat in (Sc, Wc, Qc):
+                        mat[gone, :], mat[:, gone] = 0.0, 0.0
+                    for mat in (Gc, WGc):
+                        mat[:, gone, :], mat[:, :, gone] = 0.0, 0.0
+                    if var_prev is not None:
+                        var_prev[gone] = 0.0
                 if lam_r is not None and var_prev is not None:
                     ok = m & (var_prev > 0.0)
                     if ok.any():
@@ -1011,12 +1071,24 @@ class FactorRiskModel:
         the characteristics known at the close of ``t``.
         """
         d = self._prepare(panel)
-        J = len(d.ind_labels)
-        names: List[str] = (["market"] if self.market_factor else []) + list(d.ind_labels) + list(self.style_factors)
+        names: List[str] = ["market"] if self.market_factor else []
+        peer_group: List[int] = [0] * len(names)
+        self._ind_offset = len(names)
+        for number, group in enumerate(d.groups):
+            group.offset = len(names)
+            names += group.labels
+            peer_group += [1 + number] * len(group.labels)
+        self._style_offset = len(names)
+        names += list(self.style_factors)
+        peer_group += [1 + len(d.groups)] * len(self.style_factors)
         if len(set(names)) != len(names):
-            raise ValueError("Factor names collide: an industry label equals a style column or 'market'.")
-        self._ind_offset = 1 if self.market_factor else 0
-        self._style_offset = self._ind_offset + J
+            repeated = sorted({n for n in names if names.count(n) > 1})
+            raise ValueError(
+                f"Factor names collide: {repeated[:5]}. An industry label, a country label, a style column and "
+                "'market' must all be different."
+            )
+        self._peer_group = peer_group
+        self._n_constraints = sum(1 for number in range(len(d.groups)) if self.market_factor or number > 0)
         self._K = len(names)
         self._min_assets = self.min_assets if self.min_assets is not None else max(20, 3 * self._K)
         self._min_history = self.min_history if self.min_history is not None else max(60, 2 * self._K)
@@ -1055,11 +1127,11 @@ class FactorRiskModel:
         self.dates_ = d.dates
         self.assets_ = d.assets
         self.factors_ = names
-        self.factor_groups_ = {
-            "market": ["market"] if self.market_factor else [],
-            "industry": list(d.ind_labels),
-            "style": list(self.style_factors),
-        }
+        by_kind = {group.kind: list(group.labels) for group in d.groups}
+        self.factor_groups_ = {"market": ["market"] if self.market_factor else [], "industry": by_kind.get("industry", [])}
+        if "country" in by_kind:
+            self.factor_groups_["country"] = by_kind["country"]
+        self.factor_groups_["style"] = list(self.style_factors)
         self.factor_returns_ = pd.DataFrame(res["F"], index=d.dates, columns=names)
         self.specific_returns_ = pd.DataFrame(res["E"], index=d.dates, columns=d.assets)
         self.t_stats_ = pd.DataFrame(res["TS"].astype(float), index=d.dates, columns=names)
@@ -1169,10 +1241,11 @@ class FactorRiskModel:
 
         The return of row ``j`` over the next bar is the estimate of factor ``j``'s return. A style
         portfolio has unit exposure to its style, zero exposure to the other styles and to every
-        industry, and zero net weight. With a market factor and industries, the market portfolio is
-        fully invested with industries in the proportions of the constraint and no style exposure,
-        and an industry portfolio is long its industry and short the market. Only assets of the
-        estimation universe carry weight.
+        industry and country, and zero net weight. With a market factor and industries, the market
+        portfolio is fully invested with industries (and countries) in the proportions of the
+        constraint and no style exposure, and an industry portfolio is long its industry and short
+        the market; with countries it also holds every country in the market's proportions, and a
+        country portfolio is the mirror image. Only assets of the estimation universe carry weight.
         """
         t = self._locate(date)
         d = self._d
@@ -1215,8 +1288,9 @@ class FactorRiskModel:
             ``specific_share`` (of variance), ``exposures`` (portfolio exposure
             to each factor), ``factor_contribution`` and ``asset_contribution``
             (shares of total variance, each summing with the rest to 1),
-            ``group_contribution`` (market / industry / style / specific) and
-            ``uncovered`` (assets with weight the model has no forecast for).
+            ``group_contribution`` (market / industry / country / style /
+            specific) and ``uncovered`` (assets with weight the model has no
+            forecast for).
         """
         h = weights.astype(float)
         if benchmark is not None:

@@ -7,6 +7,7 @@ from factorlab.risk.evaluation import (
     evaluate_risk_model,
     qlike,
 )
+from factorlab.risk.groups import fold_thin_groups
 from factorlab.risk.simulation import simulate_factor_panel
 
 __all__ = [
@@ -17,5 +18,6 @@ __all__ = [
     "compare_risk_models",
     "bias_statistic",
     "qlike",
+    "fold_thin_groups",
     "simulate_factor_panel",
 ]
