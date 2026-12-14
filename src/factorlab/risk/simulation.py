@@ -22,6 +22,22 @@ import pandas as pd
 __all__ = ["simulate_factor_panel"]
 
 
+def _uneven_groups(n_assets: int, n_groups: int, skew: float, rng: np.random.Generator) -> np.ndarray:
+    """
+    A group number per asset, group ``k`` holding a share of the assets proportional to
+    ``(k + 1) ** -skew`` and at least two of them. Group 0 is the largest.
+    """
+    share = (1.0 + np.arange(n_groups)) ** -float(skew)
+    size = np.maximum(np.floor(n_assets * share / share.sum()).astype(int), 2)
+    k = 0
+    while size.sum() != n_assets:                 # rounding: give to, or take from, the largest groups in turn
+        step = 1 if size.sum() < n_assets else -1
+        if step > 0 or size[k % n_groups] > 2:
+            size[k % n_groups] += step
+        k += 1
+    return rng.permutation(np.repeat(np.arange(n_groups), size))
+
+
 def simulate_factor_panel(
     n_dates: int = 750,
     n_assets: int = 200,
@@ -39,9 +55,15 @@ def simulate_factor_panel(
     late_assets: int = 0,
     delisted_assets: int = 0,
     start: str = "2015-01-02",
+    n_subindustries: int = 0,
+    subindustry_vol: float = 0.004,
+    n_countries: int = 0,
+    country_vol: float = 0.004,
+    group_skew: float = 1.0,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
-    Simulate daily returns of ``n_assets`` stocks driven by a market factor, industries and styles.
+    Simulate daily returns of ``n_assets`` stocks driven by a market factor, industries and styles,
+    and optionally by finer industries inside each industry and by countries.
 
     Parameters
     ----------
@@ -73,35 +95,73 @@ def simulate_factor_panel(
         (delistings), to exercise short and ended histories.
     start : str
         First date; dates are business days.
+    n_subindustries, subindustry_vol : int, float
+        Number of finer industries and the daily volatility of their factors.
+        Every industry is split into finer ones (``IND00.0``, ``IND00.1``,
+        ...) of unequal size. A stock's return then has two industry parts:
+        the factor of its industry and the factor of its finer industry, the
+        return of the finer industry relative to its industry. A model with
+        the ``industry`` column misses the second part; a model with the
+        ``subindustry`` column estimates the sum of the two, with few stocks
+        behind the thin ones. Needs ``n_industries >= 1`` and at least as
+        many finer industries as industries.
+    n_countries, country_vol : int, float
+        Number of countries and the daily volatility of their factors. Every
+        stock belongs to one country (``CTY00``, ...), drawn independently of
+        its industry.
+    group_skew : float
+        How unequal the finer industries and the countries are: group ``k``
+        gets a share of the stocks proportional to ``(k + 1) ** -group_skew``
+        and at least two of them. 0 gives equal sizes; with 1, the tenth
+        group has a tenth of the stocks of the first.
 
     Returns
     -------
     panel : pd.DataFrame
         Indexed by ``(date, ticker)`` with ``ret``, ``close``, ``mkt_cap``,
-        ``industry``, the raw characteristics ``style0``, ``style1``, ... and
-        ``signal``.
+        ``industry``, ``subindustry`` and ``country`` when asked for, the raw
+        characteristics ``style0``, ``style1``, ... and ``signal``.
     truth : dict
-        ``factors`` (names: ``"market"``, the industries, the styles),
-        ``factor_cov`` (covariance the factor returns are drawn from, before
-        the industry constraint and the regime multiple), ``factor_returns``,
+        ``factors`` (names: ``"market"``, the industries, the finer
+        industries, the countries, the styles), ``factor_cov`` (covariance
+        the factor returns are drawn from, before the constraints on the 0/1
+        factors and the regime multiple), ``factor_returns``,
         ``specific_vol`` (per asset, calm regime), ``specific_returns``,
         ``vol_scale`` (per date), ``exposures`` (array dates x assets x
-        factors; row ``t`` drives the returns of ``t + 1``), ``industry`` and
-        ``ic``.
+        factors; row ``t`` drives the returns of ``t + 1``), ``industry``,
+        ``subindustry``, ``country`` (label per asset, ``None`` when absent),
+        ``subindustry_parent`` (industry of each finer industry) and ``ic``.
 
     Notes
     -----
     Style exposures are the characteristics standardized in each cross-section
     with a capitalization-weighted mean of zero and unit standard deviation,
     and the capitalization-weighted industry factor returns sum to zero each
-    day, the conventions of ``FactorRiskModel``. Capitalizations compound with
-    the returns.
+    day, the conventions of ``FactorRiskModel``. So do the country factor
+    returns, and the factor returns of the finer industries inside each
+    industry: the true factor of a finer industry, as a model with the
+    ``subindustry`` column estimates it, is the sum of its own column and the
+    column of its industry in ``factor_returns``. Capitalizations compound
+    with the returns.
+
+    The finer industries and the countries are drawn from a random stream of
+    their own: with the same seed, the market, industry and style factor
+    returns, the specific returns and the characteristics are the same with
+    and without them (the assignment of stocks to industries is not, once
+    there are finer industries).
     """
     T, N, J, Ks = int(n_dates), int(n_assets), int(n_industries), int(n_styles)
+    S, C = int(n_subindustries), int(n_countries)
     if T < 3 or N < 3:
         raise ValueError("n_dates and n_assets must be >= 3.")
     if J < 0 or Ks < 0 or (J and N < 2 * J):
         raise ValueError("n_industries must be >= 0 with at least two assets per industry; n_styles must be >= 0.")
+    if S < 0 or C < 0 or N < 2 * max(S, C):
+        raise ValueError("n_subindustries and n_countries must be >= 0 with at least two assets each.")
+    if S and (J < 1 or S < J):
+        raise ValueError("n_subindustries needs n_industries >= 1 and at least one finer industry per industry.")
+    if float(group_skew) < 0.0:
+        raise ValueError("group_skew must be >= 0.")
     if not 0.0 <= float(ic) < 1.0:
         raise ValueError("ic must be in [0, 1).")
     if int(late_assets) + int(delisted_assets) > N // 2:
@@ -111,17 +171,28 @@ def simulate_factor_panel(
     assets = [f"A{i:04d}" for i in range(N)]
     ind_names = [f"IND{j:02d}" for j in range(J)]
     style_names = [f"style{k}" for k in range(Ks)]
-    names = ["market"] + ind_names + style_names
-    K = len(names)
+    sub_parent = np.arange(S) % J if S else np.zeros(0, dtype=int)      # finer industry k belongs to industry k mod J
+    sub_names = [f"{ind_names[sub_parent[k]]}.{k // J}" for k in range(S)]
+    cty_names = [f"CTY{c:02d}" for c in range(C)]
+    names = ["market"] + ind_names + sub_names + cty_names + style_names
+    K, K0, X0 = len(names), 1 + J + Ks, 1 + J                           # X0: first of the S + C extra factors
+    # everything the plain panel does not have comes from a second stream, so that the plain panel never changes
+    extra = np.random.default_rng([int(seed), 1]) if (S or C) else None
 
     ind = rng.permutation(np.arange(N) % J) if J else np.zeros(N, dtype=int)
+    sub_of = _uneven_groups(N, S, group_skew, extra) if S else np.zeros(N, dtype=int)
+    if S:
+        ind = sub_parent[sub_of]
+    cty = _uneven_groups(N, C, group_skew, extra) if C else np.zeros(N, dtype=int)
     dummies = np.eye(J)[ind] if J else np.zeros((N, 0))
+    sub_dummies = np.eye(S)[sub_of] if S else np.zeros((N, 0))
+    cty_dummies = np.eye(C)[cty] if C else np.zeros((N, 0))
     cap0 = np.exp(rng.normal(9.0, 1.2, size=N))
     spec = float(specific_vol) * (cap0 / cap0.mean()) ** -0.15 * np.exp(rng.normal(0.0, 0.25, size=N))
     spec = np.clip(spec, 0.3 * float(specific_vol), 3.0 * float(specific_vol))
 
     vols = np.r_[float(market_vol), np.full(J, float(industry_vol)), np.full(Ks, float(style_vol))]
-    corr = np.eye(K)
+    corr = np.eye(K0)
     if Ks >= 1:
         corr[0, 1 + J] = corr[1 + J, 0] = 0.3
     if Ks >= 3:
@@ -131,7 +202,17 @@ def simulate_factor_panel(
     if regime is not None:
         r_start, r_len, r_mult = int(regime[0]), int(regime[1]), float(regime[2])
         scale[max(r_start, 0): max(r_start, 0) + max(r_len, 0)] = r_mult
-    f = (rng.normal(size=(T, K)) @ np.linalg.cholesky(factor_cov).T) * scale[:, None]
+    f = (rng.normal(size=(T, K0)) @ np.linalg.cholesky(factor_cov).T) * scale[:, None]
+    if extra is not None:
+        # the factors of the finer industries and of the countries are independent of the others
+        extra_vols = np.r_[np.full(S, float(subindustry_vol)), np.full(C, float(country_vol))]
+        fx = extra.normal(size=(T, S + C)) * extra_vols[None, :] * scale[:, None]
+        f = np.concatenate([f[:, :X0], fx, f[:, X0:]], axis=1)
+        base = np.r_[np.arange(X0), np.arange(X0 + S + C, K)]
+        full_cov = np.zeros((K, K))
+        full_cov[np.ix_(base, base)] = factor_cov
+        full_cov[np.arange(X0, X0 + S + C), np.arange(X0, X0 + S + C)] = extra_vols ** 2
+        factor_cov = full_cov
 
     if t_dof is not None:
         if not float(t_dof) > 2.0:
@@ -157,14 +238,26 @@ def simulate_factor_panel(
             if J:
                 share = dummies.T @ cap[t - 1]
                 f[t, 1:1 + J] -= float(f[t, 1:1 + J] @ share) / float(share.sum())
+            if S:
+                # inside each industry the cap-weighted factor returns of its finer industries sum to zero
+                share = sub_dummies.T @ cap[t - 1]
+                mean = np.bincount(sub_parent, weights=share * f[t, X0:X0 + S], minlength=J) / np.bincount(sub_parent, weights=share, minlength=J)
+                f[t, X0:X0 + S] -= mean[sub_parent]
+            if C:
+                share = cty_dummies.T @ cap[t - 1]
+                f[t, X0 + S:X0 + S + C] -= float(f[t, X0 + S:X0 + S + C] @ share) / float(share.sum())
             ret[t] = B[t - 1] @ f[t] + eps[t]
             cap[t] = cap[t - 1] * (1.0 + ret[t])
         B[t, :, 0] = 1.0
         B[t, :, 1:1 + J] = dummies
+        if S:
+            B[t, :, X0:X0 + S] = sub_dummies
+        if C:
+            B[t, :, X0 + S:X0 + S + C] = cty_dummies
         if Ks:
             xs = raw[t]
             mean = (cap[t][:, None] * xs).sum(axis=0) / cap[t].sum()
-            B[t, :, 1 + J:] = (xs - mean) / xs.std(axis=0)
+            B[t, :, K - Ks:] = (xs - mean) / xs.std(axis=0)
 
     f[0], eps[0] = np.nan, np.nan   # the first bar has no return
 
@@ -179,6 +272,8 @@ def simulate_factor_panel(
         "close": close.ravel(),
         "mkt_cap": cap.ravel(),
         "industry": np.tile(np.asarray(ind_names, dtype=object)[ind], T) if J else None,
+        "subindustry": np.tile(np.asarray(sub_names, dtype=object)[sub_of], T) if S else None,
+        "country": np.tile(np.asarray(cty_names, dtype=object)[cty], T) if C else None,
     }
     for k, name in enumerate(style_names):
         # raw characteristics on an arbitrary scale: the model has to standardize them
@@ -208,6 +303,9 @@ def simulate_factor_panel(
         "vol_scale": pd.Series(scale, index=dates, name="vol_scale"),
         "exposures": B,
         "industry": pd.Series(np.asarray(ind_names, dtype=object)[ind], index=assets, name="industry") if J else None,
+        "subindustry": pd.Series(np.asarray(sub_names, dtype=object)[sub_of], index=assets, name="subindustry") if S else None,
+        "country": pd.Series(np.asarray(cty_names, dtype=object)[cty], index=assets, name="country") if C else None,
+        "subindustry_parent": pd.Series(np.asarray(ind_names, dtype=object)[sub_parent], index=sub_names, name="industry") if S else None,
         "ic": float(ic),
     }
     return panel, truth

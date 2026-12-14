@@ -248,17 +248,17 @@ Located in `factorlab.risk.RiskMetrics` and `factorlab.research`:
 
 #### Fundamental Factor Risk Model (`factorlab.risk.FactorRiskModel`)
 
-A characteristic-based cross-sectional risk model written inside FactorLab, with no extra dependency: $\mathbf{r}_t = \mathbf{B}_{t-1}\mathbf{f}_t + \boldsymbol{\varepsilon}_t$ and $\boldsymbol{\Sigma}_t = \mathbf{B}_t\mathbf{F}_t\mathbf{B}_t^{\top} + \mathbf{D}_t$, with a market factor, industry factors and standardized style factors.
+A characteristic-based cross-sectional risk model written inside FactorLab, with no extra dependency: $\mathbf{r}_t = \mathbf{B}_{t-1}\mathbf{f}_t + \boldsymbol{\varepsilon}_t$ and $\boldsymbol{\Sigma}_t = \mathbf{B}_t\mathbf{F}_t\mathbf{B}_t^{\top} + \mathbf{D}_t$, with a market factor, industry factors, optional country factors and standardized style factors.
 
 | Step | Method |
 | :--- | :--- |
 | **Exposures** | Winsorized and standardized in each cross-section (capitalization-weighted mean, equal-weighted standard deviation). A missing characteristic gets the neutral exposure 0. |
-| **Factor returns** | One weighted least-squares regression per date on exposures lagged by `exposure_lag` bars, with `regression_weights="sqrt_cap"`, `"equal"` or `"inv_specific_var"` (two stages). The capitalization-weighted industry factor returns are constrained to sum to zero, so the market factor is the return of the cap-weighted estimation universe (**Menchero, Orr & Wang 2011**, USE4). |
+| **Factor returns** | One weighted least-squares regression per date on exposures lagged by `exposure_lag` bars, with `regression_weights="sqrt_cap"`, `"equal"` or `"inv_specific_var"` (two stages). The capitalization-weighted industry factor returns are constrained to sum to zero, so the market factor is the return of the cap-weighted estimation universe (**Menchero, Orr & Wang 2011**, USE4). With `country_col` the countries are a second group of 0/1 factors with the same constraint of their own, as in the Barra global models: a stock loads on the market, on its industry and on its country. |
 | **Factor covariance** | Exponentially weighted with separate half-lives for volatilities and correlations (`vol_half_life`, `corr_half_life`), optional Newey-West lags (`nw_lags`) and correlation shrinkage (`shrinkage`), corrected for the sampling error of the estimated factor returns, $\operatorname{Var}(\hat{\mathbf{f}}) = \mathbf{F} + \mathbb{E}[\mathbf{P}\mathbf{D}\mathbf{P}^{\top}]$ (**Paleologo 2025**). The correction is bounded in every direction: no factor and no combination of factors keeps less than 10% of the variance of its estimated returns. |
 | **Eigenfactor adjustment** | Sampling error spreads the eigenvalues of estimated correlations, so the combinations of factors that look safest are riskier than predicted, and an optimizer loads on those. The bias of each eigenvalue is measured by simulating the model's own estimator (**Menchero, Wang & Orr 2012**, USE4), the eigenvalues are rescaled and the eigenvectors kept. It acts on the correlations only, so the volatility forecast of every single factor is unchanged (`eigen_adjust`, on by default; `eigen_scale`, `eigen_simulations`, `eigen_refresh`, `random_state`). |
 | **Specific risk** | Exponentially weighted, corrected for the degrees of freedom the regression uses, blended with a cross-sectional estimate for short histories and shrunk towards the mean of the size decile. |
 | **Regime adjustment** | Both parts are rescaled by the recent ratio of realised to predicted cross-sectional variance, the volatility regime adjustment of USE4 (`regime_half_life`, 21 bars by default; a shorter value reacts faster to a volatility shock and is noisier in calm markets). |
-| **Factors that start late** | A new industry label, or a style that needs a year of prices, has no history when it appears. From the day assets load on it, the factor has the median variance of the established factors of its group and no correlation with the others; its own estimates take over linearly over its first `min_history` returns (60 by default). Until then it stays out of the regime adjustment and of the eigenfactor adjustment. |
+| **Factors that start late** | A new industry label, or a style that needs a year of prices, has no history when it appears. From the day assets load on it, the factor has the median variance of the established factors of its group and no correlation with the others; its own estimates take over linearly over its first `min_history` returns (60 by default). Until then it stays out of the regime adjustment and of the eigenfactor adjustment. A factor that has had no return for more than `min_history` regressions (a label that was folded away, an industry that lost its stocks) is forgotten, and phased in again if it comes back. |
 | **Universe** | `universe_col` (for example the `in_universe` flag of the free data layer) restricts the regressions. Assets outside it still get exposures and forecasts; names that left the panel get none. |
 
 ```python
@@ -275,7 +275,7 @@ model = FactorRiskModel(
 date = model.dates_[-1]
 B, F, D = model.factor_structure(date)                # exposures, factor covariance, specific variances (per bar)
 cov = model.covariance(date)                          # B F B' + diag(D) for the assets with a forecast
-risk = model.decompose(weights, date, benchmark)      # tracking error split into market, industry, style, specific
+risk = model.decompose(weights, date, benchmark)      # tracking error split into market, industry, country, style, specific
 betas = model.predicted_beta(date, benchmark)
 model.summary()                                       # per factor: annualized return and volatility, mean |t|
 ```
@@ -300,7 +300,53 @@ The same comparison on real prices, the S&P 500 panel of section 7.5 (about 490 
 | First year of a model (panels starting at 8 dates from 2014 to 2025) | 8 x 254 | 1.23 | 0.99 | 1.60 | 1.48 | 1.28 | 1.11 |
 | Model with 3 to 14 years of history (2016 to December 2026) | 2,752 | 1.01 | 0.97 | 1.52 | 1.54 | 1.12 | 1.09 |
 
-A young model under-predicts the risk of the portfolio optimized on it by about a fifth, and the adjustment removes that. With a long history there is little left to remove: the minimum-variance figure moves from 1% under to 3% over, and the share of calendar quarters in which it lies between 0.8 and 1.2 falls from 64% to 57%, because in calm quarters that portfolio was already at 1 or below. Random and index portfolios hardly change: with a long history their bias moves by at most 0.002 over the whole test and 0.01 in any period; in a model's first year the equal-weighted portfolio moves by up to 0.02 and random long-short portfolios by 0.002. `eigen_scale=1.4`, the scaling the USE4 notes report as removing the bias of eigenfactors fully (USE4 itself applies the unscaled adjustment), was no better than 1 here (first year: bias 0.96, QLIKE 1.50 against 1.48), so 1 is the default. The eigenfactor portfolios stay under-predicted by about a tenth: on real stocks half of their predicted variance is the specific risk of the pure factor portfolios, which this adjustment does not touch. These figures come from one market and one set of factors; with more factors (finer industries) the adjustment matters longer, so run the scorecard by period on your own panel.
+A young model under-predicts the risk of the portfolio optimized on it by about a fifth, and the adjustment removes that. With a long history there is little left to remove: the minimum-variance figure moves from 1% under to 3% over, and the share of calendar quarters in which it lies between 0.8 and 1.2 falls from 64% to 57%, because in calm quarters that portfolio was already at 1 or below. Random and index portfolios hardly change: with a long history their bias moves by at most 0.002 over the whole test and 0.01 in any period; in a model's first year the equal-weighted portfolio moves by up to 0.02 and random long-short portfolios by 0.002. `eigen_scale=1.4`, the scaling the USE4 notes report as removing the bias of eigenfactors fully (USE4 itself applies the unscaled adjustment), was no better than 1 here (first year: bias 0.96, QLIKE 1.50 against 1.48), so 1 is the default. The eigenfactor portfolios stay under-predicted by about a tenth: on real stocks half of their predicted variance is the specific risk of the pure factor portfolios, which this adjustment does not touch. These figures come from one market and one set of factors; with more factors the adjustment matters longer (finer industries are measured in the next section), so run the scorecard by period on your own panel.
+
+#### Finer Industries, Countries & Thin Groups (`fold_thin_groups`, `country_col`)
+
+Every label of `industry_col` becomes a factor, estimated each day from the stocks that carry it. Finer industries describe the risk inside a sector, but only as long as enough stocks stand behind each of them: a factor estimated from three stocks is mostly their specific returns, which is why the Barra models avoid thin industries. `fold_thin_groups` keeps the labels with enough stocks and folds the others point in time:
+
+- the labels are reviewed on the first date of the panel and then once a year (`review_months`); a review decides the labels until the next one, so folding a longer panel never changes earlier dates;
+- a label gets a factor of its own with `min_names` stocks of the estimation universe (10 by default) and keeps it down to `min_keep` (5), so a label near the limit does not appear and disappear every year;
+- the stocks of the other labels are pooled by `parent_col` under `"<parent>: other"` (the rest of their sector). The parent is read stock by stock, so the fine classification need not be nested in the coarse one. A pool that is itself too small joins the kept label with the most stocks of the same parent, or the common label `"Other"`;
+- nothing is tied to one classification or one market: labels and parents are columns of the panel. Without `parent_col` the thin labels (small countries, for example) go to `"Other"` directly.
+
+```python
+from factorlab.data.sources import KenFrenchLibrary, sic_to_industry
+from factorlab.risk import FactorRiskModel, fold_thin_groups
+
+# 49 Fama-French industries from the SIC code, folded into the rest of their sector where they are thin
+panel["ff49"] = sic_to_industry(panel["sic"], definitions=KenFrenchLibrary().industry_definitions(49))
+panel["industry49"], decisions = fold_thin_groups(panel, "ff49", parent_col="industry", min_names=10,
+                                                  universe_col="in_universe", return_table=True)
+model = FactorRiskModel(styles, industry_col="industry49", weight_col="mkt_cap", universe_col="in_universe").fit(panel)
+
+# a universe that spans several countries: a second group of 0/1 factors next to the industries
+panel["country_group"] = fold_thin_groups(panel, "country", min_names=5, universe_col="in_universe")
+world = FactorRiskModel(styles, industry_col="sector", country_col="country_group", weight_col="mkt_cap",
+                        min_assets=40).fit(panel)        # the default, 3 x factors, can exceed a small universe
+world.decompose(weights, date)["group_contribution"]     # market / industry / country / style / specific
+```
+
+What finer industries change on real prices: the S&P 500 panel of section 7.5 with eight styles, one-day forecasts on 2,752 days from 2016 to December 2026, each model with three years of history at the start. "Industry against its sector" is the cap-weighted portfolio of one of the 49 industries minus the cap-weighted portfolio of its sector, the bet a sector model cannot see; 16 of them have 10 stocks or more and 8 have 5 to 9. A bias statistic of 1.00 is calibrated, above 1 the risk was under-predicted; a lower QLIKE is better.
+
+| Industries | Industry factors on a day | Industry against its sector, 10 stocks or more: bias | QLIKE | 5 to 9 stocks: bias | Min-variance bias | QLIKE | Realised volatility | Least risky eigenfactors, QLIKE |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 sectors (Fama-French 12) | 12 | 1.35 | 1.80 | 1.26 | 0.97 | 1.55 | 12.20% | 1.43 |
+| 17 industries, folded at 10 stocks | 13 to 14 | 1.22 | 1.68 | 1.10 | 0.97 | 1.50 | 12.06% | 1.48 |
+| 30 industries, folded at 10 | 18 to 19 | 1.20 | 1.70 | 1.14 | 0.98 | 1.52 | 12.07% | 1.45 |
+| 49 industries, folded at 15 | 19 to 22 | 1.07 | 1.57 | 1.24 | 0.99 | 1.49 | 12.05% | 1.46 |
+| **49 industries, folded at 10** | 23 to 24 | 1.03 | 1.55 | 1.17 | 1.00 | 1.47 | 11.99% | 1.44 |
+| 49 industries, folded at 6 | 28 to 30 | 1.02 | 1.54 | 1.03 | 1.00 | 1.53 | 12.04% | 1.47 |
+| 49 industries, not folded | 44 to 47 | 1.02 | 1.54 | 1.03 | 0.99 | 1.54 | 12.12% | 1.53 |
+
+- **Inside sectors.** With 12 sectors the risk of an industry bet inside a sector is under-predicted by a third (1.23 to 1.56 in every period), and only 3 of the 16 large portfolios have a bias between 0.8 and 1.2. With the 49 industries folded at 10 stocks all 16 do (overall 1.03; 0.97 to 1.04 in calm periods, 1.20 in the Covid crash and 1.13 in the tariff shock of April 2025, when every forecast is too low).
+- **The optimized portfolio.** The minimum-variance portfolio gets a little less risky (11.99% against 12.20%) and its forecast better (QLIKE 1.47 against 1.55). Random and index portfolios do not change (bias within 0.002 of the sector model's): their industry bets inside sectors are small.
+- **Folding.** Without folding the 49 industries give 44 to 47 factors, 19 of them with fewer than 5 stocks in a typical year. That adds nothing over folding at 6, and over folding at 10 only for the industries of 5 to 9 stocks (1.03 against 1.17), and it costs on the tests an optimizer depends on (minimum-variance QLIKE 1.54 against 1.47, least risky eigenfactors 1.53 against 1.44). Folding at 10 gave the best minimum-variance portfolio on this panel and is the default. At 6 the industries of 5 to 9 stocks are calibrated as well, with a worse minimum-variance forecast (QLIKE 1.53); at 15 the industries with 10 to 14 stocks lose their factor and the bias inside sectors rises to 1.07.
+- **A young model.** In the first year of forecasts of a model that starts with about 75 days of history (eight start dates, 2014 to 2025) finer industries bring nothing to the minimum-variance tests yet: bias 0.96 against 0.97, QLIKE 1.46 against 1.44, the same realised volatility. With a short history start coarse.
+- **Not free in general.** On simulated markets where every finer industry has a true factor, the minimum-variance portfolio built on 34 factors was riskier than the one built on the 6 sectors in 16 of 16 seeds (15.7% against 15.4% on average): every factor adds correlations to estimate, and an optimizer trades on their errors. Folding gave back half of it (section 7.6). Real industries inside a sector differ more than the simulated ones, which is why the finer model wins on the S&P 500; on another universe run the scorecard first.
+
+These figures come from one index and one classification by SIC code. Country factors are tested on simulated markets only so far (section 7.6): without them the risk of a country against the market was under-predicted by 23% to 40% on 20 seeds, with them the bias was 0.99 to 1.04.
 
 #### Risk-Model Scorecard (`evaluate_risk_model`, `compare_risk_models`)
 
@@ -879,6 +925,25 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 - **Eigenfactor adjustment.** With three to fourteen years of history it moves only the minimum-variance rows. At the default half-life the figure is 1.01 without it and 0.97 with it over the whole test, 1.00 and 0.95 in the calm years, 2.30 and 2.22 in the Covid crash. The realised tracking error of the backtest is equal or up to 0.08 percentage points lower in every period and at every half-life. It earns its place while a model is young (section 5.7): in the first year of forecasts the same portfolio is under-predicted by about a fifth without it.
 - **Survivorship.** Since 2016, 99.0% of the member-days of the index have a price (96.2% in 2016, 99.4% and more from 2020). 24 of the 221 companies that left the index have none at any free source: 20 takeovers or mergers and 4 dropped after their value collapsed (DO, ESV, FTR, MNK); 35 more lack part of their member days. The run prints these figures each time.
 
+### 7.6 Finer Industries & Country Factors on Simulated Markets
+
+`examples/factor_risk_model_industries_countries.py` asks what a missing factor and what a thin factor cost, on two simulated markets where the factors behind the returns are known. The first has 400 stocks in 6 sectors split into 30 finer industries of 3 to 101 stocks, each with a factor of its own on top of its sector's; the second has 300 stocks in 6 industries and 5 countries of 26 to 132 stocks.
+
+```bash
+python3 examples/factor_risk_model_industries_countries.py               # 600 days, seed 1, about 45 seconds
+python3 examples/factor_risk_model_industries_countries.py 300 240 3     # n_dates n_assets seed
+```
+
+| Model | Factors | Industry against its sector, 10 stocks or more | Fewer | Country against the market | Random long-short | Min-variance bias | Min-variance volatility |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 6 sectors | 10 | 1.14 | 1.03 | | 1.01 | 1.04 | 15.5% |
+| 30 finer industries | 34 | 0.96 | 0.98 | | 1.00 | 1.02 | 15.9% |
+| Finer industries, thin ones folded (`fold_thin_groups`) | 21 | 0.98 | 1.00 | | 1.00 | 1.05 | 15.7% |
+| Industries only (second market) | 10 | | | 1.36 | 1.00 | 1.01 | 14.7% |
+| Industries and countries (`country_col`) | 15 | | | 1.00 | 1.00 | 1.00 | 14.8% |
+
+A model without the factor under-predicts the risk of the bet on it (an industry inside its sector by 12% to 18% on 16 seeds, a country against the market by 23% to 40% on 20), and random portfolios do not show it. Folding the 19 thin industries into the rest of their sector saves 13 factors at no cost in calibration. The price of more factors shows in the last column: the minimum-variance portfolio built on the 34 true factors is riskier than the one built on 10 in every one of 16 seeds, by 0.3 points on average, and folding gives back half of that. The real-price comparison is in section 5.7.
+
 ---
 
 ## 8. Repository Structure & Test Suite
@@ -892,6 +957,7 @@ factorlab/
 │   ├── free_equity_data_layer.py             # Survivorship-aware S&P 500 panel from free sources
 │   ├── factor_risk_model_calibration.py      # Factor risk model vs rolling covariances on a market with a known covariance
 │   ├── factor_risk_model_real_prices.py      # The same scorecard and backtest on the point-in-time S&P 500 (or --offline)
+│   ├── factor_risk_model_industries_countries.py # Finer industries, folded thin industries and country factors against a known truth
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
@@ -910,7 +976,7 @@ factorlab/
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, Composite
 │   │   └── optimization/                     # 15 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, constrained MVO, ...)
 │   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report)
-│   ├── risk/                                 # FactorRiskModel, style characteristics, risk-model scorecard, simulated factor panel
+│   ├── risk/                                 # FactorRiskModel (industries, countries, styles), thin-group folding, style characteristics, scorecard, simulated factor panel
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
 │   ├── strategy/                             # Declarative Strategy configuration
@@ -931,7 +997,9 @@ factorlab/
 │   ├── test_overfitting_controls.py          # Effective trials, Deflated Sharpe, Sharpe difference test, TrialRegistry
 │   ├── test_factor_risk_model.py             # Factor risk model against a simulated truth, scorecard, causality
 │   ├── test_constrained_mvo.py               # Tracking-error, factor, group and turnover constraints, relaxation, engine run
+│   ├── test_factor_risk_groups.py            # Country factors, folded thin industries, factors that leave and come back
 │   ├── test_factor_risk_model_example.py     # Smoke test of the calibration example
+│   ├── test_factor_risk_model_industries_example.py # Smoke test of the industries and countries example
 │   ├── test_factor_risk_model_real_prices_example.py # Real-price example offline, and its data repairs on known cases
 │   ├── test_style_characteristics.py         # Style characteristics against per-asset references, causality
 │   ├── test_risk_model_periods.py            # Scorecard by period
