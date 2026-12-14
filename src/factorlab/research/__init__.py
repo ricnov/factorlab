@@ -1,3 +1,12 @@
+from factorlab.research.factor_combination import (
+    equal_weight_composite,
+    factor_momentum_composite,
+    oriented_ranks,
+    principal_portfolios,
+    rank_factor_returns,
+    walk_forward_combination,
+)
+from factorlab.research.factor_zoo import FactorZooResult, bootstrap_draws, evaluate_factor_zoo, spanning_alpha
 from factorlab.research.overfitting import (
     TrialRegistry,
     deflated_sharpe_table,
@@ -64,4 +73,14 @@ __all__ = [
     "signal_snapshot",
     "update_signal_state",
     "write_signal_report",
+    "evaluate_factor_zoo",
+    "FactorZooResult",
+    "spanning_alpha",
+    "bootstrap_draws",
+    "oriented_ranks",
+    "rank_factor_returns",
+    "equal_weight_composite",
+    "factor_momentum_composite",
+    "walk_forward_combination",
+    "principal_portfolios",
 ]

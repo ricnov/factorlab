@@ -1,0 +1,173 @@
+"""
+Equity factors from dated company events: earnings announcements and dividends.
+
+The earnings factors read a panel column that is 1 on the first session able to trade on an earnings release
+and 0 or missing elsewhere (``earnings_announcement``). :func:`earnings_announcement_flags` builds it from the
+8-K filings the SEC lists for every company (:meth:`factorlab.data.sources.EdgarClient.filings`): item 2.02
+is "Results of Operations", and the time EDGAR accepted the filing says whether the market could react the
+same day. No analyst data is involved.
+"""
+from __future__ import annotations
+
+from typing import Optional
+
+import numpy as np
+import pandas as pd
+
+from factorlab.factors.library.equity._wide import PanelView, lagged
+from factorlab.factors.library.equity.price import _day_night
+
+__all__ = [
+    "earnings_announcement_flags", "earnings_announcement_return", "earnings_reaction_intraday",
+    "earnings_reaction_gap", "earnings_announcement_premium", "dividend_month",
+]
+
+EARNINGS_ITEM = "2.02"
+
+
+def earnings_announcement_flags(
+    filings: pd.DataFrame,
+    sessions: pd.DatetimeIndex,
+    close_hour: float = 16.0,
+    item: str = EARNINGS_ITEM,
+) -> pd.Series:
+    """
+    The sessions on which a company's earnings releases could first be traded.
+
+    Parameters
+    ----------
+    filings : pd.DataFrame
+        One company's filings with ``form``, ``items``, ``filed`` and, ideally, ``accepted`` (US Eastern
+        time), as returned by ``EdgarClient.filings``.
+    sessions : pd.DatetimeIndex
+        Trading days, sorted.
+    close_hour : float
+        A release accepted at or after this hour belongs to the next session.
+
+    Returns
+    -------
+    pd.Series
+        Indexed by ``sessions``: 1.0 on reaction sessions, 0.0 elsewhere. A release accepted before the close
+        of a trading day counts for that day (most are made before the open); one made after the close or on
+        a day without trading counts for the next session.
+    """
+    sessions = pd.DatetimeIndex(sessions)
+    flags = pd.Series(0.0, index=sessions)
+    if filings is None or len(filings) == 0:
+        return flags
+    form = filings["form"].astype(str)
+    numbers = filings["items"].fillna("").astype(str).str.split(",").map(lambda parts: {p.strip() for p in parts})
+    chosen = filings[(form == "8-K") & numbers.map(lambda s: item in s)]
+    if chosen.empty:
+        return flags
+    stamp = pd.to_datetime(chosen["accepted"], errors="coerce") if "accepted" in chosen.columns else pd.Series(pd.NaT, index=chosen.index)
+    stamp = stamp.fillna(pd.to_datetime(chosen["filed"], errors="coerce") + pd.Timedelta(hours=close_hour))
+    stamp = stamp.dropna()
+    day = stamp.dt.normalize()
+    late = (stamp - day) >= pd.Timedelta(hours=close_hour)
+    position = np.where(late, sessions.searchsorted(day.to_numpy(), side="right"),
+                        sessions.searchsorted(day.to_numpy(), side="left"))
+    position = position[position < len(sessions)]
+    flags.iloc[np.unique(position)] = 1.0
+    return flags
+
+
+def _events(v: PanelView, column: str) -> np.ndarray:
+    flag = v.wide(column)
+    return np.isfinite(flag) & (flag > 0.0)
+
+
+def _carry(v: PanelView, events: np.ndarray, value: np.ndarray, known_after: int, max_age: int) -> np.ndarray:
+    """Hold ``value`` measured at each event row from ``known_after`` bars later, for ``max_age`` bars or until the next event's value."""
+    n_rows = v.shape[0]
+    out = np.full(v.shape, np.nan)
+    for j in np.flatnonzero(events.any(axis=0)):
+        rows = np.flatnonzero(events[:, j])
+        for k, row in enumerate(rows):
+            start = row + known_after
+            if start >= n_rows or not np.isfinite(value[row, j]):
+                continue
+            stop = min(start + max_age, n_rows)
+            if k + 1 < len(rows):
+                stop = min(stop, rows[k + 1] + known_after)
+            out[start:stop, j] = value[row, j]
+    return out
+
+
+def earnings_announcement_return(v: PanelView, column: str = "earnings_announcement", max_age: int = 63) -> np.ndarray:
+    """
+    Return in excess of the market over the three sessions around the latest earnings release (the day
+    before, the reaction day and the day after), carried for ``max_age`` bars from the day after (Chan,
+    Jegadeesh and Lakonishok 1996; Brandt, Kishore, Santa-Clara and Venkatachalam 2008). The market's verdict
+    on the release keeps drifting in the same direction.
+    """
+    abnormal = v.ret - v.market[:, None]
+    after = np.full(v.shape, np.nan)
+    after[:-1] = abnormal[1:]
+    three = lagged(abnormal, 1) + abnormal + after
+    return _carry(v, _events(v, column), three, known_after=1, max_age=max_age)
+
+
+def _market_part(v: PanelView, part: np.ndarray) -> np.ndarray:
+    return v.weighted_mean(np.expm1(part))[:, None]
+
+
+def earnings_reaction_intraday(v: PanelView, column: str = "earnings_announcement", max_age: int = 63) -> np.ndarray:
+    """
+    NEW (factorlab). The open-to-close return of the reaction day in excess of the market's, carried for
+    ``max_age`` bars. Most releases come out while the market is closed, so the opening price already holds
+    the first reading of the news. What the stock does from the open to the close is the day's second
+    opinion, formed by investors who read the release and listened to the call. The hypothesis: this part
+    predicts the drift better than the opening gap does.
+    """
+    day, _ = _day_night(v)
+    return _carry(v, _events(v, column), np.expm1(day) - _market_part(v, day), known_after=0, max_age=max_age)
+
+
+def earnings_reaction_gap(v: PanelView, column: str = "earnings_announcement", max_age: int = 63) -> np.ndarray:
+    """
+    The overnight return into the reaction day in excess of the market's, carried for ``max_age`` bars: the
+    first reading of the release, the counterpart of :func:`earnings_reaction_intraday`.
+    """
+    _, night = _day_night(v)
+    return _carry(v, _events(v, column), np.expm1(night) - _market_part(v, night), known_after=0, max_age=max_age)
+
+
+def _expected(events: np.ndarray, back: int, ahead: int) -> np.ndarray:
+    """1 where an event happened between ``back - 1`` and ``back - ahead`` rows ago, so that one is due within ``ahead`` rows."""
+    n_rows = events.shape[0]
+    cumulative = np.concatenate([np.zeros((1,) + events.shape[1:]), np.cumsum(events, axis=0, dtype=float)])
+    rows = np.arange(n_rows)
+    hi = np.clip(rows - back + ahead + 1, 0, n_rows)
+    lo = np.clip(rows - back + 1, 0, n_rows)
+    return ((cumulative[hi] - cumulative[lo]) > 0.0).astype(float)
+
+
+def earnings_announcement_premium(v: PanelView, column: str = "earnings_announcement", ahead: int = 10,
+                                  year_bars: int = 252) -> np.ndarray:
+    """
+    1 when an earnings release is due, judged from the date of the release a year before, otherwise 0
+    (Frazzini and Lamont 2007; Barber, De George, Lehavy and Trueman 2013: stocks earn a premium around their
+    scheduled announcements). The flag is up for ``ahead`` sessions centred on the anniversary, because the
+    date moves by a few days from year to year. Missing until a year of releases is known.
+    """
+    events = _events(v, column)
+    back = year_bars + ahead // 2
+    expected = _expected(events, back, ahead)
+    seen = np.cumsum(events, axis=0) > 0
+    history = lagged(seen.astype(float), back - ahead) > 0.0
+    return np.where(history & v.present, expected, np.nan)
+
+
+def dividend_month(v: PanelView, column: str = "dividends", ahead: int = 21, year_bars: int = 252,
+                   quarter_bars: int = 63) -> np.ndarray:
+    """
+    1 when a dividend is expected within the next ``ahead`` sessions, because one was paid a quarter or a
+    year before that window, otherwise 0 (Hartzmark and Solomon 2013: stocks earn abnormal returns in the
+    months they are predicted to pay). Missing for a stock's first year in the panel.
+    """
+    paid = v.wide(column)
+    events = np.isfinite(paid) & (paid > 0.0)
+    expected = np.maximum(_expected(events, year_bars, ahead), _expected(events, quarter_bars, ahead))
+    listed = lagged(v.present.astype(float), year_bars) > 0.0
+    return np.where(listed & v.present, expected, np.nan)

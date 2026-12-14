@@ -1,0 +1,274 @@
+# Equity factors: the library, the test, the result
+
+This guide covers three things added in December 2026:
+
+1. `factorlab.factors.library.equity`: 59 equity factors with their direction and holding period fixed in a catalogue.
+2. `factorlab.research.factor_zoo` and `factorlab.research.factor_combination`: a test that says which factors survive trading costs and the fact that many were tried, and four ways to combine factors without looking ahead.
+3. What the test says on the S&P 500 from 2016 to 2026 (`examples/equity_factor_zoo_real_prices.py`).
+
+The short version of the result: **none of the 65 candidates holds** after costs and a correction for the number of trials. One published factor, research spending over market value, is significant when looked at alone. The details and the limits of that statement are in the last section.
+
+## 1. The factor library
+
+The other families of the factor library work asset by asset on any market. Equity factors mostly need a cross-section (industry averages, peer groups) or point-in-time fundamentals, so they are computed on dense `dates x assets` arrays, all 59 in a quarter of a minute on 2.25 million rows.
+
+```python
+from factorlab.factors.library.equity import compute_equity_factors, equity_factor_table
+
+equity_factor_table()[["theme", "origin", "sign", "holding_bars", "reference"]]   # the catalogue
+factors = compute_equity_factors(panel, universe_col="in_universe", return_col="ret")
+one = compute_equity_factors(panel, names=["rd_to_market"], oriented=True)           # high = expected to do well
+```
+
+`panel` is indexed by `(date, asset)` with a total-return `close` and whatever columns the chosen factors read; `available_equity_factors(panel)` lists the ones a panel can feed. A value on a row uses data up to that row's date, which `tests/test_equity_factor_library.py` checks for every factor by changing the future and comparing the past. `EquityCharacteristic(method="momentum")` is the same computation as a pipeline step.
+
+The catalogue fixes two things **before** any test: the direction (`sign`, from the paper that proposed the factor) and the holding period (`speed`: 5, 21 or 63 bars). A factor is tested once, with those.
+
+| Factor | Theme | Origin | Direction | Hold | Source |
+| :--- | :--- | :--- | ---: | ---: | :--- |
+| `size` | size | style | -1 | 63 | Banz (1981) |
+| `market_beta` | risk | style | -1 | 63 | Frazzini and Pedersen (2014) |
+| `idiosyncratic_volatility` | risk | style | -1 | 63 | Ang, Hodrick, Xing and Zhang (2006) |
+| `momentum` | momentum | style | +1 | 21 | Jegadeesh and Titman (1993) |
+| `short_term_reversal` | reversal | style | -1 | 5 | Jegadeesh (1990) |
+| `share_turnover` | volume | style | -1 | 63 | Datar, Naik and Radcliffe (1998) |
+| `book_to_price` | value | style | +1 | 63 | Fama and French (1992) |
+| `earnings_yield` | value | style | +1 | 63 | Basu (1977) |
+| `intermediate_momentum` | momentum | published | +1 | 21 | Novy-Marx (2012) |
+| `residual_momentum` | momentum | published | +1 | 21 | Blitz, Huij and Martens (2011) |
+| `industry_momentum` | momentum | published | +1 | 21 | Moskowitz and Grinblatt (1999) |
+| `industry_momentum_1m` | momentum | published | +1 | 5 | Blitz, Hanauer, Honarvar, Huisman and van Vliet (2023) |
+| `industry_relative_reversal` | reversal | published | -1 | 5 | Da, Liu and Schaumburg (2014) |
+| `seasonality` | seasonality | published | +1 | 21 | Heston and Sadka (2008) |
+| `turnover_momentum` | momentum | published | +1 | 21 | Medhat and Schmeling (2022) |
+| `intraday_momentum` | momentum | published | +1 | 21 | Barardehi, Bogousslavsky and Muravyev (2023) |
+| `overnight_momentum` | momentum | published | -1 | 21 | Aboody, Even-Tov, Lehavy and Trueman (2018) |
+| `tug_of_war` | reversal | published | +1 | 21 | Akbas, Boehmer, Jiang and Koch (2022) |
+| `left_tail` | risk | published | +1 | 21 | Atilgan, Bali, Demirtas and Gunaydin (2020) |
+| `market_correlation` | risk | published | -1 | 63 | Asness, Frazzini, Gormsen and Pedersen (2020) |
+| `abnormal_volume` | volume | published | +1 | 5 | Gervais, Kaniel and Mingelgrin (2001) |
+| `volume_variability` | volume | published | -1 | 63 | Chordia, Subrahmanyam and Anshuman (2001) |
+| `capital_gains_overhang` | momentum | published | +1 | 21 | Grinblatt and Han (2005) |
+| `pairs_return_divergence` | peers | published | +1 | 21 | Chen, Chen, Chen and Li (2019) |
+| `similar_stock_momentum` | peers | published | +1 | 21 | He, Wang and Yu (2023) |
+| `gross_profitability` | profitability | published | +1 | 63 | Novy-Marx (2013) |
+| `operating_profitability` | profitability | published | +1 | 63 | Ball, Gerakos, Linnainmaa and Nikolaev (2015) |
+| `cash_operating_profitability` | profitability | published | +1 | 63 | Ball, Gerakos, Linnainmaa and Nikolaev (2016) |
+| `return_on_equity` | profitability | published | +1 | 63 | Hou, Xue and Zhang (2015) |
+| `profit_growth` | profitability | published | +1 | 63 | Jensen, Kelly and Pedersen (2023) |
+| `quality` | quality | published | +1 | 63 | Asness, Frazzini and Pedersen (2019) |
+| `piotroski_f` | quality | published | +1 | 63 | Piotroski (2000) |
+| `asset_growth` | investment | published | -1 | 63 | Cooper, Gulen and Schill (2008) |
+| `net_operating_assets` | investment | published | -1 | 63 | Hirshleifer, Hou, Teoh and Zhang (2004) |
+| `accruals` | accruals | published | -1 | 63 | Sloan (1996) |
+| `net_stock_issuance` | issuance | published | -1 | 63 | Pontiff and Woodgate (2008) |
+| `net_payout_yield` | issuance | published | +1 | 63 | Boudoukh, Michaely, Richardson and Roberts (2007) |
+| `net_external_financing` | issuance | published | -1 | 63 | Bradshaw, Richardson and Sloan (2006) |
+| `cash_flow_yield` | value | published | +1 | 63 | Lakonishok, Shleifer and Vishny (1994) |
+| `free_cash_flow_yield` | value | published | +1 | 63 | Lakonishok, Shleifer and Vishny (1994) |
+| `sales_to_price` | value | published | +1 | 63 | Barbee, Mukherji and Raines (1996) |
+| `ebitda_to_ev` | value | published | +1 | 63 | Loughran and Wellman (2011) |
+| `intangible_value` | value | published | +1 | 63 | Eisfeldt, Kim and Papanikolaou (2022) |
+| `rd_to_market` | value | published | +1 | 63 | Chan, Lakonishok and Sougiannis (2001) |
+| `operating_leverage` | profitability | published | +1 | 63 | Novy-Marx (2011) |
+| `earnings_surprise` | earnings | published | +1 | 21 | Bernard and Thomas (1989) |
+| `revenue_surprise` | earnings | published | +1 | 21 | Jegadeesh and Livnat (2006) |
+| `earnings_announcement_return` | earnings | published | +1 | 21 | Brandt, Kishore, Santa-Clara and Venkatachalam (2008) |
+| `earnings_announcement_premium` | seasonality | published | +1 | 5 | Frazzini and Lamont (2007) |
+| `dividend_month` | seasonality | published | +1 | 21 | Hartzmark and Solomon (2013) |
+| `volume_weighted_momentum` | momentum | new | +1 | 21 | factorlab |
+| `residual_peer_lead` | peers | new | +1 | 5 | factorlab |
+| `earnings_reaction_intraday` | earnings | new | +1 | 21 | factorlab |
+| `earnings_reaction_gap` | earnings | new | +1 | 21 | factorlab |
+| `filing_tag_change` | filings | new | -1 | 63 | factorlab, after Cohen, Malloy and Nguyen (2020) |
+| `filing_restatement_share` | filings | new | -1 | 63 | factorlab |
+| `filing_delay_change` | filings | new | -1 | 63 | factorlab |
+| `filing_benford_deviation` | filings | new | -1 | 63 | factorlab, after Amiram, Bozanic and Rouen (2015) |
+| `sec_red_flags` | filings | new | -1 | 63 | factorlab |
+
+### The nine new factors
+
+They are hypotheses, written down with their direction before the first test.
+
+- `volume_weighted_momentum`: twelve-month momentum with each day's return weighted by that day's traded value, minus plain momentum. A return made on heavy volume should carry information and persist; one made on thin volume should fade.
+- `residual_peer_lead`: the recent return of the stocks a company moves with *after* its industry is taken out, minus its own. News that reached the peers first.
+- `earnings_reaction_intraday` and `earnings_reaction_gap`: the reaction day of an earnings release split in two. Most releases come out while the market is closed, so the opening gap is the first reading; the open-to-close return is the second opinion, formed after the call.
+- `filing_tag_change`, `filing_restatement_share`, `filing_delay_change`, `filing_benford_deviation`: "Lazy Prices" (Cohen, Malloy and Nguyen 2020) asked whether a change in the *text* of an annual report predicts returns. Since 2009 every figure is also filed as a tagged XBRL fact, so the same question can be asked of the *numbers* without downloading a document: how much the set of reported concepts changed against the same report a year before, how many earlier figures were restated, whether the report came later than last year, and how far the first digits of the amounts are from Benford's law.
+- `sec_red_flags`: filings that signal trouble in the last year: 8-K items 2.05 (restructuring), 2.06 (impairment), 3.01 (delisting notice), 4.01 (auditor change), 4.02 (statements not to be relied on) and notices of late reports.
+
+### Earnings dates and filing columns from the SEC, free
+
+```python
+from factorlab.data.sources import EdgarClient
+from factorlab.factors.library.equity import sec_filing_panel
+
+client = EdgarClient()                                    # SEC_USER_AGENT, or user_agent="..."
+client.filings("0000320193", forms=["8-K"], start="2024-01-01")   # what was filed, and when it became public
+columns = sec_filing_panel(client, {"AAPL": "0000320193", "XOM": ["0000034088", "0001999999"]}, sessions)
+panel = panel.join(columns)
+```
+
+`EdgarClient.filings` returns every filing of a company with its acceptance time in US Eastern time. An 8-K with item 2.02 is an earnings release, which gives a free, point-in-time earnings calendar: a release accepted before 16:00 can be traded that day, a later one on the next session (`earnings_announcement_flags`). `sec_filing_panel` builds the six columns the catalogue reads (`SEC_PANEL_COLUMNS`) for a whole universe; a company the SEC has nothing for gets missing values, not zeros.
+
+`EXTENDED_CONCEPTS` adds 17 fundamentals to the 19 of `DEFAULT_CONCEPTS` (inventory, receivables, payables, net property, goodwill, intangibles, short-term debt, deferred revenue, retained earnings, interest expense, income tax, depreciation, buybacks, stock issued, debt issued and repaid, stock compensation). They are available by name in `EdgarClient.fundamentals(fields=[...])`; the default set does not change.
+
+### Two things company-tagged statements get wrong
+
+Fundamentals from the SEC are tagged by the companies themselves, not standardized by a vendor. Two consequences were found by checking factor values of known companies and are handled in the library:
+
+- **Incomplete cost lines.** A health insurer tags as cost of revenue the cost of its products, not its medical claims; a freight broker leaves out purchased transportation. Revenue minus that cost is then most of the revenue. `gross_profitability` is left missing where the costs that appear nowhere exceed half of revenue, and `operating_profitability` is computed from the reported operating income (plus depreciation and research), which is what the vendor-based definition of the paper amounts to; the line-by-line form is used only where no operating income is reported. On the S&P 500 the two forms differ by more than a quarter of revenue on 4.6% of non-financial stock-days.
+- **Financial companies.** Gross profit, operating profit and operating leverage are left missing for SIC codes 6000 to 6999 (or an industry called `Money` or `Financials`), as in the papers that proposed them.
+
+## 2. The test
+
+```python
+from factorlab.research import TrialRegistry, evaluate_factor_zoo
+
+registry = TrialRegistry("research/trials")              # keep one per research project
+result = evaluate_factor_zoo(
+    factors, panel["ret"], universe=panel["in_universe"], cost_bps=costs, borrow_bps=30.0,
+    start="2016-01-04", periods={"calm": ("2016-01-04", "2020-02-19"), "crash": ("2020-02-20", "2020-04-30")},
+    controls=["size", "market_beta", "momentum", "book_to_price"], market=market_return, registry=registry)
+result.table          # one row per factor, best net Sharpe ratio first
+result.by_period      # net Sharpe ratio in each period
+result.holding()      # the names with the verdict "holds"
+```
+
+What it does, for every column of `factors`:
+
+1. **Trades it.** Top fifth minus bottom fifth of the universe, equally weighted (rank weights for scores with many ties), positions taken `lag=1` bar after the factor is observed and held for the catalogue's holding period in overlapping cohorts. Costs are charged on every trade, per stock and day when `cost_bps` is a Series, and a borrow fee on the short side. Days before a factor has values count as a return of zero, so every factor is judged on the same dates.
+2. **Logs it** to the `TrialRegistry`, with its parameters. Running the same thing again is not a new trial; a changed definition or holding period is.
+3. **Judges it against everything in the registry.** The one-sided p-values come from a stationary block bootstrap of all trials together (`romano_wolf_stepdown`). `q_bhy` is the Benjamini-Yekutieli false discovery rate, valid under any dependence between the trials; `p_romano_wolf` controls the chance of a single false positive; `dsr` is the deflated Sharpe ratio.
+4. **Asks what it adds.** `alpha_t` is the t-statistic of the intercept when the factor's net return is regressed on the market and on the gross returns of the `controls` (the textbook styles).
+
+| Verdict | Meaning |
+| :--- | :--- |
+| `holds` | net return positive, `q_bhy` at or below `fdr` (10%), and `alpha_t` of at least 2 |
+| `holds, explained by the controls` | the same without the alpha |
+| `significant alone, not after correction` | net t-statistic of at least 2, which one test in twenty reaches by luck |
+| `positive, not significant` | net return above zero |
+| `fails` | net return at or below zero |
+
+**The size of the bootstrap matters.** A bootstrap p-value cannot be smaller than `1 / (n_boot + 1)`, and the q-value of the best factor is that p-value times `m (1 + 1/2 + ... + 1/m)`. With 60 trials and 500 draws the smallest possible q-value is 0.56: no factor could ever be reported as holding, however strong. `evaluate_factor_zoo` sizes the bootstrap from the number of trials (`bootstrap_draws`) and warns when a value given by hand makes the verdict unreachable.
+
+## 3. Combinations
+
+`factorlab.research.factor_combination`. Each function returns a factor like any other, so a combination goes through the same test as its parts and counts as a trial.
+
+| Function | What it does | Estimated |
+| :--- | :--- | :--- |
+| `equal_weight_composite` | average of the factors' ranks, each in its expected direction | nothing |
+| `factor_momentum_composite` | each factor signed by its own long-short return over the past year (Ehsani and Linnainmaa 2022) | the signs, from past returns |
+| `walk_forward_combination` | ridge regression of the future return rank on the factor ranks, or any scikit-learn regressor, refitted through time | the model, on days whose outcome was fully known before the refit |
+| `principal_portfolios` | Kelly, Malamud and Pedersen (2023): the whole matrix of which signal predicts which asset, traded through its singular vectors | the prediction matrix, on a rolling window of the past |
+
+```python
+from sklearn.ensemble import HistGradientBoostingRegressor
+from factorlab.research import walk_forward_combination, principal_portfolios
+
+ridge, weights = walk_forward_combination(factors, panel["ret"], horizon=21, universe=panel["in_universe"],
+                                          min_train=504, refit_every=21, return_weights=True)
+trees = walk_forward_combination(factors, panel["ret"], horizon=21, refit_every=252, train_step=5,
+                                 estimator=HistGradientBoostingRegressor(max_iter=200, max_depth=3, learning_rate=0.05))
+positions = principal_portfolios(industry_momentum, industry_returns, horizon=21, window=756)   # dates x industries
+```
+
+At a refit on day `t` the model sees only days `d` with `d + horizon + embargo <= t`. The tests change the future and compare the past for every method, and check the ridge against least squares on exactly the days it is allowed to use.
+
+## 4. The S&P 500, 2016 to 2026
+
+```bash
+python examples/equity_factor_zoo_real_prices.py              # first run downloads for about 15 minutes
+python examples/equity_factor_zoo_real_prices.py --offline    # simulated market with one planted effect
+```
+
+The run of 14 December 2026 (prices to 11 December 2026):
+
+| Setting | Value |
+| :--- | :--- |
+| Universe | S&P 500 members on each day, departed companies included (732 tickers, about 490 a day) |
+| Test window | 4 January 2016 to 11 December 2026: 2,752 days, 10.9 years; prices from 2013 feed the look-back windows |
+| Portfolio | top fifth minus bottom fifth, equal weights, traded one bar after the factor is seen |
+| One-way cost | commission 1 bp plus half a spread: median 2.7 bp, 5.0 bp at the 95th percentile; short side pays 30 bp a year |
+| Trials in the registry | 78 (65 candidates, 13 logged twice, see "Checks"), about 36 effectively independent |
+| Best Sharpe ratio expected from that many trials with no skill | 0.64 |
+| Sharpe ratio needed for a t-statistic of 3 in 10.9 years | 0.91 |
+
+### Verdicts
+
+| Verdict | Candidates | Of which |
+| :--- | ---: | :--- |
+| holds | 0 | |
+| holds, explained by the controls | 0 | |
+| significant alone, not after correction | 1 | `rd_to_market` |
+| positive, not significant | 19 | 14 published, 4 new, 1 style |
+| fails (net return at or below zero) | 45 | 27 published, 11 new, 7 style |
+
+The median candidate has a Sharpe ratio of -0.03 before costs and -0.11 after. That is the result of Chen and Welch (2026) on a different sample: after 2005 and outside the smallest companies, the median published anomaly earns about nothing.
+
+### The twenty with a positive net return
+
+Returns in percent a year. "Alpha t" is against the market and the eight styles. "Break-even" is the one-way cost at which the net return is zero.
+
+| Candidate | Origin | Gross | Net | Net Sharpe | t | Alpha t | Turnover a year | Break-even (bp) | Romano-Wolf p | Positive periods |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rd_to_market` | published | 9.9 | 9.3 | 0.77 | 2.7 | 2.1 | 8.0x | 123 | 0.16 | 6/7 |
+| `net_operating_assets` | published | 4.0 | 3.4 | 0.37 | 1.2 | 1.6 | 8.3x | 48 | 0.97 | 6/7 |
+| `accruals` | published | 3.2 | 2.5 | 0.33 | 1.2 | 1.0 | 10.2x | 31 | 0.99 | 5/7 |
+| `net_payout_yield` | published | 4.8 | 4.2 | 0.31 | 1.1 | 2.8 | 9.7x | 50 | 0.99 | 5/7 |
+| `combo_boosted_trees` | new | 4.3 | 3.2 | 0.26 | 0.9 | 0.7 | 26.4x | 16 | 1.00 | 5/7 |
+| `cash_operating_profitability` | published | 3.3 | 2.7 | 0.23 | 0.8 | 0.6 | 9.3x | 36 | 1.00 | 4/7 |
+| `cash_flow_yield` | published | 4.0 | 3.3 | 0.21 | 0.7 | 2.9 | 10.2x | 39 | 1.00 | 5/7 |
+| `industry_relative_reversal` | published | 5.6 | 2.7 | 0.18 | 0.7 | -1.9 | 80.8x | 7 | 1.00 | 3/7 |
+| `operating_profitability` | published | 2.8 | 2.2 | 0.18 | 0.6 | 0.2 | 8.9x | 32 | 1.00 | 4/7 |
+| `combo_post2005_survivors` | new | 2.7 | 1.9 | 0.17 | 0.6 | 0.3 | 15.6x | 17 | 1.00 | 4/7 |
+| `sales_to_price` | published | 2.9 | 2.3 | 0.15 | 0.5 | 2.0 | 8.9x | 32 | 1.00 | 3/7 |
+| `short_term_reversal` | style | 5.6 | 2.7 | 0.15 | 0.6 | -0.2 | 82.0x | 7 | 1.00 | 4/7 |
+| `quality` | published | 2.1 | 1.5 | 0.15 | 0.5 | -0.1 | 9.7x | 22 | 1.00 | 6/7 |
+| `operating_leverage` | published | 1.7 | 1.1 | 0.13 | 0.4 | 0.6 | 7.8x | 21 | 1.00 | 3/7 |
+| `net_stock_issuance` | published | 1.8 | 1.2 | 0.12 | 0.4 | 1.4 | 9.5x | 19 | 1.00 | 4/7 |
+| `pairs_return_divergence` | published | 2.7 | 1.1 | 0.11 | 0.4 | -0.5 | 40.1x | 7 | 1.00 | 3/7 |
+| `residual_peer_lead` | new | 6.0 | 0.7 | 0.10 | 0.3 | -0.5 | 159.6x | 4 | 1.00 | 3/7 |
+| `net_external_financing` | published | 1.2 | 0.6 | 0.09 | 0.3 | 0.4 | 9.4x | 13 | 1.00 | 5/7 |
+| `free_cash_flow_yield` | published | 1.4 | 0.7 | 0.06 | 0.2 | 1.2 | 9.7x | 14 | 1.00 | 4/7 |
+| `volume_weighted_momentum` | new | 1.1 | 0.3 | 0.03 | 0.1 | -0.1 | 15.5x | 7 | 1.00 | 3/7 |
+
+Every Benjamini-Yekutieli q-value is 1.00. The example prints all 65 rows.
+
+### What the numbers say
+
+- **Research spending over market value** is the only candidate above the Sharpe ratio that luck alone explains (0.77 against 0.64), with a deflated Sharpe ratio of 0.66 and a positive return in six of seven periods (not in 2022). It needs R&D to be reported, which 196 of about 500 members do, so each side holds about 40 names. It is also among the few anomalies Chen and Welch found alive after 2005. One survivor among 65 at these odds is a lead to follow forward, not a discovery.
+- **Momentum, value, size, low risk**: nothing. Twelve-month momentum lost 1.1% a year before costs, book-to-price 0.3%. Low beta and low volatility lost 4% to 9% a year, because a long-short portfolio with equal dollars on each side is short the market's beta in a decade when the market rose.
+- **Fast signals do not pay their way.** One-week reversal earns 5.6% a year before costs and 2.7% after, turning its book over 82 times; its break-even cost is 7 bp per trade.
+- **The nine new factors**: two have a positive net return (`residual_peer_lead` 0.7% a year, `volume_weighted_momentum` 0.3%). `residual_peer_lead` does predict next week's return (rank correlation 0.011, t-statistic 4.3), but the 6.0% it earns before costs needs 160 turnovers a year. The four filing measures, the red-flag count and the two halves of the earnings reaction are flat or negative. In companies this large and this closely followed, how the tagged numbers of a report change carries no information the price does not already have.
+- **The combinations**: boosted trees come fifth (Sharpe 0.26), the literature's eight survivors tenth (0.17). The equal-weight average of the 42 published factors, the ridge regression, factor momentum and the principal portfolios of industry momentum all lose money. Averaging 42 signals whose median return is zero gives zero; learning weights from eleven years in which no weight was stable gives noise. Factor momentum agreed with a factor's published direction on 54% of the factor-days, a coin flip.
+
+### Net Sharpe ratio by period
+
+| Candidate | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rd_to_market` | 0.64 | 0.89 | 1.75 | -0.49 | 0.32 | 0.59 | 1.64 |
+| `net_operating_assets` | 0.18 | -2.10 | 0.80 | 0.94 | 0.33 | 4.08 | 0.09 |
+| `accruals` | 0.22 | 0.86 | 0.61 | 0.96 | -0.04 | -0.96 | 0.25 |
+| `net_payout_yield` | 0.18 | -2.13 | 0.73 | 1.30 | 0.41 | -3.82 | 0.31 |
+| `combo_boosted_trees` | 0.53 | 2.76 | 0.56 | -1.08 | 0.06 | 3.75 | -0.01 |
+| `cash_operating_profitability` | 0.41 | 3.04 | -0.05 | -0.69 | 0.84 | 1.63 | -0.51 |
+| `operating_profitability` | 0.46 | 3.41 | -0.04 | -0.76 | 0.56 | 1.46 | -0.70 |
+| `sales_to_price` | -0.17 | -2.19 | 0.45 | 1.54 | -0.25 | -4.36 | 0.76 |
+| `short_term_reversal` | 0.75 | -0.73 | 0.35 | 0.19 | -0.15 | 0.06 | -0.12 |
+
+The Covid crash (49 days) and the tariff shock of April and May 2025 (42 days) are short: a Sharpe ratio of 3 there is a few percent. The pattern is the familiar one: profitability pays in a crash and value loses, 2022 is the reverse.
+
+### Checks on the test itself
+
+- **Against Ken French's factors** (daily long-short returns, January 2016 to October 2026): momentum 0.92, book-to-price against HML 0.82, one-week reversal against his short-term reversal 0.83, size 0.64, asset growth against CMA 0.58. Profitability correlates 0.2 to 0.4 with his large-company robust-minus-weak portfolios, which sort on profit over book equity and include banks.
+- **A planted effect is found.** `--offline` simulates a market in which gross profit over assets earns a premium: the three profitability factors and the fitted combinations hold, the filing factors do not (`tests/test_equity_factor_zoo_example.py`). On pure noise the test reports nothing (`tests/test_factor_zoo.py`).
+- **A data error was found after the first run and fixed.** The comparison with Ken French showed profitability out of line. Health insurers and a freight broker ranked as the most profitable companies of the index because their cost of revenue is tagged incompletely (section 1). Six factors and the combinations built on them were corrected and run again; both versions are in the registry, which is why it holds 78 trials for 65 candidates. No verdict changed.
+- **The spread model is an assumption.** Spread estimators on daily bars cannot resolve spreads of one or two basis points: EDGE returns zero on 43% of S&P 500 stock-days and more than 49 bp on a quarter of them. The cost used is half a cent on the share price, or 1% of daily volatility if larger, plus 1 bp of commission. If every trade cost 10 bp, 15 of the 65 would still have a positive net return (20 do with the model) and `rd_to_market` would earn 8.8% a year.
+
+### What the test cannot tell
+
+- **Eleven years is short.** A factor with a true Sharpe ratio of 0.5 has a t-statistic of 1.7 in this window. "Does not hold" means "not shown here".
+- **Large companies only.** Anomalies are weakest in the 500 most followed companies. The free data that makes this universe point in time (Wikipedia's change log, Tiingo for departed tickers) does not exist for small companies.
+- **Dollar-neutral, not beta-neutral.** Low-risk factors are penalized by construction in a rising market. Their alpha against the market (the `alpha_t` column) is the fairer reading: 0.6 for both.
+- **Small accounts.** With a few thousand dollars, a portfolio of 200 names is not feasible: minimum commissions alone would cost tens of basis points per trade. The costs here fit an account of roughly $100,000 to $1 million.

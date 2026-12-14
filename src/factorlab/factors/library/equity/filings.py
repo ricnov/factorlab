@@ -1,0 +1,303 @@
+"""
+What a company's SEC filings reveal beyond the numbers: how the reports themselves change.
+
+These are NEW factors of factorlab, built on the structured data the SEC publishes for free. "Lazy Prices"
+(Cohen, Malloy and Nguyen 2020) showed that companies whose annual report *text* changes a lot earn lower
+returns afterwards. Since 2009 every figure in a report is also filed as a tagged XBRL fact, which allows the
+same question to be asked of the numbers, without downloading a single document:
+
+``tag_change``
+    How different the set of accounting concepts in this report is from the set in the same report a year
+    before (one minus the Jaccard similarity of the two sets of tags). A company that starts or stops
+    reporting many line items has changed its business or its disclosure.
+``restatement_share``
+    The share of previously filed figures that this report repeats with a different value.
+``filing_delay_change``
+    Days from the end of the fiscal period to the filing, minus the same a year before.
+``benford_deviation``
+    Distance of the first digits of the reported amounts from Benford's law, the measure Amiram, Bozanic and
+    Rouen (2015) relate to accounting errors.
+
+:func:`filing_structure` computes the four per report from the facts of one company
+(:meth:`factorlab.data.sources.EdgarClient.company_facts`). :func:`red_flag_filings` counts filings that
+signal trouble. :func:`as_of_filing` puts either on a daily panel on the day after the filing, and
+:func:`sec_filing_panel` does all of it, with the earnings dates, for a whole universe.
+"""
+from __future__ import annotations
+
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
+
+import numpy as np
+import pandas as pd
+
+__all__ = ["STRUCTURE_COLUMNS", "RED_FLAG_ITEMS", "RED_FLAG_FORMS", "SEC_PANEL_COLUMNS", "filing_structure", "red_flag_filings",
+           "as_of_filing", "sec_filing_panel"]
+
+STRUCTURE_COLUMNS = ("tag_change", "restatement_share", "filing_delay_change", "benford_deviation")
+
+#: 8-K items that report trouble: exit or restructuring costs (2.05), material impairments (2.06), notice of
+#: delisting (3.01), change of auditor (4.01) and financial statements that can no longer be relied on (4.02).
+RED_FLAG_ITEMS = ("2.05", "2.06", "3.01", "4.01", "4.02")
+#: Forms that report trouble: notices of a late annual or quarterly report.
+RED_FLAG_FORMS = ("NT 10-K", "NT 10-Q")
+
+_BENFORD = np.log10(1.0 + 1.0 / np.arange(1, 10))
+
+
+def _first_digits(values: np.ndarray) -> np.ndarray:
+    x = np.abs(values[np.isfinite(values)])
+    x = x[x >= 1.0]
+    if len(x) == 0:
+        return np.zeros(0, dtype=int)
+    return (x / 10.0 ** np.floor(np.log10(x))).astype(int).clip(1, 9)
+
+
+def filing_structure(facts: pd.DataFrame, forms: Sequence[str] = ("10-K", "10-Q"), min_tags: int = 30,
+                     min_amounts: int = 100) -> pd.DataFrame:
+    """
+    One row per annual or quarterly report of one company.
+
+    Parameters
+    ----------
+    facts : pd.DataFrame
+        Every XBRL fact of the company with ``key``, ``unit``, ``start``, ``end``, ``val``, ``accn``,
+        ``form`` and ``filed`` (``EdgarClient.company_facts(cik)``).
+    forms : sequence of str
+        Report types to keep. Amendments are left out.
+    min_tags, min_amounts : int
+        Fewer distinct tags or dollar amounts than this and the measure is left missing.
+
+    Returns
+    -------
+    pd.DataFrame
+        Sorted by ``filed`` with ``accession``, ``form``, ``filed``, ``period_end``, ``n_tags`` and the
+        columns of :data:`STRUCTURE_COLUMNS`. A report is compared with the same type of report whose period
+        ended 11 to 13 months earlier.
+    """
+    columns = ["accession", "form", "filed", "period_end", "n_tags", *STRUCTURE_COLUMNS]
+    if facts is None or len(facts) == 0:
+        return pd.DataFrame(columns=columns)
+    table = facts[facts["form"].isin(list(forms))].copy()
+    if table.empty:
+        return pd.DataFrame(columns=columns)
+    table["filed"] = pd.to_datetime(table["filed"], errors="coerce")
+    table["end"] = pd.to_datetime(table["end"], errors="coerce")
+    table["start"] = pd.to_datetime(table["start"], errors="coerce") if "start" in table.columns else pd.NaT
+    table = table.dropna(subset=["filed", "end", "accn"]).sort_values(["filed", "accn"], kind="mergesort").reset_index(drop=True)
+    # one integer per fact (concept, unit, period): the same fact in two reports is a repetition
+    table["fact"] = table.groupby(["key", "unit", "start", "end"], dropna=False, sort=False).ngroup()
+    table["val"] = pd.to_numeric(table["val"], errors="coerce")
+    latest = np.full(int(table["fact"].max()) + 1, np.nan)          # fact -> value in the latest report so far
+    is_usd = (table["unit"] == "USD").to_numpy()
+
+    reports = []
+    for accession, rows in table.groupby("accn", sort=False).indices.items():
+        block = table.iloc[rows]
+        filed = block["filed"].iloc[0]
+        tags = set(block["key"])
+        # the fiscal period is where the flows (revenue, cash flows) end; the cover page carries later dates,
+        # such as the day the share count was taken
+        ends = block.loc[block["end"] <= filed, ["start", "end"]]
+        flows = ends.loc[ends["start"].notna(), "end"]
+        period_end = flows.max() if len(flows) else ends["end"].max()
+        values = block["val"].to_numpy(dtype=float)
+        facts = block["fact"].to_numpy()
+        before = latest[facts]
+        both = np.isfinite(before) & np.isfinite(values)
+        repeated = int(both.sum())
+        changed = int((both & (np.abs(values - before) > 1e-3 * np.maximum(np.abs(before), 1.0))).sum())
+        latest[facts] = np.where(np.isfinite(values), values, before)
+        dollars = _first_digits(values[is_usd[rows]])
+        benford = np.nan
+        if len(dollars) >= min_amounts:
+            share = np.bincount(dollars, minlength=10)[1:] / len(dollars)
+            benford = float(np.abs(share - _BENFORD).mean())
+        reports.append({
+            "accession": accession, "form": block["form"].iloc[0], "filed": filed, "period_end": period_end,
+            "n_tags": len(tags), "tags": tags, "restatement_share": changed / repeated if repeated >= min_amounts else np.nan,
+            "benford_deviation": benford, "delay": (filed - period_end).days if pd.notna(period_end) else np.nan,
+        })
+    out = pd.DataFrame(reports)
+    out["tag_change"] = np.nan
+    out["filing_delay_change"] = np.nan
+    for form, group in out.groupby("form"):
+        ends = group["period_end"].to_numpy()
+        for i, row in zip(group.index, group.itertuples()):
+            if pd.isna(row.period_end):
+                continue
+            gap = (row.period_end - pd.DatetimeIndex(ends)).days.to_numpy()
+            earlier = group.index[(gap >= 330) & (gap <= 400) & (group["filed"] < row.filed).to_numpy()]
+            if len(earlier) == 0:
+                continue
+            base = out.loc[earlier[-1]]
+            if min(len(row.tags), len(base["tags"])) >= min_tags:
+                out.loc[i, "tag_change"] = 1.0 - len(row.tags & base["tags"]) / len(row.tags | base["tags"])
+            if np.isfinite(row.delay) and np.isfinite(base["delay"]):
+                out.loc[i, "filing_delay_change"] = float(row.delay - base["delay"])
+    return out.sort_values("filed", kind="mergesort").reset_index(drop=True)[columns]
+
+
+def red_flag_filings(filings: pd.DataFrame, items: Iterable[str] = RED_FLAG_ITEMS,
+                     forms: Iterable[str] = RED_FLAG_FORMS) -> pd.DataFrame:
+    """
+    The filings of one company that report trouble: 8-Ks with one of ``items`` and any of ``forms``.
+
+    Returns ``filed`` and ``available`` (the first day the filing can be acted on: the filing date, or the
+    next day when EDGAR accepted it after 16:00) for each, sorted. ``filings`` is the output of
+    ``EdgarClient.filings``.
+    """
+    if filings is None or len(filings) == 0:
+        return pd.DataFrame(columns=["filed", "available", "form", "items"])
+    wanted, late_forms = set(items), set(forms)
+    form = filings["form"].astype(str)
+    numbers = filings["items"].fillna("").astype(str).str.split(",").map(lambda parts: {p.strip() for p in parts})
+    hit = ((form == "8-K") & numbers.map(lambda s: bool(s & wanted))) | form.isin(late_forms)
+    out = filings.loc[hit, ["filed", "form", "items"]].copy()
+    accepted = pd.to_datetime(filings.loc[hit, "accepted"], errors="coerce") if "accepted" in filings.columns else pd.Series(pd.NaT, index=out.index)
+    late = (accepted - accepted.dt.normalize()) >= pd.Timedelta(hours=16)
+    out["available"] = pd.to_datetime(out["filed"]) + pd.to_timedelta(late.fillna(True).astype(int), unit="D")
+    return out.sort_values("available", kind="mergesort").reset_index(drop=True)[["filed", "available", "form", "items"]]
+
+
+def as_of_filing(
+    events: pd.DataFrame,
+    sessions: pd.DatetimeIndex,
+    columns: Optional[Sequence[str]] = None,
+    date_col: str = "filed",
+    lag: int = 1,
+    max_age_days: Optional[int] = 400,
+    count_window: Optional[int] = None,
+) -> pd.DataFrame:
+    """
+    Dated filing values on a daily calendar, point in time.
+
+    Each value becomes visible ``lag`` sessions after its ``date_col`` and stays until a newer filing brings
+    a value for the same column, or until it is ``max_age_days`` calendar days old. With ``count_window``
+    the result is instead one column ``count``: the number of events visible in the last ``count_window``
+    sessions.
+    """
+    sessions = pd.DatetimeIndex(sessions)
+    if count_window is not None:
+        counts = np.zeros(len(sessions))
+        if events is not None and len(events):
+            position = sessions.searchsorted(pd.to_datetime(events[date_col]).to_numpy(), side="left") + lag
+            position = position[position < len(sessions)]
+            np.add.at(counts, position, 1.0)
+        total = np.concatenate([[0.0], np.cumsum(counts)])
+        rows = np.arange(len(sessions))
+        return pd.DataFrame({"count": total[rows + 1] - total[np.clip(rows + 1 - count_window, 0, None)]}, index=sessions)
+    columns = list(columns if columns is not None else [c for c in events.columns if c in STRUCTURE_COLUMNS])
+    out = pd.DataFrame(np.nan, index=sessions, columns=columns)
+    if events is None or len(events) == 0:
+        return out
+    dated = events.sort_values(date_col, kind="mergesort")
+    when = pd.to_datetime(dated[date_col])
+    position = sessions.searchsorted(when.to_numpy(), side="left") + lag
+    for column in columns:
+        values = dated[column].to_numpy(dtype=float)
+        keep = np.isfinite(values) & (position < len(sessions))
+        if not keep.any():
+            continue
+        placed = pd.Series(values[keep], index=position[keep]).groupby(level=0).last()
+        stamp = pd.Series(when.to_numpy()[keep], index=position[keep]).groupby(level=0).last()
+        column_values = pd.Series(np.nan, index=np.arange(len(sessions)))
+        column_values.loc[placed.index] = placed.to_numpy()
+        filled = column_values.ffill()
+        if max_age_days is not None:
+            source = pd.Series(pd.NaT, index=np.arange(len(sessions)), dtype="datetime64[ns]")
+            source.loc[stamp.index] = stamp.to_numpy()
+            age = (sessions.to_numpy() - source.ffill().to_numpy()).astype("timedelta64[D]").astype(float)
+            filled = filled.where(age <= max_age_days)
+        out[column] = filled.to_numpy()
+    return out
+
+
+#: The panel columns :func:`sec_filing_panel` builds, which the catalogue's filing and earnings factors read.
+SEC_PANEL_COLUMNS = ("earnings_announcement", "sec_red_flags", "filing_tag_change", "filing_restatement_share",
+                     "filing_delay_change", "filing_benford_deviation")
+
+
+def sec_filing_panel(
+    client: Any,
+    ciks: Mapping[Any, Any],
+    sessions: pd.DatetimeIndex,
+    red_flag_window: int = 252,
+    history_days: int = 800,
+    progress: Optional[Callable[[int, int], None]] = None,
+) -> pd.DataFrame:
+    """
+    The SEC filing columns of an equity panel, for many companies, point in time.
+
+    Parameters
+    ----------
+    client : EdgarClient
+        Anything with ``filings(cik, start=...)`` and ``company_facts(cik)``
+        (``factorlab.data.sources.edgar.EdgarClient``).
+    ciks : mapping
+        Asset -> CIK, or asset -> list of CIKs when a company's history sits under a predecessor too.
+    sessions : pd.DatetimeIndex
+        Trading days of the panel, sorted.
+    red_flag_window : int
+        Sessions over which trouble filings are counted.
+    history_days : int
+        Calendar days of filings read before the first session (the comparison of a report with the one a
+        year earlier, and the red-flag count, need them).
+    progress : callable, optional
+        Called with ``(done, total)`` after each company.
+
+    Returns
+    -------
+    pd.DataFrame
+        Indexed by ``(date, asset)`` with the columns of :data:`SEC_PANEL_COLUMNS`:
+
+        ``earnings_announcement``
+            1.0 on the first session an earnings release (8-K item 2.02) could be traded, else 0.0.
+        ``sec_red_flags``
+            trouble filings (:data:`RED_FLAG_ITEMS`, :data:`RED_FLAG_FORMS`) over ``red_flag_window`` sessions.
+        ``filing_tag_change``, ``filing_restatement_share``, ``filing_delay_change``, ``filing_benford_deviation``
+            the measures of :func:`filing_structure` of the latest 10-K or 10-Q, visible from the session
+            after it was filed.
+
+        A company without any filing in the period gets missing values, not zeros.
+    """
+    from factorlab.data.sources._http import DataNotFoundError
+    from factorlab.factors.library.equity.events import earnings_announcement_flags
+
+    def fetch(call: Callable[..., pd.DataFrame], *args: Any, **kwargs: Any) -> Optional[pd.DataFrame]:
+        try:                                    # a company the SEC has nothing for (no XBRL, wrong number) is
+            return call(*args, **kwargs)        # a gap in the data, not a reason to stop
+        except DataNotFoundError:
+            return None
+
+    sessions = pd.DatetimeIndex(sessions)
+    first = sessions[0] - pd.Timedelta(days=int(history_days))
+    pieces, assets = [], list(ciks)
+    for done, asset in enumerate(assets, start=1):
+        codes = ciks[asset]
+        codes = [codes] if isinstance(codes, (str, int)) else [c for c in codes if c is not None and c == c]
+        lists = [fetch(client.filings, code, start=first) for code in codes]
+        lists = [f for f in lists if f is not None and len(f)]
+        filings = pd.concat(lists, ignore_index=True) if lists else None
+        frame = pd.DataFrame(np.nan, index=sessions, columns=list(SEC_PANEL_COLUMNS))
+        if filings is not None:
+            filings = filings.drop_duplicates("accession")
+            frame["earnings_announcement"] = earnings_announcement_flags(filings, sessions).to_numpy()
+            flags = red_flag_filings(filings)
+            frame["sec_red_flags"] = as_of_filing(flags, sessions, date_col="available", lag=0,
+                                                  count_window=red_flag_window)["count"].to_numpy()
+            facts = [fetch(client.company_facts, code) for code in codes]
+            facts = [f for f in facts if f is not None and len(f)]
+            if facts:
+                structure = filing_structure(pd.concat(facts, ignore_index=True))
+                daily = as_of_filing(structure, sessions, columns=list(STRUCTURE_COLUMNS))
+                for column in STRUCTURE_COLUMNS:
+                    name = column if column.startswith("filing_") else f"filing_{column}"
+                    frame[name] = daily[column].to_numpy()
+        frame.index = pd.MultiIndex.from_product([sessions, [asset]], names=["date", "asset"])
+        pieces.append(frame)
+        if progress is not None:
+            progress(done, len(assets))
+    if not pieces:
+        return pd.DataFrame(columns=list(SEC_PANEL_COLUMNS),
+                            index=pd.MultiIndex.from_arrays([[], []], names=["date", "asset"]))
+    return pd.concat(pieces).sort_index()

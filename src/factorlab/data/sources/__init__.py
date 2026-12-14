@@ -29,6 +29,7 @@ from factorlab.data.sources._http import DataNotFoundError, DataQuotaError, Data
 from factorlab.data.sources.delisted import delisting_aware_price_loader, fetch_delisting_aware_prices
 from factorlab.data.sources.edgar import (
     DEFAULT_CONCEPTS,
+    EXTENDED_CONCEPTS,
     SEC_USER_AGENT_ENV,
     EdgarClient,
     FundamentalConcept,
@@ -80,6 +81,7 @@ __all__ = [
     "fetch_tiingo_prices",
     "HttpClient",
     "DEFAULT_CONCEPTS",
+    "EXTENDED_CONCEPTS",
     "SEC_USER_AGENT_ENV",
     "EdgarClient",
     "FundamentalConcept",

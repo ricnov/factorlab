@@ -1,0 +1,206 @@
+"""
+The catalogue of equity factors: what each one is, where it comes from, and how it is meant to be traded.
+
+The direction of the premium (``sign``) and the trading speed (``speed``) are fixed here, before any test, from
+the paper that proposed the factor or, for the new ones, from the hypothesis in their docstring. A test that
+tried both directions and kept the better one would have twice the trials it admits to.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from functools import partial
+from typing import Callable, Dict, Tuple
+
+import numpy as np
+import pandas as pd
+
+from factorlab.factors.library.equity import events, fundamental, price
+from factorlab.factors.library.equity._wide import PanelView
+
+__all__ = ["EquityFactorSpec", "EQUITY_FACTORS", "HOLDING_BARS", "equity_factor_table"]
+
+#: Bars a position is held, by trading speed: a week, a month, a quarter.
+HOLDING_BARS: Dict[str, int] = {"fast": 5, "medium": 21, "slow": 63}
+
+
+@dataclass(frozen=True)
+class EquityFactorSpec:
+    """
+    One equity factor.
+
+    Attributes
+    ----------
+    name : str
+        Key in :data:`EQUITY_FACTORS` and default output column.
+    function : callable
+        ``function(view) -> dates x assets array`` of the raw characteristic.
+    theme : str
+        Family, for reading results side by side.
+    origin : {"style", "published", "new"}
+        "style": the textbook characteristics that risk models control for. "published": a factor from the
+        literature. "new": designed in factorlab; no published evidence.
+    sign : int
+        +1 when a high value should be followed by a high return, -1 for the opposite.
+    speed : {"fast", "medium", "slow"}
+        How quickly the information decays; sets the holding period (:data:`HOLDING_BARS`).
+    inputs : tuple of str
+        Panel columns needed besides the price.
+    reference : str
+        Source of the definition and of the sign.
+    discrete : bool
+        True for scores and indicators with many ties: trade them by rank weights, not by quantiles.
+    """
+
+    name: str
+    function: Callable[..., np.ndarray]
+    theme: str
+    origin: str
+    sign: int
+    speed: str
+    inputs: Tuple[str, ...]
+    reference: str
+    discrete: bool = False
+
+    @property
+    def holding_bars(self) -> int:
+        return HOLDING_BARS[self.speed]
+
+    @property
+    def description(self) -> str:
+        function = self.function.func if isinstance(self.function, partial) else self.function
+        return " ".join((function.__doc__ or "").split())
+
+
+def _column(name: str) -> Callable[[PanelView], np.ndarray]:
+    def read(v: PanelView) -> np.ndarray:
+        return v.wide(name)
+    read.__doc__ = f"The panel column ``{name}`` as it stands (see :mod:`factorlab.factors.library.equity.filings`)."
+    return read
+
+
+_CAP = ("mkt_cap",)
+_IND = ("industry",)
+_OHLC = ("open",)
+_VOL = ("dollar_volume", "mkt_cap")
+_ANN = ("earnings_announcement",)
+
+
+def _specs() -> Dict[str, EquityFactorSpec]:
+    s = EquityFactorSpec
+    f, p, e = fundamental, price, events
+    items = [
+        # ---- the usual styles: the controls every other factor is measured against
+        s("size", p.size, "size", "style", -1, "slow", _CAP, "Banz (1981)"),
+        s("market_beta", p.market_beta, "risk", "style", -1, "slow", (), "Frazzini and Pedersen (2014)"),
+        s("idiosyncratic_volatility", p.idiosyncratic_volatility, "risk", "style", -1, "slow", (),
+          "Ang, Hodrick, Xing and Zhang (2006)"),
+        s("momentum", p.momentum, "momentum", "style", +1, "medium", (), "Jegadeesh and Titman (1993)"),
+        s("short_term_reversal", p.short_term_reversal, "reversal", "style", -1, "fast", (), "Jegadeesh (1990)"),
+        s("share_turnover", p.share_turnover, "volume", "style", -1, "slow", _VOL, "Datar, Naik and Radcliffe (1998)"),
+        s("book_to_price", f.book_to_price, "value", "style", +1, "slow", ("book_equity", "mkt_cap"), "Fama and French (1992)"),
+        s("earnings_yield", f.earnings_yield, "value", "style", +1, "slow", ("net_income", "mkt_cap"), "Basu (1977)"),
+        # ---- prices and volumes, published
+        s("intermediate_momentum", p.intermediate_momentum, "momentum", "published", +1, "medium", (), "Novy-Marx (2012)"),
+        s("residual_momentum", p.residual_momentum, "momentum", "published", +1, "medium", (), "Blitz, Huij and Martens (2011)"),
+        s("industry_momentum", p.industry_momentum, "momentum", "published", +1, "medium", _IND, "Moskowitz and Grinblatt (1999)"),
+        s("industry_momentum_1m", partial(p.industry_momentum, window=21), "momentum", "published", +1, "fast", _IND,
+          "Blitz, Hanauer, Honarvar, Huisman and van Vliet (2023)"),
+        s("industry_relative_reversal", p.industry_relative_return, "reversal", "published", -1, "fast", _IND,
+          "Da, Liu and Schaumburg (2014)"),
+        s("seasonality", p.seasonality, "seasonality", "published", +1, "medium", (), "Heston and Sadka (2008)"),
+        s("turnover_momentum", p.turnover_momentum, "momentum", "published", +1, "medium", _VOL, "Medhat and Schmeling (2022)"),
+        s("intraday_momentum", p.intraday_momentum, "momentum", "published", +1, "medium", _OHLC,
+          "Barardehi, Bogousslavsky and Muravyev (2023)"),
+        s("overnight_momentum", p.overnight_momentum, "momentum", "published", -1, "medium", _OHLC,
+          "Aboody, Even-Tov, Lehavy and Trueman (2018)"),
+        s("tug_of_war", p.tug_of_war, "reversal", "published", +1, "medium", _OHLC, "Akbas, Boehmer, Jiang and Koch (2022)"),
+        s("left_tail", p.left_tail, "risk", "published", +1, "medium", (), "Atilgan, Bali, Demirtas and Gunaydin (2020)"),
+        s("market_correlation", p.market_correlation, "risk", "published", -1, "slow", (),
+          "Asness, Frazzini, Gormsen and Pedersen (2020)"),
+        s("abnormal_volume", p.abnormal_volume, "volume", "published", +1, "fast", ("dollar_volume",),
+          "Gervais, Kaniel and Mingelgrin (2001)"),
+        s("volume_variability", p.volume_variability, "volume", "published", -1, "slow", ("dollar_volume",),
+          "Chordia, Subrahmanyam and Anshuman (2001)"),
+        s("capital_gains_overhang", p.capital_gains_overhang, "momentum", "published", +1, "medium", _VOL, "Grinblatt and Han (2005)"),
+        s("pairs_return_divergence", p.pairs_return_divergence, "peers", "published", +1, "medium", (), "Chen, Chen, Chen and Li (2019)"),
+        s("similar_stock_momentum", p.similar_stock_momentum, "peers", "published", +1, "medium", _CAP, "He, Wang and Yu (2023)"),
+        # ---- financial statements, published
+        s("gross_profitability", f.gross_profitability, "profitability", "published", +1, "slow", ("revenue", "total_assets"),
+          "Novy-Marx (2013)"),
+        s("operating_profitability", f.operating_profitability, "profitability", "published", +1, "slow", ("revenue", "total_assets"),
+          "Ball, Gerakos, Linnainmaa and Nikolaev (2015)"),
+        s("cash_operating_profitability", f.cash_operating_profitability, "profitability", "published", +1, "slow",
+          ("revenue", "total_assets"), "Ball, Gerakos, Linnainmaa and Nikolaev (2016)"),
+        s("return_on_equity", f.return_on_equity, "profitability", "published", +1, "slow", ("net_income", "book_equity"),
+          "Hou, Xue and Zhang (2015)"),
+        s("profit_growth", f.profit_growth, "profitability", "published", +1, "slow", ("revenue", "total_assets"),
+          "Jensen, Kelly and Pedersen (2023)"),
+        s("quality", f.quality, "quality", "published", +1, "slow", ("revenue", "total_assets", "net_income", "book_equity"),
+          "Asness, Frazzini and Pedersen (2019)"),
+        s("piotroski_f", f.piotroski_f, "quality", "published", +1, "slow",
+          ("net_income", "operating_cash_flow", "total_assets", "mkt_cap"), "Piotroski (2000)", True),
+        s("asset_growth", f.asset_growth, "investment", "published", -1, "slow", ("total_assets",), "Cooper, Gulen and Schill (2008)"),
+        s("net_operating_assets", f.net_operating_assets, "investment", "published", -1, "slow", ("book_equity", "total_assets"),
+          "Hirshleifer, Hou, Teoh and Zhang (2004)"),
+        s("accruals", f.accruals, "accruals", "published", -1, "slow", ("net_income", "operating_cash_flow", "total_assets"),
+          "Sloan (1996)"),
+        s("net_stock_issuance", f.net_stock_issuance, "issuance", "published", -1, "slow", _CAP, "Pontiff and Woodgate (2008)"),
+        s("net_payout_yield", f.net_payout_yield, "issuance", "published", +1, "slow", _CAP,
+          "Boudoukh, Michaely, Richardson and Roberts (2007)"),
+        s("net_external_financing", f.net_external_financing, "issuance", "published", -1, "slow", ("total_assets",),
+          "Bradshaw, Richardson and Sloan (2006)"),
+        s("cash_flow_yield", f.cash_flow_yield, "value", "published", +1, "slow", ("operating_cash_flow", "mkt_cap"),
+          "Lakonishok, Shleifer and Vishny (1994)"),
+        s("free_cash_flow_yield", f.free_cash_flow_yield, "value", "published", +1, "slow", ("operating_cash_flow", "mkt_cap"),
+          "Lakonishok, Shleifer and Vishny (1994)"),
+        s("sales_to_price", f.sales_to_price, "value", "published", +1, "slow", ("revenue", "mkt_cap"),
+          "Barbee, Mukherji and Raines (1996)"),
+        s("ebitda_to_ev", f.ebitda_to_ev, "value", "published", +1, "slow", ("operating_income", "mkt_cap"),
+          "Loughran and Wellman (2011)"),
+        s("intangible_value", f.intangible_value, "value", "published", +1, "slow", ("book_equity", "sga_expense", "mkt_cap"),
+          "Eisfeldt, Kim and Papanikolaou (2022)"),
+        s("rd_to_market", f.rd_to_market, "value", "published", +1, "slow", ("rd_expense", "mkt_cap"),
+          "Chan, Lakonishok and Sougiannis (2001)"),
+        s("operating_leverage", f.operating_leverage, "profitability", "published", +1, "slow", ("revenue", "total_assets"),
+          "Novy-Marx (2011)"),
+        s("earnings_surprise", f.earnings_surprise, "earnings", "published", +1, "medium", ("net_income", "net_income_fiscal_period"),
+          "Bernard and Thomas (1989)"),
+        s("revenue_surprise", f.revenue_surprise, "earnings", "published", +1, "medium", ("revenue", "revenue_fiscal_period"),
+          "Jegadeesh and Livnat (2006)"),
+        # ---- dated events, published
+        s("earnings_announcement_return", e.earnings_announcement_return, "earnings", "published", +1, "medium", _ANN,
+          "Brandt, Kishore, Santa-Clara and Venkatachalam (2008)"),
+        s("earnings_announcement_premium", e.earnings_announcement_premium, "seasonality", "published", +1, "fast", _ANN,
+          "Frazzini and Lamont (2007)", True),
+        s("dividend_month", e.dividend_month, "seasonality", "published", +1, "medium", ("dividends",),
+          "Hartzmark and Solomon (2013)", True),
+        # ---- new in factorlab: no published evidence, the docstring states the hypothesis
+        s("volume_weighted_momentum", p.volume_weighted_momentum, "momentum", "new", +1, "medium", ("dollar_volume",), "factorlab"),
+        s("residual_peer_lead", p.residual_peer_lead, "peers", "new", +1, "fast", _IND, "factorlab"),
+        s("earnings_reaction_intraday", e.earnings_reaction_intraday, "earnings", "new", +1, "medium", _ANN + _OHLC, "factorlab"),
+        s("earnings_reaction_gap", e.earnings_reaction_gap, "earnings", "new", +1, "medium", _ANN + _OHLC, "factorlab"),
+        s("filing_tag_change", _column("filing_tag_change"), "filings", "new", -1, "slow", ("filing_tag_change",),
+          "factorlab, after Cohen, Malloy and Nguyen (2020)"),
+        s("filing_restatement_share", _column("filing_restatement_share"), "filings", "new", -1, "slow",
+          ("filing_restatement_share",), "factorlab"),
+        s("filing_delay_change", _column("filing_delay_change"), "filings", "new", -1, "slow", ("filing_delay_change",), "factorlab"),
+        s("filing_benford_deviation", _column("filing_benford_deviation"), "filings", "new", -1, "slow",
+          ("filing_benford_deviation",), "factorlab, after Amiram, Bozanic and Rouen (2015)"),
+        s("sec_red_flags", _column("sec_red_flags"), "filings", "new", -1, "slow", ("sec_red_flags",), "factorlab", True),
+    ]
+    return {item.name: item for item in items}
+
+
+#: Every equity factor by name.
+EQUITY_FACTORS: Dict[str, EquityFactorSpec] = _specs()
+
+
+def equity_factor_table() -> pd.DataFrame:
+    """The catalogue as a table: theme, origin, sign, speed, holding period, inputs, reference and description."""
+    rows = [
+        {"factor": spec.name, "theme": spec.theme, "origin": spec.origin, "sign": spec.sign, "speed": spec.speed,
+         "holding_bars": spec.holding_bars, "discrete": spec.discrete, "inputs": ", ".join(spec.inputs),
+         "reference": spec.reference, "description": spec.description}
+        for spec in EQUITY_FACTORS.values()
+    ]
+    return pd.DataFrame(rows).set_index("factor")
