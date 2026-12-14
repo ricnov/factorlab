@@ -58,6 +58,7 @@ __all__ = [
     "FUNDAMENTAL_FORMS",
     "FundamentalConcept",
     "DEFAULT_CONCEPTS",
+    "EXTENDED_CONCEPTS",
     "EdgarClient",
     "normalize_cik",
     "filer_universe",
@@ -259,6 +260,54 @@ DEFAULT_CONCEPTS: Dict[str, FundamentalConcept] = _concepts(
 )
 
 
+#: More fields, known by name to every ``fields=`` argument but not returned by default. They are what the
+#: accounting factors of :mod:`factorlab.factors.library.equity` need beyond the default set.
+EXTENDED_CONCEPTS: Dict[str, FundamentalConcept] = _concepts(
+    _C("inventory", ("us-gaap:InventoryNet",), "instant"),
+    _C("receivables", ("us-gaap:AccountsReceivableNetCurrent", "us-gaap:ReceivablesNetCurrent"), "instant"),
+    _C("payables", ("us-gaap:AccountsPayableCurrent", "us-gaap:AccountsPayableAndAccruedLiabilitiesCurrent"), "instant"),
+    _C("ppe_net", ("us-gaap:PropertyPlantAndEquipmentNet",), "instant"),
+    _C("goodwill", ("us-gaap:Goodwill",), "instant"),
+    _C("intangibles", ("us-gaap:IntangibleAssetsNetExcludingGoodwill", "us-gaap:FiniteLivedIntangibleAssetsNet"), "instant"),
+    _C(
+        "short_term_debt",
+        ("us-gaap:DebtCurrent", "us-gaap:LongTermDebtCurrent", "us-gaap:ShortTermBorrowings", "us-gaap:CommercialPaper"),
+        "instant",
+    ),
+    _C(
+        "deferred_revenue",
+        ("us-gaap:ContractWithCustomerLiabilityCurrent", "us-gaap:DeferredRevenueCurrent", "us-gaap:ContractWithCustomerLiability"),
+        "instant",
+    ),
+    _C("retained_earnings", ("us-gaap:RetainedEarningsAccumulatedDeficit",), "instant"),
+    _C("interest_expense", ("us-gaap:InterestExpense", "us-gaap:InterestExpenseDebt", "us-gaap:InterestExpenseNonoperating"), "duration"),
+    _C("income_tax", ("us-gaap:IncomeTaxExpenseBenefit",), "duration"),
+    _C(
+        "depreciation",
+        (
+            "us-gaap:DepreciationDepletionAndAmortization",
+            "us-gaap:DepreciationAndAmortization",
+            "us-gaap:DepreciationAmortizationAndAccretionNet",
+            "us-gaap:Depreciation",
+        ),
+        "duration",
+    ),
+    _C("buybacks", ("us-gaap:PaymentsForRepurchaseOfCommonStock", "us-gaap:PaymentsForRepurchaseOfEquity"), "duration"),
+    _C(
+        "stock_issued",
+        ("us-gaap:ProceedsFromIssuanceOfCommonStock", "us-gaap:ProceedsFromIssuanceOrSaleOfEquity"),
+        "duration",
+    ),
+    _C(
+        "debt_issued",
+        ("us-gaap:ProceedsFromIssuanceOfLongTermDebt", "us-gaap:ProceedsFromIssuanceOfDebt", "us-gaap:ProceedsFromIssuanceOfSeniorLongTermDebt"),
+        "duration",
+    ),
+    _C("debt_repaid", ("us-gaap:RepaymentsOfLongTermDebt", "us-gaap:RepaymentsOfDebt", "us-gaap:RepaymentsOfSeniorDebt"), "duration"),
+    _C("stock_compensation", ("us-gaap:ShareBasedCompensation", "us-gaap:AllocatedShareBasedCompensationExpense"), "duration"),
+)
+
+
 def _resolve_concepts(
     fields: Optional[Iterable[str]], concepts: Optional[Mapping[str, FundamentalConcept]]
 ) -> List[FundamentalConcept]:
@@ -267,6 +316,7 @@ def _resolve_concepts(
         catalogue.update(concepts)
     if fields is None:
         return list(catalogue.values())
+    catalogue = {**EXTENDED_CONCEPTS, **catalogue}
     unknown = [f for f in fields if f not in catalogue]
     if unknown:
         raise ValueError(f"Unknown fundamental field(s) {unknown}. Known: {sorted(catalogue)}")
@@ -770,6 +820,71 @@ class EdgarClient:
     def submissions(self, cik: Any) -> Dict[str, Any]:
         """Raw ``submissions`` document for one company."""
         return self.http.get_json(f"{_DATA_URL}/submissions/CIK{normalize_cik(cik)}.json", max_age=self.max_age)
+
+    def filings(
+        self,
+        cik: Any,
+        forms: Optional[Iterable[str]] = None,
+        start: Optional[Any] = None,
+        end: Optional[Any] = None,
+    ) -> pd.DataFrame:
+        """
+        Every filing a company made, newest first: what was filed, and when the public could read it.
+
+        Parameters
+        ----------
+        cik : str or int
+            Company CIK (dead companies included).
+        forms : iterable of str, optional
+            Form types to keep, for example ``["8-K"]`` or ``["10-K", "10-Q"]``. Amendments (``"8-K/A"``)
+            are separate types.
+        start, end : date-like, optional
+            Keep filings made on or between these dates. Older pages of the filing list are only
+            downloaded when ``start`` reaches into them.
+
+        Returns
+        -------
+        pd.DataFrame
+            Columns ``accession``, ``form``, ``filed`` (the filing date), ``accepted`` (the time EDGAR
+            accepted the filing, US Eastern time, without a time zone: the filing became public then,
+            and one accepted after 16:00 can only be traded on the next session), ``report_date``,
+            ``items`` (the item numbers of an 8-K, comma separated: ``"2.02"`` is an earnings release)
+            and ``primary_document``.
+        """
+        first = None if start is None else _ts(start)
+        last = None if end is None else _ts(end)
+        block = (self.submissions(cik).get("filings") or {})
+        pages: List[Mapping[str, Any]] = [block.get("recent") or {}]
+        for extra in block.get("files") or []:
+            name, newest = extra.get("name"), extra.get("filingTo")
+            if not name:
+                continue
+            if first is not None and newest and pd.Timestamp(newest) < first:
+                continue
+            pages.append(self.http.get_json(f"{_DATA_URL}/submissions/{name}", max_age=self.max_age))
+        columns = {"accession": "accessionNumber", "form": "form", "filed": "filingDate", "accepted": "acceptanceDateTime",
+                   "report_date": "reportDate", "items": "items", "primary_document": "primaryDocument"}
+        frames = []
+        for page in pages:
+            n = len(page.get("accessionNumber") or [])
+            if n:
+                frames.append(pd.DataFrame({out: (page.get(key) or [None] * n) for out, key in columns.items()}))
+        if not frames:
+            return pd.DataFrame(columns=list(columns))
+        table = pd.concat(frames, ignore_index=True).drop_duplicates("accession")
+        table["filed"] = pd.to_datetime(table["filed"], errors="coerce")
+        accepted = pd.to_datetime(table["accepted"], errors="coerce", utc=True)
+        table["accepted"] = accepted.dt.tz_convert("America/New_York").dt.tz_localize(None)
+        table["report_date"] = pd.to_datetime(table["report_date"].replace("", None), errors="coerce")
+        table["items"] = table["items"].fillna("").astype(str)
+        table["form"] = table["form"].astype(str)
+        if forms is not None:
+            table = table[table["form"].isin({str(f) for f in forms})]
+        if first is not None:
+            table = table[table["filed"] >= first]
+        if last is not None:
+            table = table[table["filed"] <= last]
+        return table.sort_values(["filed", "accepted"], ascending=False, kind="mergesort").reset_index(drop=True)
 
     def company_profiles(self, ids: Iterable[Hashable]) -> pd.DataFrame:
         """

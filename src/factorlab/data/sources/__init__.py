@@ -32,6 +32,7 @@ from factorlab.data.sources.delisted import delisting_aware_price_loader, fetch_
 from factorlab.data.sources.ecb import EcbClient
 from factorlab.data.sources.edgar import (
     DEFAULT_CONCEPTS,
+    EXTENDED_CONCEPTS,
     SEC_USER_AGENT_ENV,
     EdgarClient,
     FundamentalConcept,
@@ -90,6 +91,7 @@ __all__ = [
     "fetch_tiingo_prices",
     "HttpClient",
     "DEFAULT_CONCEPTS",
+    "EXTENDED_CONCEPTS",
     "SEC_USER_AGENT_ENV",
     "EdgarClient",
     "FundamentalConcept",
