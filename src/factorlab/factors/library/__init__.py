@@ -1,4 +1,5 @@
 from factorlab.factors.library.carry.carry import Carry
+from factorlab.factors.library.equity.factor import EquityCharacteristic
 from factorlab.factors.library.liquidity.liquidity import Liquidity
 from factorlab.factors.library.low_risk.low_risk import LowRisk
 from factorlab.factors.library.reversal.reversal import Reversal
@@ -10,6 +11,7 @@ from factorlab.factors.library.volatility.volatility import Vol
 
 __all__ = [
     "Carry",
+    "EquityCharacteristic",
     "Liquidity",
     "LowRisk",
     "Reversal",

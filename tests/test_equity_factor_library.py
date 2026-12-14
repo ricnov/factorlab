@@ -1,0 +1,686 @@
+"""
+Tests of `factorlab.factors.library.equity`: every catalogue factor runs, uses no future data, and the ones
+with a closed form return the value the definition gives.
+"""
+
+import warnings
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from factorlab.factors.library.equity import (
+    EQUITY_FACTORS, HOLDING_BARS, EquityCharacteristic, PanelView, as_of_filing, available_equity_factors,
+    compute_equity_factors, earnings_announcement_flags, equity_factor_table, filing_structure, red_flag_filings,
+)
+from factorlab.factors.library.equity import events, fundamental, price
+from factorlab.factors.library.equity._wide import cs_rank, lagged, rolling_mean, rolling_std, window_sum
+
+
+# ------------------------------------------------------------------------------------------------ synthetic panel
+def make_panel(n_dates: int = 700, n_assets: int = 40, seed: int = 0) -> pd.DataFrame:
+    """A panel with every column the catalogue can use. Fundamentals change every 63 bars."""
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2019-01-01", periods=n_dates)
+    market = rng.normal(0.0003, 0.01, n_dates)
+    quarter = np.arange(n_dates) // 63
+    frames = []
+    for i in range(n_assets):
+        r = rng.uniform(0.5, 1.5) * market + rng.normal(0, 0.015, n_dates)
+        close = 50 * np.exp(np.cumsum(r))
+        opening = np.r_[close[0], close[:-1]] * np.exp(rng.normal(0, 0.006, n_dates))
+        shares = rng.uniform(1e8, 1e9)
+        volume = rng.lognormal(14, 0.5, n_dates)
+
+        def step(level: float, noise: float) -> np.ndarray:
+            return (level * np.exp(np.cumsum(rng.normal(0.01, noise, quarter.max() + 1))))[quarter]
+
+        assets, revenue = step(shares * 30, 0.03), step(shares * 20, 0.04)
+        period = pd.Series(dates).where(np.arange(n_dates) % 63 == 0).ffill().to_numpy() - np.timedelta64(30, "D")
+        frames.append(pd.DataFrame({
+            "date": dates, "ticker": f"S{i:03d}", "open": opening, "high": np.maximum(opening, close) * 1.003,
+            "low": np.minimum(opening, close) * 0.997, "close": close, "volume": volume, "dollar_volume": volume * close,
+            "mkt_cap": close * shares, "industry": f"I{i % 5}", "in_universe": True,
+            "dividends": np.where(np.arange(n_dates) % 63 == (i % 63), 0.3, 0.0),
+            "total_assets": assets, "revenue": revenue, "cost_of_revenue": revenue * rng.uniform(0.4, 0.8),
+            "sga_expense": revenue * 0.1, "rd_expense": revenue * 0.05 if i % 2 else np.nan,
+            "net_income": step(shares * 2, 0.1), "book_equity": assets * 0.4, "operating_cash_flow": step(shares * 2.5, 0.1),
+            "operating_income": revenue * 0.15, "capex": revenue * 0.05, "depreciation": revenue * 0.04,
+            "cash": assets * 0.1, "long_term_debt": step(shares * 6, 0.05), "short_term_debt": assets * 0.02,
+            "goodwill": assets * 0.05, "receivables": step(shares * 2, 0.05), "inventory": step(shares * 1.5, 0.05),
+            "payables": step(shares, 0.05), "deferred_revenue": step(shares * 0.5, 0.05),
+            "current_assets": step(shares * 9, 0.05), "current_liabilities": step(shares * 5, 0.05),
+            "dividends_paid": revenue * 0.02, "buybacks": revenue * 0.03, "stock_issued": revenue * 0.005,
+            "debt_issued": revenue * 0.02, "debt_repaid": revenue * 0.015,
+            "earnings_announcement": (np.arange(n_dates) % 63 == ((i * 7) % 63)).astype(float),
+            "net_income_fiscal_period": period, "revenue_fiscal_period": period,
+            "filing_tag_change": step(0.1, 0.2), "filing_restatement_share": step(0.05, 0.2),
+            "filing_delay_change": rng.normal(0, 2, n_dates).round(), "filing_benford_deviation": step(0.01, 0.1),
+            "sec_red_flags": (rng.random(n_dates) > 0.97).astype(float),
+        }))
+    return pd.concat(frames).set_index(["date", "ticker"]).sort_index()
+
+
+@pytest.fixture(scope="module")
+def panel() -> pd.DataFrame:
+    return make_panel()
+
+
+@pytest.fixture(scope="module")
+def factors(panel) -> pd.DataFrame:
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        return compute_equity_factors(panel, universe_col="in_universe")
+
+
+def tiny(columns: dict, n_dates: int, tickers=("A",)) -> pd.DataFrame:
+    """A panel from `{column: array of shape (n_dates,) or (n_dates, n_tickers)}`."""
+    dates = pd.bdate_range("2020-01-01", periods=n_dates)
+    index = pd.MultiIndex.from_product([dates, list(tickers)], names=["date", "ticker"])
+    data = {}
+    for name, values in columns.items():
+        values = np.asarray(values)
+        if values.ndim == 1:
+            values = np.repeat(values[:, None], len(tickers), axis=1)
+        data[name] = values.reshape(-1)
+    return pd.DataFrame(data, index=index)
+
+
+def wide(panel: pd.DataFrame, values: np.ndarray) -> pd.DataFrame:
+    view = PanelView(panel)
+    return view.frame(values)
+
+
+# ------------------------------------------------------------------------------------------------ the catalogue
+def test_catalogue_is_complete_and_consistent():
+    table = equity_factor_table()
+    assert len(table) == len(EQUITY_FACTORS) >= 55
+    assert set(table["origin"]) == {"style", "published", "new"}
+    assert set(table["sign"]) == {-1, 1}
+    assert set(table["speed"]) <= set(HOLDING_BARS)
+    assert (table["description"].str.len() > 20).all()
+    assert (table["reference"].str.len() > 3).all()
+    assert (table.loc[table["origin"] == "new", "reference"].str.startswith("factorlab")).all()
+    assert (table["holding_bars"] == table["speed"].map(HOLDING_BARS)).all()
+    # the published sign of a few well-known factors
+    for name, sign in {"asset_growth": -1, "accruals": -1, "gross_profitability": 1, "momentum": 1, "size": -1,
+                       "net_stock_issuance": -1, "industry_relative_reversal": -1, "left_tail": 1}.items():
+        assert EQUITY_FACTORS[name].sign == sign
+
+
+def test_every_factor_runs_without_warnings_and_has_values(panel, factors):
+    assert list(factors.columns) == list(EQUITY_FACTORS)
+    assert factors.index.equals(panel.index)
+    coverage = factors.notna().mean()
+    assert (coverage > 0.2).all(), coverage[coverage <= 0.2]
+    assert np.isfinite(factors.to_numpy()[factors.notna().to_numpy()]).all()
+    spread = factors.groupby(level=0).std().mean()
+    assert (spread > 0).all(), spread[~(spread > 0)]
+
+
+@pytest.mark.parametrize("name", list(EQUITY_FACTORS))
+def test_no_factor_uses_future_data(name):
+    base = make_panel(n_dates=640, n_assets=24, seed=3)
+    dates = base.index.get_level_values(0).unique()
+    cutoff = dates[540]
+    changed = base.copy()
+    after = changed.index.get_level_values(0) > cutoff
+    rng = np.random.default_rng(11)
+    numeric = [c for c in changed.columns if c not in ("industry", "in_universe", "net_income_fiscal_period", "revenue_fiscal_period")]
+    changed.loc[after, numeric] = changed.loc[after, numeric].to_numpy() * rng.uniform(0.5, 1.5, size=(int(after.sum()), len(numeric)))
+    changed.loc[after, "earnings_announcement"] = (rng.random(int(after.sum())) > 0.9).astype(float)
+    changed.loc[after, "industry"] = "I0"
+    changed.loc[after, "in_universe"] = rng.random(int(after.sum())) > 0.3
+    a = compute_equity_factors(base, [name], universe_col="in_universe")[name]
+    b = compute_equity_factors(changed, [name], universe_col="in_universe")[name]
+    past = a.index.get_level_values(0) <= cutoff
+    assert a[past].notna().any()
+    assert np.allclose(a[past].to_numpy(), b[past].to_numpy(), equal_nan=True, rtol=1e-9, atol=1e-12)
+
+
+def test_available_factors_follow_the_columns(panel):
+    prices_only = panel[["open", "high", "low", "close", "volume"]]
+    names = available_equity_factors(prices_only)
+    assert "momentum" in names and "intraday_momentum" in names and "abnormal_volume" in names
+    assert "gross_profitability" not in names and "industry_momentum" not in names and "size" not in names
+    out = compute_equity_factors(prices_only)
+    assert list(out.columns) == names
+    with pytest.raises(ValueError, match="needs column"):
+        compute_equity_factors(prices_only, ["gross_profitability"])
+    with pytest.raises(ValueError, match="Unknown equity factor"):
+        compute_equity_factors(prices_only, ["no_such_factor"])
+
+
+def test_orientation_and_universe_mask(panel):
+    names = ["asset_growth", "gross_profitability"]
+    raw = compute_equity_factors(panel, names)
+    oriented = compute_equity_factors(panel, names, oriented=True)
+    assert np.allclose(oriented["asset_growth"], -raw["asset_growth"], equal_nan=True)
+    assert np.allclose(oriented["gross_profitability"], raw["gross_profitability"], equal_nan=True)
+    masked = panel.copy()
+    out_rows = masked.index.get_level_values(1) == "S000"
+    masked.loc[out_rows, "in_universe"] = False
+    values = compute_equity_factors(masked, ["gross_profitability"], universe_col="in_universe")["gross_profitability"]
+    assert values[out_rows].isna().all() and values[~out_rows].notna().all()
+    kept = compute_equity_factors(masked, ["gross_profitability"], universe_col="in_universe", in_universe_only=False)
+    assert kept["gross_profitability"][out_rows].notna().all()
+
+
+def test_factor_class_follows_the_library_contract(panel):
+    step = EquityCharacteristic("cash_operating_profitability", universe_col="in_universe")
+    assert step.category == "profitability" and step.is_stateful is False
+    with pytest.raises(RuntimeError):
+        step.transform(panel)
+    out = step.fit_transform(panel)
+    assert "cash_operating_profitability" in out.columns and out.shape[1] == panel.shape[1] + 1
+    assert "cash_operating_profitability" not in panel.columns
+    flipped = EquityCharacteristic("asset_growth", output_col="low_growth", oriented=True).fit_transform(panel)
+    plain = EquityCharacteristic("asset_growth").fit_transform(panel)
+    assert np.allclose(flipped["low_growth"], -plain["asset_growth"], equal_nan=True)
+    custom = EquityCharacteristic("momentum", window=126, skip=5).fit_transform(panel)["momentum"]
+    assert not np.allclose(custom.to_numpy(), EquityCharacteristic("momentum").fit_transform(panel)["momentum"].to_numpy(), equal_nan=True)
+    with pytest.raises(ValueError, match="Unknown equity factor"):
+        EquityCharacteristic("nope")
+    with pytest.raises(ValueError, match="Missing required columns"):
+        EquityCharacteristic("gross_profitability").fit(panel[["close"]])
+    meta = EquityCharacteristic.get_factor_metadata()
+    assert meta.loc["gross_profitability", "reference"] == "Novy-Marx (2013)"
+
+
+# ------------------------------------------------------------------------------------------------ array helpers
+def test_window_helpers_match_pandas():
+    rng = np.random.default_rng(1)
+    a = rng.normal(size=(60, 3))
+    a[rng.random(a.shape) < 0.1] = np.nan
+    frame = pd.DataFrame(a)
+    total, count = window_sum(a, 10, 3)
+    expected = frame.shift(3).rolling(7, min_periods=1).sum()
+    assert np.allclose(np.where(count > 0, total, np.nan)[9:], expected.to_numpy()[9:], equal_nan=True)
+    assert np.allclose(rolling_mean(a, 8, min_periods=4), frame.rolling(8, min_periods=4).mean().to_numpy(), equal_nan=True)
+    assert np.allclose(rolling_std(a, 8, min_periods=4), frame.rolling(8, min_periods=4).std().to_numpy(), equal_nan=True)
+    assert np.allclose(rolling_mean(a, 8, min_periods=4, skip=2), frame.shift(2).rolling(8, min_periods=4).mean().to_numpy(), equal_nan=True)
+    assert np.allclose(lagged(a, 5)[5:], a[:-5], equal_nan=True) and np.isnan(lagged(a, 5)[:5]).all()
+    ranks = cs_rank(np.array([[1.0, 5.0, 3.0, np.nan], [2.0, 2.0, 2.0, 2.0]]))
+    assert np.allclose(ranks[0], [-1 / 3, 1 / 3, 0.0, np.nan], equal_nan=True) and np.allclose(ranks[1], 0.0)
+
+
+def test_panel_view_handles_missing_rows_and_weights():
+    panel = tiny({"close": np.array([[10.0, 20.0], [11.0, 20.0], [12.1, 22.0], [12.1, 22.0]]),
+                  "mkt_cap": np.array([[1.0, 3.0], [1.0, 3.0], [1.0, 3.0], [1.0, 3.0]])}, 4, ("A", "B"))
+    panel = panel.drop(index=(panel.index.get_level_values(0).unique()[2], "A"))  # A has no bar on day 2
+    view = PanelView(panel.sample(frac=1.0, random_state=0))                      # row order must not matter
+    assert view.shape == (4, 2)
+    assert np.allclose(view.ret[:, 0], [np.nan, 0.1, np.nan, np.nan], equal_nan=True)
+    assert np.allclose(view.ret[:, 1], [np.nan, 0.0, 0.1, 0.0], equal_nan=True)
+    assert np.isclose(view.market[1], (0.1 * 1 + 0.0 * 3) / 4) and np.isclose(view.market[2], 0.1)
+    back = view.long(view.ret)
+    assert back.index.equals(view.panel.index)
+    with pytest.raises(ValueError, match="duplicate"):
+        PanelView(pd.concat([panel, panel.iloc[:1]]))
+
+
+# ------------------------------------------------------------------------------------------------ closed forms
+def test_price_factors_match_their_definitions():
+    rng = np.random.default_rng(2)
+    n = 400
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, (n, 3)), axis=0))
+    opening = np.vstack([close[:1], close[:-1]]) * np.exp(rng.normal(0, 0.004, (n, 3)))
+    volume = rng.lognormal(10, 0.3, (n, 3))
+    panel = tiny({"close": close, "open": opening, "dollar_volume": volume * close, "mkt_cap": close * 1e6}, n, ("A", "B", "C"))
+    view = PanelView(panel)
+    t = 390
+    assert np.allclose(price.momentum(view)[t], np.log(close[t - 21] / close[t - 252]))
+    assert np.allclose(price.intermediate_momentum(view)[t], np.log(close[t - 126] / close[t - 252]))
+    assert np.allclose(price.short_term_reversal(view)[t], np.log(close[t] / close[t - 21]))
+    day = np.log(close / opening)
+    night = np.log(opening[1:] / close[:-1])
+    assert np.allclose(price.intraday_momentum(view)[t], day[t - 251:t - 20].sum(axis=0))
+    assert np.allclose(price.overnight_momentum(view)[t], night[t - 252:t - 21].sum(axis=0))
+    assert np.allclose(price.intraday_momentum(view)[t] + price.overnight_momentum(view)[t], price.momentum(view)[t])
+    dv = volume * close
+    assert np.allclose(price.abnormal_volume(view)[t], np.log(dv[t - 4:t + 1].mean(axis=0) / dv[t - 67:t - 4].mean(axis=0)))
+    assert np.allclose(price.volume_variability(view)[t], dv[t - 251:t + 1].std(axis=0, ddof=1) / dv[t - 251:t + 1].mean(axis=0))
+    assert np.allclose(price.size(view)[t], np.log(close[t] * 1e6))
+    r = close[1:] / close[:-1] - 1
+    assert np.allclose(price.left_tail(view)[t], np.quantile(r[t - 252:t], 0.05, axis=0))
+    flags = ((night > 0) & (day[1:] < 0)).astype(float)
+    assert np.allclose(price.tug_of_war(view)[t], flags[t - 21:t].mean(axis=0) - flags[t - 273:t - 21].mean(axis=0))
+    # volume-weighted momentum: zero when every day trades the same value
+    flat = tiny({"close": close, "dollar_volume": np.full((n, 3), 5.0)}, n, ("A", "B", "C"))
+    assert np.allclose(price.volume_weighted_momentum(PanelView(flat))[t], 0.0, atol=1e-12)
+    lr = np.log(close[1:] / close[:-1])[t - 252:t - 21]
+    w = dv[t - 251:t - 20]
+    assert np.allclose(price.volume_weighted_momentum(view)[t], (lr * w).sum(axis=0) / w.mean(axis=0) - lr.sum(axis=0))
+
+
+def test_market_model_and_residual_momentum():
+    rng = np.random.default_rng(4)
+    n, k = 700, 30
+    market = rng.normal(0, 0.01, n)
+    beta = np.linspace(0.5, 1.5, k)
+    drift = np.zeros(k)
+    drift[0], drift[1] = 0.001, -0.001
+    r = beta * market[:, None] + rng.normal(0, 0.004, (n, k)) + drift
+    close = 100 * np.cumprod(1 + r, axis=0)
+    panel = tiny({"close": close, "mkt_cap": np.ones((n, k))}, n, [f"A{i:02d}" for i in range(k)])
+    view = PanelView(panel)
+    estimated = price.market_beta(view)[-1]
+    assert np.corrcoef(estimated, beta)[0, 1] > 0.98
+    assert np.allclose(price.idiosyncratic_volatility(view)[-1], 0.004, rtol=0.25)
+    resid = price.residual_momentum(view)[-1]
+    assert resid[0] == np.nanmax(resid) and resid[1] == np.nanmin(resid)
+    corr = price.market_correlation(view)[-1]
+    assert np.all((corr > 0) & (corr < 1)) and corr[-1] > corr[0]
+
+
+def test_industry_factors():
+    n = 60
+    rng = np.random.default_rng(5)
+    r = rng.normal(0, 0.01, (n, 4))
+    close = 100 * np.cumprod(1 + r, axis=0)
+    panel = tiny({"close": close, "mkt_cap": np.tile([1.0, 3.0, 2.0, 2.0], (n, 1))}, n, ("A", "B", "C", "D"))
+    panel["industry"] = np.tile(["x", "x", "y", "y"], n)
+    view = PanelView(panel)
+    t = 50
+    industry_x = (r[:, 0] * 1 + r[:, 1] * 3) / 4
+    assert np.allclose(price.industry_momentum(view, window=21)[t, :2], np.log1p(industry_x[t - 20:t + 1]).sum())
+    own = np.log(close[t] / close[t - 21])
+    relative = price.industry_relative_return(view)[t]
+    assert np.allclose(relative[:2], own[:2] - own[:2].mean()) and np.allclose(relative[2:], own[2:] - own[2:].mean())
+    assert np.isclose(relative[:2].sum(), 0.0, atol=1e-12)
+
+
+def test_seasonality_and_capital_gains_overhang():
+    n = 252 * 3 + 30
+    close = np.full(n, 100.0)
+    for year in (2, 1):                                   # the stock rises 5% over the same 21 bars each year
+        lo = n - 1 - 252 * year
+        close[lo + 1:lo + 22] = close[lo] * np.linspace(1.0, 1.05, 22)[1:]
+        close[lo + 22:] = close[lo + 21]
+    view = PanelView(tiny({"close": close}, n))
+    assert np.isclose(price.seasonality(view, years=2)[-1, 0], np.log(1.05), atol=1e-9)
+    assert np.isclose(price.seasonality(view, years=3)[-1, 0], 2 * np.log(1.05) / 3, atol=1e-9)      # flat in the third year
+    assert np.isnan(price.seasonality(view, years=2)[400, 0])                                        # one year of history
+    # reference price: with 10% of the shares trading daily the cost basis follows the price with a lag
+    m = 300
+    path = np.r_[np.full(200, 50.0), np.full(100, 60.0)]
+    cgo = tiny({"close": path, "dollar_volume": path * 10.0, "mkt_cap": path * 100.0}, m)
+    out = price.capital_gains_overhang(PanelView(cgo), min_updates=50)[:, 0]
+    assert np.isclose(out[199], 0.0)
+    expected = (60.0 - (60.0 - 10.0 * 0.9 ** np.arange(1, 101))) / 60.0
+    assert np.allclose(out[200:], expected)
+
+
+def test_peer_factors_find_the_right_peers():
+    rng = np.random.default_rng(6)
+    n, per = 320, 12
+    common = rng.normal(0, 0.012, (n, 2))
+    r = np.hstack([common[:, [0]] + rng.normal(0, 0.004, (n, per)), common[:, [1]] + rng.normal(0, 0.004, (n, per))])
+    r[-5:, 0] = -0.02                                      # one stock of the first group falls behind its peers
+    close = 100 * np.cumprod(1 + r, axis=0)
+    names = [f"A{i:02d}" for i in range(2 * per)]
+    panel = tiny({"close": close, "mkt_cap": np.ones((n, 2 * per))}, n, names)
+    panel["industry"] = "one"
+    view = PanelView(panel)
+    gap = price.pairs_return_divergence(view, n_peers=5, window=252, step=21, horizon=5)[-1]
+    assert gap[0] == np.nanmax(gap) and gap[0] > 0.05
+    lead = price.residual_peer_lead(view, n_peers=5, window=252, step=21, horizon=5)[-1]
+    assert lead[0] == np.nanmax(lead)
+    similar = np.r_[np.zeros(per), np.ones(per)]
+    chars = [np.tile(similar, (n, 1))]
+    out = price.similar_stock_momentum(view, n_peers=5, horizon=21, characteristics=chars)[-1]
+    recent = close[-1] / close[-22] - 1
+    assert np.corrcoef(out[:per], recent[:per])[0, 1] < 0.9          # the stock's own return is not in its basket
+    assert abs(out[:per].mean() - recent[:per].mean()) < abs(out[:per].mean() - recent[per:].mean())
+
+
+def test_fundamental_factors_match_their_definitions():
+    n = 600
+    step_up = np.r_[np.full(300, 100.0), np.full(300, 120.0)]
+    cols = {
+        "close": np.full(n, 10.0), "mkt_cap": np.r_[np.full(300, 1000.0), np.full(300, 1100.0)],
+        "total_assets": step_up, "revenue": np.full(n, 80.0), "cost_of_revenue": np.full(n, 50.0),
+        "sga_expense": np.full(n, 10.0), "rd_expense": np.full(n, 5.0), "net_income": np.full(n, 8.0),
+        "operating_cash_flow": np.full(n, 12.0), "book_equity": np.full(n, 40.0), "capex": np.full(n, 4.0),
+        "operating_income": np.full(n, 15.0), "depreciation": np.full(n, 5.0), "cash": np.full(n, 10.0),
+        "long_term_debt": np.full(n, 30.0), "short_term_debt": np.full(n, 5.0), "goodwill": np.full(n, 6.0),
+        "receivables": np.r_[np.full(300, 10.0), np.full(300, 14.0)], "inventory": np.full(n, 7.0),
+        "payables": np.r_[np.full(300, 5.0), np.full(300, 6.0)], "dividends_paid": np.full(n, 3.0),
+        "buybacks": np.full(n, 5.0), "stock_issued": np.full(n, 1.0), "debt_issued": np.full(n, 4.0),
+        "debt_repaid": np.full(n, 2.0),
+    }
+    view = PanelView(tiny(cols, n))
+    t = 400                                               # 100 bars after the step: a year ago is before it
+    f = fundamental
+    assert np.isclose(f.gross_profitability(view)[t, 0], 30.0 / 120.0)
+    # operating income 15 + depreciation 5 + research 5
+    assert np.isclose(f.operating_profitability(view)[t, 0], 25.0 / 120.0)
+    assert np.isclose(f.cash_operating_profitability(view)[t, 0], (25.0 - 4.0 + 1.0) / 120.0)
+    assert np.isclose(f.cash_operating_profitability(view)[590, 0], 25.0 / 120.0)        # no change over the last year
+    assert np.isclose(f.return_on_equity(view)[t, 0], 0.2)
+    assert np.isclose(f.asset_growth(view)[t, 0], 0.2) and np.isclose(f.asset_growth(view)[590, 0], 0.0)
+    assert np.isnan(f.asset_growth(view)[100, 0])
+    assert np.isclose(f.net_stock_issuance(view)[t, 0], np.log(1.1))
+    assert np.isclose(f.net_payout_yield(view)[t, 0], (3.0 + 5.0 - 1.0) / 1100.0)
+    assert np.isclose(f.net_external_financing(view)[t, 0], (1.0 - 5.0 - 3.0 + 4.0 - 2.0) / 120.0)
+    assert np.isclose(f.accruals(view)[t, 0], (8.0 - 12.0) / 120.0)
+    assert np.isclose(f.net_operating_assets(view)[t, 0], (35.0 + 40.0 - 10.0) / 100.0)
+    assert np.isclose(f.cash_flow_yield(view)[t, 0], 12.0 / 1100.0)
+    assert np.isclose(f.free_cash_flow_yield(view)[t, 0], 8.0 / 1100.0)
+    assert np.isclose(f.sales_to_price(view)[t, 0], 80.0 / 1100.0)
+    assert np.isclose(f.ebitda_to_ev(view)[t, 0], 20.0 / (1100.0 + 35.0 - 10.0))
+    assert np.isclose(f.rd_to_market(view)[t, 0], 5.0 / 1100.0)
+    assert np.isclose(f.operating_leverage(view)[t, 0], 60.0 / 120.0)
+    assert np.isclose(f.profit_growth(view)[t, 0], 0.0)
+    assert np.isclose(f.book_to_price(view)[t, 0], 40.0 / 1100.0) and np.isclose(f.earnings_yield(view)[t, 0], 8.0 / 1100.0)
+    # intangible capital starts at spending / (growth + depreciation) = 15 / 0.3 = 50, its steady state
+    assert np.isclose(f.intangible_value(view)[0, 0], (40.0 - 6.0 + 50.0) / 1000.0)
+    # after one year the stock is 0.8 x 50 + 15 = 55, as in the yearly recursion of the paper
+    assert np.isclose(f.intangible_value(view)[252, 0], (40.0 - 6.0 + 55.0) / 1000.0)
+    assert np.isclose(f.intangible_value(view)[504, 0], (40.0 - 6.0 + 0.8 * 55.0 + 15.0) / 1100.0)
+    # Piotroski: roa>0, cfo>0, cfo>ni, no issuance fails (shares grew 10%), leverage fell (30/120 < 30/100) ...
+    score = f.piotroski_f(view)[t, 0]
+    assert score == 1 + 1 + 0 + 1 + 1 + 0 + 0 + 0 + 0
+    assert np.isnan(f.piotroski_f(view)[100, 0])
+
+
+def test_profitability_handles_uneven_cost_lines_and_financial_companies():
+    n = 5
+    base = {"close": np.full(n, 10.0), "mkt_cap": np.full(n, 1000.0), "total_assets": np.full(n, 200.0),
+            "revenue": np.full(n, 100.0)}
+    one = lambda **extra: PanelView(tiny({**base, **{k: np.full(n, v) for k, v in extra.items()}}, n))
+    f = fundamental
+    # no operating income reported: line by line, revenue - cost - selling
+    by_line = one(cost_of_revenue=60.0, sga_expense=15.0)
+    assert np.isclose(f.operating_profitability(by_line)[-1, 0], 25.0 / 200.0)
+    assert np.isclose(f.operating_leverage(by_line)[-1, 0], 75.0 / 200.0)
+    # a health insurer tags the cost of its products (10) but not its medical claims: the gross profit of 90
+    # cannot be squared with an operating income of 6, so it is dropped; the operating profit uses what is reported
+    insurer = one(cost_of_revenue=10.0, sga_expense=12.0, operating_income=6.0, depreciation=1.0)
+    assert np.isnan(f.gross_profitability(insurer)[-1, 0])
+    assert np.isclose(f.operating_profitability(insurer)[-1, 0], 7.0 / 200.0)
+    assert np.isclose(f.operating_leverage(insurer)[-1, 0], (100.0 - 7.0) / 200.0)
+    # a retailer with large untagged fulfilment costs keeps its gross profit: 30 of 100 unexplained is not half
+    retailer = one(cost_of_revenue=50.0, operating_income=11.0, depreciation=9.0)
+    assert np.isclose(f.gross_profitability(retailer)[-1, 0], 50.0 / 200.0)
+    # banks and insurers by SIC code, or by a Fama-French style label when there is no code
+    for extra in ({"sic": 6021.0}, {"sic": 6324.0}):
+        bank = one(cost_of_revenue=60.0, sga_expense=15.0, operating_income=20.0, **extra)
+        assert bank.financial.all()
+        for function in (f.gross_profitability, f.operating_profitability, f.cash_operating_profitability, f.operating_leverage):
+            assert np.isnan(function(bank)).all()
+    maker = one(cost_of_revenue=60.0, sga_expense=15.0, sic=3571.0)
+    assert not maker.financial.any() and np.isfinite(f.gross_profitability(maker)[-1, 0])
+    labelled = tiny({**base, "cost_of_revenue": np.full(n, 60.0)}, n, tickers=("BANK", "SHOP"))
+    labelled["industry"] = np.tile(["Money", "Shops"], n)
+    view = PanelView(labelled)
+    assert view.financial[:, 0].all() and not view.financial[:, 1].any()
+    assert np.isnan(f.gross_profitability(view)[:, 0]).all() and np.isfinite(f.gross_profitability(view)[:, 1]).all()
+    assert not PanelView(tiny(base, n)).financial.any()                    # no code, no label: nobody is left out
+
+
+def test_negative_denominators_give_missing_values():
+    n = 300
+    view = PanelView(tiny({"close": np.full(n, 10.0), "mkt_cap": np.full(n, 100.0), "net_income": np.full(n, 5.0),
+                           "book_equity": np.full(n, -20.0), "total_assets": np.full(n, 0.0), "revenue": np.full(n, 50.0)}, n))
+    assert np.isnan(fundamental.return_on_equity(view)).all()
+    assert np.isnan(fundamental.gross_profitability(view)).all()
+    assert np.isclose(fundamental.book_to_price(view)[-1, 0], -0.2)
+
+
+def test_earnings_surprise_is_the_standardized_seasonal_change():
+    quarters, bars = 12, 63
+    n = quarters * bars
+    changes = np.array([1.0, -2.0, 3.0, 0.5, 1.5, -1.0, 2.0, 4.0, -3.0, 0.0, 6.0])
+    level = np.r_[100.0, 100.0 + np.cumsum(changes)]
+    value = np.repeat(level, bars)
+    ends = pd.date_range("2019-12-31", periods=quarters, freq="QE")
+    period = np.repeat(ends.to_numpy(), bars)
+    panel = tiny({"close": np.full(n, 10.0), "net_income": value, "revenue": value}, n)
+    panel["net_income_fiscal_period"] = period
+    panel["revenue_fiscal_period"] = period
+    view = PanelView(panel)
+    out = fundamental.earnings_surprise(view)[:, 0]
+    assert np.isnan(out[: 5 * bars]).all()                     # needs four earlier surprises
+    k = 10                                                     # the change that arrives with the 11th quarter
+    row = (k + 1) * bars
+    assert np.isclose(out[row], changes[k] / changes[k - 8:k].std(ddof=1))
+    assert np.isnan(out[row - 1]) or not np.isclose(out[row - 1], out[row])
+    assert np.isclose(out[row + 62], out[row])                 # carried until the next quarter arrives
+    short = fundamental.earnings_surprise(view, max_age=20)[:, 0]
+    assert np.isclose(short[row + 19], out[row]) and np.isnan(short[row + 20])
+    assert np.allclose(fundamental.revenue_surprise(view)[:, 0], out, equal_nan=True)
+    # a gap of two quarters between consecutive periods is not a seasonal change
+    broken = panel.copy()
+    late = np.arange(n) >= 6 * bars
+    broken.loc[late, "net_income_fiscal_period"] = broken.loc[late, "net_income_fiscal_period"] + pd.Timedelta(days=95)
+    gap = fundamental.earnings_surprise(PanelView(broken))[:, 0]
+    assert np.isnan(gap[6 * bars:7 * bars]).all()
+
+
+# ------------------------------------------------------------------------------------------------ events
+def test_announcement_flags_respect_the_clock():
+    sessions = pd.bdate_range("2024-01-01", "2024-03-29")
+    filings = pd.DataFrame({
+        "form": ["8-K", "8-K", "8-K", "8-K", "10-Q", "8-K"],
+        "items": ["2.02,9.01", "2.02", "2.02", "5.02", "", "7.01,2.02"],
+        "filed": pd.to_datetime(["2024-01-25", "2024-02-01", "2024-02-10", "2024-02-20", "2024-02-21", "2024-03-05"]),
+        "accepted": pd.to_datetime(["2024-01-25 16:30:00", "2024-02-01 07:00:00", "2024-02-10 10:00:00", "2024-02-20 08:00:00",
+                                    "2024-02-21 08:00:00", None]),
+    })
+    flags = earnings_announcement_flags(filings, sessions)
+    hits = list(flags.index[flags > 0])
+    assert hits == [pd.Timestamp("2024-01-26"),            # accepted after the close: next session
+                    pd.Timestamp("2024-02-01"),            # before the open: same day
+                    pd.Timestamp("2024-02-12"),            # a Saturday: the following Monday
+                    pd.Timestamp("2024-03-06")]            # no time known: treated as after the close
+    assert earnings_announcement_flags(filings.iloc[:0], sessions).sum() == 0
+
+
+def test_event_factors_place_values_on_the_right_days():
+    n = 600
+    rng = np.random.default_rng(7)
+    r = rng.normal(0, 0.01, (n, 3))
+    r[300, 0], r[301, 0], r[299, 0] = 0.05, 0.02, 0.01
+    close = 100 * np.cumprod(1 + r, axis=0)
+    opening = np.vstack([close[:1], close[:-1]])
+    opening[300, 0] = close[299, 0] * 1.03                  # 3% gap, the rest during the day
+    flag = np.zeros((n, 3))
+    flag[300, 0] = flag[40, 0] = 1.0
+    dividends = np.zeros((n, 3))
+    dividends[100, 1] = dividends[400, 1] = 0.5
+    panel = tiny({"close": close, "open": opening, "mkt_cap": np.ones((n, 3)), "earnings_announcement": flag,
+                  "dividends": dividends}, n, ("A", "B", "C"))
+    view = PanelView(panel)
+    market = r.mean(axis=1)
+    car = events.earnings_announcement_return(view)[:, 0]
+    assert np.isnan(car[300]) or not np.isclose(car[300], (r[299:302, 0] - market[299:302]).sum())
+    assert np.isclose(car[301], (r[299:302, 0] - market[299:302]).sum()) and np.isclose(car[301 + 62], car[301])
+    assert np.isnan(car[301 + 63])
+    gap = events.earnings_reaction_gap(view)[:, 0]
+    day = events.earnings_reaction_intraday(view)[:, 0]
+    market_gap = (opening[300] / close[299] - 1).mean()
+    market_day = (close[300] / opening[300] - 1).mean()
+    assert np.isclose(gap[300], 0.03 - market_gap) and np.isclose(day[300], 1.05 / 1.03 - 1 - market_day)
+    assert np.isnan(events.earnings_reaction_intraday(view)[:, 1]).all()
+    premium = events.earnings_announcement_premium(view)[:, 0]
+    on = np.flatnonzero(premium == 1.0)
+    assert on.min() == 40 + 252 - 5 and on.max() == 300 + 252 + 4 and set(on) == set(range(287, 297)) | set(range(547, 557))
+    assert np.isnan(premium[:292 - 40]).all()
+    month = events.dividend_month(view)[:, 1]
+    on = np.flatnonzero(month == 1.0)
+    # due a year after the first payment and a quarter after the second; the stock's first year is missing
+    assert set(on) == set(range(100 + 252 - 21, 100 + 252)) | set(range(400 + 63 - 21, 400 + 63))
+    assert np.isnan(month[:252]).all() and (events.dividend_month(view)[252:, 2] == 0).all()
+
+
+# ------------------------------------------------------------------------------------------------ filings
+def _report(accession, form, filed, end, tags, values=None, start=None):
+    rows = []
+    for i, tag in enumerate(tags):
+        value = float(values[i]) if values is not None else float(100 + i)
+        rows.append({"key": f"us-gaap:{tag}", "unit": "USD", "start": start, "end": end, "val": value, "accn": accession,
+                     "form": form, "filed": filed})
+    return rows
+
+
+def test_filing_structure_measures_the_change_between_reports():
+    base_tags = [f"T{i}" for i in range(40)]
+    rows = _report("a1", "10-K", "2021-02-20", "2020-12-31", base_tags)
+    rows += _report("a2", "10-K", "2022-02-25", "2021-12-31", base_tags[:30] + [f"N{i}" for i in range(10)])
+    rows += _report("a3", "10-K", "2023-02-20", "2022-12-31", base_tags[:30] + [f"N{i}" for i in range(10)])
+    rows += _report("q1", "10-Q", "2022-05-01", "2022-03-31", base_tags)
+    rows += _report("x1", "8-K", "2022-06-01", "2022-03-31", base_tags)
+    out = filing_structure(pd.DataFrame(rows), min_amounts=10).set_index("accession")
+    assert list(out.index) == ["a1", "a2", "q1", "a3"]
+    assert np.isnan(out.loc["a1", "tag_change"]) and np.isnan(out.loc["q1", "tag_change"])
+    assert np.isclose(out.loc["a2", "tag_change"], 1 - 30 / 50) and np.isclose(out.loc["a3", "tag_change"], 0.0)
+    assert out.loc["a2", "filing_delay_change"] == (56 - 51) and out.loc["a3", "filing_delay_change"] == (51 - 56)
+    assert out.loc["a2", "n_tags"] == 40
+
+    # restatements: the second report repeats ten earlier figures and changes three of them
+    first = _report("r1", "10-K", "2021-02-20", "2020-12-31", base_tags[:10], values=np.arange(10) + 50.0)
+    again = np.arange(10) + 50.0
+    again[:3] *= 1.2
+    second = _report("r2", "10-K", "2022-02-20", "2020-12-31", base_tags[:10], values=again)
+    restated = filing_structure(pd.DataFrame(first + second), min_tags=5, min_amounts=10).set_index("accession")
+    assert np.isnan(restated.loc["r1", "restatement_share"]) and np.isclose(restated.loc["r2", "restatement_share"], 0.3)
+
+    # Benford: amounts spread evenly in logs follow the law, amounts that all start with 9 do not
+    rng = np.random.default_rng(8)
+    natural = 10 ** rng.uniform(3, 9, 400)
+    nines = 9 * 10 ** rng.integers(3, 9, 400).astype(float)
+    tags = [f"B{i}" for i in range(400)]
+    table = pd.DataFrame(_report("b1", "10-K", "2021-02-20", "2020-12-31", tags, natural)
+                         + _report("b2", "10-K", "2022-02-20", "2021-12-31", tags, nines))
+    benford = filing_structure(table).set_index("accession")["benford_deviation"]
+    assert benford["b1"] < 0.02 < 0.15 < benford["b2"]
+    assert filing_structure(pd.DataFrame(rows).iloc[:0]).empty
+
+
+def test_red_flags_and_point_in_time_placement():
+    filings = pd.DataFrame({
+        "form": ["8-K", "8-K", "NT 10-K", "8-K", "10-K"],
+        "items": ["2.02,9.01", "2.05", "", "5.02,4.01", ""],
+        "filed": pd.to_datetime(["2024-01-10", "2024-01-16", "2024-02-01", "2024-03-01", "2024-03-05"]),
+        "accepted": pd.to_datetime(["2024-01-10 08:00", "2024-01-16 17:10", "2024-02-01 09:00", "2024-03-01 12:00", "2024-03-05 09:00"]),
+    })
+    flags = red_flag_filings(filings)
+    assert list(flags["form"]) == ["8-K", "NT 10-K", "8-K"]
+    assert list(flags["available"]) == [pd.Timestamp("2024-01-17"), pd.Timestamp("2024-02-01"), pd.Timestamp("2024-03-01")]
+    sessions = pd.bdate_range("2024-01-01", "2024-04-30")
+    count = as_of_filing(flags, sessions, date_col="available", lag=0, count_window=20)["count"]
+    assert count[pd.Timestamp("2024-01-16")] == 0 and count[pd.Timestamp("2024-01-17")] == 1
+    assert count[pd.Timestamp("2024-02-01")] == 2                       # both within 20 sessions
+    assert count[pd.Timestamp("2024-02-14")] == 1 and count[pd.Timestamp("2024-04-30")] == 0
+
+    reports = pd.DataFrame({"filed": pd.to_datetime(["2024-01-15", "2024-03-15"]), "tag_change": [0.1, 0.3],
+                            "restatement_share": [np.nan, 0.2]})
+    daily = as_of_filing(reports, sessions, columns=["tag_change", "restatement_share"], max_age_days=30)
+    assert np.isnan(daily.loc["2024-01-15", "tag_change"]) and daily.loc["2024-01-16", "tag_change"] == 0.1
+    assert daily.loc["2024-02-14", "tag_change"] == 0.1 and np.isnan(daily.loc["2024-02-15", "tag_change"])
+    assert daily.loc["2024-03-18", "tag_change"] == 0.3 and daily.loc["2024-03-18", "restatement_share"] == 0.2
+    assert np.isnan(daily.loc["2024-03-15", "restatement_share"])
+    assert as_of_filing(reports.iloc[:0], sessions, columns=["tag_change"]).isna().all().all()
+
+
+def test_fiscal_period_end_ignores_the_cover_page_dates():
+    # the cover page of a report carries dates after the fiscal period (the day the shares were counted):
+    # the delay to the filing is measured from where the flows end
+    tags = [f"T{i}" for i in range(40)]
+    rows = _report("a1", "10-K", "2021-02-20", "2020-12-31", tags) + _report("a2", "10-K", "2022-02-25", "2021-12-31", tags)
+    for row in rows:
+        row["start"] = pd.Timestamp(row["end"]) - pd.Timedelta(days=364)
+    rows.append({"key": "dei:EntityCommonStockSharesOutstanding", "unit": "shares", "start": pd.NaT, "end": "2022-02-18",
+                 "val": 1e9, "accn": "a2", "form": "10-K", "filed": "2022-02-25"})
+    out = filing_structure(pd.DataFrame(rows), min_amounts=10).set_index("accession")
+    assert out.loc["a2", "period_end"] == pd.Timestamp("2021-12-31")
+    assert out.loc["a2", "filing_delay_change"] == (56 - 51)
+
+
+class _FakeEdgar:
+    """Stands in for `EdgarClient`: two companies with filings, one the SEC does not know."""
+
+    def __init__(self) -> None:
+        self.asked = []
+
+    def filings(self, cik, start=None):
+        from factorlab.data.sources._http import DataNotFoundError
+
+        self.asked.append(("filings", cik, start))
+        if cik == "missing":
+            raise DataNotFoundError("nothing")
+        if cik == "old":                    # the predecessor of "new": one earnings release of its own
+            return pd.DataFrame({"accession": ["o1"], "form": ["8-K"], "items": ["2.02"],
+                                 "filed": pd.to_datetime(["2024-01-09"]), "accepted": pd.to_datetime(["2024-01-09 07:00"])})
+        return pd.DataFrame({
+            "accession": ["n1", "n2", "n3", "n4"], "form": ["8-K", "8-K", "NT 10-Q", "10-K"],
+            "items": ["2.02,9.01", "4.02", "", ""],
+            "filed": pd.to_datetime(["2024-01-17", "2024-01-22", "2024-01-25", "2024-01-30"]),
+            "accepted": pd.to_datetime(["2024-01-17 16:30", "2024-01-22 10:00", "2024-01-25 18:00", "2024-01-30 08:00"]),
+        })
+
+    def company_facts(self, cik):
+        from factorlab.data.sources._http import DataNotFoundError
+
+        self.asked.append(("facts", cik, None))
+        if cik != "new":
+            raise DataNotFoundError("no XBRL")
+        tags = [f"T{i}" for i in range(40)]
+        return pd.DataFrame(_report("k1", "10-K", "2023-01-28", "2022-12-31", tags)
+                            + _report("k2", "10-K", "2024-01-30", "2023-12-31", tags[:30] + [f"N{i}" for i in range(10)]))
+
+
+def test_sec_filing_panel_builds_the_columns_point_in_time():
+    from factorlab.factors.library.equity import SEC_PANEL_COLUMNS, sec_filing_panel
+
+    sessions = pd.bdate_range("2024-01-02", "2024-02-09")
+    client, seen = _FakeEdgar(), []
+    out = sec_filing_panel(client, {"NEW": ["new", "old"], "GONE": "missing"}, sessions, red_flag_window=5,
+                           progress=lambda done, total: seen.append((done, total)))
+    assert list(out.columns) == list(SEC_PANEL_COLUMNS) and out.index.names == ["date", "asset"]
+    assert len(out) == 2 * len(sessions) and seen == [(1, 2), (2, 2)]
+    assert client.asked[0][2] == sessions[0] - pd.Timedelta(days=800)       # history before the first session
+    new, gone = out.xs("NEW", level=1), out.xs("GONE", level=1)
+    assert gone.isna().all().all()                                          # unknown to the SEC: missing, not zero
+    # earnings: the predecessor's release before the open counts for its day, the one after the close for the next
+    flagged = list(new.index[new["earnings_announcement"] == 1.0])
+    assert flagged == [pd.Timestamp("2024-01-09"), pd.Timestamp("2024-01-18")]
+    # trouble: an 8-K item 4.02 on the 22nd, a late-report notice accepted after the close of the 25th
+    flags = new["sec_red_flags"]
+    assert flags.loc["2024-01-19"] == 0 and flags.loc["2024-01-22"] == 1 and flags.loc["2024-01-25"] == 1
+    assert flags.loc["2024-01-26"] == 2 and flags.loc["2024-01-29"] == 1 and flags.loc["2024-02-02"] == 0
+    # the report of the 30th is visible from the next session
+    assert np.isnan(new.loc["2024-01-30", "filing_tag_change"])
+    assert np.isclose(new.loc["2024-01-31", "filing_tag_change"], 1 - 30 / 50)
+    assert new.loc["2024-01-31", "filing_delay_change"] == 30 - 28
+    assert sec_filing_panel(client, {}, sessions).empty
+
+
+def test_simulated_market_has_every_column_and_one_planted_effect():
+    from factorlab.factors.library.equity import simulate_equity_panel
+    from factorlab.research.signal_monitor import cross_sectional_ic
+
+    panel = simulate_equity_panel(n_dates=500, n_assets=40, seed=3, premium=0.001)
+    assert panel.index.names == ["date", "ticker"] and len(panel) == 500 * 40 and not panel.index.has_duplicates
+    assert (panel["high"] >= panel[["open", "close"]].max(axis=1)).all() and (panel["low"] <= panel[["open", "close"]].min(axis=1)).all()
+    again = simulate_equity_panel(n_dates=500, n_assets=40, seed=3, premium=0.001)
+    pd.testing.assert_frame_equal(panel, again)
+    one = panel.xs("S005", level=1)
+    assert np.allclose(one["close"].pct_change().iloc[1:], one["ret"].iloc[1:])
+    announced = one.index[one["earnings_announcement"] == 1.0]
+    changed = one.index[one["revenue"].diff().fillna(0.0) != 0.0]
+    assert len(announced) >= 7 and list(changed) == [d for d in announced if d != one.index[0]]   # reports move the numbers
+    assert (one.loc[announced, "revenue_fiscal_period"] < announced).all()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        factors = compute_equity_factors(panel, universe_col="in_universe", return_col="ret")
+    assert set(factors.columns) == set(EQUITY_FACTORS) and factors.notna().any().all()
+    ahead = panel["ret"].groupby(level=1).shift(-1)
+    ic = cross_sectional_ic(factors[["gross_profitability", "share_turnover", "filing_tag_change"]], ahead).mean()
+    assert ic["gross_profitability"] > 0.03 and abs(ic["share_turnover"]) < 0.02 and abs(ic["filing_tag_change"]) < 0.02
+    flat = simulate_equity_panel(n_dates=500, n_assets=40, seed=3)
+    flat_factors = compute_equity_factors(flat, names=["gross_profitability"], universe_col="in_universe", return_col="ret")
+    assert abs(cross_sectional_ic(flat_factors, flat["ret"].groupby(level=1).shift(-1)).mean().iloc[0]) < 0.02
+    with pytest.raises(ValueError, match="at least"):
+        simulate_equity_panel(n_dates=1)
