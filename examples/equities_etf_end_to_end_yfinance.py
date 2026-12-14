@@ -38,6 +38,16 @@ Usage
 
   # Without a network connection, on a simulated market (the numbers are not market data).
   python3 examples/equities_etf_end_to_end_yfinance.py --daily --offline
+
+Other markets
+-------------
+Every stage reads the market from a definition (`factorlab.data.markets.EquityMarket`): the stocks, the
+benchmark fund, the funds behind each style factor, the risk-free rate, the reporting lag and the currency.
+`--market eurozone` runs the same eleven stages on the 50 EURO STOXX 50 members in euro, with the euro
+short-term rate from the ECB. `examples/equities_etf_end_to_end_eurozone.py` is that command as a script.
+
+  python3 examples/equities_etf_end_to_end_yfinance.py --market eurozone
+  python3 examples/equities_etf_end_to_end_yfinance.py --market eurozone --daily
 """
 
 from __future__ import annotations
@@ -61,7 +71,10 @@ import yfinance as yf
 from factorlab.core import BaseTransform, Pipeline
 from factorlab.core.estimators import R2PCA as CoreR2PCA
 from factorlab.core.time_series import ExpandingTransform, RollingTransform
+from factorlab.data.markets import EUROZONE_LARGE_CAP, US_LARGE_CAP, EquityMarket, get_market
 from factorlab.data.sources import SEC_USER_AGENT_ENV, EdgarClient, SyntheticYahoo, market_cap
+from factorlab.data.sources.ecb import EcbClient
+from factorlab.data.sources.synthetic import eurozone_exchange_holidays
 from factorlab.data.universe import LiquidityFilter, PointInTimeUniverse, audit_survivorship
 from factorlab.features import Betas, IdiosyncraticReturns, Ratios, Residuals
 from factorlab.features.transforms import (
@@ -170,6 +183,7 @@ from factorlab.portfolio.cost_models import (
     FundingCostModel,
     SpreadCostModel,
     SquareRootImpactModel,
+    TransactionTaxModel,
 )
 from factorlab.portfolio.market_returns import EqualWeightedMarketReturn
 from factorlab.portfolio.optimization import (
@@ -234,56 +248,40 @@ from factorlab.visualization import (
 
 
 # ---------------------------------------------------------------------------
-# Universe Definition: 20 Multi-Sector S&P 500 Equities + 7 US Style/Macro ETFs + 3M T-Bill
+# Market Definitions: US (20 Multi-Sector Large Caps, 7 Style/Macro ETFs, 3M T-Bill) and Eurozone
 # ---------------------------------------------------------------------------
+#
+# Everything that is specific to one market lives in `factorlab.data.markets`: `US_LARGE_CAP` is what
+# this example always ran on, `EUROZONE_LARGE_CAP` is the 50 EURO STOXX 50 members in euro. The names
+# below are kept for code written against the US-only version of this file.
 
-DEFAULT_US_EQUITIES: Tuple[str, ...] = (
-    # Information Technology
-    "AAPL", "MSFT", "NVDA",
-    # Financials
-    "JPM", "GS", "BAC",
-    # Health Care
-    "UNH", "JNJ", "LLY",
-    # Consumer Discretionary & Staples
-    "AMZN", "HD", "PG", "KO",
-    # Industrials
-    "CAT", "HON",
-    # Energy
-    "XOM", "CVX",
-    # Communication Services
-    "GOOGL", "META",
-    # Utilities
-    "NEE",
-)
-
-SECTOR_MAP: Dict[str, str] = {
-    "AAPL": "Tech", "MSFT": "Tech", "NVDA": "Tech",
-    "JPM": "Financials", "GS": "Financials", "BAC": "Financials",
-    "UNH": "HealthCare", "JNJ": "HealthCare", "LLY": "HealthCare",
-    "AMZN": "ConsDisc", "HD": "ConsDisc",
-    "PG": "ConsStaples", "KO": "ConsStaples",
-    "CAT": "Industrials", "HON": "Industrials",
-    "XOM": "Energy", "CVX": "Energy",
-    "GOOGL": "CommSvcs", "META": "CommSvcs",
-    "NEE": "Utilities",
-}
-
-FACTOR_ETFS: Tuple[str, ...] = (
-    "SPY",   # US Large-Cap Market Benchmark
-    "IWM",   # US Small-Cap (SMB long leg vs SPY)
-    "VLUE",  # MSCI USA Value (HML long leg vs SPY)
-    "MTUM",  # MSCI USA Momentum (MOM long leg vs SPY)
-    "QUAL",  # MSCI USA Quality (QMJ/RMW proxy vs SPY)
-    "USMV",  # MSCI USA Minimum Volatility (BAB proxy vs SPY)
-    "TLT",   # 20+ Year US Treasury Bond (Duration / Macro Term factor)
-)
-
-TBILL_TICKER: str = "^IRX"  # 13-Week US Treasury Bill annualized yield (%)
+DEFAULT_US_EQUITIES: Tuple[str, ...] = US_LARGE_CAP.tickers
+SECTOR_MAP: Dict[str, str] = dict(US_LARGE_CAP.sectors)
+FACTOR_ETFS: Tuple[str, ...] = US_LARGE_CAP.style_funds   # SPY and the funds behind SMB, HML, MOM, BAB, QUAL, TERM
+TBILL_TICKER: str = US_LARGE_CAP.risk_free_ticker         # ^IRX: 13-week US Treasury bill, annualized yield (%)
+DEFAULT_EUROZONE_EQUITIES: Tuple[str, ...] = EUROZONE_LARGE_CAP.tickers
 
 FUNDAMENTALS_LABEL: Dict[str, str] = {
     "edgar": "SEC EDGAR, keyed on filing date (point-in-time)",
     "yfinance": "Yahoo statements +60d lag (last four years only, as restated today; set SEC_USER_AGENT for EDGAR)",
 }
+
+
+def fundamentals_label(source: str, market: Union[str, EquityMarket, None] = None) -> str:
+    """One line on where the fundamentals come from, for the console and the report."""
+    mkt = get_market(market)
+    if source == "edgar" or mkt.edgar:
+        return FUNDAMENTALS_LABEL[source]
+    return (
+        f"Yahoo statements, taken as public {mkt.annual_filing_lag_days} days after a fiscal year ends and "
+        f"{mkt.interim_filing_lag_days} days after an interim period (last four years only, as restated today; "
+        f"the SEC holds no filings for these companies)"
+    )
+
+
+def benchmark_column(market: Union[str, EquityMarket, None] = None) -> str:
+    """Name of the benchmark row in the performance table: "SPY_Benchmark", "EUROSTOXX50_Benchmark"."""
+    return get_market(market).benchmark_label.replace(" ", "") + "_Benchmark"
 
 
 def _cs_zscore(series: pd.Series, clip: float = 3.0) -> pd.Series:
@@ -369,8 +367,15 @@ def _extract_pit_statement_series(
     dt_idx = pd.DatetimeIndex(pd.to_datetime(raw.index).tz_localize(None).to_numpy())
     s_fiscal = pd.Series(raw.to_numpy(dtype=float), index=dt_idx).groupby(level=0).last().sort_index()
     s_fiscal = _shares_on_current_split_basis(s_fiscal, splits)
-    if quarterly_sum_k > 1 and len(s_fiscal) >= quarterly_sum_k:
-        s_fiscal = s_fiscal.rolling(quarterly_sum_k, min_periods=quarterly_sum_k).sum().dropna()
+    if quarterly_sum_k > 1:
+        # A trailing sum is only a trailing year when its periods are consecutive quarters. Yahoo's
+        # "quarterly" table can miss a quarter, or hold half-years for companies that publish no
+        # quarterly accounts (common in the euro area): such sums are dropped, never used.
+        periods = pd.Series(s_fiscal.index, index=s_fiscal.index)
+        span_days = (periods - periods.shift(quarterly_sum_k - 1)).dt.days
+        expected_days = 91.3125 * (quarterly_sum_k - 1)
+        summed = s_fiscal.rolling(quarterly_sum_k, min_periods=quarterly_sum_k).sum()
+        s_fiscal = summed.where((span_days - expected_days).abs() <= 31.0).dropna()
         if s_fiscal.empty:
             return pd.Series(np.nan, index=trading_dates, dtype=float)
 
@@ -386,13 +391,19 @@ def _fetch_single_ticker_pit_fundamentals(
     filing_lag_days: int = 60,
     splits: Optional[pd.Series] = None,
     yf_module: Any = None,
-) -> Dict[str, pd.Series]:
+    interim_lag_days: Optional[int] = None,
+    read_currency: bool = False,
+) -> Dict[str, Any]:
     """
     Fetches balance-sheet & income-statement fundamentals from `yfinance` with a +60d filing lag.
 
     This is the fallback used when SEC EDGAR is not configured. Two limits apply and both are
     reported by the caller: Yahoo serves only the last four fiscal years and five quarters, and
     the figures are as restated today, not as first filed.
+
+    `filing_lag_days` applies to annual statements and `interim_lag_days` (default: the same) to
+    quarterly or half-year ones. `read_currency=True` also asks Yahoo for the currency the accounts
+    are stated in and returns it under `"currency"` (None when Yahoo does not say).
     """
     shares_rows = ("Ordinary Shares Number", "Share Issued", "Common Stock")
     equity_rows = ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest")
@@ -412,23 +423,31 @@ def _fetch_single_ticker_pit_fundamentals(
         inc_q = tk.quarterly_income_stmt
     except Exception:
         empty = pd.Series(np.nan, index=trading_dates, dtype=float)
-        return {"shares": empty, "book_equity": empty, "earnings": empty, "revenue": empty}
+        return {"shares": empty, "book_equity": empty, "earnings": empty, "revenue": empty, "currency": None}
+
+    currency = None
+    if read_currency:
+        try:
+            currency = (getattr(tk, "info", None) or {}).get("financialCurrency")
+        except Exception:
+            currency = None
 
     lag = {"filing_lag_days": filing_lag_days}
+    lag_q = {"filing_lag_days": filing_lag_days if interim_lag_days is None else interim_lag_days}
     sh_a = _extract_pit_statement_series(bs_a, shares_rows, trading_dates, splits=splits, **lag)
-    sh_q = _extract_pit_statement_series(bs_q, shares_rows, trading_dates, splits=splits, **lag)
+    sh_q = _extract_pit_statement_series(bs_q, shares_rows, trading_dates, splits=splits, **lag_q)
     pit_shares = sh_q.combine_first(sh_a)
 
     be_a = _extract_pit_statement_series(bs_a, equity_rows, trading_dates, **lag)
-    be_q = _extract_pit_statement_series(bs_q, equity_rows, trading_dates, **lag)
+    be_q = _extract_pit_statement_series(bs_q, equity_rows, trading_dates, **lag_q)
     pit_book = be_q.combine_first(be_a)
 
     ni_a = _extract_pit_statement_series(inc_a, earnings_rows, trading_dates, **lag)
-    ni_q = _extract_pit_statement_series(inc_q, earnings_rows, trading_dates, quarterly_sum_k=4, **lag)
+    ni_q = _extract_pit_statement_series(inc_q, earnings_rows, trading_dates, quarterly_sum_k=4, **lag_q)
     pit_earn = ni_q.combine_first(ni_a)
 
     rev_a = _extract_pit_statement_series(inc_a, revenue_rows, trading_dates, **lag)
-    rev_q = _extract_pit_statement_series(inc_q, revenue_rows, trading_dates, quarterly_sum_k=4, **lag)
+    rev_q = _extract_pit_statement_series(inc_q, revenue_rows, trading_dates, quarterly_sum_k=4, **lag_q)
     pit_rev = rev_q.combine_first(rev_a)
 
     return {
@@ -436,6 +455,7 @@ def _fetch_single_ticker_pit_fundamentals(
         "book_equity": pit_book,
         "earnings": pit_earn,
         "revenue": pit_rev,
+        "currency": currency,
     }
 
 
@@ -533,11 +553,117 @@ def _cache_is_current(meta_path: Path, request: Dict[str, Any], today: pd.Timest
     return pd.Timestamp(request["end"]) <= created or created == today
 
 
+def _trading_calendar(
+    market: EquityMarket, stock_close: pd.DataFrame, benchmark_px: pd.Series
+) -> Tuple[pd.DatetimeIndex, Dict[str, Any]]:
+    """
+    The trading days of the panel, and a few counts about them for the report.
+
+    With `market.calendar_min_share` unset the days are those on which the benchmark fund has a price
+    (one exchange, one calendar). With a share set, a day counts when at least that share of the listed
+    stocks traded: a market spread over several exchanges has days on which one of them is closed, and
+    days (24 and 31 December) on which most of them are. A stock is taken as listed from its first bar
+    to its last, and to the end of the data when its last bar is less than a week old.
+    """
+    benchmark_days = benchmark_px.dropna().index
+    if market.calendar_min_share is None:
+        return benchmark_days, {"rule": "benchmark", "n_days": int(len(benchmark_days))}
+    priced = stock_close.loc[:, stock_close.notna().any()]
+    priced = priced.loc[priced.notna().any(axis=1)]
+    if priced.empty:
+        return benchmark_days, {"rule": "benchmark", "n_days": int(len(benchmark_days))}
+    first = priced.apply(lambda col: col.first_valid_index())
+    last = priced.apply(lambda col: col.last_valid_index())
+    data_end = priced.index.max()
+    last = last.where(last < data_end - pd.Timedelta(days=7), data_end)
+    days = priced.index.to_numpy()[:, None]
+    listed = (days >= first.to_numpy()[None, :]) & (days <= last.to_numpy()[None, :])
+    traded = priced.notna().to_numpy() & listed
+    n_listed, n_traded = listed.sum(axis=1), traded.sum(axis=1)
+    keep = (n_listed > 0) & (n_traded >= float(market.calendar_min_share) * n_listed)
+    dates = priced.index[keep]
+    thin = priced.index[(n_traded > 0) & ~keep]
+    no_benchmark = dates.difference(benchmark_days)
+    return dates, {
+        "rule": f"at least {market.calendar_min_share:.0%} of the stocks traded",
+        "n_days": int(len(dates)),
+        "missing_bars": int((listed & ~traded)[keep].sum()),
+        "thin_days_dropped": int(len(thin)),
+        "last_thin_days": [d.strftime("%Y-%m-%d") for d in thin[-3:]],
+        "benchmark_days_filled": int(len(no_benchmark)),
+        "last_benchmark_days_filled": [d.strftime("%Y-%m-%d") for d in no_benchmark[-3:]],
+    }
+
+
+def _risk_free_annual_rate(
+    market: EquityMarket,
+    close_all: pd.DataFrame,
+    adj_close_all: pd.DataFrame,
+    trading_dates: pd.DatetimeIndex,
+    simulated: bool,
+    ecb: Optional[EcbClient] = None,
+) -> Tuple[pd.Series, str]:
+    """
+    The market's risk-free rate as an annual decimal on every trading day, and where it came from.
+
+    US: the 13-week Treasury bill yield from Yahoo (`^IRX`, quoted in percent). Eurozone: the euro
+    short-term rate from the ECB Data Portal, each day showing the latest rate published by then. If
+    the ECB cannot be reached the rate is read off the return of a fund that accrues the overnight rate,
+    and if that fails too a flat rate is assumed; both cases warn. The rate is clipped at
+    `market.risk_free_floor` only when the market sets one: euro rates were negative from 2014 to 2022.
+    """
+    ticker, default = market.risk_free_ticker, float(market.risk_free_default)
+    rate: Optional[pd.Series] = None
+    source = ""
+    if market.risk_free == "yahoo" or simulated:
+        if ticker in close_all.columns and close_all[ticker].notna().any():
+            rate = close_all[ticker].reindex(trading_dates).ffill().fillna(0.0) / 100.0
+            source = market.risk_free_label + (" (simulated)" if simulated else "")
+        else:
+            warnings.warn(f"No {ticker} data: the risk-free rate is set to a flat {default:.0%} a year.", RuntimeWarning, stacklevel=3)
+    else:
+        try:
+            client = ecb or EcbClient()
+            published = client.risk_free_rate(start=trading_dates[0], calendar=trading_dates, annual=True)
+            if published.notna().any():
+                rate = published.bfill()
+                source = market.risk_free_label
+            else:
+                raise RuntimeError("the ECB Data Portal returned no observation for the window")
+        except Exception as exc:  # a daily job must not die because one host is down
+            fund = market.risk_free_fallback_fund
+            if fund and fund in adj_close_all.columns and adj_close_all[fund].notna().sum() > 63:
+                accrual = adj_close_all[fund].reindex(trading_dates).ffill().pct_change().rolling(63, min_periods=21).mean()
+                rate = ((1.0 + accrual) ** 252.0 - 1.0).bfill().fillna(default)
+                source = f"return of {fund} over the last three months (the ECB could not be reached)"
+                warnings.warn(
+                    f"The {market.risk_free_label} could not be read ({exc}). The risk-free rate is taken from the "
+                    f"return of {fund} over the last three months instead.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+            else:
+                warnings.warn(
+                    f"The {market.risk_free_label} could not be read ({exc}) and {fund or 'a fallback fund'} has no "
+                    f"prices: the risk-free rate is set to a flat {default:.0%} a year.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
+    if rate is None:
+        rate = pd.Series(default, index=trading_dates, dtype=float)
+        source = f"flat {default:.0%} a year (no data)"
+    if market.risk_free_floor is not None:
+        rate = rate.clip(lower=float(market.risk_free_floor))
+    rate = rate.astype(float)
+    rate.name = "rf_annual"
+    return rate, source
+
+
 def fetch_yfinance_equities_and_macro_factors(
-    equities: Tuple[str, ...] = DEFAULT_US_EQUITIES,
+    equities: Optional[Tuple[str, ...]] = None,
     start: str = "2022-06-01",
     end: Optional[str] = None,
-    filing_lag_days: int = 60,
+    filing_lag_days: Optional[int] = None,
     cache_dir: Optional[str] = None,
     fundamentals: str = "auto",
     edgar: Optional[EdgarClient] = None,
@@ -545,25 +671,35 @@ def fetch_yfinance_equities_and_macro_factors(
     as_of: Optional[str] = None,
     refresh: bool = False,
     on_bias: str = "warn",
+    market: Union[str, EquityMarket, None] = None,
+    ecb: Optional[EcbClient] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series, pd.Series]:
     """
-    Downloads US multi-sector equity OHLCV + cash dividends, traded US style/macro ETFs,
-    13-week US Treasury Bill yields (`^IRX`) and point-in-time fundamentals.
+    Downloads equity OHLCV + cash dividends, the traded style/macro funds of the market, its risk-free
+    rate and point-in-time fundamentals. The default market is the US: multi-sector large caps, style
+    ETFs against SPY and the 13-week Treasury bill (`^IRX`).
 
     Parameters
     ----------
+    equities : tuple of str, optional
+        Tickers. Default: the market's own list (20 US large caps, or the 50 EURO STOXX 50 members).
     end : str, optional
         Exclusive end date. `None` (default) runs up to and including today, so the script can be
         run every day without editing a date.
+    filing_lag_days : int, optional
+        Days after a fiscal period ends before Yahoo's statements are taken as public. Default: the
+        market's own lags (60 days in the US; 120 days for annual and 90 for interim accounts in the
+        euro area, where the law gives companies four and three months).
     cache_dir : str, optional
         Directory for the downloaded panel. A cached download is reused only if it answers the same
         request and was made today (or its window was already closed when it was made), so a run on
         the next day downloads fresh prices. `refresh=True` forces a new download.
     fundamentals : {"auto", "edgar", "yfinance"}
         `"edgar"` uses SEC EDGAR filings keyed on their filing date (point-in-time, full history).
-        `"yfinance"` uses Yahoo's statements with a +`filing_lag_days` lag: only the last four years,
-        and as restated today. `"auto"` uses EDGAR when `edgar` is passed or the `SEC_USER_AGENT`
-        environment variable is set, and Yahoo otherwise.
+        `"yfinance"` uses Yahoo's statements with a filing lag: only the last four years, and as
+        restated today. `"auto"` uses EDGAR when `edgar` is passed or the `SEC_USER_AGENT`
+        environment variable is set, and Yahoo otherwise. A market whose companies do not file with
+        the SEC always uses Yahoo, and `"edgar"` is refused for it.
     yf_module : object, optional
         A stand-in for the `yfinance` module, e.g. `SyntheticYahoo()` for an offline run on simulated
         data.
@@ -572,56 +708,92 @@ def fetch_yfinance_equities_and_macro_factors(
         deciding whether a cache is still current.
     on_bias : {"warn", "raise", "ignore"}
         What to do about survivorship bias in the universe. A fixed ticker list is always survivor-only.
+    market : str or EquityMarket, optional
+        `"us"` (default), `"eurozone"`, or a definition of your own. It names the benchmark fund, the
+        funds behind each style factor, the risk-free rate, the reporting lags and the currencies.
+    ecb : EcbClient, optional
+        Reader for the euro short-term rate, for markets whose risk-free rate comes from the ECB.
 
     Returns
     -------
     panel, factor_bench, spy_ret, rf_annual
-        `panel.attrs` records the data source, the fundamentals source and the survivorship audit.
+        `spy_ret` is the daily return of the market's benchmark fund (SPY in the US).
+        `panel.attrs` records the market, the data source, the fundamentals source, the risk-free
+        source, the trading calendar and the survivorship audit.
         No fundamental figure is ever made up: where shares, book equity, earnings or revenue are
         unknown on a date they are NaN, and the factors built on them are NaN too.
     """
     if fundamentals not in ("auto", "edgar", "yfinance"):
         raise ValueError("fundamentals must be 'auto', 'edgar' or 'yfinance'.")
+    mkt = get_market(market)
+    equities = tuple(mkt.tickers if equities is None else equities)
     source = yf_module or yf
     simulated = isinstance(source, SyntheticYahoo)
     if fundamentals == "auto":
-        use_edgar = edgar is not None or (not simulated and bool(os.environ.get(SEC_USER_AGENT_ENV, "").strip()))
+        use_edgar = mkt.edgar and (edgar is not None or (not simulated and bool(os.environ.get(SEC_USER_AGENT_ENV, "").strip())))
     else:
         use_edgar = fundamentals == "edgar"
+    if use_edgar and not mkt.edgar:
+        raise ValueError(
+            f"fundamentals='edgar' needs companies that file with the US SEC; {mkt.name} do not. Use 'yfinance'."
+        )
     if use_edgar and simulated and edgar is None:
         raise ValueError("fundamentals='edgar' needs real companies; the simulated market has no SEC filings.")
     fundamentals_source = "edgar" if use_edgar else "yfinance"
+    annual_lag = int(mkt.annual_filing_lag_days if filing_lag_days is None else filing_lag_days)
+    interim_lag = int(mkt.interim_filing_lag_days if filing_lag_days is None else filing_lag_days)
     today = pd.Timestamp(as_of).normalize() if as_of is not None else pd.Timestamp.today().normalize()
     end = _exclusive_end(end, as_of=as_of)
     request = {
         "equities": list(equities), "start": pd.Timestamp(start).strftime("%Y-%m-%d"), "end": end,
-        "filing_lag_days": int(filing_lag_days), "fundamentals": fundamentals_source,
+        "filing_lag_days": annual_lag, "fundamentals": fundamentals_source,
         "source": f"simulated(seed={source.seed})" if simulated else "yahoo",
     }
+    if mkt.key != "us":
+        request.update({"market": mkt.key, "interim_filing_lag_days": interim_lag, "funds": list(mkt.funds)})
 
-    def _finish(panel: pd.DataFrame) -> pd.DataFrame:
+    listed_default = bool(mkt.members_as_of) and set(equities) == set(mkt.tickers)
+    universe_name = f"{mkt.benchmark_label} members on {mkt.members_as_of} (fixed list)" if listed_default else "fixed ticker list"
+
+    def _finish(panel: pd.DataFrame, notes: Optional[Dict[str, Any]] = None) -> pd.DataFrame:
         panel.attrs["data_source"] = request["source"]
         panel.attrs["simulated"] = simulated
         panel.attrs["fundamentals_source"] = fundamentals_source
-        universe = PointInTimeUniverse.static(list(equities), name="fixed ticker list")
+        panel.attrs["market"] = mkt.key
+        panel.attrs["universe"] = universe_name
+        for key, value in (notes or {}).items():
+            panel.attrs[key] = value
+        universe = PointInTimeUniverse.static(list(equities), name=universe_name)
         panel.attrs["survivorship"] = audit_survivorship(panel, universe=universe, price_col="close", on_bias=on_bias)
         return panel
 
-    cache_panel_p = Path(cache_dir) / "yf_equity_panel.csv.gz" if cache_dir else None
-    cache_fac_p = Path(cache_dir) / "yf_style_factors.csv.gz" if cache_dir else None
-    cache_meta_p = Path(cache_dir) / "yf_cache_meta.json" if cache_dir else None
+    prefix = "yf" if mkt.key == "us" else f"yf_{mkt.key}"
+    cache_panel_p = Path(cache_dir) / f"{prefix}_equity_panel.csv.gz" if cache_dir else None
+    cache_fac_p = Path(cache_dir) / f"{prefix}_style_factors.csv.gz" if cache_dir else None
+    cache_meta_p = Path(cache_dir) / f"{prefix}_cache_meta.json" if cache_dir else None
     if (
         cache_panel_p and cache_fac_p and cache_meta_p and not refresh
         and cache_panel_p.exists() and cache_fac_p.exists() and _cache_is_current(cache_meta_p, request, today)
     ):
         panel = pd.read_csv(cache_panel_p, parse_dates=["date"]).set_index(["date", "ticker"]).sort_index()
         macro_df = pd.read_csv(cache_fac_p, index_col=0, parse_dates=True).sort_index()
-        spy_ret = macro_df["SPY_RET"].rename("SPY")
+        spy_ret = macro_df["SPY_RET"].rename(mkt.benchmark)
         rf_annual = macro_df["RF_ANNUAL"].rename("rf_annual")
         factor_bench = macro_df.drop(columns=["SPY_RET", "RF_ANNUAL"])
-        return _finish(panel), factor_bench, spy_ret, rf_annual
+        try:
+            cached_notes = json.loads(cache_meta_p.read_text()).get("notes", {})
+        except (OSError, ValueError):
+            cached_notes = {}
+        return _finish(panel, cached_notes), factor_bench, spy_ret, rf_annual
 
-    all_symbols = list(dict.fromkeys([*equities, *FACTOR_ETFS, TBILL_TICKER]))
+    funds = list(mkt.style_funds)
+    extras: List[str] = []
+    if mkt.risk_free == "yahoo" or simulated:
+        extras.append(mkt.risk_free_ticker)
+    if mkt.risk_free_fallback_fund:
+        extras.append(mkt.risk_free_fallback_fund)
+    extras.extend(mkt.fx_tickers.values())
+    all_symbols = list(dict.fromkeys([*equities, *funds, *extras]))
     raw = source.download(
         all_symbols,
         start=start,
@@ -638,7 +810,7 @@ def fetch_yfinance_equities_and_macro_factors(
     raw = raw.sort_index()
 
     no_data = _retry_failed_downloads(raw, all_symbols, start, end, yf_module=source)
-    missing_etfs = [s for s in no_data if s in FACTOR_ETFS]
+    missing_etfs = [s for s in no_data if s in funds]
     if missing_etfs:
         # Without this check the style factors built from these ETFs would be silently all-NaN
         raise RuntimeError(f"yfinance returned no data for {missing_etfs}; the style-factor benchmarks need them.")
@@ -663,52 +835,85 @@ def fetch_yfinance_equities_and_macro_factors(
         raw["Stock Splits"] if "Stock Splits" in fields else pd.DataFrame(0.0, index=raw.index, columns=close_all.columns)
     )
 
-    # Establish NYSE trading calendar from SPY
-    if "SPY" not in adj_close_all.columns or adj_close_all["SPY"].dropna().empty:
-        raise RuntimeError("SPY benchmark series missing from yfinance download.")
-    trading_dates = adj_close_all["SPY"].dropna().index
+    # Trading calendar: the benchmark fund's days (NYSE, from SPY, in the US), or the days on which
+    # most stocks traded when the market spans several exchanges
+    bench = mkt.benchmark
+    if bench not in adj_close_all.columns or adj_close_all[bench].dropna().empty:
+        raise RuntimeError(f"{bench} benchmark series missing from yfinance download.")
+    held = [sym for sym in equities if sym in close_all.columns]
+    trading_dates, calendar_notes = _trading_calendar(mkt, close_all[held], adj_close_all[bench])
+    if len(trading_dates) == 0:
+        raise RuntimeError("No trading day in the download: no stock has a price.")
+    if calendar_notes.get("benchmark_days_filled"):
+        warnings.warn(
+            f"{bench} has no price on {calendar_notes['benchmark_days_filled']} trading day(s) "
+            f"(latest: {', '.join(calendar_notes['last_benchmark_days_filled'])}). Its return is zero on those days "
+            f"and the next bar carries the move.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
-    # Causal 13-week US Treasury Bill risk-free rate (^IRX quoted in annualized percent, e.g. 4.85 -> 0.0485)
-    if TBILL_TICKER in close_all.columns and close_all[TBILL_TICKER].notna().any():
-        rf_annual = (close_all[TBILL_TICKER].reindex(trading_dates).ffill().fillna(0.0) / 100.0).clip(lower=0.0)
-    else:
-        warnings.warn("No ^IRX data: the risk-free rate is set to a flat 4% a year.", RuntimeWarning, stacklevel=2)
-        rf_annual = pd.Series(0.04, index=trading_dates, dtype=float)
-    rf_annual.name = "rf_annual"
+    # Causal risk-free rate. US: 13-week Treasury bill (^IRX quoted in annualized percent, e.g. 4.85 -> 0.0485)
+    rf_annual, rf_source = _risk_free_annual_rate(mkt, close_all, adj_close_all, trading_dates, simulated, ecb=ecb)
     rf_daily = ((1.0 + rf_annual) ** (1.0 / 252.0)) - 1.0
 
-    # Traded US Equity Style & Macro Factor Returns (excess / zero-cost long-short ETF spreads)
-    etf_px = adj_close_all[list(FACTOR_ETFS)].reindex(trading_dates).ffill()
+    # Traded Equity Style & Macro Factor Returns (excess / zero-cost long-short ETF spreads)
+    etf_px = adj_close_all[funds].reindex(trading_dates).ffill()
     etf_ret = etf_px.pct_change()
-    spy_ret = etf_ret["SPY"].rename("SPY")
+    spy_ret = etf_ret[bench].rename(bench)
 
     factor_bench = pd.DataFrame(
         {
-            "MKT_RF": etf_ret["SPY"] - rf_daily,
-            "SMB": etf_ret["IWM"] - etf_ret["SPY"],
-            "HML": etf_ret["VLUE"] - etf_ret["SPY"],
-            "MOM": etf_ret["MTUM"] - etf_ret["SPY"],
-            "BAB": etf_ret["USMV"] - etf_ret["SPY"],
-            "QUAL": etf_ret["QUAL"] - etf_ret["SPY"],
-            "TERM": etf_ret["TLT"] - rf_daily,
+            name: etf_ret[long_leg] - (etf_ret[short_leg] if short_leg else rf_daily)
+            for name, (long_leg, short_leg) in mkt.style_legs.items()
         },
         index=trading_dates,
     ).dropna(how="all")
 
-    # Point-in-time fundamentals: SEC EDGAR when configured, Yahoo statements (+60d lag) otherwise
-    held = [sym for sym in equities if sym in close_all.columns]
+    # Point-in-time fundamentals: SEC EDGAR when configured, Yahoo statements (with a filing lag) otherwise
     if use_edgar:
         pit_map = _edgar_pit_fundamentals(tuple(held), trading_dates, close_all, split_all, edgar or EdgarClient())
     else:
+        # The currency of the accounts is asked of Yahoo only for tickers the market definition does not know
+        ask_currency = {sym: bool(mkt.fx_tickers) and not simulated and sym not in mkt.tickers for sym in held}
         with ThreadPoolExecutor(max_workers=6) as pool:
             pit_futures = {
                 sym: pool.submit(
-                    _fetch_single_ticker_pit_fundamentals, sym, trading_dates, filing_lag_days,
-                    split_all[sym] if sym in split_all.columns else None, source,
+                    _fetch_single_ticker_pit_fundamentals, sym, trading_dates, annual_lag,
+                    split_all[sym] if sym in split_all.columns else None, source, interim_lag, ask_currency[sym],
                 )
                 for sym in held
             }
             pit_map = {sym: fut.result() for sym, fut in pit_futures.items()}
+
+    # Accounts stated in another currency than the share price are converted at the day's exchange rate
+    converted: Dict[str, str] = {}
+    not_converted: List[str] = []
+    if not use_edgar and mkt.fx_tickers:
+        for sym in held:
+            info = pit_map.get(sym, {})
+            currency = str(info.get("currency") or mkt.reporting_currency_of(sym)).upper()
+            if currency == mkt.currency:
+                continue
+            fx_ticker = mkt.fx_tickers.get(currency)
+            if fx_ticker and fx_ticker in close_all.columns and close_all[fx_ticker].notna().any():
+                per_unit = close_all[fx_ticker].reindex(trading_dates).ffill()   # units of `currency` per one unit of the market's
+                for key in ("book_equity", "earnings", "revenue"):
+                    if key in info:
+                        info[key] = info[key] / per_unit.where(per_unit > 0.0)
+                converted[sym] = currency
+            else:
+                for key in ("book_equity", "earnings", "revenue"):
+                    if key in info:
+                        info[key] = info[key] * np.nan
+                not_converted.append(f"{sym} ({currency})")
+    if not_converted:
+        warnings.warn(
+            f"No exchange rate into {mkt.currency} for the accounts of {not_converted}: their book equity, earnings "
+            f"and revenue are NaN (nothing is substituted).",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
     rows: List[pd.DataFrame] = []
     no_fundamentals: List[str] = []
@@ -727,7 +932,7 @@ def fetch_yfinance_equities_and_macro_factors(
         v_s = vol_all[sym].reindex(trading_dates).astype(float)
         div_s = div_all[sym].reindex(trading_dates).fillna(0.0).astype(float)
 
-        # Causal trailing 252-trading-day realized cash dividend yield & net carry vs 3M T-bill
+        # Causal trailing 252-trading-day realized cash dividend yield & net carry vs the risk-free rate
         div_ttm = div_s.rolling(252, min_periods=63).sum()
         div_yield_ttm = (div_ttm / c_raw.where(c_raw > 0.0, np.nan)).clip(lower=0.0, upper=0.25).fillna(0.0)
         div_yield_daily = (div_s / c_raw.shift(1).where(c_raw.shift(1) > 0.0, np.nan)).fillna(0.0)
@@ -761,7 +966,7 @@ def fetch_yfinance_equities_and_macro_factors(
                 "dividend_yield_bar": div_yield_daily.to_numpy(dtype=float),
                 "div_yield_ttm": div_yield_ttm.to_numpy(dtype=float),
                 "rf_daily": rf_daily.to_numpy(dtype=float),
-                "short_borrow_rate": np.full(len(trading_dates), 0.0040 / 252.0, dtype=float),  # 40 bps/yr institutional borrow
+                "short_borrow_rate": np.full(len(trading_dates), mkt.short_borrow_rate / 252.0, dtype=float),  # 40 bps/yr institutional borrow
                 "mkt_ret": spy_ret.to_numpy(dtype=float),
                 "mkt_cap": np.asarray(mkt_cap, dtype=float),
                 "pit_book_equity": np.asarray(pit_book, dtype=float),
@@ -783,6 +988,20 @@ def fetch_yfinance_equities_and_macro_factors(
             stacklevel=2,
         )
 
+    # Today's sector and country of each stock, one label per row, for grouped factors and risk models
+    labels = mkt.classification(panel.index.get_level_values(1).unique())
+    panel["sector"] = panel.index.get_level_values(1).map(labels["sector"])
+    panel["country"] = panel.index.get_level_values(1).map(labels["country"])
+
+    # Small, plain notes for the console and the report (pandas copies attrs on every operation)
+    notes: Dict[str, Any] = {"risk_free_source": rf_source, "calendar": calendar_notes}
+    if converted:
+        notes["accounts_converted"] = converted
+    moves = panel["close"].groupby(level=1).pct_change()
+    large = moves[moves.abs() > 0.40]
+    if len(large):
+        notes["large_moves"] = [f"{sym} {day:%Y-%m-%d} {value:+.0%}" for (day, sym), value in large.tail(8).items()]
+
     if cache_panel_p and cache_fac_p and cache_meta_p:
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         panel.reset_index().to_csv(cache_panel_p, index=False, compression="gzip")
@@ -790,9 +1009,9 @@ def fetch_yfinance_equities_and_macro_factors(
         to_save["SPY_RET"] = spy_ret
         to_save["RF_ANNUAL"] = rf_annual
         to_save.to_csv(cache_fac_p, compression="gzip")
-        cache_meta_p.write_text(json.dumps({**request, "created": today.strftime("%Y-%m-%d")}, indent=2))
+        cache_meta_p.write_text(json.dumps({**request, "created": today.strftime("%Y-%m-%d"), "notes": notes}, indent=2))
 
-    return _finish(panel), factor_bench, spy_ret, rf_annual
+    return _finish(panel, notes), factor_bench, spy_ret, rf_annual
 
 
 # ---------------------------------------------------------------------------
@@ -800,8 +1019,11 @@ def fetch_yfinance_equities_and_macro_factors(
 # ---------------------------------------------------------------------------
 
 
-def run_core_and_feature_engineering_stage(panel: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+def run_core_and_feature_engineering_stage(
+    panel: pd.DataFrame, market: Union[str, EquityMarket, None] = None
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """Applies universe liquidity filter, market return/weight transforms, Pipeline features, and Rolling R2PCA."""
+    mkt = get_market(market)
     feat_pipe = Pipeline(
         [
             ("simple_ret", PctChange(input_col="close", output_col="ret", lags=1)),
@@ -852,7 +1074,8 @@ def run_core_and_feature_engineering_stage(panel: pd.DataFrame) -> Tuple[pd.Data
 
     # Universe filtering & causal lagged market-cap weights + equal-weighted universe market return
     n_univ = int(df.index.get_level_values(1).nunique())
-    n_liq = max(1, min(18, n_univ - 1)) if n_univ > 2 else n_univ
+    # Keep the most liquid nine in ten (18 of the 20 US names), and always drop at least one
+    n_liq = max(1, min(int(round(0.9 * n_univ)), n_univ - 1)) if n_univ > 2 else n_univ
     df = LiquidityFilter(
         price_col="raw_close", volume_col="volume", filter_col="ret", window_size=21, rank=True, n_assets=n_liq, lags=1
     ).fit_transform(df)
@@ -871,7 +1094,7 @@ def run_core_and_feature_engineering_stage(panel: pd.DataFrame) -> Tuple[pd.Data
     rt_oos_pcs = rt_oos_model.transform(ret_wide_sub.iloc[split_pt:])
     r2pca_oos_max_diff = float((rt_oos_pcs - rt_full.loc[rt_oos_pcs.index]).abs().to_numpy().max())
 
-    lead_sym = "AAPL" if "AAPL" in ret_wide_sub.columns else str(ret_wide_sub.columns[0])
+    lead_sym = mkt.lead_ticker if mkt.lead_ticker in ret_wide_sub.columns else str(ret_wide_sub.columns[0])
     exp_z = ExpandingTransform(
         ZScore(input_col=lead_sym, output_col=f"{lead_sym}_exp_z", axis="ts", window_type="fixed"),
         min_obs=63,
@@ -1084,7 +1307,7 @@ def run_factor_analysis_and_portfolio_sorts_stage(
     eval_mask = work.index.get_level_values(0) >= pd.Timestamp(eval_start)
     eval_df = work.loc[eval_mask].copy()
 
-    # Expected return estimator (EWMA annualized expected returns across the 20 US equities)
+    # Expected return estimator (EWMA annualized expected returns across the universe)
     exp_ret_est = ReturnEstimators(
         eval_df["ret"], method="ewma", as_ann_returns=True, window_size=63
     ).compute_expected_returns()
@@ -1252,8 +1475,10 @@ def run_learning_and_econometrics_stage(
     sleeve_cols: List[str],
     factor_bench: pd.DataFrame,
     eval_start: str,
+    market: Union[str, EquityMarket, None] = None,
 ) -> Dict[str, Any]:
     """Runs PurgedKFold, CPCV, IPCA, RandomFourierFeaturesRidge, FeatureSelection, Granger, PPCA/R2PCA, Ridge, SPCA & Clf."""
+    mkt = get_market(market)
     eval_df = df.loc[df.index.get_level_values(0) >= pd.Timestamp(eval_start)].copy()
     ml_df = eval_df[[*sleeve_cols, "fwd_ret_5", "fwd_ret_21_excess", "label"]].dropna(subset=[*sleeve_cols])
 
@@ -1328,7 +1553,7 @@ def run_learning_and_econometrics_stage(
 
     # 5. Walk-Forward Supervised ML on Market Factor Timing & Stock Triple-Barrier Classification
     avail_syms = list(eval_df.index.get_level_values("ticker").unique())
-    ml_sym = "AAPL" if "AAPL" in avail_syms else str(avail_syms[0])
+    ml_sym = mkt.lead_ticker if mkt.lead_ticker in avail_syms else str(avail_syms[0])
     aapl_ts = eval_df.xs(ml_sym, level="ticker")[
         [*sleeve_cols, "ret", "label"]
     ].dropna(subset=[*sleeve_cols, "ret"])
@@ -1383,7 +1608,7 @@ def run_learning_and_econometrics_stage(
     yprob_clf = clf.predict_proba()
     auc_clf = clf.compute_score("roc_auc")
 
-    # 6. Strategy parameter grid search on AAPL trend signal threshold / window
+    # 6. Strategy parameter grid search on the lead stock's trend signal threshold / window
     grid_res = strategy_param_grid_search(
         factor=aapl_ts[["sleeve_momentum"]],
         ret=aapl_ts[["ret"]],
@@ -1475,7 +1700,7 @@ def run_risk_and_turbulence_stage(
     mag_surp = RiskMetrics.turbulence_index(ret_wide, component="magnitude_surprise", window_type="rolling", window_size=126)
     turb_panel = pd.concat([turb, corr_surp, mag_surp], axis=1).dropna()
 
-    # Causal online Statistical Jump Model (Shu, Yu & Mulvey, 2024) on SPY benchmark (or equal-weighted universe)
+    # Causal online Statistical Jump Model (Shu, Yu & Mulvey, 2024) on the benchmark fund (or equal-weighted universe)
     mkt_series = spy_ret.dropna() if spy_ret is not None else ret_wide.mean(axis=1)
     sjm_online = StatisticalJumpModel(n_states=2, jump_penalty=20.0, random_state=42).predict_online(
         mkt_series, window_size=252, min_obs=90, refit_step=21
@@ -1521,12 +1746,17 @@ def run_backtesting_and_optimizers_stage(
     df: pd.DataFrame,
     eval_start: str,
     initial_capital: float = 1_000_000.0,
+    market: Union[str, EquityMarket, None] = None,
 ) -> Dict[str, Any]:
     """
     Runs full causal event-driven `BacktestEngine` strategies (`rebal_freq='month_end'`) with
     `CompositeCostModel` (Commission + dynamic EDGE half-spread + Almgren-Chriss Sqrt Impact + Short Borrow)
     across 15 FactorLab portfolio optimizer configurations (including CDaR, Black-Litterman & Gerber Min-Vol).
+
+    A market that taxes share purchases (France, Italy and Spain in the Eurozone definition) adds a
+    `TransactionTaxModel` with the rate of each stock.
     """
+    mkt = get_market(market)
     # Include 140 trading days prior to eval_start so BacktestEngine's 126-day covariance window is ready at eval_start!
     all_dates = df.index.get_level_values(0).unique().sort_values()
     eval_pos = int(all_dates.searchsorted(pd.Timestamp(eval_start)))
@@ -1537,7 +1767,8 @@ def run_backtesting_and_optimizers_stage(
     spreads_wide = bt_panel["edge_spread_21"].unstack("ticker").ffill().fillna(0.0004).clip(0.0001, 0.0100)
     vols_wide = bt_panel["yz_vol_21"].unstack("ticker").ffill().fillna(0.015).clip(0.003, 0.12)
     adv_wide = bt_panel["adv_21"].unstack("ticker").ffill().fillna(5e8).clip(lower=1e6)
-    borrow_wide = bt_panel["short_borrow_rate"].unstack("ticker").fillna(0.0040 / 252.0)
+    borrow_wide = bt_panel["short_borrow_rate"].unstack("ticker").fillna(mkt.short_borrow_rate / 252.0)
+    purchase_tax = {sym: mkt.tax_rate_of(sym) for sym in spreads_wide.columns if mkt.tax_rate_of(sym) > 0.0}
 
     def _make_cost_model(include_short_borrow: bool = False) -> CompositeCostModel:
         models = [
@@ -1545,6 +1776,8 @@ def run_backtesting_and_optimizers_stage(
             SpreadCostModel(spreads=spreads_wide, default_spread=0.0004, half_spread_factor=0.5),
             SquareRootImpactModel(volatilities=vols_wide, adv=adv_wide, impact_coeff=0.10),
         ]
+        if purchase_tax:
+            models.append(TransactionTaxModel(rates=purchase_tax))
         if include_short_borrow:
             models.append(FundingCostModel(rates=borrow_wide, mode="short_borrow"))
         return CompositeCostModel(models)
@@ -1715,6 +1948,7 @@ def run_backtesting_and_optimizers_stage(
         "equity_matrix": eq_matrix,
         "weights": strategy_weights,
         "engine_summaries": engine_summaries,
+        "purchase_tax": purchase_tax,
     }
 
 
@@ -1731,10 +1965,12 @@ def run_analytics_attribution_and_sota_stage(
     spy_ret: pd.Series,
     rf_annual: pd.Series,
     eval_start: str,
+    market: Union[str, EquityMarket, None] = None,
 ) -> Dict[str, Any]:
-    """Computes full Metrics table vs SPY & 3M T-Bill, MinTRL, PBO, Romano-Wolf FWER/FDR, Euler attribution & Fama-MacBeth."""
+    """Computes full Metrics table vs the benchmark fund & risk-free rate, MinTRL, PBO, Romano-Wolf FWER/FDR, Euler attribution & Fama-MacBeth."""
+    mkt = get_market(market)
     ret_mat = bt_outputs["returns_matrix"].copy()
-    spy_aligned = spy_ret.reindex(ret_mat.index).fillna(0.0).rename("SPY_Benchmark")
+    spy_aligned = spy_ret.reindex(ret_mat.index).fillna(0.0).rename(benchmark_column(mkt))
     all_rets = pd.concat([ret_mat, spy_aligned], axis=1)
     rf_aligned = rf_annual.reindex(all_rets.index).ffill().fillna(0.0)
 
@@ -1777,7 +2013,7 @@ def run_analytics_attribution_and_sota_stage(
             "MinTRL(Days)": min_trl,
         }
     )
-    perf_table["TotalTCost($)"] = [
+    perf_table[f"TotalTCost({mkt.currency_symbol})"] = [
         bt_outputs["engine_summaries"].get(col, {}).get("total_tcost_dollars", 0.0) for col in perf_table.index
     ]
 
@@ -1787,7 +2023,7 @@ def run_analytics_attribution_and_sota_stage(
         ret_mat, benchmark_sr=0.0, n_boot=300, block_mean_len=10, ann_factor=252, random_state=42
     )
 
-    # Multi-Factor Return & Exact Euler Variance Attribution against 5 US Equity Style ETFs (MKT_RF, SMB, HML, MOM, BAB)
+    # Multi-Factor Return & Exact Euler Variance Attribution against 5 Equity Style ETF spreads (MKT_RF, SMB, HML, MOM, BAB)
     common_dts = ret_mat.index.intersection(factor_bench.index)
     five_factors = factor_bench.loc[common_dts, ["MKT_RF", "SMB", "HML", "MOM", "BAB"]]
     selected_strats = [
@@ -1844,14 +2080,17 @@ def run_visualization_stage(
     stage9: Dict[str, Any],
     spy_ret: pd.Series,
     output_dir: str,
+    market: Union[str, EquityMarket, None] = None,
 ) -> List[str]:
     """Generates and saves 19 FactorLab charts headlessly using Matplotlib Agg."""
+    mkt = get_market(market)
+    bench_label, money = mkt.benchmark_label, mkt.currency_symbol
     out_path = Path(output_dir)
     out_path.mkdir(parents=True, exist_ok=True)
     saved_files: List[str] = []
 
     ret_mat = stage8["returns_matrix"]
-    spy_sub = spy_ret.reindex(ret_mat.index).fillna(0.0).rename("SPY")
+    spy_sub = spy_ret.reindex(ret_mat.index).fillna(0.0).rename(bench_label)
     wealth_df = pd.concat(
         [
             (
@@ -1872,15 +2111,15 @@ def run_visualization_stage(
         axis=1,
     )
 
-    # 1. Cumulative Wealth Curves vs SPY
+    # 1. Cumulative Wealth Curves vs the benchmark fund (SPY in the US)
     fig1, _ = plot_series(
         wealth_df,
-        title="FactorLab US Equities End-to-End Backtest (Net of Composite Costs)",
-        subtitle="Growth of $1.00 vs SPY Benchmark (yfinance Live Data)",
-        y_label="Cumulative Wealth ($)",
+        title=f"FactorLab {mkt.region} Equities End-to-End Backtest (Net of Composite Costs)",
+        subtitle=f"Growth of {money}1.00 vs {bench_label} Benchmark (yfinance Live Data)",
+        y_label=f"Cumulative Wealth ({money})",
         source="Yahoo Finance (yfinance) & FactorLab BacktestEngine",
     )
-    p1 = str(out_path / "01_equity_curves_vs_spy.png")
+    p1 = str(out_path / ("01_equity_curves_vs_spy.png" if mkt.key == "us" else "01_equity_curves_vs_benchmark.png"))
     fig1.savefig(p1, dpi=140, bbox_inches="tight")
     saved_files.append(p1)
 
@@ -1900,7 +2139,7 @@ def run_visualization_stage(
     fig3, _ = plot_bar(
         icir_s,
         axis="vertical",
-        title="US Equity Multi-Factor Sleeve & Composite Rank ICIR",
+        title=f"{mkt.region} Equity Multi-Factor Sleeve & Composite Rank ICIR",
         subtitle="21-Day Forward Cross-Sectional Excess Returns (Newey-West Scaled)",
         y_label="Annualized ICIR",
         source="FactorLab Factor Analysis",
@@ -1914,7 +2153,7 @@ def run_visualization_stage(
     fig4, _ = plot_heatmap(
         corr_10,
         title="Ledoit-Wolf (2022) QIS Shrinkage Correlation Matrix",
-        subtitle="Multi-Sector S&P 500 Leaders",
+        subtitle="Multi-Sector S&P 500 Leaders" if mkt.key == "us" else mkt.name,
     )
     p4 = str(out_path / "04_qis_correlation_heatmap.png")
     fig4.savefig(p4, dpi=140, bbox_inches="tight")
@@ -1935,7 +2174,7 @@ def run_visualization_stage(
         fit=True,
         fit_method="linear",
         title="Cross-Sectional Composite Alpha vs Realized 21-Day Excess Return",
-        subtitle="Ticker-Level Average Across 20 Multi-Sector US Large-Cap Equities",
+        subtitle=f"Ticker-Level Average Across {len(scat_df)} Multi-Sector {mkt.region} Large-Cap Equities",
     )
     p5 = str(out_path / "05_alpha_vs_excess_return_scatter.png")
     fig5.savefig(p5, dpi=140, bbox_inches="tight")
@@ -1946,7 +2185,7 @@ def run_visualization_stage(
     fig6, _ = plot_table(
         tbl_disp,
         title="Multi-Optimizer Performance Tear-Sheet (Net of Costs)",
-        subtitle="Evaluated vs SPY & 13-Week US T-Bill (^IRX)",
+        subtitle=f"Evaluated vs {bench_label} & {mkt.risk_free_label}",
     )
     p6 = str(out_path / "06_optimizer_summary_table.png")
     fig6.savefig(p6, dpi=140, bbox_inches="tight")
@@ -1964,7 +2203,7 @@ def run_visualization_stage(
     compare = pd.concat([ret_mat[["EqualWeighted", "MinVol(Gerber)", focus, "MVO(LongOnly-IC)"]], spy_sub], axis=1)
     source = "FactorLab BacktestEngine, net of costs"
     _save(plot_drawdown(compare, source=source)[0], "07_drawdowns.png")
-    _save(plot_rolling_sharpe(compare[[focus, "EqualWeighted", "SPY"]], window=126, source=source)[0], "08_rolling_sharpe.png")
+    _save(plot_rolling_sharpe(compare[[focus, "EqualWeighted", bench_label]], window=126, source=source)[0], "08_rolling_sharpe.png")
     _save(plot_return_distribution(ret_mat[focus], title=f"Daily returns of {focus}", source=source)[0], "09_return_distribution.png")
     _save(plot_strategy_tearsheet(ret_mat[focus], benchmark=spy_sub, source=source)[0], "10_strategy_tearsheet.png")
 
@@ -2008,10 +2247,11 @@ def run_visualization_stage(
     _save(plot_correlation_matrix(stage7["qis_correlation"], title="Correlation matrix (Ledoit-Wolf QIS shrinkage)")[0], "18_clustered_correlation.png")
 
     regimes = stage7["sjm_online_regimes"]
-    market = (1.0 + spy_ret.dropna()).cumprod().rename("SPY")
+    market_curve = (1.0 + spy_ret.dropna()).cumprod().rename(bench_label)
     market_vol = (spy_ret.rolling(21).std() * np.sqrt(252.0)).dropna()
-    _save(plot_regime_timeline(market.loc[regimes.index[0]:], regimes["bull_prob"] < 0.5, indicator=market_vol.loc[regimes.index[0]:],
-                               indicator_label="SPY 21-day volatility", subtitle="Online statistical jump model on SPY returns")[0],
+    _save(plot_regime_timeline(market_curve.loc[regimes.index[0]:], regimes["bull_prob"] < 0.5, indicator=market_vol.loc[regimes.index[0]:],
+                               indicator_label=f"{bench_label} 21-day volatility",
+                               subtitle=f"Online statistical jump model on {bench_label} returns")[0],
           "19_market_regime.png")
 
     plt.close("all")
@@ -2035,6 +2275,31 @@ SLEEVE_LABELS = {
 }
 
 
+def carry_scores_over_closed_exchanges(df: pd.DataFrame, columns: List[str], limit: int = 3) -> Tuple[pd.DataFrame, pd.MultiIndex]:
+    """
+    Gives a stock whose exchange was closed on a trading day the scores of its latest bar.
+
+    In a market spread over several exchanges some stocks have no bar on some days (Milan on 15 August,
+    Helsinki on 6 December). Left alone they drop out of that day's ranking and come back the next day,
+    which a daily report would announce as news. This adds a row for each such (date, ticker) with
+    `columns` carried forward by at most `limit` trading days and every other column NaN, so no return
+    is invented and the factor tests see nothing new. A stock that stopped trading for good is carried
+    for `limit` days and then leaves.
+
+    Returns the extended frame and the index of the rows that were added.
+    """
+    dates = df.index.get_level_values(0).unique().sort_values()
+    tickers = df.index.get_level_values(1).unique()
+    full = pd.MultiIndex.from_product([dates, tickers], names=df.index.names)
+    absent = full.difference(df.index)
+    if len(absent) == 0:
+        return df, absent
+    carried = df[columns].reindex(full).groupby(level=1).ffill(limit=int(limit)).loc[absent].dropna(how="all")
+    if carried.empty:
+        return df, carried.index
+    return pd.concat([df, carried.reindex(columns=df.columns)]).sort_index(), carried.index
+
+
 def run_signal_monitor_stage(
     df: pd.DataFrame,
     sleeve_cols: List[str],
@@ -2046,6 +2311,7 @@ def run_signal_monitor_stage(
     horizon: int = 21,
     run_date: Optional[str] = None,
     as_of: Optional[str] = None,
+    market: Union[str, EquityMarket, None] = None,
 ) -> Dict[str, Any]:
     """
     Tests every factor against realised `horizon`-day returns, ranks the stocks on `score` for the latest
@@ -2053,8 +2319,11 @@ def run_signal_monitor_stage(
 
     Run it once a day: the state file in `report_dir` is what lets the next run say what is new.
     `as_of` replays an earlier day: rows after it, and returns that had not been realised by then, are ignored.
+    Keep one `report_dir` per market: the state file holds the names and factors of the market it was written for.
     """
     notes = dict(data_notes or {})
+    mkt = get_market(market if market is not None else notes.get("market"))
+    bench_label = mkt.benchmark_label
     tested = [c for c in dict.fromkeys([*FACTOR_ALIASES, *sleeve_cols, "composite_alpha", "blended_alpha", "signal"]) if c in df.columns]
     target = f"fwd_ret_{int(horizon)}"
     if target not in df.columns:
@@ -2067,13 +2336,37 @@ def run_signal_monitor_stage(
         alerts.append("SIMULATED DATA: prices and fundamentals come from the offline market simulator, not from the market.")
     audit = notes.get("survivorship")
     if audit is not None and audit.severity != "none":
-        alerts.append(
-            "Survivor-only universe: the tickers are a fixed list of companies chosen today, so the evidence below "
-            "flatters every factor. Treat it as a demonstration until the universe is point-in-time."
-        )
+        # The index wording is only true when the run used the market's own member list
+        if not mkt.members_as_of or "members on" not in str(notes.get("universe", "")):
+            alerts.append(
+                "Survivor-only universe: the tickers are a fixed list of companies chosen today, so the evidence below "
+                "flatters every factor. Treat it as a demonstration until the universe is point-in-time."
+            )
+        else:
+            alerts.append(
+                f"Survivor-only universe: the stocks are the {bench_label} members on {mkt.members_as_of}, applied to "
+                f"the whole history. Companies that left the index before that date are missing, so the evidence below "
+                f"flatters every factor. Treat it as a demonstration until the universe is point-in-time."
+            )
     n_names = df.index.get_level_values(1).nunique()
     remarks.append(f"{n_names} stocks. With so few names each day's IC is noisy, so only strong and persistent effects can pass.")
-    remarks.append(f"Fundamentals: {FUNDAMENTALS_LABEL[notes.get('fundamentals_source', 'yfinance')]}.")
+    remarks.append(f"Fundamentals: {fundamentals_label(notes.get('fundamentals_source', 'yfinance'), mkt)}.")
+    if mkt.key != "us":
+        remarks.append(
+            f"Market: {mkt.name}, prices in {mkt.currency}. Benchmark: {bench_label} ({mkt.benchmark}). "
+            f"Risk-free rate: {notes.get('risk_free_source') or mkt.risk_free_label}."
+        )
+        if notes.get("accounts_converted"):
+            names = ", ".join(f"{sym} ({cur})" for sym, cur in sorted(notes["accounts_converted"].items()))
+            remarks.append(f"Accounts stated in another currency are converted to {mkt.currency} at the day's exchange rate: {names}.")
+        calendar = notes.get("calendar") or {}
+        if calendar.get("thin_days_dropped"):
+            remarks.append(
+                f"Trading days: {calendar.get('rule', '')}. {calendar['thin_days_dropped']} days on which fewer exchanges "
+                f"were open are left out (latest: {', '.join(calendar.get('last_thin_days', []))}); the next bar carries their move."
+            )
+    if notes.get("large_moves"):
+        remarks.append("One-day moves above 40%, worth a look for bad ticks: " + ", ".join(notes["large_moves"]) + ".")
 
     regimes = stage7["sjm_online_regimes"]
     stress = regimes["bull_prob"] < 0.5
@@ -2081,9 +2374,21 @@ def run_signal_monitor_stage(
     latest_date = df.index.get_level_values(0).max()
     if as_of is not None:
         latest_date = min(latest_date, pd.Timestamp(as_of))
+
+    # Several exchanges, several holiday calendars: a stock without a bar keeps its latest scores
+    report_df = df
+    if mkt.calendar_min_share is not None:
+        report_df, carried = carry_scores_over_closed_exchanges(df, tested)
+        today_carried = sorted(carried.get_level_values(1)[carried.get_level_values(0) == latest_date]) if len(carried) else []
+        if today_carried:
+            closed = sorted({mkt.exchange_of(sym) or sym for sym in today_carried})
+            remarks.append(
+                f"No bar on {latest_date:%Y-%m-%d} for {len(today_carried)} stocks ({', '.join(today_carried)}): "
+                f"{', '.join(closed)} did not trade. They keep the scores of their latest bar."
+            )
     report = build_signal_report(
-        df[tested],
-        df[target],
+        report_df[tested],
+        report_df[target],
         score=score,
         horizon=int(horizon),
         components=[c for c in sleeve_cols if c != score],
@@ -2099,22 +2404,35 @@ def run_signal_monitor_stage(
     # A simple way to trade the score, net of costs: top quintile minus bottom quintile, held 21 days in
     # overlapping cohorts, traded one bar after the signal, 10 bps one way.
     portfolio = net_factor_returns(df[score], df["ret"], quantiles=5, cost_bps=10.0, holding_period=int(horizon), lag=1)
-    market = (1.0 + spy_ret.dropna()).cumprod().rename("SPY")
+    market_curve = (1.0 + spy_ret.dropna()).cumprod().rename(bench_label)
     market_vol = (spy_ret.rolling(21).std() * np.sqrt(252.0)).dropna()
     paths = write_signal_report(
         report,
         report_dir,
-        market=market.loc[regimes.index[0]:],
+        market=market_curve.loc[regimes.index[0]:],
         stress=stress,
         indicator=market_vol.loc[regimes.index[0]:],
-        indicator_label="SPY 21-day volatility",
+        indicator_label=f"{bench_label} 21-day volatility",
         strategy_returns=portfolio["net_series"].dropna().rename(f"{SLEEVE_LABELS.get(score, score)} long-short"),
-        benchmark_returns=spy_ret.rename("SPY"),
-        title="FactorLab daily signal report" + (" (simulated data)" if notes.get("simulated") else ""),
+        benchmark_returns=spy_ret.rename(bench_label),
+        title="FactorLab daily signal report" + ("" if mkt.key == "us" else f": {mkt.region}")
+        + (" (simulated data)" if notes.get("simulated") else ""),
         labels=SLEEVE_LABELS,
     )
     plt.close("all")
     return {"report": report, "paths": {k: str(v) for k, v in paths.items()}, "signal_portfolio": portfolio}
+
+
+def offline_market(market: Union[str, EquityMarket, None] = None, seed: int = 0, today: Optional[str] = None, **simulation) -> SyntheticYahoo:
+    """
+    A simulated stand-in for Yahoo Finance shaped like `market`: its sectors, and for a market spread over
+    several exchanges the days on which only some of them are closed. Not market data.
+    """
+    mkt = get_market(market)
+    if mkt.exchanges and "holidays" not in simulation:
+        simulation["holidays"] = eurozone_exchange_holidays("2015-01-01", today)
+    simulation.setdefault("sectors", dict(mkt.sectors))
+    return SyntheticYahoo(seed=seed, today=today, **simulation)
 
 
 # ---------------------------------------------------------------------------
@@ -2123,7 +2441,7 @@ def run_signal_monitor_stage(
 
 
 def run_end_to_end_yfinance_showcase(
-    equities: Tuple[str, ...] = DEFAULT_US_EQUITIES,
+    equities: Optional[Tuple[str, ...]] = None,
     start: str = "2022-06-01",
     eval_start: str = "2024-01-02",
     end: Optional[str] = None,
@@ -2139,28 +2457,35 @@ def run_end_to_end_yfinance_showcase(
     report_dir: Optional[str] = None,
     score: str = "composite_alpha",
     daily: bool = False,
+    market: Union[str, EquityMarket, None] = None,
+    ecb: Optional[EcbClient] = None,
 ) -> Dict[str, Any]:
     """
-    Executes the FactorLab US Equities & ETF `yfinance` end-to-end workflow.
+    Executes the FactorLab Equities & ETF `yfinance` end-to-end workflow on one market: the US (default)
+    or `market="eurozone"`.
 
     `end=None` (default) runs up to and including today. See `fetch_yfinance_equities_and_macro_factors`
-    for `fundamentals`, `edgar`, `yf_module` (pass `SyntheticYahoo()` to run offline on simulated data),
-    `as_of`, `refresh` and `on_bias`.
+    for `equities`, `market`, `fundamentals`, `edgar`, `ecb`, `yf_module` (pass `SyntheticYahoo()` to run
+    offline on simulated data), `as_of`, `refresh` and `on_bias`.
 
     `report_dir` adds Stage 11: the daily signal report (`latest.html`, `whats_new.md`, `latest.json`) and
     the state file that lets the next run say what changed. `score` is the column the stocks are ranked on.
     `daily=True` runs only what that report needs (Stages 1-5, 7 and 11; about half a minute for 20 stocks)
-    and skips machine learning, the optimizer backtests and the chart gallery.
+    and skips machine learning, the optimizer backtests and the chart gallery. The default `report_dir`
+    of a daily run is `factorlab_reports` for the US and `factorlab_reports_<market>` otherwise, because
+    each market needs its own history.
     """
+    mkt = get_market(market)
+    bench_label, money = mkt.benchmark_label, mkt.currency_symbol
     if daily and report_dir is None:
-        report_dir = "factorlab_reports"
+        report_dir = "factorlab_reports" if mkt.key == "us" else f"factorlab_reports_{mkt.key}"
     with warnings.catch_warnings():
         warnings.filterwarnings("ignore", category=PendingDeprecationWarning)
 
         # Stage 1
         panel, factor_bench, spy_ret, rf_annual = fetch_yfinance_equities_and_macro_factors(
             equities=equities, start=start, end=end, cache_dir=cache_dir, fundamentals=fundamentals,
-            edgar=edgar, yf_module=yf_module, as_of=as_of, refresh=refresh, on_bias=on_bias,
+            edgar=edgar, yf_module=yf_module, as_of=as_of, refresh=refresh, on_bias=on_bias, market=mkt, ecb=ecb,
         )
         data_notes = dict(panel.attrs)
         n_dates = panel.index.get_level_values(0).nunique()
@@ -2169,30 +2494,49 @@ def run_end_to_end_yfinance_showcase(
             simulated = bool(data_notes.get("simulated"))
             print("=" * 96)
             print(
-                "FACTORLAB END-TO-END US EQUITIES & STYLE ETF SHOWCASE "
+                f"FACTORLAB END-TO-END {mkt.region.upper()} EQUITIES & STYLE ETF SHOWCASE "
                 + ("(SIMULATED DATA - NOT MARKET PRICES)" if simulated else "(LIVE DATA VIA YFINANCE)")
             )
             print("=" * 96)
+            calendar = data_notes.get("calendar") or {}
             print(
-                f"[Stage 1] Loaded {n_tickers} US Large-Cap Equities ({n_dates} NYSE days: "
+                f"[Stage 1] Loaded {n_tickers} {mkt.region} Large-Cap Equities ({n_dates} "
+                f"{'NYSE' if mkt.key == 'us' else 'trading'} days: "
                 f"{panel.index.get_level_values(0).min().date()} -> {panel.index.get_level_values(0).max().date()})"
             )
-            print(
-                f"          + 7 Traded Style/Macro ETFs {list(factor_bench.columns)} "
-                f"+ 13W US T-Bill (^IRX mean yield = {rf_annual.mean() * 100:.2f}%)"
-            )
+            if mkt.key == "us":
+                print(
+                    f"          + 7 Traded Style/Macro ETFs {list(factor_bench.columns)} "
+                    f"+ 13W US T-Bill (^IRX mean yield = {rf_annual.mean() * 100:.2f}%)"
+                )
+            else:
+                print(
+                    f"          + {len(mkt.style_funds)} Traded Style/Macro ETFs behind {list(factor_bench.columns)}, "
+                    f"benchmark {bench_label} ({mkt.benchmark})"
+                )
+                print(
+                    f"          Risk-free rate: {data_notes.get('risk_free_source') or mkt.risk_free_label} "
+                    f"(mean {rf_annual.mean() * 100:.2f}%, latest {rf_annual.iloc[-1] * 100:.2f}%)"
+                )
+                print(
+                    f"          Calendar: {calendar.get('rule', 'benchmark days')}; {calendar.get('missing_bars', 0)} bars missing "
+                    f"where one exchange was closed; {calendar.get('thin_days_dropped', 0)} days left out because few exchanges were open"
+                )
+                if data_notes.get("accounts_converted"):
+                    print(f"          Accounts converted to {mkt.currency}: {data_notes['accounts_converted']}")
             cap_cover = float(panel["mkt_cap"].notna().mean())
             print(
-                f"          Fundamentals: {FUNDAMENTALS_LABEL[data_notes.get('fundamentals_source', 'yfinance')]} "
+                f"          Fundamentals: {fundamentals_label(data_notes.get('fundamentals_source', 'yfinance'), mkt)} "
                 f"(market cap known on {cap_cover:.0%} of rows; unknown values stay NaN)"
             )
             audit = data_notes.get("survivorship")
             if audit is not None and audit.severity != "none":
-                print(f"          Survivorship audit: {audit.severity.upper()} - the universe is a fixed list of "
-                      f"companies chosen today, so results flatter the strategy. Treat them as a demonstration.")
+                listed = f"the {bench_label} members on {mkt.members_as_of}" if mkt.key != "us" and mkt.members_as_of else "a fixed list of companies chosen today"
+                print(f"          Survivorship audit: {audit.severity.upper()} - the universe is {listed}, "
+                      f"so results flatter the strategy. Treat them as a demonstration.")
 
         # Stage 2
-        df_feat, stage2 = run_core_and_feature_engineering_stage(panel)
+        df_feat, stage2 = run_core_and_feature_engineering_stage(panel, market=mkt)
         if verbose:
             print(
                 f"\n[Stage 2] Core Pipeline & Features: {stage2['n_pipeline_cols']} engineered columns | "
@@ -2232,7 +2576,7 @@ def run_end_to_end_yfinance_showcase(
             )
 
         # Stage 6
-        stage6 = None if daily else run_learning_and_econometrics_stage(df_sig, sleeve_cols, factor_bench, eval_start)
+        stage6 = None if daily else run_learning_and_econometrics_stage(df_sig, sleeve_cols, factor_bench, eval_start, market=mkt)
         if verbose and stage6 is not None:
             print(
                 f"\n[Stage 6] Leakage-Free ML & Econometrics:"
@@ -2259,27 +2603,31 @@ def run_end_to_end_yfinance_showcase(
                 f"(CorrSurprise = {tb_last['correlation_surprise']:.3f}, MagSurprise = {tb_last['magnitude_surprise']:.3f})"
             )
             print(
-                f"          Latest Online Statistical Jump Model SPY Regime: state = {int(sjm_last['regime_state'])} "
+                f"          Latest Online Statistical Jump Model {bench_label} Regime: state = {int(sjm_last['regime_state'])} "
                 f"(BullProb = {sjm_last['bull_prob']:.3f}, TargetExposure = {sjm_last['regime_exposure']:.2f})"
             )
 
         # Stage 8
-        stage8 = None if daily else run_backtesting_and_optimizers_stage(df_sig, eval_start=eval_start)
+        stage8 = None if daily else run_backtesting_and_optimizers_stage(df_sig, eval_start=eval_start, market=mkt)
         if verbose and stage8 is not None:
             print(
                 f"\n[Stage 8] Completed {stage8['returns_matrix'].shape[1]} Event-Driven BacktestEngine runs "
                 f"(incl. CDaR, Black-Litterman & Gerber Min-Vol with Composite Transaction & Borrow Costs)"
             )
+            if stage8.get("purchase_tax"):
+                print(f"          Purchase taxes charged on {len(stage8['purchase_tax'])} stocks "
+                      f"({min(stage8['purchase_tax'].values()):.1%} to {max(stage8['purchase_tax'].values()):.1%} of each buy)")
 
         # Stage 9
         stage9 = None if daily else run_analytics_attribution_and_sota_stage(
-            df_sig, sleeve_cols, stage8, factor_bench, spy_ret, rf_annual, eval_start
+            df_sig, sleeve_cols, stage8, factor_bench, spy_ret, rf_annual, eval_start, market=mkt
         )
         if verbose and stage9 is not None:
-            print("\n[Stage 9] Institutional Multi-Optimizer Tear-Sheet (Net of Costs, vs SPY & 3M T-Bill ^IRX):")
+            versus = "SPY & 3M T-Bill ^IRX" if mkt.key == "us" else f"{bench_label} & the {mkt.risk_free_label}"
+            print(f"\n[Stage 9] Institutional Multi-Optimizer Tear-Sheet (Net of Costs, vs {versus}):")
             cols_show = [
                 "CAGR", "AnnVol", "Sharpe", "Sortino", "MaxDD", "CDaR(95%)",
-                "ProfitFactor", "AppraisalRatio", "Beta", "PSR(0)", f"DSR(N={stage8['returns_matrix'].shape[1]})", "TotalTCost($)",
+                "ProfitFactor", "AppraisalRatio", "Beta", "PSR(0)", f"DSR(N={stage8['returns_matrix'].shape[1]})", f"TotalTCost({money})",
             ]
             print(stage9["performance_table"][cols_show].round(4).to_string())
             print(
@@ -2288,7 +2636,7 @@ def run_end_to_end_yfinance_showcase(
             )
             print("\n          Romano-Wolf (2005, 2016) Stationary Block-Bootstrap Stepdown FWER & HLZ BHY FDR Discovery Table:")
             print(stage9["romano_wolf_table"].round(4).to_string())
-            print("\n          5-Factor US Equity Style Return & Exact Euler Variance Attribution (MKT_RF, SMB, HML, MOM, BAB):")
+            print(f"\n          5-Factor {mkt.region} Equity Style Return & Exact Euler Variance Attribution (MKT_RF, SMB, HML, MOM, BAB):")
             print(stage9["risk_return_attribution"].round(4).to_string())
             print("\n          Fama-MacBeth Cross-Sectional Risk Premia (Intercept + Newey-West HAC SEs):")
             print(stage9["fama_macbeth_cs"].round(5).to_string())
@@ -2296,8 +2644,9 @@ def run_end_to_end_yfinance_showcase(
         # Stage 10
         saved_charts: List[str] = []
         if not daily:
-            chart_dir = output_dir or str(Path("/tmp") / "factorlab_yfinance_showcase_charts")
-            saved_charts = run_visualization_stage(df_sig, stage4, stage7, stage8, stage9, spy_ret, chart_dir)
+            default_charts = "factorlab_yfinance_showcase_charts" + ("" if mkt.key == "us" else f"_{mkt.key}")
+            chart_dir = output_dir or str(Path("/tmp") / default_charts)
+            saved_charts = run_visualization_stage(df_sig, stage4, stage7, stage8, stage9, spy_ret, chart_dir, market=mkt)
             if verbose:
                 print(f"\n[Stage 10] Saved {len(saved_charts)} publication-quality charts to: {chart_dir}")
                 for p in saved_charts:
@@ -2307,7 +2656,8 @@ def run_end_to_end_yfinance_showcase(
         stage11 = None
         if report_dir is not None:
             stage11 = run_signal_monitor_stage(
-                df_sig, sleeve_cols, stage7, spy_ret, report_dir, data_notes=data_notes, score=score, run_date=as_of
+                df_sig, sleeve_cols, stage7, spy_ret, report_dir, data_notes=data_notes, score=score, run_date=as_of,
+                market=mkt,
             )
             if verbose:
                 print(f"\n[Stage 11] Daily signal report written to: {stage11['paths']['html']}\n")
@@ -2316,10 +2666,12 @@ def run_end_to_end_yfinance_showcase(
             print("=" * 96)
 
     return {
+        "market": mkt.key,
         "panel": df_sig,
         "data_notes": data_notes,
         "factor_bench": factor_bench,
-        "spy_ret": spy_ret,
+        "spy_ret": spy_ret,            # daily return of the benchmark fund (SPY in the US)
+        "benchmark_ret": spy_ret,
         "rf_annual": rf_annual,
         "stage2_core_features": stage2,
         "stage4_factor_analysis": stage4,
@@ -2333,20 +2685,25 @@ def run_end_to_end_yfinance_showcase(
     }
 
 
-def main() -> None:
+def main(argv: Optional[List[str]] = None, default_market: str = "us") -> None:
     parser = argparse.ArgumentParser(
-        description="Comprehensive End-to-End FactorLab US Equities & Macro/Style ETF Showcase (yfinance)"
+        description="Comprehensive End-to-End FactorLab Equities & Macro/Style ETF Showcase (yfinance): US or Eurozone"
+    )
+    parser.add_argument(
+        "--market", choices=("us", "eurozone"), default=default_market,
+        help="us: 20 US large caps against SPY. eurozone: the 50 EURO STOXX 50 members in euro, with the euro "
+        "short-term rate from the ECB.",
     )
     parser.add_argument("--start", type=str, default="2022-06-01", help="Warmup data start date (YYYY-MM-DD).")
     parser.add_argument("--eval-start", type=str, default="2024-01-02", help="Live OOS evaluation & backtest start date.")
     parser.add_argument("--end", type=str, default=None, help="Exclusive end date (YYYY-MM-DD). Default: through today.")
-    parser.add_argument("--tickers", type=str, default=None, help="Comma-separated tickers replacing the default 20.")
+    parser.add_argument("--tickers", type=str, default=None, help="Comma-separated tickers replacing the market's default list.")
     parser.add_argument("--output-dir", type=str, default=None, help="Directory to save generated PNG charts.")
     parser.add_argument("--cache-dir", type=str, default=None, help="Optional directory to cache yfinance .csv.gz files.")
     parser.add_argument("--refresh", action="store_true", help="Ignore the cache and download again.")
     parser.add_argument(
         "--fundamentals", choices=("auto", "edgar", "yfinance"), default="auto",
-        help="Fundamentals source. auto = SEC EDGAR when SEC_USER_AGENT is set, Yahoo statements otherwise.",
+        help="Fundamentals source. auto = SEC EDGAR when SEC_USER_AGENT is set (US only), Yahoo statements otherwise.",
     )
     parser.add_argument(
         "--offline", action="store_true",
@@ -2355,20 +2712,22 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=0, help="Seed of the simulated market used by --offline.")
     parser.add_argument(
         "--daily", action="store_true",
-        help="Daily run: data, factors, signals and the signal report only (about half a minute). "
+        help="Daily run: data, factors, signals and the signal report only (about half a minute for 20 stocks). "
         "Run it once a day; each run compares itself with the previous one.",
     )
     parser.add_argument(
         "--report-dir", type=str, default=None,
-        help="Directory for the daily signal report and its state file (default with --daily: ./factorlab_reports).",
+        help="Directory for the daily signal report and its state file (default with --daily: ./factorlab_reports, "
+        "or ./factorlab_reports_<market> for a market other than the US). One directory per market.",
     )
     parser.add_argument(
         "--score", type=str, default="composite_alpha",
         help="Column the stocks are ranked on in the signal report (composite_alpha, blended_alpha, signal or a factor).",
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
-    equities = tuple(t.strip().upper() for t in args.tickers.split(",") if t.strip()) if args.tickers else DEFAULT_US_EQUITIES
+    market = get_market(args.market)
+    equities = tuple(t.strip().upper() for t in args.tickers.split(",") if t.strip()) if args.tickers else market.tickers
     run_end_to_end_yfinance_showcase(
         equities=equities,
         start=args.start,
@@ -2378,11 +2737,12 @@ def main() -> None:
         cache_dir=args.cache_dir,
         verbose=True,
         fundamentals=args.fundamentals,
-        yf_module=SyntheticYahoo(seed=args.seed, sectors=SECTOR_MAP) if args.offline else None,
+        yf_module=offline_market(market, seed=args.seed) if args.offline else None,
         refresh=args.refresh,
         report_dir=args.report_dir,
         score=args.score,
         daily=args.daily,
+        market=market,
     )
 
 

@@ -18,6 +18,7 @@
 | Wikipedia | `fetch_sp500_universe` | S&P 500 membership through time | Removed members restored |
 | Ken French data library | `KenFrenchLibrary` | Factor and industry returns, industry definitions | CRSP-based, bias-free |
 | FRED | `FredClient` | Treasury yields, risk-free rate | Not applicable |
+| ECB Data Portal | `EcbClient` | Euro short-term rate (the euro risk-free rate), euro yields and exchange rates | Not applicable |
 | Yahoo Finance | `fetch_yfinance_prices` | Daily prices, dividends, splits | **Survivors only** |
 | Tiingo (free key) | `TiingoClient`, `fetch_tiingo_prices` | Daily prices, dividends, splits, back to the 1960s | Keeps delisted stocks, unless the ticker was reused |
 | Massive, formerly Polygon.io (free key) | `MassiveClient`, `fetch_massive_prices` | Daily prices, dividends, splits for the last two years; list of delisted tickers | Keeps delisted stocks |
@@ -160,6 +161,19 @@ Averaged over days, the share of index members with a price goes from 83.8% to 9
 - **What the backtest does with a position whose prices have stopped** is decided by `BacktestEngine(max_stale_bars=..., delisting_return=...)`. The default write-off of 30% suits a failure and is far too harsh for a takeover, which is how most companies leave the S&P 500. `universe.metadata["removal_reason"]` holds Wikipedia's reason for each removal.
 - **Identity.** Sources are queried by ticker. The dates and the names catch a reused ticker in the cases described above. They cannot settle a ticker that passed from one index member to another (the membership history then shows one ticker for two companies), and they cannot prove that two series are the same company.
 
+## Markets other than the US
+
+`factorlab.data.markets` describes a market as one `EquityMarket`: its stocks with sector and country, the benchmark fund, the funds behind each style factor, the source of the risk-free rate, the reporting lags, the currency of the accounts, the trading-calendar rule and the taxes on purchases. `US_LARGE_CAP` and `EUROZONE_LARGE_CAP` ship with the library and `get_market("eurozone")` finds them by name.
+
+For the euro area the pieces are:
+
+- **Risk-free rate.** `EcbClient().risk_free_rate(start, calendar=trading_days)` returns the euro short-term rate as a per-day return. Each day sees the latest rate published by then (a day's rate is published the next morning). Before 1 October 2019 it is EONIA minus 8.5 basis points. The rate was negative from 2014 to 2022 and is never clipped.
+- **Prices.** Yahoo Finance serves the euro-area exchanges under suffixes (`.DE`, `.PA`, `.AS`, `.BR`, `.MC`, `.MI`, `.HE`). `fetch_yfinance_prices` works unchanged. The exchanges have different holidays, so a panel is ragged: decide what a trading day is (the example keeps days on which 75% of the stocks traded) and do not fill the missing bars.
+- **Fundamentals.** No free source gives European accounts as first filed. Yahoo's statements cover four years, are restated, and are empty at the quarterly frequency for companies that report twice a year. The example lags them by 120 days (annual) and 90 days (interim).
+- **Membership.** The stock list of `EUROZONE_LARGE_CAP` is the EURO STOXX 50 of 13 December 2026: survivors only, and the audit says so. A point-in-time list is not in the library yet.
+
+`docs/eurozone_example.md` walks through the run built on these pieces.
+
 ## Limits of free data
 
 - **Prices of dead companies.** Yahoo Finance drops most delisted stocks. Tiingo and Massive fill most of the gap, not all of it (see "Prices of delisted stocks"). `load_us_equity_panel(..., price_loader=my_loader)` accepts any function `loader(tickers, start, end)` returning a `(date, ticker)` panel with a `close` column, so another source can be plugged in.
@@ -180,4 +194,4 @@ Averaged over days, the share of index members with a price goes from 83.8% to 9
 - **Licences.** Tiingo's free data is for internal use and Massive's free plan for personal, non-professional use. Keep what you download in the local cache; do not commit it to a public repository.
 - **Cache.** Downloads are cached in `~/.cache/factorlab` (override with `FACTORLAB_CACHE_DIR` or `cache_dir=`). Finished quarters of the filing index, the price history of a delisted stock and finished days of Massive's market file are kept permanently; company data is refreshed daily.
 - **Reproducibility.** Yahoo re-adjusts history after each split and dividend, and the French library is revised. Save the panel with your results when they must be reproducible.
-- **Tests.** `pytest tests/data` runs 118 offline tests on fixtures written in each service's real layout, plus 9 live checks against the services themselves that are skipped when a host is unreachable. The Tiingo and Massive checks are skipped unless their API keys are set.
+- **Tests.** `pytest tests/data` runs 138 offline tests on fixtures written in each service's real layout, plus 9 live checks against the services themselves that are skipped when a host is unreachable. The Tiingo and Massive checks are skipped unless their API keys are set.

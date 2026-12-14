@@ -1,20 +1,38 @@
 name: daily-signals
 
-# Builds the daily signal report (examples/equities_etf_end_to_end_yfinance.py --daily) after the
-# US close on trading days. The "what is new" text is shown on the run page and the full HTML
-# report is attached to the run as the artifact "daily-signal-report".
+# Builds the daily signal report (examples/equities_etf_end_to_end_yfinance.py --daily) on trading days,
+# once for each market after its close:
 #
-# Each run compares itself with the previous one through reports/daily/signal_state.json, which
-# is carried from run to run in the Actions cache. GitHub drops a cache that is not used for
-# seven days; the next run then starts a new history and says so in the report.
+#   Eurozone  17:45 UTC  the 50 EURO STOXX 50 members; European exchanges close at 17:35 CET, which is
+#                        16:35 UTC in winter and 15:35 UTC in summer
+#   US        22:30 UTC  the example's 20 US stocks; New York closes at 21:00 UTC in winter
+#
+# The "what is new" text is shown on the run page and the full HTML report is attached to the run as
+# the artifact "daily-signal-report" (US) or "daily-signal-report-eurozone".
+#
+# Each run compares itself with the previous one of the same market through signal_state.json, which
+# is carried from run to run in the Actions cache. Each market has its own report folder, cache key
+# and artifact, so the two histories never mix. GitHub drops a cache that is not used for seven days;
+# the next run then starts a new history and says so in the report.
+#
+# A manual run with its own tickers or score keeps a separate history too, so it cannot disturb the
+# scheduled one.
 
 on:
   schedule:
-    - cron: "30 22 * * 1-5"   # 22:30 UTC, Monday to Friday
+    - cron: "45 17 * * 1-5"   # Eurozone: 17:45 UTC, Monday to Friday
+    - cron: "30 22 * * 1-5"   # US: 22:30 UTC, Monday to Friday
   workflow_dispatch:
     inputs:
+      market:
+        description: "Market"
+        type: choice
+        options:
+          - us
+          - eurozone
+        default: us
       tickers:
-        description: "Comma-separated tickers (empty: the example's 20 stocks)"
+        description: "Comma-separated tickers (empty: the market's own list)"
         required: false
         default: ""
       score:
@@ -26,8 +44,11 @@ permissions:
   contents: read
 
 concurrency:
-  group: daily-signals
+  group: daily-signals-${{ github.event.schedule == '45 17 * * 1-5' && 'eurozone' || inputs.market || 'us' }}
   cancel-in-progress: false
+
+env:
+  EUROZONE_CRON: "45 17 * * 1-5"
 
 jobs:
   report:
@@ -35,6 +56,37 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
+      - name: Choose the market and where its history lives
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MARKET_INPUT: ${{ inputs.market }}
+          TICKERS: ${{ inputs.tickers }}
+          SCORE: ${{ inputs.score }}
+        run: |
+          market=us
+          if [ "${EVENT}" = "schedule" ] && [ "${SCHEDULE}" = "${EUROZONE_CRON}" ]; then market=eurozone; fi
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ -n "${MARKET_INPUT}" ]; then market="${MARKET_INPUT}"; fi
+          score="${SCORE:-composite_alpha}"
+          # The US names are the ones this workflow has always used, so its history carries on.
+          if [ "${market}" = "us" ]; then
+            dir=reports/daily; state=daily-signal-state; artifact=daily-signal-report
+          else
+            dir="reports/daily-${market}"; state="${market}-daily-signal-state"; artifact="daily-signal-report-${market}"
+          fi
+          if [ -n "${TICKERS}" ] || [ "${score}" != "composite_alpha" ]; then
+            variant="custom-$(printf '%s|%s' "${TICKERS}" "${score}" | sha1sum | cut -c1-10)"
+            state="${variant}-${state}"; artifact="${artifact}-${variant}"
+          fi
+          {
+            echo "market=${market}"
+            echo "score=${score}"
+            echo "dir=${dir}"
+            echo "state=${state}"
+            echo "artifact=${artifact}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Market: ${market}. Report folder: ${dir}. History key: ${state}."
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -46,38 +98,43 @@ jobs:
       - name: Restore the history of earlier runs
         uses: actions/cache/restore@v4
         with:
-          path: reports/daily/signal_state.json
-          key: daily-signal-state-${{ github.run_id }}
+          path: ${{ steps.plan.outputs.dir }}/signal_state.json
+          key: ${{ steps.plan.outputs.state }}-${{ github.run_id }}
           restore-keys: |
-            daily-signal-state-
+            ${{ steps.plan.outputs.state }}-
       - name: Build the report
         env:
           MPLBACKEND: Agg
-          # Optional repository secret "Your Name you@example.com": SEC EDGAR then supplies the
-          # fundamentals as first filed. Without it the run uses Yahoo's statements.
+          # Optional repository secret "Your Name you@example.com": SEC EDGAR then supplies the US
+          # fundamentals as first filed. Without it, and always for the Eurozone, the run uses
+          # Yahoo's statements.
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
           TICKERS: ${{ inputs.tickers }}
-          SCORE: ${{ inputs.score }}
+          MARKET: ${{ steps.plan.outputs.market }}
+          SCORE: ${{ steps.plan.outputs.score }}
+          REPORT_DIR: ${{ steps.plan.outputs.dir }}
         run: |
-          args=(--daily --report-dir reports/daily --score "${SCORE:-composite_alpha}")
+          args=(--market "${MARKET}" --daily --report-dir "${REPORT_DIR}" --score "${SCORE}")
           if [ -n "${TICKERS}" ]; then args+=(--tickers "${TICKERS}"); fi
           python examples/equities_etf_end_to_end_yfinance.py "${args[@]}"
       - name: Show what is new on the run page
         if: always()
+        env:
+          REPORT_DIR: ${{ steps.plan.outputs.dir }}
         run: |
-          if [ -f reports/daily/whats_new.md ]; then
-            cat reports/daily/whats_new.md >> "$GITHUB_STEP_SUMMARY"
+          if [ -f "${REPORT_DIR}/whats_new.md" ]; then
+            cat "${REPORT_DIR}/whats_new.md" >> "$GITHUB_STEP_SUMMARY"
           else
             echo "The report was not written. See the log of the step above." >> "$GITHUB_STEP_SUMMARY"
           fi
       - name: Keep the history for the next run
         uses: actions/cache/save@v4
         with:
-          path: reports/daily/signal_state.json
-          key: daily-signal-state-${{ github.run_id }}
+          path: ${{ steps.plan.outputs.dir }}/signal_state.json
+          key: ${{ steps.plan.outputs.state }}-${{ github.run_id }}
       - name: Attach the report
         uses: actions/upload-artifact@v4
         with:
-          name: daily-signal-report
-          path: reports/daily
+          name: ${{ steps.plan.outputs.artifact }}
+          path: ${{ steps.plan.outputs.dir }}
           retention-days: 90

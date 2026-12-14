@@ -410,6 +410,7 @@ Located in `factorlab.portfolio.cost_models`:
 - `SpreadCostModel(spreads=..., default_spread=0.0004, half_spread_factor=0.5)`: Dynamic per-date, per-asset half-spread crossing cost driven directly by rolling `EDGE`, `RollSpread`, or `HighLowSpreadEstimator` panels.
 - `SquareRootImpactModel(volatilities=..., adv=..., impact_coeff=0.10)`: **Almgren-Chriss** nonlinear market impact ($\eta \cdot \sigma_{i,t} \cdot \sqrt{Q_{i,t} / \text{ADV}_{i,t}} \cdot Q_{i,t}$, using unannualized daily volatility $\sigma_{i,t}$ and daily dollar ADV).
 - `FundingCostModel(rates=..., mode="short_borrow" | "perp_funding")`: Accrues daily short-stock borrow fees on short weights ($\sum_{w_i < 0} \lvert w_i \rvert r_{i,t}^{\text{borrow}} V_t$) or bilateral perpetual futures funding payments per bar inside `BacktestEngine`.
+- `TransactionTaxModel(rates={"MC.PA": 0.004, "ENEL.MI": 0.002})`: Tax on share purchases, charged per asset on every increase of a holding ($\sum_i \tau_i \max(\Delta w_i, 0) \cdot V_t$): the French, Italian and Spanish financial transaction taxes or UK stamp duty (`default_rate=0.005`). Sales are not taxed.
 - `CompositeCostModel([...])`: Combines arbitrary execution and holding cost models; `BacktestEngine` automatically splits trade-time execution models from per-bar holding/funding models.
 
 ---
@@ -577,6 +578,8 @@ Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything he
 | `fetch_sp500_universe` | Wikipedia | S&P 500 membership through time, removed companies put back. |
 | `KenFrenchLibrary` | Ken French data library | Fama-French 3/5 factors, momentum, reversal, industry portfolios and industry definitions. CRSP-based, so free of survivorship bias: the natural benchmark. |
 | `FredClient` | FRED | Treasury yields and a per-period risk-free rate. |
+| `EcbClient` | ECB Data Portal (no key) | The euro short-term rate as the euro risk-free rate, published-next-morning lag applied, EONIA minus 8.5 basis points before October 2019, negative values kept; any other series of the portal. |
+| `EquityMarket`, `US_LARGE_CAP`, `EUROZONE_LARGE_CAP` (`factorlab.data`) | Library | What a pipeline needs to know about one market: stocks with sector and country, benchmark fund, style funds, risk-free source, reporting lags, currencies, trading-calendar rule, purchase taxes. |
 | `fetch_yfinance_prices` | Yahoo Finance | Daily OHLCV, dividends, splits and a `split_factor` that recovers the traded price. **Survivors only.** |
 | `TiingoClient` | Tiingo (free key, `TIINGO_API_KEY`) | Daily prices back to the 1960s **including delisted stocks**, with dividends and splits. Cannot serve a company whose ticker was later reused. 50 requests an hour; one request per ticker, cached. |
 | `MassiveClient` | Massive, formerly Polygon.io (free key, `MASSIVE_API_KEY`) | Daily prices of every US stock, delisted included, for the last two years; the list of delisted tickers; the whole market for one day in one request. 5 requests a minute. |
@@ -819,7 +822,22 @@ python3 examples/equities_etf_end_to_end_yfinance.py --daily --report-dir ./fact
 python3 examples/equities_etf_end_to_end_yfinance.py --daily --offline
 ```
 
-The data runs through today by default (`--end` sets another exclusive end date), and the cache refreshes once a day. The ticker list is a fixed set of survivors, which the run measures and states. `.github/workflows/daily-signals.yml` runs the daily mode on weekdays after the US close and attaches the report to the run; `docs/daily_signal_report.md` explains how to read the report and how to schedule it.
+The data runs through today by default (`--end` sets another exclusive end date), and the cache refreshes once a day. The ticker list is a fixed set of survivors, which the run measures and states. `.github/workflows/daily-signals.yml` runs the daily mode on weekdays after each market's close and attaches the report to the run; `docs/daily_signal_report.md` explains how to read the report and how to schedule it.
+
+**Eurozone.** `--market eurozone`, or the entry script `examples/equities_etf_end_to_end_eurozone.py`, runs the same eleven stages on the 50 EURO STOXX 50 members in euro (guide: `docs/eurozone_example.md`):
+
+```bash
+python3 examples/equities_etf_end_to_end_eurozone.py --output-dir ./factorlab_eurozone_charts   # full run
+python3 examples/equities_etf_end_to_end_eurozone.py --daily                                    # report in ./factorlab_reports_eurozone
+python3 examples/equities_etf_end_to_end_eurozone.py --daily --offline                          # simulated market, no network
+```
+
+- **Data:** Yahoo prices on seven home exchanges, the iShares EURO STOXX 50 fund as benchmark, nine euro-denominated funds behind the same seven style factors, and the euro short-term rate from the ECB Data Portal (negative until July 2022 and kept negative; the return of an overnight-rate fund when the ECB cannot be reached).
+- **Calendar:** a day counts when at least 75% of the stocks traded. A stock whose exchange was closed has no bar that day and keeps its latest scores in the daily report, which names it.
+- **Accounts:** Yahoo statements only, taken as public 120 days after a fiscal year and 90 days after an interim period; half-yearly reporters use annual figures; accounts stated in dollars (four companies) are converted at the day's exchange rate.
+- **Costs:** the purchase taxes of France (0.4%), Italy (0.2%) and Spain (0.2%) on 23 of the 50 stocks, on top of commission, spread, impact and borrow.
+- **Survivorship:** the stocks are the index members of 13 December 2026, applied to the whole history. On real prices the equal-weighted portfolio of these 50 names returned 20.7% a year from January 2024 to 11 December 2026 against 13.6% for the index fund; most of that gap is this bias, and every run says so. None of the 49 tested factors passed the multiple-testing check.
+- The US run gives the same numbers as before the two markets shared the code.
 
 ### 7.2 Multi-Factor Digital-Asset Perpetuals & On-Chain Benchmark
 
@@ -938,7 +956,8 @@ The median candidate has a Sharpe ratio of -0.03 before costs and -0.11 after, a
 ```text
 factorlab/
 ├── examples/
-│   ├── equities_etf_end_to_end_yfinance.py   # 11-stage US Equities & Style ETF showcase (live yfinance or --offline), daily signal report
+│   ├── equities_etf_end_to_end_yfinance.py   # 11-stage US Equities & Style ETF showcase (live yfinance or --offline), daily signal report, --market us|eurozone
+│   ├── equities_etf_end_to_end_eurozone.py   # The same eleven stages on the EURO STOXX 50 members in euro (entry script)
 │   ├── crypto_multifactor_benchmark.py       # Digital-asset perpetuals & C-4 multi-factor benchmark
 │   ├── trial_count_calibration.py            # Deflated Sharpe benchmark vs the realised best Sharpe of unskilled trials
 │   ├── free_equity_data_layer.py             # Survivorship-aware S&P 500 panel from free sources
@@ -950,7 +969,8 @@ factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
 │   ├── backtesting/                          # Event-driven causal BacktestEngine (with forward-target horizon purging), strategy-level CPCV
 │   ├── core/                                 # BaseTransform, Pipeline, Rolling/ExpandingTransform, R2PCA
-│   ├── data/sources/                         # SEC EDGAR, Ken French, FRED, Yahoo, Tiingo, Massive, S&P 500 history, panel builder
+│   ├── data/markets.py                       # EquityMarket: US and Eurozone market definitions
+│   ├── data/sources/                         # SEC EDGAR, Ken French, FRED, ECB, Yahoo, Tiingo, Massive, S&P 500 history, panel builder
 │   ├── data/universe/                        # LiquidityFilter, PointInTimeUniverse, UniverseFilter, survivorship audit
 │   ├── execution/                            # Causal holiday-aware Rebalancer
 │   ├── factors/
@@ -960,7 +980,7 @@ factorlab/
 │   ├── learning/                             # IPCA, RandomFourierFeaturesRidge, PurgedKFold, CPCV, Regression, SPCA, PPCA, TSA
 │   ├── portfolio/
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
-│   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, Composite
+│   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, TransactionTax, Composite
 │   │   └── optimization/                     # 15 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, constrained MVO, ...)
 │   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report), factor_zoo.py (factors net of costs, judged together), factor_combination.py (composites, walk-forward models, principal portfolios)
 │   ├── risk/                                 # FactorRiskModel, style characteristics, risk-model scorecard, simulated factor panel
@@ -989,6 +1009,8 @@ factorlab/
 │   ├── test_style_characteristics.py         # Style characteristics against per-asset references, causality
 │   ├── test_risk_model_periods.py            # Scorecard by period
 │   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
+│   ├── test_eurozone_example_offline.py      # The Eurozone run offline: calendar, ECB rate and fallbacks, currencies, taxes, daily run over a Milan holiday
+│   ├── test_eurozone_end_to_end_live.py      # Live Eurozone daily run (Yahoo and the ECB), skipped when a host is unreachable
 │   ├── test_research_charts.py               # Research charts and their colour rules
 │   ├── test_signal_monitor.py                # Factor evidence, snapshot, what-is-new logic, state file, HTML report
 │   ├── test_equity_factor_library.py         # Every equity factor: closed forms, no future data, filings, simulated market
@@ -1002,7 +1024,7 @@ factorlab/
 ### Running the Verification Suite
 
 ```bash
-# Run the complete 815-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
+# Run the complete 852-test verification suite (live yfinance / SEC / FRED / ECB / Ken French checks skip when offline)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
 # Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites
