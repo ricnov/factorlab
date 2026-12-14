@@ -13,14 +13,26 @@ A daily run takes about half a minute for the 20 default stocks. It runs the dat
 and risk stages only; the machine-learning, backtest and chart stages are for the full run
 (without `--daily`), which also writes the report when `--report-dir` is given.
 
+The same report exists for the Eurozone: the 50 EURO STOXX 50 members in euro, with the euro
+short-term rate from the ECB. It takes about a minute and keeps its own history.
+
+```bash
+python examples/equities_etf_end_to_end_eurozone.py --daily      # or: ...yfinance.py --market eurozone --daily
+open factorlab_reports_eurozone/latest.html
+```
+
+`docs/eurozone_example.md` explains what differs in that market (several exchanges and holiday
+calendars, negative rates, half-yearly accounts, accounts in dollars, purchase taxes).
+
 | Option | Meaning |
 |---|---|
+| `--market NAME` | `us` (default) or `eurozone` |
 | `--daily` | Daily mode: data, factors, signals, regimes and the report |
-| `--report-dir DIR` | Where the report and its history go (default with `--daily`: `./factorlab_reports`) |
+| `--report-dir DIR` | Where the report and its history go (default with `--daily`: `./factorlab_reports`, or `./factorlab_reports_eurozone` for the Eurozone). One folder per market |
 | `--score NAME` | Column the stocks are ranked on: `composite_alpha` (default), `blended_alpha`, `signal`, or any factor |
-| `--tickers A,B,C` | Replace the default 20 stocks |
+| `--tickers A,B,C` | Replace the market's default stocks |
 | `--cache-dir DIR` | Keep the day's download, so a second run on the same day does not download again |
-| `--fundamentals` | `auto` (EDGAR when `SEC_USER_AGENT` is set, Yahoo statements otherwise), `edgar`, `yfinance` |
+| `--fundamentals` | `auto` (EDGAR when `SEC_USER_AGENT` is set, Yahoo statements otherwise), `edgar`, `yfinance`. The Eurozone always uses Yahoo statements |
 | `--offline` | Simulated market, no network. The report is marked as simulated on every page |
 
 ## What the run writes
@@ -72,8 +84,8 @@ stretch is a signal that has stopped.
 top fifth minus bottom fifth, held 21 days in overlapping cohorts, traded one bar after the signal,
 10 basis points one way.
 
-**Market regime** shades the stress periods of the online statistical jump model on SPY, with
-SPY's 21-day volatility underneath.
+**Market regime** shades the stress periods of the online statistical jump model on the market's
+benchmark fund (SPY, or the EURO STOXX 50 fund), with the fund's 21-day volatility underneath.
 
 **Recent runs** lists the last runs from the state file, so a factor that flickers in and out is
 visible.
@@ -97,6 +109,11 @@ visible.
   time.
 - **Yahoo fundamentals cover about four years and carry a fixed 60-day lag.** Set
   `SEC_USER_AGENT="Your Name you@example.com"` to use SEC EDGAR filings keyed on their filing date.
+- **The Eurozone universe is today's EURO STOXX 50**, applied to the whole history: the same
+  survivor bias, stated on every run. Its fundamentals are Yahoo statements only, taken as public
+  120 days after a fiscal year and 90 days after an interim period. A stock whose exchange is
+  closed on a trading day (Milan on 15 August) keeps the scores of its latest bar in the report,
+  and a note names it.
 
 ## Run it every day
 
@@ -105,6 +122,8 @@ visible.
 ```cron
 # 23:30 on weekdays, after the US close in Europe
 30 23 * * 1-5  cd /path/to/factorlab && .venv/bin/python examples/equities_etf_end_to_end_yfinance.py --daily --report-dir "$HOME/factorlab_reports" >> "$HOME/factorlab_reports/run.log" 2>&1
+# 18:45 Central European Time on weekdays, an hour after the European close
+45 18 * * 1-5  cd /path/to/factorlab && .venv/bin/python examples/equities_etf_end_to_end_eurozone.py --daily --report-dir "$HOME/factorlab_reports_eurozone" >> "$HOME/factorlab_reports_eurozone/run.log" 2>&1
 ```
 
 Running twice on the same day is safe: the second run replaces the first, and both compare
@@ -112,13 +131,17 @@ themselves with the last earlier signal date.
 
 ### On GitHub Actions
 
-`.github/workflows/daily-signals.yml` runs the daily mode at 22:30 UTC from Monday to Friday, and
-on demand from the Actions tab ("Run workflow", with optional tickers and score).
+`.github/workflows/daily-signals.yml` runs the daily mode from Monday to Friday, once for each
+market after its close: the Eurozone at 17:45 UTC and the US at 22:30 UTC. It also runs on demand
+from the Actions tab ("Run workflow", with the market and optional tickers and score).
 
 - The "what is new" text is shown on the run's summary page.
-- The full report is attached to the run as the artifact `daily-signal-report` (kept 90 days).
-- The history file travels from run to run in the Actions cache. GitHub removes a cache that has
-  not been used for seven days; the next run then starts a new history and says "First run".
+- The full report is attached to the run as the artifact `daily-signal-report` (US) or
+  `daily-signal-report-eurozone` (kept 90 days).
+- The history file travels from run to run in the Actions cache. Each market has its own, and a
+  manual run with its own tickers or score gets a separate one, so it cannot disturb the scheduled
+  history. GitHub removes a cache that has not been used for seven days; the next run then starts
+  a new history and says "First run".
 - GitHub disables scheduled workflows in a repository with no activity for 60 days. Re-enable it
   from the Actions tab.
 - Optional: add a repository secret named `SEC_USER_AGENT` (`Your Name you@example.com`) to use
@@ -129,7 +152,9 @@ on demand from the Actions tab ("Run workflow", with optional tickers and score)
 `run_signal_monitor_stage(..., as_of="2026-11-20")` rebuilds the report as it would have been on
 that day from today's panel: rows after that day are dropped and returns that had not been
 realised by then are ignored. The test `test_the_daily_run_compares_each_day_with_the_one_before`
-checks that the replay reproduces the long group and the scores of the run made on the day.
+checks that the replay reproduces the long group and the scores of the run made on the day, and
+`test_the_daily_run_on_a_day_milan_is_closed` does the same for a Eurozone day on which one
+exchange was closed.
 
 ## Use it on your own panel
 
