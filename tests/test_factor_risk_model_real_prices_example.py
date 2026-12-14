@@ -94,6 +94,77 @@ def test_backtest_can_be_skipped(example):
     assert "backtests" not in out and len(out["scorecard"])
 
 
+# ------------------------------------------------------------------------ finer industries and the wider style set
+def test_finer_industries_run_offline_and_are_folded(example):
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        out = example.main(["--offline", "--industries", "ff49", "--min-names", "8", "--n-dates", "240", "--n-assets", "150",
+                            "--window", "100", "--skip-backtest", "--processes", "1"])
+    panel = out["panel"]
+    assert example.RISK_INDUSTRY in panel.columns
+    assert example.factor_settings(panel, ["style0"])["industry_col"] == example.RISK_INDUSTRY
+    # 18 finer industries in 6 sectors: the thin ones are pooled inside their sector, the large ones keep a factor
+    labels = panel[example.RISK_INDUSTRY]
+    per_day = labels.groupby(level=0).nunique()
+    assert 6 <= per_day.min() and per_day.max() < panel["subindustry"].nunique()
+    counts = labels.groupby([labels.index.get_level_values(0), labels]).size()
+    assert counts.min() >= 4                                     # nothing thinner than the level a label may fall to
+    assert labels.str.endswith(": other").any() and labels.isin(panel["subindustry"].unique()).any()
+    assert "Risk model industries: ff49, folded below 8 stocks" in printed.getvalue()
+    bias = example.by_period(out["scorecard"], "random_long_short", "bias", ["calm", "shock", "after"])
+    assert np.isfinite(bias.to_numpy(dtype=float)).all()
+    # the default run has no such column and reads the panel's own industries
+    plain = example.simulated_panel(120, 30, 1, 60)[0]
+    assert example.factor_settings(plain, ["style0"])["industry_col"] == "industry"
+
+
+def test_risk_industries_and_style_columns(example):
+    days = pd.bdate_range("2021-01-01", periods=3)
+    names = [f"S{i:02d}" for i in range(33)]
+    index = pd.MultiIndex.from_product([days, names], names=["date", "ticker"])
+    sector = np.tile(["Tech"] * 23 + ["Money"] * 10, len(days))
+    fine = pd.Series(np.tile(["Softw"] * 12 + ["Chips"] * 6 + ["Hardw"] * 5 + ["Banks"] * 10, len(days)), index=index)
+    panel = pd.DataFrame({"industry": sector, "in_universe": True}, index=index)
+    folded = example.risk_industries(panel, fine, min_names=10)
+    assert folded.name == example.RISK_INDUSTRY and folded.index.equals(panel.index)
+    day = folded.xs(days[0], level=0)
+    # two thin industries of one sector make a pool that is large enough to keep
+    assert (day.iloc[:12] == "Softw").all() and (day.iloc[12:23] == "Tech: other").all() and (day.iloc[23:] == "Banks").all()
+    assert example.risk_industries(panel, fine, min_names=0).equals(fine.rename(example.RISK_INDUSTRY))
+    # without finer labels the sectors themselves are folded, into "Other"
+    assert set(example.risk_industries(panel, None, min_names=15)) == {"Tech", "Other"}
+    # a row without a sector has no risk industry either: the tests need both
+    panel.loc[(days[0], "S00"), "industry"] = None
+    assert pd.isna(example.risk_industries(panel, fine, min_names=0).loc[(days[0], "S00")])
+
+    from factorlab.risk.characteristics import CORE_STYLES, STYLE_CHARACTERISTICS
+    frame = pd.DataFrame(columns=[*CORE_STYLES, "growth", "leverage", "industry"])
+    assert example.style_columns(frame, "core") == (list(CORE_STYLES), [])
+    have, absent = example.style_columns(frame, "wide")
+    assert have == [*CORE_STYLES, "leverage", "growth"]
+    assert absent == ["nonlinear_size", "nonlinear_beta", "dividend_yield", "long_term_reversal", "profitability"]
+    assert len(STYLE_CHARACTERISTICS) == len(have) + len(absent)
+    assert "revenue" in example.FUNDAMENTALS and "total_assets" in example.FUNDAMENTALS
+
+
+def test_fine_industries_asks_ken_french_for_the_scheme(example, monkeypatch):
+    from factorlab.data.sources import FF12_DEFINITIONS, KenFrenchLibrary
+
+    asked = []
+
+    def definitions(self, n_industries=49):
+        asked.append(n_industries)
+        return FF12_DEFINITIONS.assign(code="F" + FF12_DEFINITIONS["code"].astype(str))
+
+    monkeypatch.setattr(KenFrenchLibrary, "industry_definitions", definitions)
+    sic = pd.Series([7372.0, 6021.0, np.nan], index=["software", "bank", "unknown"])
+    labels = example.fine_industries(sic, "ff30")
+    assert asked == [30]
+    assert labels.index.equals(sic.index) and labels["software"] == "FBusEq" and labels["bank"] == "FMoney"
+    assert pd.isna(labels["unknown"])
+    assert set(example.INDUSTRY_SCHEMES) == {"ff12", "ff17", "ff30", "ff38", "ff48", "ff49"}
+
+
 # ------------------------------------------------------------------------------------- repairs applied to real data
 def _prices(close, adj, dividends=None, splits=None, ticker="AAA"):
     days = pd.bdate_range("2020-01-01", periods=len(close))

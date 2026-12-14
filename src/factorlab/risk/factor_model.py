@@ -217,6 +217,7 @@ class _Data:
         self.groups: List[_Group] = []
         self.Z: Optional[np.ndarray] = None
         self.style_active: Optional[np.ndarray] = None
+        self.style_coverage: Optional[np.ndarray] = None
         self.avail: np.ndarray
 
 
@@ -550,6 +551,8 @@ class FactorRiskModel:
         if Ks:
             d.Z = np.zeros((T, N, Ks), dtype=np.float32)
             d.style_active = np.zeros((T, Ks), dtype=bool)
+            d.style_coverage = np.zeros((T, Ks), dtype=np.float32)
+            members = np.maximum(d.univ.sum(axis=1), 1)
             for k, col in enumerate(self.style_factors):
                 raw = wide(pd.to_numeric(panel[col], errors="coerce").to_numpy(dtype=float))
                 if self.standardize:
@@ -560,6 +563,7 @@ class FactorRiskModel:
                         warnings.simplefilter("ignore", RuntimeWarning)
                         active = np.nanstd(np.where(d.univ, z, np.nan), axis=1) > 1e-12
                 d.style_active[:, k] = active & np.isfinite(z).any(axis=1)
+                d.style_coverage[:, k] = (np.isfinite(z) & d.univ).sum(axis=1) / members
                 d.Z[:, :, k] = np.where(np.isfinite(z), z, 0.0)
 
         d.avail = d.present.copy()
@@ -1345,4 +1349,101 @@ class FactorRiskModel:
         ).reindex(self.factors_)
         out.attrs["mean_r2"] = float(self.r2_.mean())
         out.attrs["mean_n_assets"] = float(self.n_obs_[self.n_obs_ > 0].mean())
+        return out
+
+    def exposure_diagnostics(self, step: int = 21, start: Any = None, end: Any = None) -> pd.DataFrame:
+        """
+        Stability and collinearity of the style exposures.
+
+        Two checks a factor structure should pass (Menchero, Orr & Wang 2011, section 2.1),
+        computed on every ``step``-th date between ``start`` and ``end`` (default: the whole
+        panel) with the weights of the regression:
+
+        * the stability coefficient of a style is the cross-sectional correlation between its
+          exposures on a date and ``step`` bars later. With a month between the two, above 0.90
+          is desirable and a style below 0.80 moves too fast to be a risk factor.
+        * the variance inflation factor is ``1 / (1 - R2)`` of the regression of a style's
+          exposures on all the other factors of the model. A large value (5 is a common limit)
+          means the other factors nearly replicate the style, which makes its return noisy.
+
+        Returns
+        -------
+        pd.DataFrame
+            One row per style: ``coverage`` (mean share of the estimation universe that has a
+            value; the rest gets the neutral exposure 0), ``stability`` and ``stability_min``
+            (mean and lowest over the dates), ``vif`` and ``vif_max``. ``attrs["stability"]`` and
+            ``attrs["vif"]`` hold the values by date.
+        """
+        self._check()
+        if not self.style_factors:
+            raise ValueError("The model has no style factor.")
+        if int(step) < 1:
+            raise ValueError("step must be >= 1.")
+        d = self._d
+        T, Ks = len(d.dates), len(self.style_factors)
+        first = 0 if start is None else int(np.searchsorted(d.dates, pd.Timestamp(start), side="left"))
+        last = T - 1 if end is None else int(np.searchsorted(d.dates, pd.Timestamp(end), side="right")) - 1
+        sample = list(range(first, last + 1, int(step)))
+        stability = np.full((len(sample), Ks), np.nan)
+        vif = np.full((len(sample), Ks), np.nan)
+        centred = self.market_factor or bool(d.groups)   # the other factors then span a constant
+
+        for row, s in enumerate(sample):
+            w_all = self._weights(d, s, self._mode, self._spec)
+            est = d.avail[s] & d.univ[s] & np.isfinite(w_all) & (w_all > 0.0)
+            idx = np.flatnonzero(est)
+            if len(idx) < self._min_assets:
+                continue
+            w = w_all[idx] / w_all[idx].mean()
+            X, cols, _ = self._cross_section(d, s, idx, w)
+            if len(idx) <= X.shape[1]:
+                continue
+            sw = np.sqrt(w)
+            for q in np.flatnonzero(cols >= self._style_offset):
+                k = int(cols[q]) - self._style_offset
+                y = X[:, q]
+                others = np.delete(X, q, axis=1)
+                if others.shape[1]:
+                    coef = np.linalg.lstsq(others * sw[:, None], y * sw, rcond=None)[0]
+                    resid = y - others @ coef
+                else:
+                    resid = y
+                centre = float(np.sum(w * y) / np.sum(w)) if centred else 0.0
+                total = float(np.sum(w * (y - centre) ** 2))
+                left = float(np.sum(w * resid ** 2))
+                if total > 0.0:
+                    vif[row, k] = total / left if left > 1e-12 * total else np.inf
+            s2 = s + int(step)
+            if s2 >= T:
+                continue
+            both = idx[d.avail[s2, idx]]
+            if len(both) < 3:
+                continue
+            wb = w_all[both]
+            for k in np.flatnonzero(d.style_active[s] & d.style_active[s2]):
+                a, b = d.Z[s, both, k].astype(float), d.Z[s2, both, k].astype(float)
+                a, b = a - np.sum(wb * a) / wb.sum(), b - np.sum(wb * b) / wb.sum()
+                scale = np.sqrt(np.sum(wb * a * a) * np.sum(wb * b * b))
+                if scale > 0.0:
+                    stability[row, k] = float(np.sum(wb * a * b) / scale)
+
+        dates = d.dates[sample]
+        by_date = {
+            "stability": pd.DataFrame(stability, index=dates, columns=self.style_factors),
+            "vif": pd.DataFrame(vif, index=dates, columns=self.style_factors),
+        }
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)   # a style with no value on any sampled date
+            out = pd.DataFrame(
+                {
+                    "coverage": d.style_coverage[sample].astype(float).mean(axis=0) if sample else np.nan,
+                    "stability": np.nanmean(stability, axis=0) if sample else np.nan,
+                    "stability_min": np.nanmin(stability, axis=0) if sample else np.nan,
+                    "vif": np.nanmean(vif, axis=0) if sample else np.nan,
+                    "vif_max": np.nanmax(vif, axis=0) if sample else np.nan,
+                },
+                index=pd.Index(self.style_factors, name="style"),
+            )
+        out.attrs.update(by_date)
+        out.attrs["step"] = int(step)
         return out
