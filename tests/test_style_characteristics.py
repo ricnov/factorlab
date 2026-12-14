@@ -4,7 +4,7 @@ import pandas as pd
 import pytest
 
 from factorlab.risk import FactorRiskModel
-from factorlab.risk.characteristics import STYLE_CHARACTERISTICS, style_characteristics
+from factorlab.risk.characteristics import CORE_STYLES, STYLE_CHARACTERISTICS, style_characteristics
 
 
 def make_panel(n_dates: int = 420, n_assets: int = 30, seed: int = 0, gaps: bool = True) -> pd.DataFrame:
@@ -67,7 +67,10 @@ def reference(panel: pd.DataFrame):
 def test_default_styles_are_all_when_the_columns_exist():
     panel = make_panel()
     styles = style_characteristics(panel)
-    assert list(styles.columns) == list(STYLE_CHARACTERISTICS)
+    # the panel has no total assets, sales or dividends: the eight core styles, the two non-linear ones, and
+    # a growth that rests on earnings alone
+    assert list(styles.columns) == list(CORE_STYLES) + ["nonlinear_size", "nonlinear_beta", "growth", "long_term_reversal"]
+    assert set(styles.columns) < set(STYLE_CHARACTERISTICS)
     assert styles.index.equals(panel.index)
     assert not np.isinf(styles.to_numpy(dtype=float)).any()
 
@@ -133,7 +136,7 @@ def test_missing_inputs():
     panel = make_panel()
     prices_only = panel[["close"]]
     styles = style_characteristics(prices_only)
-    assert list(styles.columns) == ["beta", "residual_volatility", "momentum", "reversal"]
+    assert list(styles.columns) == ["beta", "residual_volatility", "momentum", "reversal", "nonlinear_beta", "long_term_reversal"]
     with pytest.raises(ValueError, match="needs column"):
         style_characteristics(prices_only, styles=["size"])
     with pytest.raises(ValueError, match="Unknown style"):

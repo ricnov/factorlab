@@ -12,6 +12,11 @@ question: is the model calibrated on real stocks, with factors that only approxi
    12 Fama-French industries from the SIC code; eight style characteristics (`style_characteristics`:
    size, beta, residual volatility, momentum, reversal, liquidity, book-to-price, earnings yield).
    The survivorship that remains is measured and printed, never assumed away.
+   `--industries ff49` (or ff17, ff30, ff38, ff48) gives the risk model a finer Fama-French scheme, with
+   the industries of fewer than `--min-names` stocks (10) folded into the rest of their sector
+   (`fold_thin_groups`); `--styles wide` adds non-linear size and beta, leverage, growth, dividend yield,
+   long-term reversal and profitability. The results below are the default run; README section 5.7
+   measures both options on this panel.
 
 2. Scorecard. One-day-ahead covariance forecasts from the last trading day of 2015 onwards, scored with
    `evaluate_risk_model(periods=...)`: the `FactorRiskModel` with three half-lives of its volatility regime
@@ -28,6 +33,8 @@ question: is the model calibrated on real stocks, with factors that only approxi
 
 Run:  python examples/factor_risk_model_real_prices.py              (everything; about 25 minutes the first time)
       python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
+      python examples/factor_risk_model_real_prices.py --industries ff49 --styles wide
+                                                                    (finer industries, fifteen styles)
       python examples/factor_risk_model_real_prices.py --help
 
 Keys and network. Yahoo, Wikipedia and data.sec.gov need no account. `TIINGO_API_KEY` (free) adds the
@@ -184,8 +191,8 @@ import pandas as pd
 from factorlab.backtesting import BacktestEngine
 from factorlab.backtesting.cpcv import PrecomputedPipeline
 from factorlab.portfolio.optimization import ConstrainedMeanVarianceOptimizer
-from factorlab.risk import FactorRiskModel, RollingCovariance, evaluate_risk_model, simulate_factor_panel
-from factorlab.risk.characteristics import STYLE_CHARACTERISTICS, style_characteristics
+from factorlab.risk import FactorRiskModel, RollingCovariance, evaluate_risk_model, fold_thin_groups, simulate_factor_panel
+from factorlab.risk.characteristics import CORE_STYLES, STYLE_CHARACTERISTICS, style_characteristics
 from factorlab.strategy.strategy import Strategy
 
 ANN = 252
@@ -232,7 +239,12 @@ PREDECESSOR_CIKS = {
 # No SIC code at the SEC: Altaba (the former Yahoo) is filed as an investment company, First Republic and
 # Signature Bank filed with the FDIC.
 SIC_OVERRIDES = {"YHOO": 7370.0, "FRC": 6022.0, "SBNY": 6022.0}
-FUNDAMENTALS = ["shares_outstanding", "weighted_shares", "book_equity", "net_income", "total_assets"]
+FUNDAMENTALS = ["shares_outstanding", "weighted_shares", "book_equity", "net_income", "total_assets", "revenue"]
+# Industries of the risk model (`--industries`): the 12 sectors the panel is built with, or a finer Fama-French
+# scheme, whose thin industries are folded (`--min-names`). The column the model then reads:
+INDUSTRY_SCHEMES = ("ff12", "ff17", "ff30", "ff38", "ff48", "ff49")
+RISK_INDUSTRY = "risk_industry"
+FOLD_BELOW = 10
 GENERIC_AGENT = "python-factorlab"
 
 
@@ -600,11 +612,14 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
 
 
 def simulated_panel(n_dates: int = 700, n_assets: int = 80, seed: int = 1,
-                    window: int = 252) -> Tuple[pd.DataFrame, List[str], dict]:
-    """A simulated market for `--offline`: volatility doubles for a quarter of the test period."""
+                    window: int = 252, n_fine: int = 0) -> Tuple[pd.DataFrame, List[str], dict]:
+    """A simulated market for `--offline`: volatility doubles for a quarter of the test period. With `n_fine`
+    the six industries split into that many finer ones of unequal size (column `subindustry`), each with a
+    factor of its own."""
     test = n_dates - window
     panel, truth = simulate_factor_panel(n_dates=n_dates, n_assets=n_assets, n_industries=6, n_styles=3, seed=seed,
-                                         regime=(window + 2 * test // 5, test // 4, 2.0), t_dof=5, ic=IC)
+                                         regime=(window + 2 * test // 5, test // 4, 2.0), t_dof=5, ic=IC,
+                                         n_subindustries=n_fine)
     dates = panel.index.get_level_values(0).unique()
     shock = np.flatnonzero(truth["vol_scale"].to_numpy() > 1.0)
     periods = {"calm": (dates[window], dates[shock[0] - 2]), "shock": (dates[shock[0] - 1], dates[shock[-1] - 1]),
@@ -627,8 +642,40 @@ def wide_inputs(panel: pd.DataFrame, window: int) -> Dict[str, pd.DataFrame]:
 
 
 def factor_settings(panel: pd.DataFrame, styles: Sequence[str]) -> Dict[str, Any]:
-    return dict(style_factors=list(styles), industry_col="industry", weight_col="mkt_cap", return_col="ret",
+    """Arguments of the factor model: the industries of `risk_industries` when the panel has them, else `industry`."""
+    return dict(style_factors=list(styles), industry_col=RISK_INDUSTRY if RISK_INDUSTRY in panel.columns else "industry",
+                weight_col="mkt_cap", return_col="ret",
                 universe_col="in_universe" if "in_universe" in panel.columns else None)
+
+
+def risk_industries(panel: pd.DataFrame, fine: Optional[pd.Series] = None, min_names: int = FOLD_BELOW) -> pd.Series:
+    """
+    Industries for the risk model: the labels `fine` (default: the panel's `industry`), with those that have
+    fewer than `min_names` stocks folded, point in time (`fold_thin_groups`). Thin industries of one sector
+    (the panel's `industry`) are pooled inside that sector. `min_names=0` leaves the labels as they are.
+    """
+    labels = panel["industry"] if fine is None else fine.reindex(panel.index)
+    labels = labels.where(panel["industry"].notna())            # the tests need both; keep the two aligned
+    if not min_names:
+        return labels.rename(RISK_INDUSTRY)
+    work = panel[["industry"]].assign(**{RISK_INDUSTRY: labels})
+    if "in_universe" in panel.columns:
+        work["in_universe"] = panel["in_universe"]
+    return fold_thin_groups(work, RISK_INDUSTRY, parent_col=None if fine is None else "industry", min_names=int(min_names),
+                            universe_col="in_universe" if "in_universe" in work.columns else None)
+
+
+def style_columns(panel: pd.DataFrame, which: str = "core") -> Tuple[List[str], List[str]]:
+    """Style columns of the panel for `--styles core` or `wide`, and the ones of that set the panel lacks."""
+    wanted = CORE_STYLES if which == "core" else STYLE_CHARACTERISTICS
+    return [c for c in wanted if c in panel.columns], [c for c in wanted if c not in panel.columns]
+
+
+def fine_industries(sic: pd.Series, scheme: str) -> pd.Series:
+    """Fama-French industries of a finer scheme (`ff49`, ...) from SIC codes; downloads the definitions once."""
+    from factorlab.data.sources import KenFrenchLibrary, sic_to_industry
+
+    return sic_to_industry(sic, definitions=KenFrenchLibrary().industry_definitions(int(scheme[2:])))
 
 
 def quarters(first: Any, last: Any) -> Dict[str, Tuple[pd.Timestamp, pd.Timestamp]]:
@@ -898,6 +945,16 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
                         help="regime half-lives to backtest (default: all)")
     parser.add_argument("--processes", type=int, default=min(4, os.cpu_count() or 1),
                         help="worker processes (default %(default)s)")
+    parser.add_argument("--industries", default="ff12", choices=INDUSTRY_SCHEMES,
+                        help="industries of the risk model: the 12 Fama-French sectors or a finer Fama-French scheme "
+                             "(default %(default)s; offline, a finer scheme splits the six simulated industries into 18)")
+    parser.add_argument("--min-names", type=int, default=None,
+                        help=f"fold industries with fewer stocks into their sector (default: {FOLD_BELOW} with a finer scheme, "
+                             "no folding with ff12; 0 never folds)")
+    parser.add_argument("--styles", default="core", choices=("core", "wide"),
+                        help="style factors: the eight core ones, or the wide set, which adds non-linear size and beta, "
+                             "leverage, growth, dividend yield, long-term reversal and profitability "
+                             "(default %(default)s; the simulated market has its own)")
     parser.add_argument("--n-dates", type=int, default=700, help="offline: days simulated")
     parser.add_argument("--n-assets", type=int, default=80, help="offline: stocks simulated")
     parser.add_argument("--seed", type=int, default=1, help="offline: seed")
@@ -905,22 +962,35 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     started = time.time()
     out: Dict[str, Any] = {}
 
+    finer = args.industries != "ff12"
+    min_names = args.min_names if args.min_names is not None else (FOLD_BELOW if finer else 0)
     if args.offline:
         window = args.window or 252
-        panel, styles, periods = simulated_panel(args.n_dates, args.n_assets, args.seed, window)
+        panel, styles, periods = simulated_panel(args.n_dates, args.n_assets, args.seed, window, n_fine=18 if finer else 0)
         dates = panel.index.get_level_values(0).unique()
         first = dates[window]
+        fine = panel["subindustry"] if finer else None
         say(f"Simulated market: {args.n_dates} days, {args.n_assets} stocks, volatility doubles in the period 'shock'.")
     else:
         window = args.window or WINDOW
         say("Building the S&P 500 panel (cached once a day)")
         panel, info = build_panel(args.start, args.end, args.tiingo_requests, args.refresh)
-        styles = [c for c in STYLE_CHARACTERISTICS if c in panel.columns]
+        styles, absent = style_columns(panel, args.styles)
+        if absent:
+            say(f"   not in the cached panel: {absent} (run with --refresh to rebuild it)")
         periods, first = PERIODS, pd.Timestamp(args.first_forecast)
         dates = panel.index.get_level_values(0).unique()
         report = survivorship(panel, info["membership"], dates[dates.searchsorted(first) + 1])
         print_survivorship(report, info)
         out.update(info=info, survivorship=report)
+        fine = fine_industries(panel["sic"], args.industries) if finer else None
+    if finer or min_names:
+        panel[RISK_INDUSTRY] = risk_industries(panel, fine, min_names)
+        member = panel["in_universe"].astype(bool) if "in_universe" in panel.columns else pd.Series(True, index=panel.index)
+        per_day = panel.loc[member, RISK_INDUSTRY].groupby(level=0).nunique()
+        low, high = int(per_day.min()), int(per_day.max())
+        say(f"\nRisk model industries: {args.industries}" + (f", folded below {min_names} stocks" if min_names else "")
+            + f": {low if low == high else f'{low} to {high}'} industry factors a day; {len(styles)} style factors.")
 
     card = scorecard(panel, styles, periods, window=window, first=first, horizon=args.horizon, processes=args.processes)
     print_scorecard(card, list(periods))

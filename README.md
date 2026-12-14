@@ -378,17 +378,107 @@ table["bias"].unstack("period")      # index (model, test); the column "all" is 
 
 Period bounds are forecast dates, both included. On the S&P 500 the factor model's bias statistic for the cap-weighted index is 0.97 over 2016 to 2026, made of 2.2 in the Covid crash and 0.7 in the twenty months after it (section 7.5).
 
-#### Style Characteristics (`style_characteristics`)
+#### Style Characteristics (`style_characteristics`, `exposure_diagnostics`)
 
-`factorlab.risk.characteristics.style_characteristics(panel)` computes the raw characteristics a fundamental risk model is usually given, from a `(date, ticker)` panel of the free data layer: `size` (log capitalization), `beta` and `residual_volatility` (rolling regression on the cap-weighted return of the universe), `momentum` (12 months skipping the last), `reversal` (one month), `liquidity` (log annualized turnover), `book_to_price` and `earnings_yield`. Each value uses data up to its own date only; `FactorRiskModel` standardizes and lags them. Characteristics whose inputs are missing from the panel are left out by default.
+`factorlab.risk.characteristics.style_characteristics(panel)` computes the raw characteristics a fundamental risk model is given, from a `(date, ticker)` panel of the free data layer. Each value uses data up to its own date only; `FactorRiskModel` standardizes and lags them. The first thirteen styles are the twelve of the Barra US equity model (**Menchero, Orr & Wang 2011**) plus short-term reversal, as far as free data go: there is no analyst forecast. The last two, long-term reversal and profitability, are carried by later commercial models. Each definition was chosen on the S&P 500 panel of section 7.5.
+
+| Style | Definition | Panel columns |
+| :--- | :--- | :--- |
+| `size` | log of the market capitalization | `mkt_cap` |
+| `beta` | slope of the daily return on the cap-weighted return of the universe, 252 bars | `close` |
+| `residual_volatility` | standard deviation of the residuals of that regression | `close` |
+| `momentum` | log return from 252 to 21 bars ago | `close` |
+| `reversal` | log return over the last 21 bars | `close` |
+| `liquidity` | log of the annualized turnover over 63 bars | `dollar_volume`, `mkt_cap` |
+| `book_to_price` | book equity over the capitalization | `book_equity`, `mkt_cap` |
+| `earnings_yield` | trailing net income over the capitalization | `net_income`, `mkt_cap` |
+| `nonlinear_size` | cube of the standardized size, less what a regression on size explains: mid caps against the largest and the smallest names | `mkt_cap` |
+| `nonlinear_beta` | the same construction on beta | `close` |
+| `leverage` | liabilities over liabilities plus capitalization, and liabilities over total assets, each standardized, then averaged | `total_assets`, `book_equity`, `mkt_cap` |
+| `growth` | trend of trailing sales and of trailing net income over five annual points, each over its mean absolute level, standardized, then averaged | `revenue`, `net_income` (one is enough) |
+| `dividend_yield` | cash dividends per share of the last 252 bars over the price | `dividends`, `close_unadj`, `split_factor` |
+| `long_term_reversal` | log return from 1,260 to 252 bars ago: five years without the last one | `close` |
+| `profitability` | trailing net income over total assets, and trailing sales over total assets, each standardized, then averaged | `total_assets`, `net_income`, `revenue` (one of the two is enough) |
+
+Without `styles`, every style whose columns the panel has is returned (`CORE_STYLES` names the first eight, the set before the seven new ones). `descriptors=True` adds the raw descriptors of the three composites (`market_leverage`, `book_leverage`, `sales_growth`, `earnings_growth`, `return_on_assets`, `asset_turnover`) and `descriptor_weights` changes their weights; a stock that lacks one descriptor gets the other. A style needs history before it has a value (with the default `min_coverage` of one half): about half a year of prices for beta and momentum, two years of accounts for growth, three years of prices for long-term reversal. Until then the model gives the stock the neutral exposure, and it phases a factor in when its first values arrive.
 
 ```python
-from factorlab.risk.characteristics import STYLE_CHARACTERISTICS, style_characteristics
+from factorlab.risk import FactorRiskModel
+from factorlab.risk.characteristics import CORE_STYLES, style_characteristics
 
-panel = panel.join(style_characteristics(panel, universe_col="in_universe"))
-model = FactorRiskModel(style_factors=[c for c in STYLE_CHARACTERISTICS if c in panel], industry_col="industry",
+styles = style_characteristics(panel, universe_col="in_universe")           # up to 15 columns
+panel = panel.join(styles)
+model = FactorRiskModel(style_factors=list(styles.columns), industry_col="industry",
                         weight_col="mkt_cap", universe_col="in_universe").fit(panel)
+
+style_characteristics(panel, styles=CORE_STYLES)                             # the first eight only
+style_characteristics(panel, styles=["growth"], descriptors=True,            # sales growth alone, with its inputs
+                      descriptor_weights={"growth": {"sales_growth": 1.0, "earnings_growth": 0.0}})
 ```
+
+Three definitions depart from the commercial ones on purpose, each for a measured reason (S&P 500, 2016 to December 2026, share of days on which the factor's t-statistic exceeds 2 in absolute value):
+
+- **Leverage on liabilities, not on debt.** Long-term debt is missing from the free filings data for one company in eight, and a leverage factor built on it was significant on 17% of the days. Liabilities (total assets less book equity) over liabilities plus capitalization, and over total assets, gave 32% with 12 sectors and 25% with finer industries.
+- **Growth of totals, divided by the mean absolute level.** Dividing a trend by the plain mean turns the sign of the growth of a company whose earnings average out negative. Figures per share explained slightly less than totals (30% against 32%) and need a share count restated for splits.
+- **A dividend yield from the payments.** The dividends per share on their ex-dates are summed over a year, averaged over 21 bars so that a payment a few days early or late neither counts twice nor drops out (stability 0.990 against 0.986 without), and divided by the price on the same split basis. The cash-flow statement's dividends over the capitalization covered 81% of the stocks instead of 99.5%.
+
+`standardize_exposures` and `orthogonalize_exposures` are the two cross-sectional steps those styles are built with, for assembling a style of your own: the first winsorizes and standardizes exactly as the model does (cap-weighted mean, equal-weighted standard deviation over the estimation universe), the second returns the part of a characteristic that others do not explain.
+
+```python
+import numpy as np
+from factorlab.risk.characteristics import orthogonalize_exposures, standardize_exposures
+
+# a composite of two descriptors of your own, each standardized first
+z = standardize_exposures(panel[["accruals", "asset_growth"]], universe=panel["in_universe"], cap=panel["mkt_cap"])
+panel["investment_quality"] = z.mean(axis=1)
+
+# residual volatility with beta taken out, as the Barra model does
+panel["residual_volatility_x"] = orthogonalize_exposures(panel["residual_volatility"], panel["beta"],
+                                                         universe=panel["in_universe"], weights=np.sqrt(panel["mkt_cap"]))
+```
+
+`FactorRiskModel.exposure_diagnostics()` runs the two checks the USE4 notes ask of a factor structure, on every 21st date with the weights of the regression. The **stability coefficient** is the cross-sectional correlation between a style's exposures on a date and a month later: above 0.90 is desirable, below 0.80 the style moves too fast to be held. The **variance inflation factor** is `1 / (1 - R2)` of the regression of a style's exposures on all the other factors: a large value (5 is a common limit) means the others nearly replicate it, and its factor return is noisy. `coverage` is the share of the estimation universe that has a value; the rest gets the neutral exposure 0.
+
+```python
+diag = model.exposure_diagnostics(start="2016-01-04")       # one row per style
+diag[["coverage", "stability", "stability_min", "vif", "vif_max"]]
+diag.attrs["stability"]                                      # dates x styles
+```
+
+What the seven new styles change on real prices: the S&P 500 panel of section 7.5, one-day forecasts on 2,752 days from 2016 to December 2026, each model with three years of history at the start. A "tilt" is the fifth of the index with the highest value of a characteristic, equally weighted, less the fifth with the lowest, rebalanced monthly: the bet a portfolio with a style exposure makes. A bias statistic of 1.00 is calibrated, above 1 the risk was under-predicted. The first four columns come from the model with 12 sectors and all fifteen styles.
+
+| Style | Days with \|t\| above 2 | Factor volatility | Stability, mean (lowest month) | VIF, mean (highest) | Tilt bias, 12 sectors: 8 styles | 15 styles | 49 industries folded: 8 styles | 15 styles |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `size` | 45% | 3.1% | 1.00 (0.99) | 2.2 (3.9) | 1.12 | 1.04 | 1.13 | 1.04 |
+| `beta` | 62% | 7.7% | 0.99 (0.65) | 3.1 (5.6) | 1.08 | 1.07 | 1.07 | 1.07 |
+| `residual_volatility` | 31% | 3.8% | 0.99 (0.79) | 3.3 (5.0) | 1.07 | 1.05 | 1.07 | 1.05 |
+| `momentum` | 57% | 5.5% | 0.91 (0.61) | 2.0 (3.6) | 1.11 | 1.11 | 1.13 | 1.12 |
+| `reversal` | 44% | 5.4% | -0.02 (-0.49) | 1.6 (3.3) | 1.27 | 1.24 | 1.26 | 1.23 |
+| `liquidity` | 28% | 3.4% | 0.97 (0.92) | 3.7 (5.7) | 1.07 | 1.05 | 1.07 | 1.05 |
+| `book_to_price` | 25% | 2.9% | 0.99 (0.97) | 2.5 (3.3) | 1.09 | 1.07 | 1.10 | 1.08 |
+| `earnings_yield` | 22% | 2.6% | 0.95 (0.63) | 2.0 (2.9) | 1.15 | 1.14 | 1.13 | 1.14 |
+| `nonlinear_size` | 15% | 1.9% | 0.99 (0.94) | 1.1 (1.3) | **1.25** | **1.05** | **1.27** | **1.05** |
+| `nonlinear_beta` | 25% | 2.0% | 0.95 (0.27) | 1.3 (1.8) | **1.15** | **1.07** | **1.14** | **1.06** |
+| `leverage` | 32% | 2.8% | 1.00 (0.99) | 2.1 (2.4) | **1.54** | **1.05** | **1.40** | **1.08** |
+| `growth` | 24% | 2.5% | 0.98 (0.90) | 2.2 (2.7) | **1.47** | **1.04** | **1.42** | **1.05** |
+| `dividend_yield` | 28% | 2.5% | 0.99 (0.95) | 1.8 (2.2) | **1.26** | **1.05** | **1.23** | **1.06** |
+| `long_term_reversal` | 32% | 3.2% | 0.98 (0.92) | 2.3 (4.4) | **1.54** | **1.07** | **1.49** | **1.08** |
+| `profitability` | 23% | 2.7% | 0.99 (0.93) | 2.9 (3.6) | **1.25** | **1.04** | **1.21** | **1.05** |
+
+| Model | Factors | Tilts with a bias between 0.8 and 1.2 | Random long-short bias | Min-variance bias | QLIKE | Realised volatility | Least risky eigenfactors, bias |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 sectors, 8 styles | 21 | 8 of 15 | 1.05 | 0.97 | 1.55 | 12.20% | 1.09 |
+| 12 sectors, 15 styles | 28 | 14 of 15 | 1.05 | 0.98 | 1.53 | 12.08% | 1.11 |
+| 49 industries folded at 10, 8 styles | 33 | 8 of 15 | 1.05 | 1.00 | 1.47 | 11.99% | 1.11 |
+| 49 industries folded at 10, 15 styles | 40 | 14 of 15 | 1.05 | 1.00 | 1.46 | 11.77% | 1.12 |
+
+- **A missing style is a missing risk.** With the eight core styles the risk of a tilt on leverage or on the long-term return was under-predicted by 54% with 12 sectors (40% and 49% with finer industries), on growth by 47%, on dividend yield, profitability and mid caps against both ends (`nonlinear_size`) by a quarter, on `nonlinear_beta` by 15%. With all fifteen the seven tilts come out at 1.04 to 1.08, like the tilts on seven of the first eight styles (1.04 to 1.14; reversal is the exception, below). Added one at a time to the finer industries, each factor repairs its own tilt (to between 1.05 and 1.10) and only part of the others: leverage alone leaves growth at 1.34 and the long-term return at 1.44; the long-term return alone, the one with the widest reach, leaves leverage at 1.33 and growth at 1.21.
+- **Nothing else moves, and the optimized portfolio gains a little.** Random and index portfolios keep their bias within 0.003, and with the finer industries so do industry bets inside sectors. The minimum-variance portfolio is less risky with fifteen styles (12.08% against 12.20% with 12 sectors, 11.77% against 11.99% with finer industries) and its QLIKE slightly better (1.53 against 1.55, 1.46 against 1.47); its bias moves from 0.97 to 0.98 and stays at 1.00. The least risky eigenfactor portfolios are under-predicted by one to two points more (1.11 against 1.09, 1.12 against 1.11).
+- **Every factor is there on real days.** A factor without effect is significant on about 5% of the days. The weakest here, `nonlinear_size`, is on 15%; leverage and the long-term return on 32%, more than book-to-price. The new styles take from the old ones they overlap with: next to them book-to-price is significant on 25% of the days instead of 34% and earnings yield on 22% instead of 30%, and with finer industries leverage and dividend yield fall to 24% and 21%, because industries carry part of both.
+- **Stability.** Fourteen styles have a mean stability coefficient above 0.90, and the five new ones built on accounts, dividends or five years of prices never fell below it. `momentum` (0.91) was below 0.80 in 6 of 131 months, the lowest in March 2021, when the crash of March 2020 left its window. `nonlinear_beta` (0.95) was below 0.80 in 3 months and `earnings_yield` in 2; `beta` fell to 0.65 and `nonlinear_beta` to 0.27 in the month from 5 March 2020, when the crash rewrote the betas. `reversal` fails the rule by construction (-0.02): a one-month return shares nothing with the next one. Its factor is real (significant on 44% of the days), but the exposure cannot be held for a month, and its tilt is the one the model under-predicts (1.23 to 1.27 with or without the new styles). The cause has not been isolated; the specific risk of stocks that have just moved a lot is the first suspect.
+- **Collinearity.** No style has a mean VIF above 4. The three highest are `liquidity` (3.7), `residual_volatility` (3.3) and `beta` (3.1), which describe the same volatile, heavily traded stocks; liquidity exceeded 5 in 5 of 132 months, beta in 2 and residual volatility in 1. Of the new styles `profitability` is the highest (2.9; it shares its numerator with earnings yield), the others stay at or below 2.3 with 12 sectors.
+
+These figures come from one index of large companies and one eleven-year period, and each definition was chosen on that same panel: the comparison with and without a factor is out of sample in time, the choice between definitions is not. The filings data cover 97.6% of the stocks for growth and 99% for leverage and profitability, so on a universe with thinner fundamentals check `coverage` first.
 
 ---
 
@@ -931,12 +1021,15 @@ In a calm market every forecast is calibrated on random portfolios, and only the
 
 ### 7.5 Factor Risk Model on Real S&P 500 Prices
 
-`examples/factor_risk_model_real_prices.py` asks what section 7.4 cannot: is the model calibrated on real stocks, where the factors only approximate what drives returns? It builds the point-in-time S&P 500 since 2013 from free sources (members from Wikipedia's change log, prices from Yahoo Finance and, for delisted stocks, Tiingo, share counts, book equity, earnings and SIC codes from the SEC), fits the `FactorRiskModel` on 12 industries and the eight characteristics of `style_characteristics`, and scores one-day-ahead forecasts on 2,752 dates from January 2016 to December 2026 with `evaluate_risk_model(periods=...)`. It then trades a plain composite signal weekly against the capitalization-weighted index with `ConstrainedMeanVarianceOptimizer` under a 3% tracking-error limit.
+`examples/factor_risk_model_real_prices.py` asks what section 7.4 cannot: is the model calibrated on real stocks, where the factors only approximate what drives returns? It builds the point-in-time S&P 500 since 2013 from free sources (members from Wikipedia's change log, prices from Yahoo Finance and, for delisted stocks, Tiingo, share counts, book equity, earnings and SIC codes from the SEC), fits the `FactorRiskModel` on 12 industries and the eight core characteristics of `style_characteristics`, and scores one-day-ahead forecasts on 2,752 dates from January 2016 to December 2026 with `evaluate_risk_model(periods=...)`. It then trades a plain composite signal weekly against the capitalization-weighted index with `ConstrainedMeanVarianceOptimizer` under a 3% tracking-error limit.
 
 ```bash
 python3 examples/factor_risk_model_real_prices.py              # about 25 minutes the first time, 8 with a warm cache
 python3 examples/factor_risk_model_real_prices.py --offline    # the same code on a simulated market, 1 minute
+python3 examples/factor_risk_model_real_prices.py --industries ff49 --styles wide   # finer industries, fifteen styles
 ```
+
+`--industries ff17`, `ff30`, `ff38`, `ff48` or `ff49` replaces the 12 sectors by a finer Fama-French scheme and folds the industries with fewer than `--min-names` stocks (10) into the rest of their sector with `fold_thin_groups`; `--styles wide` gives the model all fifteen styles instead of the first eight (a panel cached before the seven new ones existed needs `--refresh` once). The backtest's industry limits stay on the 12 sectors. The tables below are the default run, 12 sectors and eight styles; what the two options change on the same panel is measured in section 5.7 (with both, an industry bet inside its sector moves from a bias of 1.35 to 1.03 and a tilt on leverage from 1.54 to 1.08).
 
 Bias statistic by period, about 490 stocks per date. 1.00 is calibrated; above 1 the risk was under-predicted:
 
@@ -1073,6 +1166,8 @@ factorlab/
 │   ├── test_factor_risk_model_industries_example.py # Smoke test of the industries and countries example
 │   ├── test_factor_risk_model_real_prices_example.py # Real-price example offline, and its data repairs on known cases
 │   ├── test_style_characteristics.py         # Style characteristics against per-asset references, causality
+│   ├── test_style_characteristics_wide.py    # The seven further styles (non-linear size and beta to profitability), the two exposure helpers
+│   ├── test_factor_risk_diagnostics.py       # Stability, variance inflation and coverage of the style exposures
 │   ├── test_risk_model_periods.py            # Scorecard by period
 │   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
 │   ├── test_eurozone_example_offline.py      # The Eurozone run offline: calendar, ECB rate and fallbacks, currencies, taxes, daily run over a Milan holiday
@@ -1090,7 +1185,7 @@ factorlab/
 ### Running the Verification Suite
 
 ```bash
-# Run the complete 875-test verification suite (live yfinance / SEC / FRED / ECB / Ken French checks skip when offline)
+# Run the complete 901-test verification suite (live yfinance / SEC / FRED / ECB / Ken French checks skip when offline)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
 # Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites
