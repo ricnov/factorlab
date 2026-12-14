@@ -95,6 +95,10 @@ def cs_zscore(a: np.ndarray, mask: Optional[np.ndarray] = None, clip: Optional[f
     return z if clip is None else np.clip(z, -clip, clip)
 
 
+#: Industry labels read as financial companies when a panel has no SIC code.
+FINANCIAL_LABELS = frozenset({"money", "finance", "financial", "financials", "banks", "insurance", "real estate"})
+
+
 class PanelView:
     """
     Cached ``dates x assets`` arrays of a ``(date, asset)`` panel.
@@ -252,6 +256,25 @@ class PanelView:
             out[self._rows, self._cols] = codes
             return out
         return self._memo("__industry", build).astype(int)
+
+    @property
+    def financial(self) -> np.ndarray:
+        """
+        True for banks, insurers, brokers and real-estate trusts: SIC code 6000 to 6999 when the panel has a
+        ``sic`` column, otherwise an industry called ``Money`` (Fama-French) or ``Financials``. All False when
+        the panel has neither. Accounting ratios built on sales and costs mean something else for these
+        companies, and the papers that proposed such ratios leave them out.
+        """
+        def build() -> np.ndarray:
+            flag = np.zeros(self.shape)
+            if "sic" in self.panel.columns:
+                code = pd.to_numeric(self.panel["sic"], errors="coerce").to_numpy(dtype=float)
+                flag[self._rows, self._cols] = (code >= 6000.0) & (code <= 6999.0)
+            elif self.industry_col in self.panel.columns:
+                label = self.panel[self.industry_col].astype(str).str.strip().str.lower()
+                flag[self._rows, self._cols] = label.isin(FINANCIAL_LABELS).to_numpy()
+            return flag
+        return self._memo("__financial", build).astype(bool)
 
     def industry_mean(self, values: np.ndarray, weighted: bool = True) -> np.ndarray:
         """

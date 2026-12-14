@@ -161,7 +161,7 @@ def _specs() -> Dict[str, EquityFactorSpec]:
           "Eisfeldt, Kim and Papanikolaou (2022)"),
         s("rd_to_market", f.rd_to_market, "value", "published", +1, "slow", ("rd_expense", "mkt_cap"),
           "Chan, Lakonishok and Sougiannis (2001)"),
-        s("operating_leverage", f.operating_leverage, "profitability", "published", +1, "slow", ("cost_of_revenue", "total_assets"),
+        s("operating_leverage", f.operating_leverage, "profitability", "published", +1, "slow", ("revenue", "total_assets"),
           "Novy-Marx (2011)"),
         s("earnings_surprise", f.earnings_surprise, "earnings", "published", +1, "medium", ("net_income", "net_income_fiscal_period"),
           "Bernard and Thomas (1989)"),

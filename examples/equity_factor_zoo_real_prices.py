@@ -159,7 +159,7 @@ def trading_costs(panel: pd.DataFrame, window: int = 63) -> pd.Series:
     The half-spread is the largest of half a cent on the share price as traded, 1% of the stock's daily
     volatility over the last 63 days (spreads widen with volatility: 1.5 bp in normal times, 4 bp and more in
     March 2020) and 0.5 bp. Spread estimators on daily bars (EDGE, Corwin-Schultz) cannot resolve spreads this
-    small: on this panel EDGE returns zero for 43% of the stock-days and 20 to 60 bp for the rest. Market
+    small: on this panel EDGE returns zero on 43% of the stock-days and more than 49 bp on a quarter of them. Market
     impact is left out: with one million dollars in 200 index members an order is a few thousand dollars.
     """
     ret = panel["ret"].unstack(level=1)
@@ -187,7 +187,7 @@ def industry_principal_scores(panel: pd.DataFrame, horizon: int = COMBINATION_HO
     """
     dates, industry = panel.index.get_level_values(0), panel["industry"].astype(str)
     by_asset = panel.groupby(level=1, sort=False)
-    weight = by_asset["mkt_cap"].shift(1).where(by_asset["in_universe"].shift(1).fillna(False).astype(bool))
+    weight = by_asset["mkt_cap"].shift(1).where(by_asset["in_universe"].shift(1).eq(True))
     weight = weight.where(panel["ret"].notna())
     earned = (weight * panel["ret"]).groupby([dates, industry]).sum(min_count=1).unstack()
     industry_return = earned / weight.groupby([dates, industry]).sum(min_count=1).unstack()
@@ -241,7 +241,7 @@ def run_zoo(panel: pd.DataFrame, start: Any, periods: Mapping[str, Tuple[Any, An
     started = time.time()
 
     costs = trading_costs(panel)
-    cap = panel["mkt_cap"].groupby(level=1).shift(1).where(panel.groupby(level=1)["in_universe"].shift(1).fillna(False).astype(bool))
+    cap = panel["mkt_cap"].groupby(level=1).shift(1).where(panel.groupby(level=1)["in_universe"].shift(1).eq(True))
     market = (cap * returns).groupby(level=0).sum() / cap.where(returns.notna()).groupby(level=0).sum()
     labels = equity_factor_table()[["theme", "origin"]]
     labels = pd.concat([labels, pd.DataFrame({"theme": "combination", "origin": "new"}, index=list(COMBINATIONS))])
@@ -352,7 +352,8 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     if args.offline:
         panel, periods, first = simulated_panel(args.n_dates, args.n_assets, args.seed)
         say(f"Simulated market: {args.n_dates} days, {args.n_assets} stocks. One effect is planted: gross profit over "
-            f"assets. The profitability factors should hold; momentum picks up part of it, the rest is noise.")
+            f"assets. The profitability factors should hold and momentum picks up part of it. Value ratios fail, because "
+            f"the prices of the winners rise; the rest is noise.")
         result, details = run_zoo(panel, first, periods, registry, offline=True, n_boot=args.n_boot,
                                   universe_name="simulated market")
         info: Dict[str, Any] = {}

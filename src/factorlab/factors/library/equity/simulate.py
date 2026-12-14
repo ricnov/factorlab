@@ -71,6 +71,9 @@ def simulate_equity_panel(
     revenue = steps(shares * 20, 0.04)
     margin = np.clip(rng.uniform(0.2, 0.6, n_assets)[None, :] + steps(np.ones(n_assets), 0.02, 0.0) * 0.05 - 0.05, 0.05, 0.9)
     cost = revenue * (1.0 - margin)
+    research = np.where(np.arange(n_assets)[None, :] % 2 == 1, revenue * 0.05, np.nan)      # half the companies do research
+    selling, depreciation = revenue * 0.1, revenue * 0.04
+    operating_income = revenue - cost - selling - np.nan_to_num(research) - depreciation     # the lines add up
 
     profitability = (revenue - cost) / assets
     z = (profitability - profitability.mean(axis=1, keepdims=True)) / profitability.std(axis=1, keepdims=True)
@@ -95,11 +98,10 @@ def simulate_equity_panel(
         "dollar_volume": volume * close, "mkt_cap": close * shares[None, :],
         "dividends": np.where(days % quarter == (offset[None, :] + 5) % quarter, 0.3, 0.0),
         "total_assets": assets, "revenue": revenue, "cost_of_revenue": cost, "gross_profit": revenue - cost,
-        "sga_expense": revenue * 0.1,
-        "rd_expense": np.where(np.arange(n_assets)[None, :] % 2 == 1, revenue * 0.05, np.nan),
+        "sga_expense": selling, "rd_expense": research,
         "net_income": steps(shares * 2, 0.1), "book_equity": assets * 0.4,
-        "operating_cash_flow": steps(shares * 2.5, 0.1), "operating_income": revenue * 0.15, "capex": revenue * 0.05,
-        "depreciation": revenue * 0.04, "cash": assets * 0.1, "long_term_debt": steps(shares * 6, 0.05),
+        "operating_cash_flow": steps(shares * 2.5, 0.1), "operating_income": operating_income, "capex": revenue * 0.05,
+        "depreciation": depreciation, "cash": assets * 0.1, "long_term_debt": steps(shares * 6, 0.05),
         "short_term_debt": assets * 0.02, "goodwill": assets * 0.05, "receivables": steps(shares * 2, 0.05),
         "inventory": steps(shares * 1.5, 0.05), "payables": steps(shares * 1.0, 0.05),
         "deferred_revenue": steps(shares * 0.5, 0.05), "current_assets": steps(shares * 9, 0.05),

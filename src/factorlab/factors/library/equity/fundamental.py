@@ -33,15 +33,38 @@ def _zero(a: np.ndarray) -> np.ndarray:
 
 
 def _gross_profit(v: PanelView) -> np.ndarray:
+    """
+    Revenue minus the cost of revenue; missing for financial companies and where the cost line is incomplete.
+
+    Companies tag their own income statement, and some tag as cost of revenue only a part of it: the cost of
+    products but not the medical claims at a health insurer, not the purchased transportation at a freight
+    broker. The "gross profit" is then most of the revenue. When the operating income is known, the costs that
+    appear nowhere (gross profit minus selling, research, depreciation and the operating income) cannot be
+    more than half of the revenue; where they are, the cost line is treated as incomplete.
+    """
     revenue, cost = v.wide("revenue"), v.optional("cost_of_revenue")
-    return np.where(np.isfinite(cost), revenue - cost, v.optional("gross_profit"))
+    profit = np.where(np.isfinite(cost), revenue - cost, v.optional("gross_profit"))
+    explained = (_zero(v.optional("sga_expense")) + _zero(v.optional("rd_expense")) + _zero(v.optional("depreciation"))
+                 + v.optional("operating_income"))
+    with np.errstate(invalid="ignore"):
+        incomplete = np.isfinite(explained) & (profit - explained > 0.5 * revenue)
+    return np.where(incomplete | v.financial, np.nan, profit)
 
 
 def _operating_profit(v: PanelView) -> np.ndarray:
-    """Revenue minus cost of revenue minus selling, general and administrative expense (research is not deducted)."""
-    direct = _gross_profit(v) - v.optional("sga_expense")
-    fallback = v.optional("operating_income") + _zero(v.optional("rd_expense"))
-    return np.where(np.isfinite(direct), direct, fallback)
+    """
+    Operating profit before depreciation and before research and development.
+
+    The papers compute it as revenue minus cost of goods sold minus selling, general and administrative expense
+    (research added back) from a vendor's standardized statements, which is the vendor's operating income before
+    depreciation plus research. With the companies' own tags the same quantity is the reported operating income
+    plus depreciation plus research; the line-by-line form is used only where no operating income is reported,
+    because cost and selling lines are tagged too unevenly (see :func:`_gross_profit`). Missing for financial
+    companies.
+    """
+    reported = v.optional("operating_income") + _zero(v.optional("depreciation")) + _zero(v.optional("rd_expense"))
+    by_line = _gross_profit(v) - v.optional("sga_expense")
+    return np.where(v.financial, np.nan, np.where(np.isfinite(reported), reported, by_line))
 
 
 def book_to_price(v: PanelView) -> np.ndarray:
@@ -55,15 +78,16 @@ def earnings_yield(v: PanelView) -> np.ndarray:
 
 
 def gross_profitability(v: PanelView) -> np.ndarray:
-    """Gross profit over total assets (Novy-Marx 2013)."""
+    """Gross profit over total assets (Novy-Marx 2013). Financial companies are left out, as in the paper."""
     return ratio(_gross_profit(v), v.wide("total_assets"))
 
 
 def operating_profitability(v: PanelView) -> np.ndarray:
     """
-    Operating profit before research and development over total assets (Ball, Gerakos, Linnainmaa and
-    Nikolaev 2015). Where a company reports no selling, general and administrative line, operating income
-    plus research expense stands in.
+    Operating profit before depreciation and research over total assets (Ball, Gerakos, Linnainmaa and
+    Nikolaev 2015): reported operating income plus depreciation plus research expense, or revenue minus cost
+    of revenue minus selling, general and administrative expense where no operating income is reported.
+    Financial companies are left out, as in the paper.
     """
     return ratio(_operating_profit(v), v.wide("total_assets"))
 
@@ -238,9 +262,15 @@ def rd_to_market(v: PanelView) -> np.ndarray:
 
 
 def operating_leverage(v: PanelView) -> np.ndarray:
-    """Operating costs (cost of revenue plus selling, general and administrative expense) over total assets (Novy-Marx 2011)."""
-    costs = v.optional("cost_of_revenue") + _zero(v.optional("sga_expense"))
-    return ratio(costs, v.wide("total_assets"))
+    """
+    Operating costs over total assets (Novy-Marx 2011): cost of goods sold plus selling, general and
+    administrative expense, which is revenue minus the operating income before depreciation. Computed that way
+    where an operating income is reported, from the two cost lines otherwise. Financial companies are left out.
+    """
+    reported = v.wide("revenue") - (v.optional("operating_income") + _zero(v.optional("depreciation")))
+    by_line = v.optional("cost_of_revenue") + _zero(v.optional("sga_expense"))
+    costs = np.where(np.isfinite(reported), reported, by_line)
+    return np.where(v.financial, np.nan, ratio(costs, v.wide("total_assets")))
 
 
 def profit_growth(v: PanelView) -> np.ndarray:

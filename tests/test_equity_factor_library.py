@@ -353,9 +353,10 @@ def test_fundamental_factors_match_their_definitions():
     t = 400                                               # 100 bars after the step: a year ago is before it
     f = fundamental
     assert np.isclose(f.gross_profitability(view)[t, 0], 30.0 / 120.0)
-    assert np.isclose(f.operating_profitability(view)[t, 0], 20.0 / 120.0)
-    assert np.isclose(f.cash_operating_profitability(view)[t, 0], (20.0 - 4.0 + 1.0) / 120.0)
-    assert np.isclose(f.cash_operating_profitability(view)[590, 0], 20.0 / 120.0)        # no change over the last year
+    # operating income 15 + depreciation 5 + research 5
+    assert np.isclose(f.operating_profitability(view)[t, 0], 25.0 / 120.0)
+    assert np.isclose(f.cash_operating_profitability(view)[t, 0], (25.0 - 4.0 + 1.0) / 120.0)
+    assert np.isclose(f.cash_operating_profitability(view)[590, 0], 25.0 / 120.0)        # no change over the last year
     assert np.isclose(f.return_on_equity(view)[t, 0], 0.2)
     assert np.isclose(f.asset_growth(view)[t, 0], 0.2) and np.isclose(f.asset_growth(view)[590, 0], 0.0)
     assert np.isnan(f.asset_growth(view)[100, 0])
@@ -381,6 +382,41 @@ def test_fundamental_factors_match_their_definitions():
     score = f.piotroski_f(view)[t, 0]
     assert score == 1 + 1 + 0 + 1 + 1 + 0 + 0 + 0 + 0
     assert np.isnan(f.piotroski_f(view)[100, 0])
+
+
+def test_profitability_handles_uneven_cost_lines_and_financial_companies():
+    n = 5
+    base = {"close": np.full(n, 10.0), "mkt_cap": np.full(n, 1000.0), "total_assets": np.full(n, 200.0),
+            "revenue": np.full(n, 100.0)}
+    one = lambda **extra: PanelView(tiny({**base, **{k: np.full(n, v) for k, v in extra.items()}}, n))
+    f = fundamental
+    # no operating income reported: line by line, revenue - cost - selling
+    by_line = one(cost_of_revenue=60.0, sga_expense=15.0)
+    assert np.isclose(f.operating_profitability(by_line)[-1, 0], 25.0 / 200.0)
+    assert np.isclose(f.operating_leverage(by_line)[-1, 0], 75.0 / 200.0)
+    # a health insurer tags the cost of its products (10) but not its medical claims: the gross profit of 90
+    # cannot be squared with an operating income of 6, so it is dropped; the operating profit uses what is reported
+    insurer = one(cost_of_revenue=10.0, sga_expense=12.0, operating_income=6.0, depreciation=1.0)
+    assert np.isnan(f.gross_profitability(insurer)[-1, 0])
+    assert np.isclose(f.operating_profitability(insurer)[-1, 0], 7.0 / 200.0)
+    assert np.isclose(f.operating_leverage(insurer)[-1, 0], (100.0 - 7.0) / 200.0)
+    # a retailer with large untagged fulfilment costs keeps its gross profit: 30 of 100 unexplained is not half
+    retailer = one(cost_of_revenue=50.0, operating_income=11.0, depreciation=9.0)
+    assert np.isclose(f.gross_profitability(retailer)[-1, 0], 50.0 / 200.0)
+    # banks and insurers by SIC code, or by a Fama-French style label when there is no code
+    for extra in ({"sic": 6021.0}, {"sic": 6324.0}):
+        bank = one(cost_of_revenue=60.0, sga_expense=15.0, operating_income=20.0, **extra)
+        assert bank.financial.all()
+        for function in (f.gross_profitability, f.operating_profitability, f.cash_operating_profitability, f.operating_leverage):
+            assert np.isnan(function(bank)).all()
+    maker = one(cost_of_revenue=60.0, sga_expense=15.0, sic=3571.0)
+    assert not maker.financial.any() and np.isfinite(f.gross_profitability(maker)[-1, 0])
+    labelled = tiny({**base, "cost_of_revenue": np.full(n, 60.0)}, n, tickers=("BANK", "SHOP"))
+    labelled["industry"] = np.tile(["Money", "Shops"], n)
+    view = PanelView(labelled)
+    assert view.financial[:, 0].all() and not view.financial[:, 1].any()
+    assert np.isnan(f.gross_profitability(view)[:, 0]).all() and np.isfinite(f.gross_profitability(view)[:, 1]).all()
+    assert not PanelView(tiny(base, n)).financial.any()                    # no code, no label: nobody is left out
 
 
 def test_negative_denominators_give_missing_values():

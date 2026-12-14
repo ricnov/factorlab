@@ -27,6 +27,7 @@ Built around a strict scikit-learn-style `fit()` / `transform()` pipeline contra
    - [5.12 Publication-Quality Visualization](#512-publication-quality-visualization)
    - [5.13 Free Equity Data Layer & Survivorship-Bias Controls](#513-free-equity-data-layer--survivorship-bias-controls)
    - [5.14 Signal Monitor & Daily Report](#514-signal-monitor--daily-report)
+   - [5.15 Equity Factor Library, Factor Zoo Test & Combinations](#515-equity-factor-library-factor-zoo-test--combinations)
 6. [Quickstart Walkthroughs](#6-quickstart-walkthroughs)
 7. [Comprehensive End-to-End Showcases (`examples/`)](#7-comprehensive-end-to-end-showcases-examples)
 8. [Repository Structure & Test Suite](#8-repository-structure--test-suite)
@@ -641,6 +642,35 @@ write_signal_report(report, "reports")
 
 The evidence is in-sample and the daily check is repeated, so a factor that has just started passing is a candidate, not a finding. Strategy-level validation stays with `run_cpcv`, the `TrialRegistry` and the Deflated Sharpe ratio (section 5.11).
 
+### 5.15 Equity Factor Library, Factor Zoo Test & Combinations
+
+Guide: `docs/equity_factor_zoo.md`. Three pieces that answer one question: which equity factors are still worth trading after costs, when many were tried?
+
+**`factorlab.factors.library.equity`**: 59 equity factors computed on dense `dates x assets` arrays (all of them in a quarter of a minute on 2.25 million rows): 8 textbook styles, 42 published anomalies (profitability, investment, issuance, value, momentum variants, seasonality, earnings, peers) and 9 new ones built on free SEC data. The catalogue (`equity_factor_table()`) fixes the direction and the holding period of each factor before any test.
+
+```python
+from factorlab.factors.library.equity import compute_equity_factors, equity_factor_table, sec_filing_panel
+
+factors = compute_equity_factors(panel, universe_col="in_universe", return_col="ret")   # one column per factor
+filings = sec_filing_panel(EdgarClient(), {"AAPL": "0000320193"}, sessions)             # earnings dates, filing columns
+```
+
+`EdgarClient.filings` lists a company's filings with their acceptance time, which makes 8-K item 2.02 a free point-in-time earnings calendar. `EXTENDED_CONCEPTS` adds 17 fundamentals. `simulate_equity_panel` is a simulated market with every column the catalogue reads and one planted effect.
+
+**`factorlab.research.evaluate_factor_zoo`**: trades every factor net of per-stock costs and a borrow fee, one bar after it is observed, logs each trial to the `TrialRegistry` and judges it against all trials: Benjamini-Yekutieli q-value, Romano-Wolf p-value, deflated Sharpe ratio, alpha against control factors, Sharpe ratio by market period, and a verdict (`holds`, `holds, explained by the controls`, `significant alone, not after correction`, `positive, not significant`, `fails`). The bootstrap is sized from the number of trials: with 60 trials and 500 draws the smallest possible q-value is 0.56, so nothing could ever pass.
+
+**`factorlab.research.factor_combination`**: `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (ridge in closed form or any scikit-learn regressor, refitted on days whose outcome was known before the refit) and `principal_portfolios` (Kelly, Malamud and Pedersen 2023). A combination is a factor like any other and goes through the same test.
+
+```python
+from factorlab.research import TrialRegistry, evaluate_factor_zoo, walk_forward_combination
+
+factors["combo_ridge"] = walk_forward_combination(factors, panel["ret"], horizon=21, universe=panel["in_universe"])
+result = evaluate_factor_zoo(factors, panel["ret"], universe=panel["in_universe"], cost_bps=costs,
+                             start="2016-01-04", controls=["size", "momentum", "book_to_price"],
+                             registry=TrialRegistry("research/trials"))
+print(result.table[["net_sharpe", "net_t", "alpha_t", "q_bhy", "verdict"]])
+```
+
 ---
 
 ## 6. Quickstart Walkthroughs
@@ -881,6 +911,28 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 
 ---
 
+### 7.6 Which Equity Factors Survive Costs and Multiple Testing
+
+`examples/equity_factor_zoo_real_prices.py` runs the 59 catalogue factors and six combinations of them (equal-weight composites, factor momentum, a walk-forward ridge, walk-forward boosted trees, principal portfolios of industry momentum) through `evaluate_factor_zoo` on the point-in-time S&P 500 of section 7.5, extended with 45 fundamentals as known on each date and with the SEC filing columns. Top fifth minus bottom fifth, traded one bar after the signal, with a per-stock cost of 1 bp commission plus half a spread (median 2.7 bp one way) and a 30 bp borrow fee.
+
+```bash
+python3 examples/equity_factor_zoo_real_prices.py              # about 15 minutes of downloads the first time, then 12
+python3 examples/equity_factor_zoo_real_prices.py --offline    # a simulated market with one planted effect, 1 minute
+```
+
+Result of 14 December 2026 (2,752 days from January 2016, 78 trials in the registry, about 36 effectively independent):
+
+| Verdict | Candidates |
+| :--- | ---: |
+| holds (net return positive, q-value at most 10%, alpha against the styles) | 0 |
+| significant alone, not after correction | 1 (`rd_to_market`: 9.3% a year net, Sharpe ratio 0.77, t 2.7) |
+| positive, not significant | 19 |
+| net return at or below zero | 45 |
+
+The median candidate has a Sharpe ratio of -0.03 before costs and -0.11 after, and the best Sharpe ratio expected from this many trials without any skill is 0.64. Twelve-month momentum and book-to-price lose money before costs; one-week reversal earns 5.6% a year before costs and 2.7% after; none of the nine new factors and none of the combinations comes close (the best, boosted trees, has a Sharpe ratio of 0.26). The factor returns agree with Ken French's published factors (daily correlation 0.92 for momentum, 0.82 for value, 0.83 for reversal), and the same code finds a planted effect on a simulated market. Eleven years of the 500 most followed companies cannot show an effect with a Sharpe ratio of 0.5, so the result reads "not shown here", not "does not exist". The full table, the periods and the checks are in `docs/equity_factor_zoo.md`.
+
+---
+
 ## 8. Repository Structure & Test Suite
 
 ```text
@@ -892,6 +944,7 @@ factorlab/
 │   ├── free_equity_data_layer.py             # Survivorship-aware S&P 500 panel from free sources
 │   ├── factor_risk_model_calibration.py      # Factor risk model vs rolling covariances on a market with a known covariance
 │   ├── factor_risk_model_real_prices.py      # The same scorecard and backtest on the point-in-time S&P 500 (or --offline)
+│   ├── equity_factor_zoo_real_prices.py      # 59 equity factors and six combinations net of costs, judged together (or --offline)
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
@@ -902,14 +955,14 @@ factorlab/
 │   ├── execution/                            # Causal holiday-aware Rebalancer
 │   ├── factors/
 │   │   ├── analysis/                         # Newey-West HAC IC, IC decay, quantile spreads, turnover, net-of-cost returns, tearsheets
-│   │   └── library/                          # carry, liquidity, low_risk, reversal, size, skew, trend, value, volatility
+│   │   └── library/                          # carry, liquidity, low_risk, reversal, size, skew, trend, value, volatility, equity (59 stock factors, SEC filing columns)
 │   ├── features/                             # Betas, Residuals, Ratios + transforms/ (normalization, Lowdin orth, etc.)
 │   ├── learning/                             # IPCA, RandomFourierFeaturesRidge, PurgedKFold, CPCV, Regression, SPCA, PPCA, TSA
 │   ├── portfolio/
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, Composite
 │   │   └── optimization/                     # 15 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, constrained MVO, ...)
-│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report)
+│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report), factor_zoo.py (factors net of costs, judged together), factor_combination.py (composites, walk-forward models, principal portfolios)
 │   ├── risk/                                 # FactorRiskModel, style characteristics, risk-model scorecard, simulated factor panel
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
@@ -938,6 +991,10 @@ factorlab/
 │   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
 │   ├── test_research_charts.py               # Research charts and their colour rules
 │   ├── test_signal_monitor.py                # Factor evidence, snapshot, what-is-new logic, state file, HTML report
+│   ├── test_equity_factor_library.py         # Every equity factor: closed forms, no future data, filings, simulated market
+│   ├── test_factor_zoo.py                    # Planted factor found, noise not, costs, corrections, registry
+│   ├── test_factor_combination.py            # Composites, walk-forward models and principal portfolios against known answers
+│   ├── test_equity_factor_zoo_example.py     # The factor zoo example offline, its cost model, panel assembly without network
 │   └── test_yfinance_end_to_end_example.py   # Live yfinance 11-stage end-to-end integration test
 └── pyproject.toml
 ```
@@ -945,7 +1002,7 @@ factorlab/
 ### Running the Verification Suite
 
 ```bash
-# Run the complete 698-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
+# Run the complete 815-test verification suite (live yfinance / SEC / FRED / Ken French checks skip when offline)
 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 pytest tests -q
 
 # Run the 2026 SOTA extensions & live yfinance US Equities/ETF suites
