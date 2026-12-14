@@ -1,0 +1,121 @@
+"""
+A simulated stock market with every column the equity factor catalogue reads.
+
+For tests, documentation and the offline mode of the examples: no network, a few tenths of a second. One
+effect can be planted, so that a research pipeline can be checked against a known answer: stocks with a high
+gross profit over assets earn ``premium`` more per day and per cross-sectional standard deviation. Everything
+else (momentum, value, the filing measures) is noise by construction.
+"""
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+__all__ = ["simulate_equity_panel"]
+
+
+def simulate_equity_panel(
+    n_dates: int = 900,
+    n_assets: int = 80,
+    n_industries: int = 6,
+    seed: int = 0,
+    premium: float = 0.0,
+    start: str = "2019-01-01",
+    quarter: int = 63,
+) -> pd.DataFrame:
+    """
+    Daily prices, volumes, quarterly fundamentals and filing columns of ``n_assets`` stocks.
+
+    Parameters
+    ----------
+    n_dates, n_assets, n_industries : int
+        Business days, stocks, and industries the stocks are spread over.
+    seed : int
+        Seed of the random generator.
+    premium : float
+        Daily return per standard deviation of gross profit over assets (as known the day before). Zero
+        (default) makes every factor noise; 0.001 is a strong effect, about 25% a year between the best and
+        the worst fifth.
+    start : str
+        First date.
+    quarter : int
+        Bars between two reports of a company. Companies report on different days.
+
+    Returns
+    -------
+    pd.DataFrame
+        Indexed by ``(date, ticker)``: ``open``, ``high``, ``low``, ``close`` (total return), ``ret``,
+        ``volume``, ``dollar_volume``, ``mkt_cap``, ``industry``, ``in_universe``, ``dividends``, the
+        fundamentals of the SEC concepts (trailing-year flows and latest balance-sheet values, changing on the
+        day of a report), ``net_income_fiscal_period`` and ``revenue_fiscal_period``, ``earnings_announcement``
+        and the filing columns (``filing_tag_change``, ``filing_restatement_share``, ``filing_delay_change``,
+        ``filing_benford_deviation``, ``sec_red_flags``).
+    """
+    if n_dates < 2 or n_assets < 2 or n_industries < 1 or quarter < 2:
+        raise ValueError("n_dates, n_assets and quarter must be at least 2, n_industries at least 1.")
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range(start, periods=n_dates)
+    tickers = [f"S{i:03d}" for i in range(n_assets)]
+    days = np.arange(n_dates)[:, None]
+    offset = (np.arange(n_assets) * 7) % quarter                    # the day of the quarter each company reports
+    report = (days + quarter - offset[None, :]) // quarter          # report number in force on each day
+    n_reports = int(report.max()) + 1
+    columns = np.arange(n_assets)[None, :]
+
+    def steps(level: np.ndarray, noise: float, drift: float = 0.01) -> np.ndarray:
+        path = level[None, :] * np.exp(np.cumsum(rng.normal(drift, noise, (n_reports, n_assets)), axis=0))
+        return path[report, columns]
+
+    shares = rng.uniform(1e8, 1e9, n_assets)
+    assets = steps(shares * 30, 0.03)
+    revenue = steps(shares * 20, 0.04)
+    margin = np.clip(rng.uniform(0.2, 0.6, n_assets)[None, :] + steps(np.ones(n_assets), 0.02, 0.0) * 0.05 - 0.05, 0.05, 0.9)
+    cost = revenue * (1.0 - margin)
+
+    profitability = (revenue - cost) / assets
+    z = (profitability - profitability.mean(axis=1, keepdims=True)) / profitability.std(axis=1, keepdims=True)
+    market = rng.normal(0.0003, 0.01, (n_dates, 1))
+    industry = np.arange(n_assets) % n_industries
+    shocks = rng.normal(0.0, 0.004, (n_dates, n_industries))[:, industry]
+    ret = rng.uniform(0.5, 1.5, n_assets)[None, :] * market + shocks + rng.normal(0.0, 0.015, (n_dates, n_assets))
+    ret[1:] += float(premium) * z[:-1]
+    ret[0] = 0.0
+    close = 50.0 * np.exp(np.cumsum(np.log1p(np.clip(ret, -0.9, None)), axis=0))
+    opening = np.vstack([close[:1], close[:-1]]) * np.exp(rng.normal(0.0, 0.006, (n_dates, n_assets)))
+    high = np.maximum(opening, close) * (1.0 + np.abs(rng.normal(0.0, 0.003, (n_dates, n_assets))))
+    low = np.minimum(opening, close) * (1.0 - np.abs(rng.normal(0.0, 0.003, (n_dates, n_assets))))
+    volume = rng.lognormal(14.0, 0.5, (n_dates, n_assets))
+    announced = (days % quarter == offset[None, :]).astype(float)
+    # the fiscal period a report covers ended 30 days before the report came out
+    calendar = pd.bdate_range(end=dates[0], periods=quarter + 1)[:-1].append(dates).to_numpy()
+    period = calendar[days - ((days - offset[None, :]) % quarter) + quarter] - np.timedelta64(30, "D")
+
+    data = {
+        "open": opening, "high": high, "low": low, "close": close, "ret": ret, "volume": volume,
+        "dollar_volume": volume * close, "mkt_cap": close * shares[None, :],
+        "dividends": np.where(days % quarter == (offset[None, :] + 5) % quarter, 0.3, 0.0),
+        "total_assets": assets, "revenue": revenue, "cost_of_revenue": cost, "gross_profit": revenue - cost,
+        "sga_expense": revenue * 0.1,
+        "rd_expense": np.where(np.arange(n_assets)[None, :] % 2 == 1, revenue * 0.05, np.nan),
+        "net_income": steps(shares * 2, 0.1), "book_equity": assets * 0.4,
+        "operating_cash_flow": steps(shares * 2.5, 0.1), "operating_income": revenue * 0.15, "capex": revenue * 0.05,
+        "depreciation": revenue * 0.04, "cash": assets * 0.1, "long_term_debt": steps(shares * 6, 0.05),
+        "short_term_debt": assets * 0.02, "goodwill": assets * 0.05, "receivables": steps(shares * 2, 0.05),
+        "inventory": steps(shares * 1.5, 0.05), "payables": steps(shares * 1.0, 0.05),
+        "deferred_revenue": steps(shares * 0.5, 0.05), "current_assets": steps(shares * 9, 0.05),
+        "current_liabilities": steps(shares * 5, 0.05), "dividends_paid": revenue * 0.02, "buybacks": revenue * 0.03,
+        "stock_issued": revenue * 0.005, "debt_issued": revenue * 0.02, "debt_repaid": revenue * 0.015,
+        "earnings_announcement": announced,
+        "filing_tag_change": steps(np.full(n_assets, 0.1), 0.2, 0.0),
+        "filing_restatement_share": steps(np.full(n_assets, 0.05), 0.2, 0.0),
+        "filing_delay_change": np.round(steps(np.ones(n_assets), 0.5, 0.0) - 1.0),
+        "filing_benford_deviation": steps(np.full(n_assets, 0.01), 0.1, 0.0),
+        "sec_red_flags": (rng.random((n_dates, n_assets)) > 0.97).astype(float),
+    }
+    index = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
+    panel = pd.DataFrame({name: values.reshape(-1) for name, values in data.items()}, index=index)
+    panel["industry"] = np.tile(np.array([f"I{g}" for g in industry], dtype=object), n_dates)
+    panel["in_universe"] = True
+    panel["net_income_fiscal_period"] = period.reshape(-1)
+    panel["revenue_fiscal_period"] = period.reshape(-1)
+    return panel

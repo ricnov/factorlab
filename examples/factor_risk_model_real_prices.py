@@ -439,21 +439,28 @@ def _yahoo_share_counts(tickers: Sequence[str], start: Any, end: Any) -> pd.Data
 
 
 def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_requests: Optional[int] = None,
-                refresh: bool = False) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+                refresh: bool = False, fundamentals: Optional[Sequence[str]] = None,
+                fiscal_period_of: Sequence[str] = (),
+                store_name: str = "sp500_risk_panel") -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Download and assemble the S&P 500 research panel. Returns `(panel, info)`.
 
     `panel` is indexed by `(date, ticker)` with total-return `close`, `ret`, `mkt_cap`, `in_universe`,
     `industry`, the fundamentals and the style characteristics. `info` records where every figure came
     from: price source per ticker, tickers without prices, repairs made, and the index membership intervals.
-    The result is cached once a day; `refresh=True` rebuilds it.
+    The result is cached once a day; `refresh=True` rebuilds it. `fundamentals` adds fields of the SEC filings
+    to the five the risk model needs (any name `EdgarClient.fundamentals` knows), and `fiscal_period_of` keeps,
+    for the fields it lists, the end of the fiscal period each value belongs to (column `<field>_fiscal_period`:
+    it changes on the day a new quarter becomes known). Give such a panel its own `store_name` so that it is
+    cached apart from this example's.
     """
     from factorlab.data.sources import (EdgarClient, MassiveClient, build_equity_panel, fetch_delisting_aware_prices,
                                         fetch_sp500_universe)
     from factorlab.data.sources._http import default_cache_dir
 
     last = pd.Timestamp(end) if end else pd.Timestamp.today().normalize()
-    store = default_cache_dir() / "examples" / f"sp500_risk_panel_{start}_{last:%Y-%m-%d}.pkl"
+    store = default_cache_dir() / "examples" / f"{store_name}_{start}_{last:%Y-%m-%d}.pkl"
+    fields = list(dict.fromkeys([*FUNDAMENTALS, *(fundamentals or [])]))
     if store.exists() and not refresh:
         with open(store, "rb") as handle:
             return pickle.load(handle)
@@ -498,7 +505,8 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     # ---- fundamentals and industry codes, by SEC number
     edgar = EdgarClient(user_agent=os.environ.get("SEC_USER_AGENT") or GENERIC_AGENT, requests_per_second=5.0,
                         max_age_days=30.0)
-    wanted = dict(fields=FUNDAMENTALS, period_end_for=["shares_outstanding", "weighted_shares"])
+    kept = [f for f in fiscal_period_of if f in fields]
+    wanted = dict(fields=fields, period_end_for=list(dict.fromkeys(["shares_outstanding", "weighted_shares", *kept])))
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         companies = sorted(set(cik_of))
@@ -517,7 +525,13 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
                 if len(piece):
                     earlier.append(_by_ticker(piece, pd.Series({ticker: cik})))
         for piece in earlier:
-            fundamentals = fundamentals.combine_first(piece[fundamentals.columns])
+            fundamentals = fundamentals.combine_first(piece.reindex(columns=fundamentals.columns))
+    # `build_equity_panel` drops the `_period_end` columns once the capitalization is computed
+    for name in kept:
+        if f"{name}_period_end" in fundamentals.columns:
+            fundamentals[f"{name}_fiscal_period"] = fundamentals[f"{name}_period_end"]
+            if name not in ("shares_outstanding", "weighted_shares"):
+                fundamentals = fundamentals.drop(columns=f"{name}_period_end")
     sic = profiles["sic"].reindex(cik_of.to_numpy()).set_axis(cik_of.index)
     for ticker, code in SIC_OVERRIDES.items():
         if ticker in sic.index and pd.isna(sic[ticker]):
