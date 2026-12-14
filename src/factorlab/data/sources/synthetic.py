@@ -41,7 +41,10 @@ from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Uni
 import numpy as np
 import pandas as pd
 
-__all__ = ["SyntheticMarket", "SyntheticYahoo", "simulate_equity_market", "SYNTHETIC_SECTORS", "SYNTHETIC_ETFS"]
+__all__ = [
+    "SyntheticMarket", "SyntheticYahoo", "simulate_equity_market", "eurozone_exchange_holidays",
+    "SYNTHETIC_SECTORS", "SYNTHETIC_ETFS", "SYNTHETIC_RATES", "SYNTHETIC_FX", "SYNTHETIC_CASH_FUNDS",
+]
 
 DateLike = Union[str, pd.Timestamp, _dt.date]
 
@@ -59,8 +62,29 @@ SYNTHETIC_ETFS: Dict[str, Tuple[float, float, float]] = {
     "QUAL": (0.95, 0.030, 0.00),
     "USMV": (0.70, 0.040, 0.00),
     "TLT": (-0.10, 0.130, -0.01),
+    # Funds of the Eurozone market definition (factorlab.data.markets.EUROZONE_LARGE_CAP).
+    "EXW1.DE": (1.00, 0.000, 0.00),
+    "SXR7.DE": (0.98, 0.015, 0.00),
+    "SXRJ.DE": (1.10, 0.070, -0.01),
+    "EUNK.DE": (0.92, 0.035, 0.00),
+    "CEMS.DE": (0.97, 0.055, 0.00),
+    "CEMR.DE": (0.96, 0.065, 0.01),
+    "CEMQ.DE": (0.88, 0.045, 0.00),
+    "EUN0.DE": (0.65, 0.050, 0.00),
+    "IBCL.DE": (-0.10, 0.130, -0.01),
 }
 _TBILL = "^IRX"
+#: Interest rates the simulation serves, quoted in percent a year like Yahoo's ^IRX:
+#: name -> (mean, daily shock, lowest value, highest value). The euro rate may go negative, as the
+#: real one did from 2014 to 2022.
+SYNTHETIC_RATES: Dict[str, Tuple[float, float, float, float]] = {
+    _TBILL: (3.5, 0.02, 0.05, 9.0),
+    "EURO-SHORT-TERM-RATE": (1.0, 0.035, -1.0, 6.0),
+}
+#: Exchange rates the simulation serves: Yahoo ticker -> level it moves around.
+SYNTHETIC_FX: Dict[str, float] = {"EURUSD=X": 1.10, "EURGBP=X": 0.86, "EURCHF=X": 0.95}
+#: Funds that accrue an interest rate day by day: fund -> name of the rate in SYNTHETIC_RATES.
+SYNTHETIC_CASH_FUNDS: Dict[str, str] = {"XEON.DE": "EURO-SHORT-TERM-RATE"}
 _EPOCH = pd.Timestamp("2015-01-01")
 _TRADING_DAYS = 252.0
 
@@ -77,6 +101,63 @@ def _ar1(shocks: np.ndarray, phi: float, start: float = 0.0) -> np.ndarray:
         level = phi * level + shock
         out[i] = level
     return out
+
+
+def _rate_path(seed: int, name: str, n: int) -> np.ndarray:
+    """An interest rate in percent a year: a slow AR(1) around its mean, kept inside its bounds."""
+    mean, shock, low, high = SYNTHETIC_RATES[name]
+    # The 13-week bill keeps the stream it always had, so earlier simulations are reproduced exactly.
+    stream = _stream(seed, "tbill") if name == _TBILL else _stream(seed, "rate", name)
+    return np.clip(mean + _ar1(stream.standard_normal(n) * shock, 0.9995), low, high)
+
+
+def _easter(year: int) -> pd.Timestamp:
+    """Easter Sunday of the Gregorian calendar (anonymous Gregorian algorithm)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    l = (32 + 2 * e + 2 * i - h - k) % 7
+    m = (a + 11 * h + 19 * l) // 433
+    month = (h + l - 7 * m + 90) // 25
+    day = (h + l - 7 * m + 33 * month + 19) % 32
+    return pd.Timestamp(year=year, month=month, day=day)
+
+
+def eurozone_exchange_holidays(start: DateLike = "2015-01-01", end: Optional[DateLike] = None) -> Dict[str, List[pd.Timestamp]]:
+    """
+    Days on which only some euro-area exchanges are closed, by Yahoo ticker suffix.
+
+    These are the closures that make a Eurozone panel ragged: 15 August in Milan; Epiphany,
+    Ascension, Midsummer eve and 6 December in Helsinki; 24 and 31 December in Frankfurt, Milan
+    and Helsinki while Paris, Amsterdam, Brussels and Madrid trade a half day. Pass the result
+    to :func:`simulate_equity_market` (``holidays=``) to give a simulated Eurozone market the
+    same gaps. It is a model of the pattern, not an official calendar.
+    """
+    first = pd.Timestamp(start).year
+    last = (pd.Timestamp(end) if end is not None else pd.Timestamp.today()).year + 1
+    out: Dict[str, List[pd.Timestamp]] = {"DE": [], "MI": [], "HE": []}
+    for year in range(first, last + 1):
+        year_end = [pd.Timestamp(year=year, month=12, day=24), pd.Timestamp(year=year, month=12, day=31)]
+        midsummer_eve = next(d for d in pd.date_range(f"{year}-06-19", f"{year}-06-25") if d.dayofweek == 4)
+        out["DE"] += year_end
+        out["MI"] += [pd.Timestamp(year=year, month=8, day=15), *year_end]
+        out["HE"] += [pd.Timestamp(year=year, month=1, day=6), _easter(year) + pd.Timedelta(days=39), midsummer_eve,
+                      pd.Timestamp(year=year, month=12, day=6), *year_end]
+    return out
+
+
+def _closed_days(symbol: str, holidays: Optional[Mapping[str, Iterable[DateLike]]], calendar: pd.DatetimeIndex) -> Optional[np.ndarray]:
+    """Boolean mask of the calendar days on which ``symbol`` has no bar, or None when it trades every day."""
+    if not holidays:
+        return None
+    suffix = symbol.rsplit(".", 1)[-1] if "." in symbol else ""
+    days = [*holidays.get(symbol, ()), *(holidays.get(suffix, ()) if suffix else ())]
+    if not days:
+        return None
+    mask = np.asarray(calendar.isin(pd.DatetimeIndex([pd.Timestamp(d).normalize() for d in days])))
+    return mask if mask.any() else None
 
 
 @dataclass
@@ -147,6 +228,9 @@ def simulate_equity_market(
     market_return: float = 0.07,
     split_tickers: Optional[Mapping[str, Tuple[str, float]]] = None,
     delist: Optional[Mapping[str, DateLike]] = None,
+    rates: Iterable[str] = (_TBILL,),
+    fx: Iterable[str] = (),
+    holidays: Optional[Mapping[str, Iterable[DateLike]]] = None,
 ) -> SyntheticMarket:
     """
     Simulate daily prices and quarterly fundamentals for ``tickers`` and the style ETFs.
@@ -158,8 +242,8 @@ def simulate_equity_market(
     start, end : date-like
         First date returned and the exclusive end (default: tomorrow, so today is included).
     etfs : iterable of str
-        ETFs to add, from :data:`SYNTHETIC_ETFS`. ``^IRX`` (the 13-week bill yield, in percent)
-        is always included.
+        ETFs to add, from :data:`SYNTHETIC_ETFS` or :data:`SYNTHETIC_CASH_FUNDS` (a fund that
+        accrues an interest rate).
     sectors : mapping, optional
         Ticker -> sector. Unlisted tickers get a sector from their name.
     seed : int
@@ -177,6 +261,15 @@ def simulate_equity_market(
         one split at a date drawn from its name.
     delist : mapping, optional
         Ticker -> last trading date. Prices are missing after it, as for a delisted stock.
+    rates : iterable of str
+        Interest rates to add, from :data:`SYNTHETIC_RATES`, quoted in percent a year like
+        Yahoo's ``^IRX`` (the default, the 13-week bill yield).
+    fx : iterable of str
+        Exchange rates to add, from :data:`SYNTHETIC_FX`.
+    holidays : mapping, optional
+        Ticker or ticker suffix (``"MI"`` for ``ENEL.MI``) -> days on which that stock or fund
+        has no bar, as when its exchange is closed. The next bar carries the price move of
+        the closed day. See :func:`eurozone_exchange_holidays`.
     """
     tickers = list(dict.fromkeys(str(t) for t in tickers))
     start_ts = pd.Timestamp(start).normalize()
@@ -276,6 +369,9 @@ def simulate_equity_market(
 
         last_day = pd.Timestamp((delist or {}).get(ticker)) if ticker in (delist or {}) else None
         alive = np.ones(n, dtype=bool) if last_day is None else np.asarray(calendar <= last_day)
+        closed = _closed_days(ticker, holidays, calendar)
+        if closed is not None:
+            alive = alive & ~closed
         for name, values in (("Open", open_), ("High", high), ("Low", low), ("Close", close), ("Adj Close", adj_close),
                              ("Volume", np.round(volume)), ("Dividends", dividends), ("Stock Splits", splits)):
             columns[(name, ticker)] = np.where(alive, values, np.nan)
@@ -309,12 +405,19 @@ def simulate_equity_market(
             )
         )
 
+    rate_paths = {name: _rate_path(seed, name, n) for name in dict.fromkeys(rates)}
     for etf in etfs:
-        if etf not in SYNTHETIC_ETFS:
-            raise ValueError(f"Unknown synthetic ETF {etf!r}; available: {sorted(SYNTHETIC_ETFS)}.")
-        beta, tracking, drift_ann = SYNTHETIC_ETFS[etf]
-        noise = _stream(seed, "etf", etf).standard_normal(n) * tracking / np.sqrt(_TRADING_DAYS)
-        ret = beta * market + noise + drift_ann / _TRADING_DAYS
+        if etf in SYNTHETIC_CASH_FUNDS:
+            # A fund that accrues the overnight rate: no market risk, one day of interest a day.
+            rate_name = SYNTHETIC_CASH_FUNDS[etf]
+            path = rate_paths[rate_name] if rate_name in rate_paths else _rate_path(seed, rate_name, n)
+            ret = np.log1p(path / 100.0) / _TRADING_DAYS
+        elif etf in SYNTHETIC_ETFS:
+            beta, tracking, drift_ann = SYNTHETIC_ETFS[etf]
+            noise = _stream(seed, "etf", etf).standard_normal(n) * tracking / np.sqrt(_TRADING_DAYS)
+            ret = beta * market + noise + drift_ann / _TRADING_DAYS
+        else:
+            raise ValueError(f"Unknown synthetic ETF {etf!r}; available: {sorted({**SYNTHETIC_ETFS, **SYNTHETIC_CASH_FUNDS})}.")
         close = 100.0 * np.exp(np.cumsum(ret))
         prev = np.concatenate([[100.0], close[:-1]])
         wiggle = np.abs(_stream(seed, "etf", etf, "range").standard_normal((n, 2))) * 0.004
@@ -326,14 +429,23 @@ def simulate_equity_market(
         columns[("Volume", etf)] = np.round(5e7 * np.exp(6.0 * np.abs(ret)))
         columns[("Dividends", etf)] = np.zeros(n)
         columns[("Stock Splits", etf)] = np.zeros(n)
+        closed = _closed_days(etf, holidays, calendar)
+        if closed is not None:
+            for name in ("Open", "High", "Low", "Close", "Adj Close", "Volume", "Dividends", "Stock Splits"):
+                columns[(name, etf)] = np.where(closed, np.nan, columns[(name, etf)])
 
-    # 13-week bill yield in percent, as Yahoo quotes ^IRX.
-    bill = 3.5 + _ar1(_stream(seed, "tbill").standard_normal(n) * 0.02, 0.9995)
-    bill = np.clip(bill, 0.05, 9.0)
-    for name in ("Open", "High", "Low", "Close", "Adj Close"):
-        columns[(name, _TBILL)] = bill
-    for name in ("Volume", "Dividends", "Stock Splits"):
-        columns[(name, _TBILL)] = np.zeros(n)
+    # Interest rates in percent a year, as Yahoo quotes ^IRX, and exchange rates.
+    levels = dict(rate_paths)
+    for pair in dict.fromkeys(fx):
+        if pair not in SYNTHETIC_FX:
+            raise ValueError(f"Unknown synthetic exchange rate {pair!r}; available: {sorted(SYNTHETIC_FX)}.")
+        wander = _ar1(_stream(seed, "fx", pair).standard_normal(n) * (0.07 / np.sqrt(_TRADING_DAYS)), 0.999)
+        levels[pair] = SYNTHETIC_FX[pair] * np.exp(wander)
+    for symbol, level in levels.items():
+        for name in ("Open", "High", "Low", "Close", "Adj Close"):
+            columns[(name, symbol)] = level
+        for name in ("Volume", "Dividends", "Stock Splits"):
+            columns[(name, symbol)] = np.zeros(n)
 
     prices = pd.DataFrame(columns, index=calendar)
     prices.columns = pd.MultiIndex.from_tuples(prices.columns, names=["Price", "Ticker"])
@@ -354,6 +466,10 @@ def simulate_equity_market(
             "momentum_half_life": float(momentum_half_life), "momentum_vol": float(momentum_vol),
         },
     )
+
+
+def _is_not_a_stock(symbol: str) -> bool:
+    return symbol in SYNTHETIC_ETFS or symbol in SYNTHETIC_CASH_FUNDS or symbol in SYNTHETIC_RATES or symbol in SYNTHETIC_FX
 
 
 class _SyntheticTicker:
@@ -459,9 +575,14 @@ class SyntheticYahoo:
     def _simulate(self, symbols: Sequence[str], start: DateLike, end: Optional[DateLike]) -> SyntheticMarket:
         last = self._now() + pd.Timedelta(days=1)
         end_ts = min(pd.Timestamp(end), last) if end is not None else last
-        stocks = [s for s in symbols if s not in SYNTHETIC_ETFS and s != _TBILL and s not in self.unavailable]
-        etfs = [s for s in symbols if s in SYNTHETIC_ETFS]
-        return simulate_equity_market(stocks, start=start, end=end_ts, etfs=etfs, seed=self.seed, **self.simulation)
+        stocks = [s for s in symbols if not _is_not_a_stock(s) and s not in self.unavailable]
+        etfs = [s for s in symbols if (s in SYNTHETIC_ETFS or s in SYNTHETIC_CASH_FUNDS) and s not in self.unavailable]
+        # The 13-week bill is always served, as it always was; other rates and currencies on request.
+        rates = [_TBILL, *[s for s in symbols if s in SYNTHETIC_RATES and s != _TBILL and s not in self.unavailable]]
+        fx = [s for s in symbols if s in SYNTHETIC_FX and s not in self.unavailable]
+        return simulate_equity_market(
+            stocks, start=start, end=end_ts, etfs=etfs, seed=self.seed, rates=rates, fx=fx, **self.simulation
+        )
 
     def download(self, tickers, start=None, end=None, **kwargs) -> pd.DataFrame:
         """Same shape as ``yfinance.download(..., auto_adjust=False, actions=True)``."""
@@ -479,7 +600,7 @@ class SyntheticYahoo:
         return frame.copy()
 
     def Ticker(self, symbol: str) -> _SyntheticTicker:  # noqa: N802 - mirrors yfinance
-        if symbol in self.unavailable or symbol in SYNTHETIC_ETFS or symbol == _TBILL:
+        if symbol in self.unavailable or _is_not_a_stock(symbol):
             return _SyntheticTicker(None, self._now(), self.statement_history)
         if symbol not in self._fundamentals:
             market = self._simulate([symbol], _EPOCH, None)

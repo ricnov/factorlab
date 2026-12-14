@@ -1,3 +1,4 @@
+from factorlab.data.markets import EUROZONE_LARGE_CAP, MARKETS, US_LARGE_CAP, EquityMarket, get_market
 from factorlab.data.universe import (
     LiquidityFilter,
     PointInTimeUniverse,
@@ -9,6 +10,11 @@ from factorlab.data.universe import (
 )
 
 __all__ = [
+    "EquityMarket",
+    "US_LARGE_CAP",
+    "EUROZONE_LARGE_CAP",
+    "MARKETS",
+    "get_market",
     "LiquidityFilter",
     "PointInTimeUniverse",
     "UniverseFilter",
