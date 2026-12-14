@@ -109,3 +109,43 @@ class PerTradeCommissionModel(CostModelBase):
         if self.max_fee_rate is not None:
             fee = np.minimum(fee, self.max_fee_rate * notional)
         return skipna_sum(fee[traded])
+
+
+class TransactionTaxModel(CostModelBase):
+    """
+    Tax on share purchases, charged per asset (a financial transaction tax or stamp duty).
+
+    France, Italy and Spain tax the purchase of shares of their large listed companies, and the UK
+    charges stamp duty on purchases. Sales are not taxed. The tax depends on where the company is
+    registered, so in one portfolio some names carry it and others do not.
+
+    The cost of a rebalance is the sum over assets of ``rate * max(target weight - current weight, 0)``
+    times the portfolio value: every increase of a holding is a purchase, and so is buying back a
+    short position. The tax laws charge the net purchase of the day, which is what a daily bar sees.
+
+    Parameters
+    ----------
+    rates : mapping or pd.Series
+        Asset -> tax rate on purchases (0.004 is 0.4%). Assets that are not listed pay ``default_rate``.
+    default_rate : float, default 0.0
+        Rate of every asset missing from ``rates``.
+    """
+
+    def __init__(self, rates=None, default_rate: float = 0.0):
+        super().__init__()
+        self.name = "TransactionTaxModel"
+        self.rates = pd.Series(dict(rates) if rates is not None else {}, dtype=float)
+        self.default_rate = float(default_rate)
+        if (self.rates < 0.0).any() or self.default_rate < 0.0:
+            raise ValueError("Tax rates must be >= 0.")
+
+    def compute_cost(self, current_weights: pd.Series, target_weights: pd.Series, prices: pd.Series, portfolio_value: float) -> float:
+        index, old_w, new_w = aligned_weight_arrays(current_weights, target_weights, drop_inf=False)
+        if len(index) == 0:
+            return 0.0
+        rate = values_on(self.rates, index) if len(self.rates) else np.full(len(index), np.nan)
+        rate = np.where(np.isnan(rate), self.default_rate, rate)
+        with np.errstate(all="ignore"):
+            bought = np.clip(new_w - old_w, 0.0, None)
+            fraction = skipna_sum(bought * rate)
+        return float(fraction * portfolio_value)

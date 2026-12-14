@@ -10,6 +10,8 @@ Source                      What it provides
 ``KenFrenchLibrary``        Fama-French factor returns, industry portfolios and
                             SIC-to-industry definitions (survivorship-free)
 ``FredClient``              Treasury yields and other FRED series
+``EcbClient``               ECB Data Portal: the euro short-term rate (the euro
+                            risk-free rate), euro yield curve and exchange rates
 ``fetch_yfinance_prices``   Daily prices from Yahoo Finance (survivors only)
 ``TiingoClient``            Daily prices from Tiingo, delisted stocks included
                             (free API key, 50 requests an hour)
@@ -27,6 +29,7 @@ Source                      What it provides
 """
 from factorlab.data.sources._http import DataNotFoundError, DataQuotaError, DataSourceError, HttpClient
 from factorlab.data.sources.delisted import delisting_aware_price_loader, fetch_delisting_aware_prices
+from factorlab.data.sources.ecb import EcbClient
 from factorlab.data.sources.edgar import (
     DEFAULT_CONCEPTS,
     EXTENDED_CONCEPTS,
@@ -54,7 +57,12 @@ from factorlab.data.sources.industries import (
 )
 from factorlab.data.sources.massive import MASSIVE_API_KEY_ENV, MassiveClient, fetch_massive_prices
 from factorlab.data.sources.sp500 import fetch_sp500_universe, read_sp500_tables, sp500_universe
-from factorlab.data.sources.synthetic import SyntheticMarket, SyntheticYahoo, simulate_equity_market
+from factorlab.data.sources.synthetic import (
+    SyntheticMarket,
+    SyntheticYahoo,
+    eurozone_exchange_holidays,
+    simulate_equity_market,
+)
 from factorlab.data.sources.tiingo import TIINGO_API_KEY_ENV, TiingoClient, fetch_tiingo_prices
 from factorlab.data.sources.yahoo import (
     PRICE_COLUMNS,
@@ -68,6 +76,8 @@ __all__ = [
     "SyntheticMarket",
     "SyntheticYahoo",
     "simulate_equity_market",
+    "eurozone_exchange_holidays",
+    "EcbClient",
     "DataNotFoundError",
     "DataQuotaError",
     "DataSourceError",
