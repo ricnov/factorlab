@@ -166,3 +166,29 @@ def test_days_before_the_first_published_rate_stay_unknown():
     no_calendar = client.risk_free_rate(start="2019-10-03", end="2019-10-08", annual=True)
     assert no_calendar.index.min() == pd.Timestamp("2019-10-03")                # 2 October's rate, visible on the 3rd
     assert no_calendar.iloc[0] == pytest.approx(-0.551 / 100)
+
+
+def test_http_ssl_context_merges_certifi_and_fast_fails_unverified_certs(monkeypatch):
+    import ssl
+    import factorlab.data.sources._http as http_mod
+
+    http_mod._default_ssl_context.cache_clear()
+    ctx = http_mod._default_ssl_context()
+    assert ctx.verify_mode == ssl.CERT_REQUIRED
+    assert ctx.check_hostname is True
+    if hasattr(ssl, "VERIFY_X509_PARTIAL_CHAIN"):
+        assert bool(ctx.verify_flags & ssl.VERIFY_X509_PARTIAL_CHAIN)
+
+    # Deterministic SSLCertVerificationError fails on first attempt without sleeping across max_retries
+    attempts = []
+
+    def bad_ssl_transport(url, headers, timeout):
+        attempts.append(url)
+        err = ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] unable to get local issuer certificate")
+        raise urllib.error.URLError(err)
+
+    client = HttpClient(cache_dir=False, max_retries=4, backoff=5.0, transport=bad_ssl_transport)
+    with pytest.raises(DataSourceError, match="TLS certificate verification failed"):
+        client.get("https://data-api.ecb.europa.eu/service/data/EST/B.EU000A2X2A25.WT")
+    assert len(attempts) == 1
+

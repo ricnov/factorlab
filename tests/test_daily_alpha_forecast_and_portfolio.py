@@ -704,4 +704,51 @@ def test_exited_holdings_liquidation_json_weights_and_negative_sign_hit_rate(dai
     assert float(ev.loc["rev", "hit_rate"]) > 0.85
 
 
+def test_small_retail_capital_2500_eurozone_50_stocks_deploys_cash_within_budget(daily_runner):
+    """
+    Running ``--market eurozone --capital 2500`` across all 50 EURO STOXX 50 names (including
+    high-share-price stocks like ASML/LVMH/Hermès) must NOT suppress every position below a $150
+    institutional dust floor; instead it builds a diversified whole-share basket whose invested
+    notional + execution/FTT costs stay strictly <= €2,500.
+    """
+    tickers_50 = list(EUROZONE_LARGE_CAP.tickers)
+    n = len(tickers_50)
+    rng = np.random.default_rng(123)
+    # Realistic EURO STOXX 50 share price mix (€12 banks/utilities up to €700..€2,100 luxury/semis)
+    px_vals = np.r_[np.linspace(14.0, 95.0, 35), np.linspace(110.0, 260.0, 10), [360.0, 520.0, 680.0, 740.0, 2100.0]][:n]
+    cls = EUROZONE_LARGE_CAP.classification(tickers_50)
+    alpha_z = pd.Series(np.linspace(1.8, -1.5, n), index=tickers_50)
+    raw_w = pd.Series(rng.uniform(0.005, 0.045, n), index=tickers_50)
+    w_target = raw_w / float(raw_w.sum())
+
+    ft_50 = pd.DataFrame(
+        {
+            "company": [EUROZONE_LARGE_CAP.names.get(t, t) for t in tickers_50],
+            "sector": cls["sector"].reindex(tickers_50).to_numpy(),
+            "country": cls["country"].reindex(tickers_50).to_numpy(),
+            "exchange": cls["exchange"].reindex(tickers_50).to_numpy(),
+            "price": px_vals,
+            "sell_cost_bps": 3.5,
+            "ftt_bps": [EUROZONE_LARGE_CAP.tax_rate_of(t) * 1e4 for t in tickers_50],
+            "exp_active_21d_pct": alpha_z.to_numpy() * 0.35,
+            "alpha_composite": alpha_z.to_numpy(),
+        },
+        index=pd.Index(tickers_50, name="ticker"),
+    )
+    port_50 = {
+        "target_weights": w_target,
+        "benchmark_weights": pd.Series(1.0 / float(n), index=tickers_50),
+    }
+    sh_zero = pd.Series(0.0, index=tickers_50)
+    blot_2500 = daily_runner.build_holdings_and_order_blotter(
+        ft_50, port_50, sh_zero, sh_zero, capital=2500.0, market=EUROZONE_LARGE_CAP
+    )
+    s = blot_2500["summary"]
+    assert s["n_buys"] >= 10
+    assert s["invested_notional"] >= 0.85 * 2500.0
+    assert s["invested_notional"] + s["total_execution_cost"] <= 2500.0 + 1e-6
+    assert s["cash_residual"] >= -1e-6
+
+
+
 

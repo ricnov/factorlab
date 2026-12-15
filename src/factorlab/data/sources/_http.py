@@ -10,10 +10,12 @@ Only the standard library is used, so the data layer adds no dependency.
 """
 from __future__ import annotations
 
+import functools
 import gzip
 import hashlib
 import json
 import os
+import ssl
 import threading
 import time
 import urllib.error
@@ -65,13 +67,101 @@ def default_cache_dir() -> Path:
     return Path.home() / ".cache" / "factorlab"
 
 
-def _urllib_transport(url: str, headers: Mapping[str, str], timeout: float) -> bytes:
-    request = urllib.request.Request(url, headers=dict(headers))
-    with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310 (https only, see HttpClient.get)
+def _is_ssl_cert_error(exc: BaseException) -> bool:
+    if isinstance(exc, ssl.SSLCertVerificationError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError):
+        return True
+    cause = getattr(exc, "__cause__", None) or getattr(exc, "__context__", None)
+    return isinstance(cause, ssl.SSLCertVerificationError)
+
+
+@functools.lru_cache(maxsize=1)
+def _default_ssl_context() -> ssl.SSLContext:
+    """
+    Build a strictly verified ``ssl.SSLContext`` combining the OS trust store with ``certifi``.
+
+    On Windows, ``ssl.create_default_context()`` enumerates only roots already cached in the
+    local Windows Certificate Store without triggering CryptoAPI root auto-download, so newer
+    public roots (such as ``Sectigo Public Server Authentication Root E46`` used by the ECB Data
+    Portal ``data-api.ecb.europa.eu``) can be missing even when ``yfinance``/``requests`` work;
+    on macOS ``python.org`` builds, the OpenSSL store is empty unless ``Install Certificates``
+    was run. Merging ``certifi.where()`` plus any ``REQUESTS_CA_BUNDLE`` / ``CURL_CA_BUNDLE``
+    trusts both up-to-date Mozilla public roots and OS/enterprise CAs while preserving full
+    certificate and hostname verification (``CERT_REQUIRED``).
+    """
+    ctx = ssl.create_default_context()
+    ctx.verify_flags |= getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", 0)
+    extra_bundles = []
+    try:
+        import certifi
+
+        c_path = certifi.where()
+        if c_path:
+            extra_bundles.append(c_path)
+    except Exception:
+        pass
+    for env_var in ("REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE"):
+        env_path = os.environ.get(env_var)
+        if env_path:
+            extra_bundles.append(os.path.expanduser(env_path))
+    for bundle in extra_bundles:
+        try:
+            if os.path.isfile(bundle):
+                ctx.load_verify_locations(cafile=bundle)
+            elif os.path.isdir(bundle):
+                ctx.load_verify_locations(capath=bundle)
+        except ssl.SSLError:
+            continue
+    return ctx
+
+
+@functools.lru_cache(maxsize=1)
+def _native_truststore_context() -> Optional[ssl.SSLContext]:
+    """Optional PEP 543 native OS trust-engine context (Windows CryptoAPI / macOS Security.framework)."""
+    for mod_name in ("truststore", "pip._vendor.truststore"):
+        try:
+            mod = __import__(mod_name, fromlist=["SSLContext"])
+            return mod.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        except Exception:
+            continue
+    return None
+
+
+def _read_urlopen(request: urllib.request.Request, timeout: float, context: ssl.SSLContext) -> bytes:
+    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:  # noqa: S310 (https only)
         payload = response.read()
         if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
             payload = gzip.decompress(payload)
     return payload
+
+
+def _urllib_transport(url: str, headers: Mapping[str, str], timeout: float) -> bytes:
+    request = urllib.request.Request(url, headers=dict(headers))
+    try:
+        return _read_urlopen(request, timeout=timeout, context=_default_ssl_context())
+    except urllib.error.URLError as exc:
+        if not _is_ssl_cert_error(exc):
+            raise
+        native_ctx = _native_truststore_context()
+        if native_ctx is not None:
+            try:
+                return _read_urlopen(request, timeout=timeout, context=native_ctx)
+            except urllib.error.URLError as native_exc:
+                if not _is_ssl_cert_error(native_exc):
+                    raise
+        # Final strictly verified fallback via requests (honors certifi & system/proxy settings, verify=True)
+        try:
+            import requests
+
+            resp = requests.get(url, headers=dict(headers), timeout=timeout, verify=True)
+            if resp.status_code >= 400:
+                raise urllib.error.HTTPError(url, resp.status_code, resp.reason, resp.headers, None)
+            return resp.content
+        except urllib.error.HTTPError:
+            raise
+        except Exception:
+            raise exc
 
 
 class HttpClient:
@@ -197,6 +287,11 @@ class HttpClient:
                     raise _with_status(DataSourceError(f"{url} answered HTTP {exc.code}."), exc.code) from exc
                 last_error = exc
             except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+                if _is_ssl_cert_error(exc):
+                    raise DataSourceError(
+                        f"TLS certificate verification failed for {url}: {exc!r}. "
+                        "Ensure 'certifi' is installed or set SSL_CERT_FILE / REQUESTS_CA_BUNDLE to your CA bundle."
+                    ) from exc
                 last_error = exc
             if attempt < self.max_retries - 1 and self.backoff > 0:
                 time.sleep(self.backoff * (2 ** attempt))

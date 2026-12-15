@@ -2200,12 +2200,116 @@ def build_holdings_and_order_blotter(
     w_curr = current_weights.reindex(tickers).fillna(0.0)
     sh_curr = current_shares.reindex(tickers).fillna(0.0)
 
-    min_trade_val = max(150.0, float(min_trade_fraction) * float(capital))
+    half_spread_rate = (
+        forecast_table["sell_cost_bps"].reindex(tickers).fillna((COMMISSION_RATE + DEFAULT_HALF_SPREAD) * 1e4) / 1e4
+        - COMMISSION_RATE
+    ).clip(lower=0.0)
+    default_ftt = pd.Series(
+        [market.tax_rate_of(t) if market is not None else 0.0 for t in tickers],
+        index=tickers,
+        dtype=float,
+    )
+    ftt_rate = (forecast_table["ftt_bps"].reindex(tickers) / 1e4).where(
+        forecast_table["ftt_bps"].reindex(tickers).notna(), default_ftt
+    ).clip(lower=0.0)
+
+    # Scale minimum trade dust threshold smoothly with account capital ($12.50 at $2,500; $150 at $100k; $375 at $250k)
+    min_trade_val = (
+        max(10.0, min(150.0, 0.005 * float(capital)), float(min_trade_fraction) * float(capital))
+        if capital > 0.0
+        else 0.0
+    )
     exact_target_val = w_target * float(capital)
     raw_target_shares = np.round(exact_target_val / prices.where(prices > 0.0)).fillna(0.0)
     # Exited / out-of-universe holdings always target 0 shares
     if exited_tickers:
         raw_target_shares.loc[exited_tickers] = 0.0
+
+    # Whole-share cash-budget & small-tranche lot reconciliation for long-only / benchmark-relative cash accounts:
+    # (a) trims 1-share rounding overshoots so invested notional + execution/FTT costs never exceed available capital;
+    # (b) deploys stranded whole-share rounding cash (e.g. --capital 2500 across 50 stocks) into under-allocated
+    #     positive-alpha targets within per-name concentration bounds.
+    is_cash_long_book = (
+        capital > 0.0
+        and bool((w_target >= -1e-6).all())
+        and bool((sh_curr >= -1e-9).all())
+        and (0.90 <= float(w_target.sum()) <= 1.01)
+    )
+    if is_cash_long_book:
+        buy_unit_rate = COMMISSION_RATE + half_spread_rate + ftt_rate
+        sell_unit_rate = COMMISSION_RATE + half_spread_rate
+        alpha_s = forecast_table["alpha_composite"].reindex(tickers).fillna(0.0).astype(float)
+        exp_act_s = forecast_table["exp_active_21d_pct"].reindex(tickers).fillna(0.0).astype(float)
+        active_set = set(active_tickers)
+
+        def _total_cash_used(sh_vec: pd.Series) -> float:
+            d_sh = sh_vec - sh_curr
+            t_val = (d_sh * prices).fillna(0.0)
+            c_val = np.where(d_sh >= 0.0, t_val.abs() * buy_unit_rate, t_val.abs() * sell_unit_rate)
+            return float((sh_vec * prices).fillna(0.0).sum() + np.sum(c_val))
+
+        # Step A: Never allow whole-share rounding + transaction/FTT costs to exceed cash capital
+        for _ in range(max(len(tickers) * 4, 50)):
+            if _total_cash_used(raw_target_shares) <= float(capital) + 1e-6:
+                break
+            trim_cands = [
+                t
+                for t in tickers
+                if float(raw_target_shares.loc[t]) >= 1.0 and np.isfinite(prices.loc[t]) and float(prices.loc[t]) > 0.0
+            ]
+            if not trim_cands:
+                break
+            # Trim the position with the largest dollar overweight above exact_target_val (tie-break: lowest alpha)
+            best_trim = max(
+                trim_cands,
+                key=lambda t: (
+                    float(raw_target_shares.loc[t] * prices.loc[t] - exact_target_val.loc[t]),
+                    -float(alpha_s.loc[t]),
+                ),
+            )
+            raw_target_shares.loc[best_trim] -= 1.0
+
+        # Step B: If whole-share granularity stranded >4% of target capital in cash, deploy into top affordable lots
+        target_invest_budget = float(w_target.sum()) * float(capital)
+        if float((raw_target_shares * prices).fillna(0.0).sum()) < 0.96 * target_invest_budget:
+            for _ in range(max(len(active_tickers) * 4, 50)):
+                rem_cash = float(capital) - _total_cash_used(raw_target_shares)
+                if rem_cash < max(min_trade_val, 1e-6):
+                    break
+                tier1_cands: List[Tuple[float, str]] = []
+                tier2_cands: List[Tuple[float, str]] = []
+                for t in active_tickers:
+                    if t not in active_set or float(w_target.loc[t]) <= 1e-4:
+                        continue
+                    px_t = float(prices.loc[t])
+                    if not np.isfinite(px_t) or px_t <= 0.0:
+                        continue
+                    # Incremental cash required to hold 1 more share of t
+                    going_from_sell_to_less_sell = float(raw_target_shares.loc[t]) < float(sh_curr.loc[t])
+                    inc_cash = px_t * (1.0 - float(sell_unit_rate.loc[t])) if going_from_sell_to_less_sell else px_t * (1.0 + float(buy_unit_rate.loc[t]))
+                    if inc_cash > rem_cash + 1e-9:
+                        continue
+                    new_sh_t = float(raw_target_shares.loc[t]) + 1.0
+                    # Ensure resulting trade (if non-zero) clears min_trade_val so dust suppression will not revert it
+                    new_delta_notional = abs(new_sh_t - float(sh_curr.loc[t])) * px_t
+                    if new_delta_notional > 0.0 and new_delta_notional < min_trade_val:
+                        continue
+                    post_w = (new_sh_t * px_t) / float(capital)
+                    w_cap_t = max(float(w_target.loc[t]) * 2.5, min(0.20, float(w_target.loc[t]) + 0.08))
+                    if post_w > w_cap_t + 1e-9:
+                        continue
+                    shortfall = float(exact_target_val.loc[t]) - float(raw_target_shares.loc[t]) * px_t
+                    if shortfall > 0.0:
+                        score1 = shortfall + 0.15 * float(alpha_s.loc[t]) * px_t
+                        tier1_cands.append((score1, t))
+                    elif float(exp_act_s.loc[t]) > 0.0 or float(alpha_s.loc[t]) > 0.0:
+                        score2 = float(exp_act_s.loc[t]) + 0.25 * float(alpha_s.loc[t]) - 5.0 * max(post_w - float(w_target.loc[t]), 0.0)
+                        tier2_cands.append((score2, t))
+                chosen_pool = tier1_cands if tier1_cands else tier2_cands
+                if not chosen_pool:
+                    break
+                _, best_add = max(chosen_pool, key=lambda item: item[0])
+                raw_target_shares.loc[best_add] += 1.0
 
     # Suppress tiny dust trades below min_trade_val unless closing an existing position completely
     proposed_delta = raw_target_shares - sh_curr
@@ -2219,19 +2323,6 @@ def build_holdings_and_order_blotter(
     abs_trade_val = trade_value.abs()
     is_buy = trade_shares > 0.0
     is_sell = trade_shares < 0.0
-
-    half_spread_rate = (
-        forecast_table["sell_cost_bps"].reindex(tickers).fillna((COMMISSION_RATE + DEFAULT_HALF_SPREAD) * 1e4) / 1e4
-        - COMMISSION_RATE
-    ).clip(lower=0.0)
-    default_ftt = pd.Series(
-        [market.tax_rate_of(t) if market is not None else 0.0 for t in tickers],
-        index=tickers,
-        dtype=float,
-    )
-    ftt_rate = (forecast_table["ftt_bps"].reindex(tickers) / 1e4).where(
-        forecast_table["ftt_bps"].reindex(tickers).notna(), default_ftt
-    ).clip(lower=0.0)
 
     comm_and_spread = abs_trade_val * (COMMISSION_RATE + half_spread_rate)
     # Statutory purchase FTT applies to net share purchases (and short covers; positive trade_shares)
@@ -2311,7 +2402,7 @@ def build_holdings_and_order_blotter(
         "total_execution_cost_bps_of_nav": float(total_cost.sum() / float(capital) * 1e4) if capital > 0.0 else 0.0,
         "invested_notional": invested_val,
         "gross_notional": gross_val_out,
-        "cash_residual": float(capital - invested_val),
+        "cash_residual": float(capital - invested_val - float(np.sum(total_cost))),
     }
     return {"blotter": blotter, "summary": summary}
 
@@ -3953,4 +4044,12 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
 
 
 if __name__ == "__main__":
+    import sys
+
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            try:
+                _stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
     main()
