@@ -68,7 +68,8 @@ class _Grid:
         if values is None:
             out[self.di, self.ai] = True
         else:
-            out[self.di, self.ai] = values.reindex(self.index).fillna(False).astype(bool).to_numpy()
+            aligned = values.reindex(self.index)
+            out[self.di, self.ai] = aligned.where(aligned.notna(), False).astype(bool).to_numpy()
         return out
 
     def long(self, wide: np.ndarray, name: Optional[str] = None) -> pd.Series:
@@ -93,25 +94,46 @@ def _signs(names: Sequence[str], signs: Optional[Mapping[str, int]]) -> np.ndarr
 
 def _rank_cube(factors: pd.DataFrame, grid: _Grid, member: np.ndarray, signs: Optional[np.ndarray] = None) -> np.ndarray:
     """``dates x assets x factors`` centred ranks among the members, missing where the factor is."""
-    cube = np.empty(grid.shape + (factors.shape[1],), dtype=np.float32)
+    cube = np.empty(grid.shape + (factors.shape[1],), dtype=np.float64)
     for k, name in enumerate(factors.columns):
         ranks = cs_rank(grid.wide(factors[name].to_numpy(dtype=float)), member)
         cube[:, :, k] = ranks if signs is None else ranks * signs[k]
     return cube
 
 
-def _forward_log_return(log_return: np.ndarray, horizon: int) -> np.ndarray:
-    """Sum of the next ``horizon`` rows (rows ``t+1 .. t+horizon``), missing unless all of them are there."""
+def _forward_log_return(
+    log_return: np.ndarray,
+    horizon: int,
+    lag: int = 0,
+    allow_closed_bars: int = 0,
+) -> np.ndarray:
+    """
+    Sum of ``horizon`` bars starting after ``lag`` bars (rows ``t+1+lag .. t+lag+horizon``).
+
+    When ``allow_closed_bars > 0`` (for multi-exchange panels where a stock has no bar on local holidays
+    and its reopening bar carries the multi-day return), up to ``allow_closed_bars`` missing bars inside the
+    window are permitted provided the terminal bar ``t + lag + horizon`` is observed (so delisted assets remain NaN).
+    """
     n_dates = log_return.shape[0]
+    shift = int(lag)
+    max_missing = max(int(allow_closed_bars), 0)
     finite = np.isfinite(log_return)
     total = np.concatenate([np.zeros((1,) + log_return.shape[1:]), np.cumsum(np.where(finite, log_return, 0.0), axis=0)])
     count = np.concatenate([np.zeros((1,) + log_return.shape[1:]), np.cumsum(finite, axis=0)])
     out = np.full(log_return.shape, np.nan)
-    if n_dates > horizon:
-        rows = np.arange(n_dates - horizon)
-        window_sum = total[rows + horizon + 1] - total[rows + 1]
-        complete = (count[rows + horizon + 1] - count[rows + 1]) == horizon
-        out[: n_dates - horizon] = np.where(complete, window_sum, np.nan)
+    span = horizon + shift
+    if n_dates > span:
+        rows = np.arange(n_dates - span)
+        end_pos = rows + span + 1
+        start_pos = rows + shift + 1
+        window_sum = total[end_pos] - total[start_pos]
+        observed = count[end_pos] - count[start_pos]
+        if max_missing == 0:
+            complete = observed == horizon
+        else:
+            terminal_ok = finite[rows + span]
+            complete = terminal_ok & (observed >= max(1, horizon - max_missing))
+        out[: n_dates - span] = np.where(complete, window_sum, np.nan)
     return out
 
 
@@ -263,55 +285,24 @@ def walk_forward_combination(
     min_features: Optional[int] = None,
     name: str = "walk_forward_combination",
     return_weights: bool = False,
+    lag: int = 0,
+    allow_closed_bars: int = 0,
 ) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
     """
     A combination of the factors learned on the past and applied to the present, refitted as time passes.
 
     Features are the factors' ranks across the stocks of each day; the target is the rank of the stock's
-    return over the next ``horizon`` bars. At a refit date ``t`` the model sees only days ``d`` whose target
-    was fully known ``embargo`` bars before ``t`` (``d + horizon + embargo <= t``); it then scores every day
-    until the next refit from that day's factor values. Nothing is tuned inside: ``ridge`` and the settings of
-    ``estimator`` are yours to fix beforehand, and every variant you try belongs in the trial registry.
-
-    Parameters
-    ----------
-    factors : pd.DataFrame
-        Raw factor values on a ``(date, asset)`` index. Signs do not matter: the model learns them.
-    returns : pd.Series
-        One-bar simple returns on the same index.
-    horizon : int
-        Bars of the return the model predicts; use the holding period you will trade.
-    estimator : scikit-learn regressor, optional
-        Cloned and fitted at each refit. ``None`` (default) is a ridge regression solved in closed form, with
-        missing factor values at the middle rank; an estimator receives them as NaN, so it must accept
-        them (``HistGradientBoostingRegressor`` does) or sit behind an imputer in a pipeline.
-    ridge : float
-        Penalty of the default model, as a fraction of the average variance of the features (0 is least
-        squares).
-    universe : pd.Series, optional
-        Boolean ``(date, asset)``: the stocks ranked, trained on and scored.
-    min_train, max_train : int
-        Training days needed before the first score, and the most recent training days kept (default: all).
-    refit_every : int
-        Bars between refits.
-    train_step : int
-        Use every ``train_step``-th training day when fitting an ``estimator`` (neighbouring days of an
-        overlapping target say almost the same thing). The closed-form ridge always uses every day.
-    embargo : int
-        Extra bars between the end of a target's return and the refit that may use it.
-    min_features : int, optional
-        Factors a stock needs on a day to be trained on or scored. Default: half of them.
-    return_weights : bool
-        Also return the ridge coefficients, one row per refit date (empty for an ``estimator``).
-
-    Returns
-    -------
-    pd.Series, or (pd.Series, pd.DataFrame)
-        The score on the index of ``factors``; missing until ``min_train`` training days exist.
+    return over the next ``horizon`` bars (optionally shifted by ``lag`` execution bars). At a refit date ``t``
+    the model sees only days ``d`` whose target was fully known ``embargo`` bars before ``t``
+    (``d + lag + horizon + embargo <= t``); it then scores every day until the next refit from that day's
+    factor values. Nothing is tuned inside: ``ridge`` and the settings of ``estimator`` are yours to fix
+    beforehand, and every variant you try belongs in the trial registry.
     """
-    horizon, refit_every, train_step, embargo = int(horizon), int(refit_every), int(train_step), int(embargo)
-    if horizon < 1 or refit_every < 1 or train_step < 1 or embargo < 0 or int(min_train) < 1:
-        raise ValueError("horizon, refit_every, train_step and min_train must be positive, embargo not negative.")
+    horizon, refit_every, train_step, embargo, lag = (
+        int(horizon), int(refit_every), int(train_step), int(embargo), int(lag)
+    )
+    if horizon < 1 or refit_every < 1 or train_step < 1 or embargo < 0 or lag < 0 or int(min_train) < 1:
+        raise ValueError("horizon, refit_every, train_step and min_train must be positive, embargo and lag not negative.")
     if float(ridge) < 0.0:
         raise ValueError("ridge must not be negative.")
     grid = _Grid(factors.index)
@@ -324,7 +315,7 @@ def walk_forward_combination(
     ret = grid.wide(returns.reindex(factors.index).to_numpy(dtype=float))
     with np.errstate(invalid="ignore", divide="ignore"):
         log_return = np.where(ret > -1.0, np.log1p(ret), np.nan)
-    target = cs_rank(_forward_log_return(log_return, horizon), member)
+    target = cs_rank(_forward_log_return(log_return, horizon, lag=lag, allow_closed_bars=allow_closed_bars), member)
     trained = scored & np.isfinite(target)
     has_rows = trained.any(axis=1)
     seen = np.concatenate([[0], np.cumsum(has_rows)])               # training days among the first t
@@ -344,7 +335,7 @@ def walk_forward_combination(
         from sklearn.base import clone
 
     for t in range(0, n_dates, refit_every):
-        last = t - horizon - embargo                                # last training day, inclusive
+        last = t - horizon - lag - embargo                          # last training day, inclusive
         if last < 0:
             continue
         first = 0
@@ -367,12 +358,19 @@ def walk_forward_combination(
             scores[t:stop] = np.where(scored[t:stop], block, np.nan)
         else:
             days = [d for d in range(first, last + 1, train_step) if has_rows[d]]
+            if not days:
+                continue
             x = np.concatenate([cube[d][trained[d]] for d in days]).astype(float)
             y = np.concatenate([target[d][trained[d]] for d in days])
-            model = clone(estimator).fit(x, y)
+            # Factors with longer lookbacks than the early training window can be 100% NaN at early refits;
+            # drop completely empty columns so tree binnners (e.g. HistGradientBoostingRegressor) never crash.
+            active_cols = np.isfinite(x).any(axis=0)
+            if not active_cols.any():
+                continue
+            model = clone(estimator).fit(x[:, active_cols], y)
             for s in range(t, stop):
                 if scored[s].any():
-                    scores[s, scored[s]] = model.predict(cube[s][scored[s]].astype(float))
+                    scores[s, scored[s]] = model.predict(cube[s][scored[s]][:, active_cols].astype(float))
     out = grid.long(scores, name)
     if return_weights:
         table = pd.DataFrame.from_dict(weights, orient="index", columns=list(factors.columns)) if weights else \
@@ -394,6 +392,8 @@ def principal_portfolios(
     min_obs: int = 252,
     demean: bool = True,
     rank_signals: bool = True,
+    singular_value_weighted: bool = False,
+    allow_closed_bars: int = 0,
 ) -> pd.DataFrame:
     """
     Positions of the principal-portfolio strategy of Kelly, Malamud and Pedersen (2023), estimated walk-forward.
@@ -404,40 +404,14 @@ def principal_portfolios(
     diagonal. The best linear strategy ``w(t) = L' S(t)`` with a bounded ``L`` uses all of it:
 
     ``part="all"``
-        ``L = V U'`` from the singular value decomposition ``P = U D V'``; its expected return is the sum of
-        the singular values.
+        ``L = V U'`` from the singular value decomposition ``P = U D V'`` (or Frobenius singular-value
+        shrinkage ``L' = U (D / ||D||_2) V'`` when ``singular_value_weighted=True``).
     ``part="symmetric"``
         the eigenvectors of ``(P + P') / 2``, long those with a positive eigenvalue and short the others:
         the "principal exposure portfolios", which bet on the signals' own factor.
     ``part="antisymmetric"``
         the same for ``(P - P') / 2``: the "principal alpha portfolios", which have no exposure to the
         signal factor and earn only from asymmetric cross-predictability.
-
-    Parameters
-    ----------
-    signals : pd.DataFrame
-        ``dates x assets``; the row of date ``t`` uses data up to ``t``.
-    returns : pd.DataFrame
-        ``dates x assets`` one-bar simple returns, same columns.
-    horizon : int
-        Bars of the return predicted.
-    window : int
-        Past days in the estimate of ``P``. A day enters once its ``horizon`` return is known ``embargo`` bars
-        before the refit.
-    n_components : int, optional
-        Keep the largest components only (singular values, or eigenvalues by size). Default: all.
-    refit_every, min_obs : int
-        Bars between two estimates, and days needed for the first.
-    demean : bool
-        Take the average asset's return out of each day's returns, so that the strategy is about which asset
-        does better, not about the market.
-    rank_signals : bool
-        Replace each day's signals by their ranks from -0.5 to 0.5, as in the paper.
-
-    Returns
-    -------
-    pd.DataFrame
-        ``dates x assets`` positions with absolute values summing to one, missing until ``min_obs`` days exist.
     """
     if part not in ("all", "symmetric", "antisymmetric"):
         raise ValueError("part must be 'all', 'symmetric' or 'antisymmetric'.")
@@ -453,12 +427,14 @@ def principal_portfolios(
     if rank_signals:
         s = cs_rank(s)
     with np.errstate(invalid="ignore", divide="ignore"):
-        ahead = _forward_log_return(np.where(r > -1.0, np.log1p(r), np.nan), horizon)
+        ahead = np.expm1(_forward_log_return(np.where(r > -1.0, np.log1p(r), np.nan), horizon,
+                                             allow_closed_bars=allow_closed_bars))
     if demean:
         present = np.isfinite(ahead)
         with np.errstate(invalid="ignore", divide="ignore"):
             ahead = ahead - np.where(present, ahead, 0.0).sum(axis=1, keepdims=True) / present.sum(axis=1, keepdims=True)
-    usable = np.isfinite(ahead).any(axis=1) & np.isfinite(s).any(axis=1)
+    s_finite = np.isfinite(s)
+    usable = np.isfinite(ahead).any(axis=1) & s_finite.any(axis=1)
     s0, a0 = np.nan_to_num(s), np.nan_to_num(ahead)
     n_dates, n_assets = s.shape
     outer = np.zeros((n_dates + 1, n_assets, n_assets))
@@ -479,17 +455,30 @@ def principal_portfolios(
         if part == "symmetric":
             values, vectors = np.linalg.eigh((matrix + matrix.T) / 2.0)
             order = np.argsort(-np.abs(values))[: n_components or n_assets]
-            rule = (vectors[:, order] * np.sign(values[order])) @ vectors[:, order].T
+            max_ev = max(float(np.abs(values).max()), 1e-300)
+            order = order[np.abs(values[order]) > 1e-12 * max_ev]
+            if len(order) == 0:
+                continue
+            weights_ev = (values[order] / max(float(np.linalg.norm(values[order])), 1e-300)) if singular_value_weighted else np.sign(values[order])
+            rule = (vectors[:, order] * weights_ev) @ vectors[:, order].T
         else:
             if part == "antisymmetric":
                 matrix = (matrix - matrix.T) / 2.0
             u, d, vt = np.linalg.svd(matrix)
             keep = np.arange(len(d))[: n_components or n_assets]
             keep = keep[d[keep] > 1e-12 * max(float(d[0]), 1e-300)]
-            rule = u[:, keep] @ vt[keep]                            # L' = U V'
+            if len(keep) == 0:
+                continue
+            if singular_value_weighted:
+                sv_w = d[keep] / max(float(np.linalg.norm(d[keep])), 1e-300)
+                rule = (u[:, keep] * sv_w) @ vt[keep]
+            else:
+                rule = u[:, keep] @ vt[keep]                        # L' = U V'
         stop = min(t + refit_every, n_dates)
         block = s0[t:stop] @ rule.T
-        gross = np.abs(block).sum(axis=1, keepdims=True)
+        live_mask = s_finite[t:stop]
+        block = np.where(live_mask, block, np.nan)
+        gross = np.where(live_mask, np.abs(block), 0.0).sum(axis=1, keepdims=True)
         with np.errstate(invalid="ignore", divide="ignore"):
-            positions[t:stop] = np.where(gross > 0.0, block / gross, np.nan)
+            positions[t:stop] = np.where(live_mask & (gross > 0.0), block / gross, np.nan)
     return pd.DataFrame(positions, index=dates, columns=columns)

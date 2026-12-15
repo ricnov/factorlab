@@ -121,8 +121,8 @@ def benjamini_yekutieli(p_values: pd.Series) -> pd.Series:
     return q
 
 
-def _mean_test(ic: np.ndarray, horizon: int) -> Tuple[float, float, float]:
-    """Mean, Newey-West t-statistic and two-sided p-value of an IC series with an overlapping horizon."""
+def _mean_test(ic: np.ndarray, horizon: int, sign: Optional[int] = None) -> Tuple[float, float, float]:
+    """Mean, Newey-West t-statistic and p-value (two-sided, or one-sided when ``sign`` is +/-1) of an IC series."""
     n = len(ic)
     if n < 2:
         return (float(ic.mean()) if n else np.nan), np.nan, np.nan
@@ -136,7 +136,11 @@ def _mean_test(ic: np.ndarray, horizon: int) -> Tuple[float, float, float]:
     dof = max(n // max(int(horizon), 1) - 1, 1)
     from scipy import stats
 
-    return mean, float(t_stat), float(2.0 * stats.t.sf(abs(t_stat), dof))
+    if sign in (-1, 1):
+        p_val = float(stats.t.sf(float(sign) * t_stat, dof))
+    else:
+        p_val = float(2.0 * stats.t.sf(abs(t_stat), dof))
+    return mean, float(t_stat), p_val
 
 
 def factor_evidence(
@@ -149,6 +153,7 @@ def factor_evidence(
     min_dates: int = 60,
     method: str = "spearman",
     ic: Optional[pd.DataFrame] = None,
+    signs: Optional[Mapping[Any, int]] = None,
 ) -> pd.DataFrame:
     """
     Evidence that each factor predicts forward returns, corrected for the number of factors tested.
@@ -171,6 +176,8 @@ def factor_evidence(
         Factors with fewer realised IC dates are reported but not tested.
     ic : pd.DataFrame, optional
         Precomputed output of :func:`cross_sectional_ic` for the same inputs.
+    signs : mapping, optional
+        Optional pre-committed directional signs ``{factor_name: +1 or -1}`` for one-sided tests.
 
     Returns
     -------
@@ -190,13 +197,16 @@ def factor_evidence(
     if not 0.0 < float(fdr) < 1.0:
         raise ValueError("fdr must be between 0 and 1.")
     ic_frame = cross_sectional_ic(factors, forward_returns, method=method, min_names=min_names) if ic is None else ic
+    sign_map = dict(signs or {})
     rows: Dict[Any, Dict[str, Any]] = {}
     for column in ic_frame.columns:
         series = ic_frame[column].dropna()
         values = series.to_numpy(dtype="float64")
         n = len(values)
-        mean, t_stat, p_value = _mean_test(values, horizon)
-        recent_mean, recent_t, _ = _mean_test(values[-int(recent):], horizon) if n else (np.nan, np.nan, np.nan)
+        col_sign = sign_map.get(column)
+        dir_mult = -1.0 if (col_sign is not None and float(col_sign) < 0.0) else 1.0
+        mean, t_stat, p_value = _mean_test(values, horizon, sign=col_sign)
+        recent_mean, recent_t, _ = _mean_test(values[-int(recent):], horizon, sign=col_sign) if n else (np.nan, np.nan, np.nan)
         tested = n >= int(min_dates) and np.isfinite(t_stat)
         rows[column] = {
             "mean_ic": mean,
@@ -205,7 +215,7 @@ def factor_evidence(
             "p_value": p_value if tested else np.nan,
             "recent_ic": recent_mean,
             "recent_t_stat": recent_t,
-            "hit_rate": float((values > 0.0).mean()) if n else np.nan,
+            "hit_rate": float(((values * dir_mult) > 0.0).mean()) if n else np.nan,
             "n_dates": n,
             "last_date": series.index[-1] if n else pd.NaT,
         }
@@ -682,7 +692,7 @@ def build_signal_report(
             add("regime", "info", f"Market regime: {regime_info['state']} since {regime_info['since']} ({regime_info['days']} days).")
 
     # Revisions: was the history the previous run saw changed afterwards?
-    if previous is not None and previous.get("scores"):
+    if previous is not None and previous.get("scores") and previous.get("score") in (None, score_name):
         wide = _wide_scores(score_series)
         stamp = pd.Timestamp(previous_as_of)
         if stamp in wide.index:
@@ -859,6 +869,21 @@ def write_signal_report(
     dict of the paths written, keyed html, dated_html, json, markdown and state.
     """
     from factorlab.visualization.report import HtmlReport
+
+    def _up_to_as_of(s: Optional[pd.Series]) -> Optional[pd.Series]:
+        if s is None:
+            return None
+        try:
+            cutoff = pd.Timestamp(report.as_of)
+            return s[s.index <= cutoff]
+        except Exception:
+            return s
+
+    market = _up_to_as_of(market)
+    stress = _up_to_as_of(stress)
+    indicator = _up_to_as_of(indicator)
+    strategy_returns = _up_to_as_of(strategy_returns)
+    benchmark_returns = _up_to_as_of(benchmark_returns)
 
     folder = Path(out_dir)
     folder.mkdir(parents=True, exist_ok=True)

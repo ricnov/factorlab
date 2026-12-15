@@ -207,3 +207,30 @@ The pieces are available on their own: `factor_evidence` (IC, HAC t-statistic, q
 | `plot_strategy_tearsheet` | One page: headline numbers, growth against a benchmark, drawdown, rolling Sharpe, monthly returns |
 
 The full example run writes 19 PNG files to `--output-dir`.
+
+## Full daily alpha forecasting and portfolio construction (`examples/daily_alpha_forecast_and_portfolio.py`)
+
+When you want calibrated `%` expected active return forecasts across multiple horizons (`5d`, `21d`, `63d`, and annualized), fundamental risk-model covariance forecasts, tax-/cost-aware target weights, and a whole-share `BUY` / `SELL` order blotter for a real capital amount or existing holdings file, run `examples/daily_alpha_forecast_and_portfolio.py`:
+
+```bash
+# US 50-stock 11-sector leaders, $100,000 benchmark-relative portfolio
+python examples/daily_alpha_forecast_and_portfolio.py --market us_50 --capital 100000
+
+# Eurozone EURO STOXX 50, €250,000 FTT-aware dynamic Gârleanu-Pedersen portfolio
+python examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000
+
+# Rebalance from an existing holdings CSV (ticker,shares or ticker,weight)
+python examples/daily_alpha_forecast_and_portfolio.py --market us_50 \
+    --portfolio-mode benchmark_relative --holdings my_holdings.csv --capital 150000
+
+# Offline deterministic smoke test (no network required)
+python examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offline
+```
+
+What `daily_alpha_forecast_and_portfolio.py` adds on top of the signal monitor:
+
+1. **Multi-statement point-in-time accounting (`fetch_yahoo_pit_fundamentals` or `EdgarClient`)**: 34 balance-sheet, income-statement, and cash-flow concepts (plus earnings announcement dates and fiscal period timestamps), with positive cash-outflow normalization, quarterly & semi-annual European IFRS TTM aggregation, and IAS 21 FX translation (period-end FX for instants, trailing period-average FX for flows).
+2. **Full 71-factor `EQUITY_FACTORS` catalogue**: computes every available factor (~66 on Yahoo panels, all 71 with SEC EDGAR) and carries scores across up to 3 single-exchange holiday bars.
+3. **Barra-style `FactorRiskModel` + online regime scaling**: wide 15-style `style_characteristics`, `fold_thin_groups` industries, Eurozone country factors, Eigenfactor adjustment, 21-day volatility regime, and causal `StatisticalJumpModel` + `turbulence_index` risk budget scaling.
+4. **Multi-horizon walk-forward combinations & calibrated `%` forecasts**: combines `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (Ridge and `HistGradientBoostingRegressor`), and `principal_portfolios(..., singular_value_weighted=True)` at `5d`, `21d`, and `63d`, then maps scores into expected active returns (`%`) via Empirical-Bayes Newey-West shrunk OOS IC $\times$ stock specific volatility $\hat{\sigma}_{\text{spec},i}\sqrt{h}$, compared directly against each stock's round-trip spread + FTT hurdle.
+5. **Dual portfolio construction & order blotter**: solves both `ConstrainedMeanVarianceOptimizer` (asymmetric `buy_cost` with 40 bps FR / 20 bps IT & ES FTT and `sell_cost`, simultaneous sector & country active bounds, tracking-error cap) and `GarleanuPedersenOptimizer` (multi-horizon `sleeve_decays` aim portfolio and closed-form Riccati partial trade rate), writing `latest.html`, `latest_forecasts.csv`, `latest_orders.csv`, `whats_new.md`, `latest.json`, and `signal_state.json`.

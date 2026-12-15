@@ -371,7 +371,8 @@ class TiingoClient:
             record = dict(json.loads(path.read_text(encoding="utf-8", errors="replace")))
         except (json.JSONDecodeError, TypeError, ValueError):
             return None
-        last = pd.to_datetime(record.get("endDate"), errors="coerce")
+        last_utc = pd.to_datetime(record.get("endDate"), errors="coerce", utc=True)
+        last = last_utc.tz_localize(None) if pd.notna(last_utc) else pd.NaT
         downloaded = pd.Timestamp(path.stat().st_mtime, unit="s")
         if "ticker" in record and pd.notna(last) and last < downloaded - pd.Timedelta(days=self.dead_after_days):
             return record
@@ -645,7 +646,10 @@ class TiingoClient:
                 frames.pop(symbol, None)
             not_fetched.extend(unverified)
 
+        from factorlab.data.sources.yahoo import split_event_table
+
         panel = raw_bars_to_panel(frames)
+        full_splits = split_event_table(panel)
         dates = panel.index.get_level_values(0)
         panel = panel[(dates >= first) & (dates <= last)]
         windows = need_windows(symbols, first, last, universe)
@@ -655,7 +659,10 @@ class TiingoClient:
         found = set(panel.index.get_level_values(1))
         recycled = sorted(set(plan.index[plan["status"] == "recycled"]) | (set(wrong_security) - found) | set(mismatches))
         alias_rows = plan[plan["status"] == "alias"]
-        set_split_events(panel)
+        kept_splits = full_splits[full_splits["ticker"].isin(found)]
+        panel.attrs["split_events"] = SharedList(
+            (d.strftime("%Y-%m-%d"), t, float(r)) for d, t, r in kept_splits.itertuples(index=False, name=None)
+        )
         panel.attrs["source"] = "tiingo"
         panel.attrs["missing_tickers"] = SharedList(s for s in symbols if s not in found)
         panel.attrs["recycled_tickers"] = SharedList(recycled)

@@ -389,9 +389,30 @@ def _resolve_ttm(known: _Known) -> Optional[Tuple[int, float]]:
     if prior_year is not None and prior_span is not None:
         return end, prior_year + year_to_date - prior_span
 
+    # Build discrete quarters (direct 75..120d facts, plus differences of consecutive YTD facts sharing fiscal start s)
+    discrete: List[Tuple[int, int, float]] = [
+        (s, e, v) for (s, e), v in known.items() if 75 <= (e - s) <= 120
+    ]
+    by_start: Dict[int, List[Tuple[int, float]]] = {}
+    for (s, e), v in known.items():
+        if 60 <= (e - s) <= 380:
+            by_start.setdefault(s, []).append((e, v))
+    existing_spans = {(s, e) for s, e, _ in discrete}
+    for s0, items in by_start.items():
+        if len(items) < 2:
+            continue
+        items_sorted = sorted(items, key=lambda x: x[0])
+        for idx_q in range(1, len(items_sorted)):
+            e_prev, v_prev = items_sorted[idx_q - 1]
+            e_curr, v_curr = items_sorted[idx_q]
+            q_start = e_prev + 1
+            if 75 <= (e_curr - q_start) <= 120 and (q_start, e_curr) not in existing_spans:
+                discrete.append((q_start, e_curr, v_curr - v_prev))
+                existing_spans.add((q_start, e_curr))
+
     total, cursor = 0.0, end
     for _ in range(4):
-        quarters = [(abs(e - cursor), s, v) for (s, e), v in known.items() if abs(e - cursor) <= 7 and 75 <= e - s <= 120]
+        quarters = [(abs(e - cursor), s, v) for s, e, v in discrete if abs(e - cursor) <= 7]
         if not quarters:
             return None
         _, start, value = min(quarters)
@@ -425,9 +446,15 @@ def _concept_timeline(facts: pd.DataFrame, concept: FundamentalConcept, forms: O
     if sel.empty:
         return empty
 
-    sel = sel.assign(_rank=sel["key"].map(rank)).sort_values(["filed", "accn", "_rank"], kind="mergesort")
-    # A filing that reports the same period under two candidate tags counts once, under the preferred tag.
-    sel = sel.drop_duplicates(["start", "end", "accn"], keep="first")
+    has_frame = sel["frame"].notna() & (sel["frame"].astype(str).str.strip() != "")
+    sel = sel.assign(_rank=sel["key"].map(rank), _no_frame=(~has_frame).astype(int))
+    # Within a filing date, prefer consolidated (framed) facts, then higher-priority tags, then later accession numbers.
+    sel = sel.sort_values(
+        ["filed", "_no_frame", "_rank", "accn"],
+        ascending=[True, True, True, False],
+        kind="mergesort",
+    )
+    sel = sel.drop_duplicates(["filed", "start", "end"], keep="first")
 
     end_days = _to_days(sel["end"])
     start_days = np.full(len(sel), _INSTANT, dtype="int64") if concept.kind == "instant" else _to_days(sel["start"])
@@ -788,27 +815,66 @@ class EdgarClient:
         out.attrs["survivor_only"] = True
         return out
 
-    def resolve_ciks(self, ids: Iterable[Hashable]) -> pd.Series:
+    def resolve_ciks(
+        self, ids: Iterable[Hashable], universe: Optional[PointInTimeUniverse] = None
+    ) -> pd.Series:
         """
         Map tickers and/or CIKs to ten-digit CIKs (index: the ids as given).
 
-        Ids that cannot be resolved come back as NaN. A ticker that fails to
-        resolve usually belongs to a company that is no longer listed.
+        When ``universe`` carries ``metadata["cik"]``, those historical CIKs
+        are used first; for departed tickers without a stored CIK, ``metadata["name"]``
+        is checked against the SEC's current holder so recycled tickers do not
+        inherit a newcomer's filings.
         """
+        from factorlab.data.sources._prices import names_agree
+
         labels = [str(i).strip() for i in ids]
         out: Dict[str, Any] = {}
         lookup: Optional[Dict[str, str]] = None
+        name_lookup: Optional[Dict[str, str]] = None
+        meta = getattr(universe, "metadata", None) if universe is not None else None
+        meta_ciks: Dict[str, str] = {}
+        meta_names: Dict[str, str] = {}
+        departed_set: set = set()
+        if meta is not None:
+            if "cik" in meta.columns:
+                for k, v in meta["cik"].dropna().items():
+                    try:
+                        meta_ciks[str(k).strip()] = normalize_cik(v)
+                    except ValueError:
+                        pass
+            if "name" in meta.columns:
+                meta_names = {str(k).strip(): str(v).strip() for k, v in meta["name"].dropna().items() if str(v).strip()}
+        if universe is not None and not universe.is_survivor_only:
+            try:
+                departed_set = set(universe.departed())
+            except Exception:
+                departed_set = set()
+
         for label in labels:
             try:
                 out[label] = normalize_cik(label)
                 continue
             except ValueError:
                 pass
+            if label in meta_ciks:
+                out[label] = meta_ciks[label]
+                continue
             if lookup is None:
                 table = self.ticker_table()
                 lookup = dict(zip(table["ticker"], table["cik"]))
+                name_lookup = dict(zip(table["ticker"], table["name"].fillna("").astype(str)))
             symbol = label.upper()
-            out[label] = lookup.get(symbol, lookup.get(symbol.replace(".", "-"), np.nan))
+            matched_sym = symbol if symbol in lookup else (symbol.replace(".", "-") if symbol.replace(".", "-") in lookup else None)
+            if matched_sym is None:
+                out[label] = np.nan
+                continue
+            if label in departed_set and label in meta_names and name_lookup is not None:
+                sec_name = name_lookup.get(matched_sym, "")
+                if sec_name and not names_agree(meta_names[label], sec_name, ticker=label):
+                    out[label] = np.nan
+                    continue
+            out[label] = lookup[matched_sym]
         return pd.Series(out, name="cik", dtype=object)
 
     def cik_to_ticker(self) -> Dict[str, str]:
@@ -886,14 +952,16 @@ class EdgarClient:
             table = table[table["filed"] <= last]
         return table.sort_values(["filed", "accepted"], ascending=False, kind="mergesort").reset_index(drop=True)
 
-    def company_profiles(self, ids: Iterable[Hashable]) -> pd.DataFrame:
+    def company_profiles(
+        self, ids: Iterable[Hashable], universe: Optional[PointInTimeUniverse] = None
+    ) -> pd.DataFrame:
         """
         Name, SIC code, listing status and fiscal year end per company.
 
         Returns one row per id (index: the ids as given). ``sic`` is the code
         on file today. ``tickers`` is empty for companies no longer listed.
         """
-        ciks = self.resolve_ciks(ids)
+        ciks = self.resolve_ciks(ids, universe=universe)
         rows: List[Dict[str, Any]] = []
         for label, cik in ciks.items():
             row: Dict[str, Any] = {"id": label, "cik": cik}
@@ -926,14 +994,14 @@ class EdgarClient:
         frame.index.name = "id"
         return frame
 
-    def sic_codes(self, ids: Iterable[Hashable]) -> pd.Series:
+    def sic_codes(self, ids: Iterable[Hashable], universe: Optional[PointInTimeUniverse] = None) -> pd.Series:
         """
         SIC industry code per id (NaN when unknown).
 
         The code is the one on file today, for live and dead companies alike.
         Codes change rarely, but this is not a historical record.
         """
-        codes = self.company_profiles(ids)["sic"].astype(float).rename("sic")
+        codes = self.company_profiles(ids, universe=universe)["sic"].astype(float).rename("sic")
         codes.attrs["point_in_time"] = False
         return codes
 
@@ -974,6 +1042,7 @@ class EdgarClient:
         max_staleness_days: Optional[int] = 456,
         period_end_for: Sequence[str] = (),
         progress: bool = False,
+        universe: Optional[PointInTimeUniverse] = None,
     ) -> pd.DataFrame:
         """
         Point-in-time fundamentals as a ``(date, ticker)`` panel.
@@ -987,7 +1056,7 @@ class EdgarClient:
         ----------
         ids : iterable
             Tickers and/or CIKs. CIKs work for dead companies; tickers only
-            resolve for companies listed today.
+            resolve for companies listed today (unless ``universe`` carries CIKs).
         dates : iterable of dates
             Dates to evaluate, typically the trading calendar of the prices.
 
@@ -1003,7 +1072,7 @@ class EdgarClient:
         names = [c.name for c in chosen]
         index = _ns_index(list(dates) if not isinstance(dates, (pd.Index, pd.Series, np.ndarray)) else dates)
         index = index.unique().sort_values()
-        ciks = self.resolve_ciks(ids)
+        ciks = self.resolve_ciks(ids, universe=universe)
 
         iterator: Iterable[Tuple[Any, Any]] = ciks.items()
         if progress:

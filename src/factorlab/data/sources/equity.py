@@ -232,6 +232,11 @@ def build_equity_panel(
         if "shares_outstanding" in panel.columns:
             working = panel.assign(close=split_close)
             panel["mkt_cap"] = market_cap(working, split_events=split_events)
+        elif "weighted_shares" in panel.columns:
+            working = panel.assign(close=split_close)
+            panel["mkt_cap"] = market_cap(
+                working, split_events=split_events, shares_col="weighted_shares", fallback_shares_col=None
+            )
         panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end")])
 
     if adjust_prices and "adj_close" in panel.columns:
@@ -341,9 +346,10 @@ def load_us_equity_panel(
                 ids, trading_days, fields=list(fields),
                 period_end_for=[f for f in ("shares_outstanding", "weighted_shares") if f in fields],
                 progress=progress,
+                universe=universe,
             )
         if industry_scheme is not None:
-            sic = edgar.sic_codes(ids)
+            sic = edgar.sic_codes(ids, universe=universe)
 
     return build_equity_panel(
         prices,

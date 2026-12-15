@@ -271,7 +271,12 @@ def effective_n_trials(
 
     if method == "mc":
         e_unit, e_sr = _null_expected_max(mat, min_periods, n_sims, random_state)
-        out.update(n_effective=_independent_equivalent(e_unit, m), method="mc", expected_max_sharpe=float(e_sr))
+        out.update(
+            n_effective=_independent_equivalent(e_unit, m),
+            method="mc",
+            expected_max_sharpe=float(e_sr),
+            expected_max_z=float(e_unit),
+        )
         return out
     if method == "raw" or m == 1:
         out.update(n_effective=float(m), method="raw")
@@ -347,28 +352,6 @@ def deflated_sharpe_table(
     Deflated Sharpe Ratio of every trial (Bailey & Lopez de Prado 2014): the probability that its true
     Sharpe ratio exceeds the Sharpe ratio the best of these trials would be expected to show if none of
     them had skill.
-
-    Parameters
-    ----------
-    method : {"mc", "onc", "avg_corr", "raw"}
-        How the benchmark (the expected maximum Sharpe ratio of unskilled trials) is obtained.
-        "mc" (default): simulated from the trial correlation matrix, with the sampling variance
-            1 / (T - 1) of a Sharpe estimate whose true value is zero. Calibrated for any dependence
-            between trials. See `effective_n_trials`.
-        "onc", "avg_corr", "raw": the False Strategy Theorem formula `expected_max_sharpe(N, sr_std)` with
-            N from `effective_n_trials` and sr_std the dispersion of the Sharpe ratios across trials (for
-            "onc" across the inverse-variance weighted cluster return series, as in Lopez de Prado & Lewis
-            2019). If the dispersion cannot be estimated (a single cluster or identical Sharpe ratios) the
-            sampling value 1 / (T - 1) is used.
-    **effective_kwargs
-        Passed to `effective_n_trials` (for example `n_sims`, `min_periods`, `max_clusters`).
-
-    Returns
-    -------
-    pd.DataFrame indexed by trial with columns n_obs, sharpe (annualized), psr (probability that the true
-    Sharpe ratio exceeds 0), dsr (probability that it exceeds the benchmark). `DataFrame.attrs` carries
-    n_trials, n_effective, method, avg_correlation, sr_std (annualized) and expected_max_sharpe
-    (annualized).
     """
     mat = _clean_matrix(returns_matrix)
     eff = effective_n_trials(mat, method=method, **effective_kwargs)
@@ -376,6 +359,7 @@ def deflated_sharpe_table(
     n_eff = float(eff["n_effective"])
     n_obs = mat.notna().sum().to_numpy(dtype=float)
 
+    e_unit = float(eff.get("expected_max_z", 0.0))
     if eff["method"] == "mc":
         sr_star = float(eff["expected_max_sharpe"])
         sr_std = float(np.sqrt(np.mean(1.0 / np.maximum(n_obs - 1.0, 1.0))))
@@ -393,11 +377,13 @@ def deflated_sharpe_table(
     rows = {}
     for col in mat.columns:
         r = mat[col]
+        t_col = int(r.notna().sum())
+        col_star = (e_unit / np.sqrt(max(t_col - 1.0, 1.0))) if eff["method"] == "mc" else sr_star
         rows[col] = {
-            "n_obs": int(r.notna().sum()),
+            "n_obs": t_col,
             "sharpe": float(sr_trials[col] * np.sqrt(ann_factor)) if np.isfinite(sr_trials[col]) else np.nan,
             "psr": _psr(r, 0.0),
-            "dsr": _psr(r, sr_star),
+            "dsr": _psr(r, col_star),
         }
     out = pd.DataFrame.from_dict(rows, orient="index")
     out.attrs.update(
@@ -959,11 +945,15 @@ class TrialRegistry:
         )
 
     def multiple_testing(self, **kwargs: Any) -> pd.DataFrame:
-        """Romano-Wolf stepdown p-values and BHY q-values across the logged trials, on their common dates."""
+        """Romano-Wolf stepdown p-values and BHY q-values across the logged trials."""
         from factorlab.research.sota import romano_wolf_stepdown
 
         self._require(1)
-        return romano_wolf_stepdown(self.returns_matrix("inner"), ann_factor=self.ann_factor, **kwargs)
+        outer = self.returns_matrix("outer")
+        inner = outer.dropna(how="any")
+        if len(inner) >= 8 and len(inner) >= 0.5 * len(outer):
+            return romano_wolf_stepdown(inner, ann_factor=self.ann_factor, **kwargs)
+        return romano_wolf_stepdown(outer, ann_factor=self.ann_factor, allow_missing=True, **kwargs)
 
     def summary(self, method: str = "mc", n_boot: int = 500, random_state: int = 42) -> pd.DataFrame:
         """

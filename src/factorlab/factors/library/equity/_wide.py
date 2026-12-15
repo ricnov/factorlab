@@ -85,18 +85,46 @@ def cs_rank(a: np.ndarray, mask: Optional[np.ndarray] = None) -> np.ndarray:
 
 
 def cs_zscore(a: np.ndarray, mask: Optional[np.ndarray] = None, clip: Optional[float] = 3.0) -> np.ndarray:
-    """Cross-sectional z-score of each row (mean and standard deviation of the row), clipped at ``clip``."""
+    """Cross-sectional z-score of each row (pre-winsorized at median +/- 5 * 1.4826 * MAD), clipped at ``clip``."""
     x = a if mask is None else np.where(mask, a, np.nan)
     with np.errstate(invalid="ignore", divide="ignore"), warnings.catch_warnings():
         warnings.simplefilter("ignore", RuntimeWarning)
-        mean = np.nanmean(x, axis=1, keepdims=True)
-        std = np.nanstd(x, axis=1, ddof=1, keepdims=True)
-        z = (x - mean) / np.where(std > 0.0, std, np.nan)
+        med = np.nanmedian(x, axis=1, keepdims=True)
+        mad = np.nanmedian(np.abs(x - med), axis=1, keepdims=True)
+        robust_scale = 1.4826 * mad
+        has_mad = np.isfinite(robust_scale) & (robust_scale > 0.0)
+        xw = np.where(
+            has_mad,
+            np.clip(x, med - 5.0 * robust_scale, med + 5.0 * robust_scale),
+            x,
+        )
+        mean = np.nanmean(xw, axis=1, keepdims=True)
+        std = np.nanstd(xw, axis=1, ddof=1, keepdims=True)
+        z = (xw - mean) / np.where(std > 0.0, std, np.nan)
     return z if clip is None else np.clip(z, -clip, clip)
 
 
-#: Industry labels read as financial companies when a panel has no SIC code.
-FINANCIAL_LABELS = frozenset({"money", "finance", "financial", "financials", "banks", "insurance", "real estate"})
+#: Industry labels read as financial companies when a panel has no SIC code (or missing SIC).
+FINANCIAL_LABELS = frozenset(
+    {
+        "money",
+        "finance",
+        "financial",
+        "financials",
+        "financial services",
+        "diversified financials",
+        "capital markets",
+        "consumer finance",
+        "banks",
+        "banking",
+        "insurance",
+        "real estate",
+        "realestate",
+        "fin",
+        "insur",
+        "rlest",
+    }
+)
 
 
 class PanelView:
@@ -212,7 +240,8 @@ class PanelView:
             if self.universe_col is None or self.universe_col not in self.panel.columns:
                 return self.present.copy()
             flag = np.zeros(self.shape, dtype=bool)
-            flag[self._rows, self._cols] = self.panel[self.universe_col].fillna(False).astype(bool).to_numpy()
+            u_s = self.panel[self.universe_col]
+            flag[self._rows, self._cols] = u_s.where(u_s.notna(), False).astype(bool).to_numpy()
             return flag & self.present
         return self._memo("__member", build)
 
@@ -227,9 +256,15 @@ class PanelView:
         return self._memo("__cap", build)
 
     def _weights(self) -> np.ndarray:
-        """Yesterday's capitalization of yesterday's members: the weights of today's averages."""
+        """Yesterday's capitalization of yesterday's members: the weights of today's averages (carried across <=3 missing bars)."""
         def build() -> np.ndarray:
-            w = lagged(np.where(self.member, self.cap, np.nan), 1)
+            raw = np.where(self.member, self.cap, np.nan)
+            for _ in range(3):
+                missing = ~np.isfinite(raw)
+                if not missing.any():
+                    break
+                raw = np.where(missing, lagged(raw, 1), raw)
+            w = lagged(raw, 1)
             return np.where(np.isfinite(w), w, 0.0)
         return self._memo("__weights", build)
 
@@ -267,10 +302,16 @@ class PanelView:
         """
         def build() -> np.ndarray:
             flag = np.zeros(self.shape)
-            if "sic" in self.panel.columns:
+            has_sic = "sic" in self.panel.columns
+            has_ind = self.industry_col in self.panel.columns
+            if has_sic:
                 code = pd.to_numeric(self.panel["sic"], errors="coerce").to_numpy(dtype=float)
-                flag[self._rows, self._cols] = (code >= 6000.0) & (code <= 6999.0)
-            elif self.industry_col in self.panel.columns:
+                is_fin = (code >= 6000.0) & (code <= 6999.0)
+                if has_ind:
+                    label = self.panel[self.industry_col].astype(str).str.strip().str.lower()
+                    is_fin = np.where(np.isfinite(code), is_fin, label.isin(FINANCIAL_LABELS).to_numpy())
+                flag[self._rows, self._cols] = is_fin
+            elif has_ind:
                 label = self.panel[self.industry_col].astype(str).str.strip().str.lower()
                 flag[self._rows, self._cols] = label.isin(FINANCIAL_LABELS).to_numpy()
             return flag

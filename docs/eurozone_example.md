@@ -148,3 +148,21 @@ tax = TransactionTaxModel(market.transaction_tax)         # add it to a Composit
 
 A market of your own is `dataclasses.replace(EUROZONE_LARGE_CAP, key="my-market", tickers=(...))`
 or a new `EquityMarket(...)`; pass it as `market=` to `run_end_to_end_yfinance_showcase`.
+
+## Eurozone daily alpha forecasting and FTT-aware portfolio construction
+
+`examples/daily_alpha_forecast_and_portfolio.py --market eurozone` extends the Eurozone setup to the full 71-factor `EQUITY_FACTORS` catalogue, the fundamental `FactorRiskModel` (with simultaneous industry and country factors and `max_stale_bars=3` holiday carry), calibrated `%` return forecasts, and FTT-aware portfolio optimization:
+
+```bash
+# Live EURO STOXX 50 daily forecast & €250,000 benchmark-relative portfolio + EUR order blotter
+python examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000
+
+# Offline deterministic smoke run over simulated Eurozone exchange holidays
+python examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offline
+```
+
+Key Eurozone-specific mechanisms used by the forecasting & portfolio runner:
+
+- **34-field IFRS multi-statement fundamentals (`fetch_yahoo_pit_fundamentals`)**: supports both 4-quarter and 2-period semi-annual IFRS interim TTM flows (90-day interim lag, 120-day annual lag), normalizes Yahoo's negative cash outflows (`capex`, `dividends_paid`, `buybacks`, `debt_repaid`) to positive magnitudes, and translates non-EUR statements (`ABI.BR`, `ARGX.BR`, `PRX.AS`, `TTE.PA`, plus any live foreign-currency reporter) under **IAS 21** (period-end FX for balance-sheet instants, trailing period-average FX for income/cash-flow flows).
+- **Asymmetric European FTT in conic & dynamic optimization**: `ConstrainedMeanVarianceOptimizer` and `GarleanuPedersenOptimizer` charge `buy_cost = commission + half_spread + FTT` (40 bps France, 20 bps Italy & Spain) on share purchases (`max(w - w_prev, 0)`) and `sell_cost = commission + half_spread` on sales (`max(w_prev - w, 0)`), amortized over the rebalance horizon, while enforcing simultaneous `groups={"sector": ..., "country": ...}` active bounds.
+- **Holiday position holding in backtests**: `BacktestEngine(..., holiday_hold_bars=3)` holds existing positions across single-exchange closures (such as Borsa Italiana on 15 August or Nasdaq Helsinki on 6 December) so closed-exchange stocks are never spuriously liquidated and re-purchased (avoiding double FTT charges).

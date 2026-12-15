@@ -15,5 +15,11 @@ from factorlab.portfolio.optimization.nco import NCO
 from factorlab.portfolio.optimization.cvar import CVaROptimizer
 from factorlab.portfolio.optimization.cdar import CDaROptimizer
 from factorlab.portfolio.optimization.black_litterman import BlackLittermanOptimizer
+from factorlab.portfolio.optimization.garleanu_pedersen import GarleanuPedersenOptimizer
 
-__all__ = ['PortfolioOptimizerBase', 'PortfolioOptimizer', 'EqualWeighted', 'InverseVolatility', 'InverseVariance', 'SignalWeighted', 'MinVolOptimizer', 'RiskParity', 'MaxDiversification', 'MeanVarianceOptimizer', 'ConstrainedMeanVarianceOptimizer', 'BlackLittermanOptimizer', 'HRP', 'HERC', 'NCO', 'CVaROptimizer', 'CDaROptimizer']
+__all__ = [
+    'PortfolioOptimizerBase', 'PortfolioOptimizer', 'EqualWeighted', 'InverseVolatility', 'InverseVariance',
+    'SignalWeighted', 'MinVolOptimizer', 'RiskParity', 'MaxDiversification', 'MeanVarianceOptimizer',
+    'ConstrainedMeanVarianceOptimizer', 'GarleanuPedersenOptimizer', 'BlackLittermanOptimizer',
+    'HRP', 'HERC', 'NCO', 'CVaROptimizer', 'CDaROptimizer',
+]

@@ -15,7 +15,7 @@ from typing import Optional
 
 import numpy as np
 
-from factorlab.factors.library.equity._wide import PanelView, cs_zscore, lagged, ratio
+from factorlab.factors.library.equity._wide import PanelView, cs_zscore, lagged, ratio, window_sum
 
 __all__ = [
     "book_to_price", "earnings_yield", "gross_profitability", "operating_profitability", "cash_operating_profitability", "return_on_equity",
@@ -23,6 +23,7 @@ __all__ = [
     "net_operating_assets", "piotroski_f", "cash_flow_yield", "free_cash_flow_yield", "sales_to_price",
     "ebitda_to_ev", "intangible_value", "rd_to_market", "operating_leverage", "profit_growth", "quality",
     "earnings_surprise", "revenue_surprise",
+    "cash_conversion_momentum", "margin_turnover_acceleration", "stakeholder_payout_yield",
 ]
 
 YEAR = 252
@@ -30,6 +31,11 @@ YEAR = 252
 
 def _zero(a: np.ndarray) -> np.ndarray:
     return np.nan_to_num(a, nan=0.0)
+
+
+def _outflow(a: np.ndarray) -> np.ndarray:
+    """Magnitude of a cash outflow column (handles both SEC positive and Yahoo negative cash-outflow conventions)."""
+    return np.abs(a)
 
 
 def _gross_profit(v: PanelView) -> np.ndarray:
@@ -123,8 +129,8 @@ def _shares(v: PanelView) -> np.ndarray:
     """Shares outstanding on today's split basis: capitalization over the split-adjusted price."""
     if v.has("close_unadj", "split_factor"):
         price = ratio(v.wide("close_unadj"), v.wide("split_factor"))
-    elif v.has("adj_close"):
-        price = v.price                      # total-return price: dividends bias the growth by the yield
+    elif v.has("close_unadj") and not v.has("splits"):
+        price = v.wide("close_unadj")
     else:
         price = v.price
     return ratio(v.cap, price)
@@ -146,7 +152,9 @@ def _any_known(*arrays: np.ndarray) -> np.ndarray:
 
 def net_payout_yield(v: PanelView) -> np.ndarray:
     """Dividends plus repurchases minus share issuance over the year, over the capitalization (Boudoukh, Michaely, Richardson and Roberts 2007)."""
-    paid, bought, sold = v.optional("dividends_paid"), v.optional("buybacks"), v.optional("stock_issued")
+    paid = _outflow(v.optional("dividends_paid"))
+    bought = _outflow(v.optional("buybacks"))
+    sold = _outflow(v.optional("stock_issued"))
     total = _zero(paid) + _zero(bought) - _zero(sold)
     return np.where(_any_known(paid, bought), ratio(total, v.cap), np.nan)
 
@@ -156,8 +164,11 @@ def net_external_financing(v: PanelView) -> np.ndarray:
     Cash raised from shareholders and lenders over the year, net of what was paid back, over total assets
     (Bradshaw, Richardson and Sloan 2006): firms that raise capital earn less.
     """
-    sold, bought, paid = v.optional("stock_issued"), v.optional("buybacks"), v.optional("dividends_paid")
-    borrowed, repaid = v.optional("debt_issued"), v.optional("debt_repaid")
+    sold = _outflow(v.optional("stock_issued"))
+    bought = _outflow(v.optional("buybacks"))
+    paid = _outflow(v.optional("dividends_paid"))
+    borrowed = _outflow(v.optional("debt_issued"))
+    repaid = _outflow(v.optional("debt_repaid"))
     total = _zero(sold) - _zero(bought) - _zero(paid) + _zero(borrowed) - _zero(repaid)
     return np.where(_any_known(sold, bought, paid, borrowed, repaid), ratio(total, v.wide("total_assets")), np.nan)
 
@@ -215,7 +226,7 @@ def cash_flow_yield(v: PanelView) -> np.ndarray:
 
 def free_cash_flow_yield(v: PanelView) -> np.ndarray:
     """Operating cash flow minus capital expenditure, over the capitalization."""
-    return ratio(v.wide("operating_cash_flow") - _zero(v.optional("capex")), v.cap)
+    return ratio(v.wide("operating_cash_flow") - _zero(_outflow(v.optional("capex"))), v.cap)
 
 
 def sales_to_price(v: PanelView) -> np.ndarray:
@@ -226,11 +237,11 @@ def sales_to_price(v: PanelView) -> np.ndarray:
 def ebitda_to_ev(v: PanelView) -> np.ndarray:
     """
     Operating income plus depreciation, over enterprise value (capitalization plus debt minus cash): the value
-    measure Loughran and Wellman (2011) find most reliable.
+    measure Loughran and Wellman (2011) find most reliable. Financial companies are left out.
     """
     ebitda = v.wide("operating_income") + _zero(v.optional("depreciation"))
     debt = _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt"))
-    return ratio(ebitda, v.cap + debt - _zero(v.optional("cash")))
+    return np.where(v.financial, np.nan, ratio(ebitda, v.cap + debt - _zero(v.optional("cash"))))
 
 
 def intangible_value(v: PanelView, depreciation: float = 0.20, growth: float = 0.10) -> np.ndarray:
@@ -239,7 +250,8 @@ def intangible_value(v: PanelView, depreciation: float = 0.20, growth: float = 0
     Papanikolaou 2022). Intangible capital is the stock of past selling, general, administrative and research
     spending, written off at ``depreciation`` a year and started at ``spending / (growth + depreciation)``.
     """
-    spending = v.optional("sga_expense") + _zero(v.optional("rd_expense"))
+    sga, rd = v.optional("sga_expense"), v.optional("rd_expense")
+    spending = np.where(_any_known(sga, rd), _zero(sga) + _zero(rd), np.nan)
     keep = (1.0 - depreciation) ** (1.0 / YEAR)
     top_up = (1.0 - keep) / depreciation          # daily steps that reproduce stock[y] = (1 - d) stock[y-1] + spending
     stock = np.full(v.shape[1], np.nan)
@@ -252,7 +264,7 @@ def intangible_value(v: PanelView, depreciation: float = 0.20, growth: float = 0
         stock = np.where(start, last / (growth + depreciation), stock * keep + _zero(last) * top_up)
         capital[t] = stock
     book = v.wide("book_equity") - _zero(v.optional("goodwill")) + capital
-    return ratio(book, v.cap)
+    return np.where(v.financial, np.nan, ratio(book, v.cap))
 
 
 def rd_to_market(v: PanelView) -> np.ndarray:
@@ -304,11 +316,10 @@ def quality(v: PanelView) -> np.ndarray:
 def _surprise(value: np.ndarray, period: np.ndarray, history: int = 8, min_history: int = 4,
               max_age: int = 100) -> np.ndarray:
     """
-    Standardized change of a trailing-twelve-month figure when a new quarter becomes known.
+    Standardized change of a trailing-twelve-month figure when a new period becomes known.
 
-    The change of a trailing-twelve-month sum from one quarter to the next is the quarter's figure minus the
-    same quarter a year before: the surprise against a seasonal random walk. It is divided by the standard
-    deviation of the stock's last ``history`` such changes and carried for ``max_age`` bars.
+    Supports quarterly (80..100d), consistent semi-annual (170..195d, Eurozone IFRS), and consistent annual
+    (350..380d) reporting cadences, while rejecting skipped quarters inside a quarterly series.
     """
     n_rows, n_assets = value.shape
     out = np.full(value.shape, np.nan)
@@ -319,11 +330,16 @@ def _surprise(value: np.ndarray, period: np.ndarray, history: int = 8, min_histo
         if len(new) == 0:
             continue
         gap = p[new] - p[new - 1]
-        change = np.where((gap >= 80) & (gap <= 100), x[new] - x[new - 1], np.nan)
+        prev_gap = np.r_[gap[0], gap[:-1]]
+        q_ok = (gap >= 80) & (gap <= 100)
+        sa_ok = (gap >= 170) & (gap <= 195) & (prev_gap >= 170) & (prev_gap <= 195)
+        ann_ok = (gap >= 350) & (gap <= 380) & (prev_gap >= 350) & (prev_gap <= 380)
+        change = np.where(q_ok | sa_ok | ann_ok, x[new] - x[new - 1], np.nan)
         for k, row in enumerate(new):
             past = change[max(0, k - history):k]
             past = past[np.isfinite(past)]
-            if not np.isfinite(change[k]) or len(past) < min_history:
+            eff_min = 2 if (sa_ok[k] or ann_ok[k]) else min_history
+            if not np.isfinite(change[k]) or len(past) < eff_min:
                 continue
             spread = past.std(ddof=1)
             if spread <= 0.0:
@@ -339,9 +355,6 @@ def earnings_surprise(v: PanelView, value_col: str = "net_income", period_col: O
     Standardized unexpected earnings (Foster, Olsen and Shevlin 1984; Bernard and Thomas 1989): the latest
     quarter's net income minus the same quarter a year before, over the standard deviation of the last eight
     such surprises. It needs ``<value_col>_fiscal_period``, the fiscal period end of each value.
-
-    The value appears when the quarterly report is filed, days or weeks after the earnings release, so this
-    is the drift that is left once the 10-Q is public.
     """
     period_col = period_col or f"{value_col}_fiscal_period"
     return _surprise(v.wide(value_col), v.wide(period_col), max_age=max_age)
@@ -350,3 +363,63 @@ def earnings_surprise(v: PanelView, value_col: str = "net_income", period_col: O
 def revenue_surprise(v: PanelView, max_age: int = 100) -> np.ndarray:
     """Standardized unexpected revenue (Jegadeesh and Livnat 2006), built like :func:`earnings_surprise`."""
     return _surprise(v.wide("revenue"), v.wide("revenue_fiscal_period"), max_age=max_age)
+
+
+# --------------------------------------------------------------------------------------------- novel fundamental factors
+def cash_conversion_momentum(v: PanelView) -> np.ndarray:
+    """
+    NEW (factorlab). Year-over-year acceleration in earnings cash conversion: the 1-year increase in
+    ``(operating_cash_flow - net_income) / total_assets``. While static accruals penalise the level of
+    non-cash earnings, improving cash conversion captures working-capital inflection points where accounting
+    profits begin converting into realized operating cash ahead of earnings revisions.
+    """
+    conv = ratio(v.wide("operating_cash_flow") - v.wide("net_income"), v.wide("total_assets"))
+    return conv - lagged(conv, YEAR)
+
+
+def margin_turnover_acceleration(v: PanelView) -> np.ndarray:
+    """
+    NEW (factorlab). DuPont operating acceleration: the equal-weighted cross-sectional z-score composite of
+    1-year operating margin expansion ``Delta(OperatingProfit / Revenue)`` and 1-year asset turnover
+    expansion ``Delta(Revenue / Assets)`` (financial companies excluded). Simultaneous margin and asset
+    efficiency expansion identifies genuine pricing power and operating leverage rather than cost deferral.
+    """
+    rev = v.wide("revenue")
+    assets = v.wide("total_assets")
+    op_margin = ratio(_operating_profit(v), rev)
+    turnover = np.where(v.financial, np.nan, ratio(rev, assets))
+    d_margin = op_margin - lagged(op_margin, YEAR)
+    d_turn = turnover - lagged(turnover, YEAR)
+    z_m = cs_zscore(d_margin, v.member)
+    z_t = cs_zscore(d_turn, v.member)
+    both = np.isfinite(z_m) & np.isfinite(z_t)
+    return np.where(both, 0.5 * (z_m + z_t), np.nan)
+
+
+def stakeholder_payout_yield(v: PanelView) -> np.ndarray:
+    """
+    NEW (factorlab). Total claim-holder cash return yield designed for both US quarterly and European
+    semi-annual IFRS reporters: trailing 252-bar dividend yield (from daily corporate actions when available,
+    avoiding statement publication lag, else ``dividends_paid / mkt_cap``) minus 1-year split-adjusted log
+    share issuance minus 1-year net debt expansion ``Delta(Debt - Cash) / mkt_cap``.
+    """
+    if v.has("dividends"):
+        raw_div = np.where(v.present, np.nan_to_num(v.wide("dividends"), nan=0.0), np.nan)
+        if v.has("close_unadj", "split_factor"):
+            split_px = ratio(v.wide("close_unadj"), v.wide("split_factor"))
+        else:
+            split_px = v.price
+        div_sum, div_cnt = window_sum(raw_div, YEAR)
+        div_yield = np.where(div_cnt >= int(0.7 * YEAR), ratio(div_sum, split_px), np.nan)
+    else:
+        div_yield = ratio(_outflow(v.optional("dividends_paid")), v.cap)
+    div_fallback = ratio(_outflow(v.optional("dividends_paid")), v.cap)
+    div_yield = np.where(np.isfinite(div_yield), div_yield, _zero(div_fallback))
+
+    issuance = net_stock_issuance(v)
+    assets = v.wide("total_assets")
+    has_lag_assets = np.isfinite(lagged(assets, YEAR))
+    debt = _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt"))
+    net_debt = debt - _zero(v.optional("cash"))
+    d_net_debt_yield = np.where(has_lag_assets, ratio(net_debt - lagged(net_debt, YEAR), v.cap), 0.0)
+    return np.where(np.isfinite(issuance) & has_lag_assets, _zero(div_yield) - issuance - _zero(d_net_debt_yield), np.nan)

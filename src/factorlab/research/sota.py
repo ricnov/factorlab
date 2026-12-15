@@ -548,6 +548,7 @@ def romano_wolf_stepdown(
     block_mean_len: int = 10,
     ann_factor: int = 252,
     random_state: int = 42,
+    allow_missing: bool = False,
 ) -> pd.DataFrame:
     """
     Romano & Wolf (2005, 2016) Studentized Stationary Block-Bootstrap Stepdown FWER Multiple-Testing
@@ -563,34 +564,64 @@ def romano_wolf_stepdown(
     if int(block_mean_len) < 1:
         raise ValueError(f"block_mean_len must be >= 1, got {block_mean_len}.")
 
-    clean = returns_matrix.sort_index().astype(float).replace([np.inf, -np.inf], np.nan).dropna(how="any")
+    base = returns_matrix.sort_index().astype(float).replace([np.inf, -np.inf], np.nan)
+    if allow_missing:
+        clean = base.dropna(how="all")
+        keep_cols = clean.notna().sum(axis=0) >= 8
+        clean = clean.loc[:, keep_cols]
+    else:
+        clean = base.dropna(how="any")
     t_obs, m_strats = clean.shape
     if t_obs < 8 or m_strats < 1:
         raise ValueError(f"Need >= 8 aligned rows and >= 1 strategy for Romano-Wolf stepdown, got {clean.shape}.")
 
     mat = clean.to_numpy(dtype=float)
+    has_na = bool(np.isnan(mat).any())
     sqrt_ann = np.sqrt(float(ann_factor))
     eps_tol = 64.0 * float(np.finfo(float).eps)
 
     def _sr_and_se(x_mat: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        n_t = x_mat.shape[0]
-        max_abs = np.max(np.abs(x_mat), axis=0)
-        ptp = np.ptp(x_mat, axis=0)
-        non_const = (max_abs > 0.0) & (ptp > eps_tol * max_abs)
-        mu = np.mean(x_mat, axis=0)
-        xc = np.where(non_const[None, :], x_mat - mu[None, :], 0.0)
-        var = np.sum(xc * xc, axis=0) / float(max(n_t - 1, 1))
+        if not has_na:
+            n_t = x_mat.shape[0]
+            max_abs = np.max(np.abs(x_mat), axis=0)
+            ptp = np.ptp(x_mat, axis=0)
+            non_const = (max_abs > 0.0) & (ptp > eps_tol * max_abs)
+            mu = np.mean(x_mat, axis=0)
+            xc = np.where(non_const[None, :], x_mat - mu[None, :], 0.0)
+            var = np.sum(xc * xc, axis=0) / float(max(n_t - 1, 1))
+            sd = np.sqrt(np.maximum(var, 0.0))
+            active = non_const & (sd > 0.0)
+            safe_sd = np.where(active, sd, 1.0)
+            sr_per = np.where(active, mu / safe_sd, 0.0)
+            sr_ann = sr_per * sqrt_ann
+            z = np.where(active[None, :], xc / safe_sd[None, :], 0.0)
+            skew = np.where(active, np.mean(z ** 3, axis=0), 0.0)
+            kurt = np.where(active, np.mean(z ** 4, axis=0), 3.0)
+            se_var = np.maximum(1.0 - skew * sr_per + 0.25 * (kurt - 1.0) * (sr_per ** 2), 1e-6) / float(max(n_t - 1, 1))
+            se_ann = np.sqrt(se_var) * sqrt_ann
+            return sr_ann, np.maximum(se_ann, 1e-8)
+
+        fin = np.isfinite(x_mat)
+        n_col = fin.sum(axis=0).astype(float)
+        n_safe = np.maximum(n_col, 1.0)
+        x0 = np.where(fin, x_mat, 0.0)
+        max_abs = np.max(np.abs(x0), axis=0)
+        x_hi = np.max(np.where(fin, x_mat, -np.inf), axis=0)
+        x_lo = np.min(np.where(fin, x_mat, np.inf), axis=0)
+        ptp = np.where(n_col >= 2.0, x_hi - x_lo, 0.0)
+        non_const = (n_col >= 3.0) & (max_abs > 0.0) & (ptp > eps_tol * max_abs)
+        mu = x0.sum(axis=0) / n_safe
+        xc = np.where(fin & non_const[None, :], x_mat - mu[None, :], 0.0)
+        var = np.sum(xc * xc, axis=0) / np.maximum(n_col - 1.0, 1.0)
         sd = np.sqrt(np.maximum(var, 0.0))
         active = non_const & (sd > 0.0)
         safe_sd = np.where(active, sd, 1.0)
         sr_per = np.where(active, mu / safe_sd, 0.0)
         sr_ann = sr_per * sqrt_ann
-
-        z = np.where(active[None, :], xc / safe_sd[None, :], 0.0)
-        skew = np.where(active, np.mean(z ** 3, axis=0), 0.0)
-        kurt = np.where(active, np.mean(z ** 4, axis=0), 3.0)
-        # Mertens (2002) / Bailey & Lopez de Prado (2012) non-normal annualized SR standard error
-        se_var = np.maximum(1.0 - skew * sr_per + 0.25 * (kurt - 1.0) * (sr_per ** 2), 1e-6) / float(max(n_t - 1, 1))
+        z = np.where(fin & active[None, :], xc / safe_sd[None, :], 0.0)
+        skew = np.where(active, (z ** 3).sum(axis=0) / n_safe, 0.0)
+        kurt = np.where(active, (z ** 4).sum(axis=0) / n_safe, 3.0)
+        se_var = np.maximum(1.0 - skew * sr_per + 0.25 * (kurt - 1.0) * (sr_per ** 2), 1e-6) / np.maximum(n_col - 1.0, 1.0)
         se_ann = np.sqrt(se_var) * sqrt_ann
         return sr_ann, np.maximum(se_ann, 1e-8)
 

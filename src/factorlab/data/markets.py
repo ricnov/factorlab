@@ -45,6 +45,7 @@ import pandas as pd
 __all__ = [
     "EquityMarket",
     "US_LARGE_CAP",
+    "US_SECTOR_LEADERS_50",
     "EUROZONE_LARGE_CAP",
     "EUROZONE_EXCHANGES",
     "MARKETS",
@@ -202,7 +203,7 @@ class EquityMarket:
         suffix = str(ticker).rsplit(".", 1)[-1] if "." in str(ticker) else ""
         if suffix in self.exchanges:
             return self.exchanges[suffix][1]
-        return "United States" if self.key == "us" else "Unknown"
+        return "United States" if self.key.startswith("us") else "Unknown"
 
     def sector_of(self, ticker: str) -> str:
         """Sector of a ticker ("Unknown" when it is not in the definition)."""
@@ -294,6 +295,97 @@ US_LARGE_CAP = EquityMarket(
     interim_filing_lag_days=60,
     short_borrow_rate=0.0040,
     members_source="20 large US companies picked by hand across sectors",
+    lead_ticker="AAPL",
+)
+
+
+_US_50_MEMBERS: Tuple[Tuple[str, str, str], ...] = (
+    # Information Technology (8)
+    ("AAPL", "Apple", "Tech"),
+    ("MSFT", "Microsoft", "Tech"),
+    ("NVDA", "NVIDIA", "Tech"),
+    ("AVGO", "Broadcom", "Tech"),
+    ("ORCL", "Oracle", "Tech"),
+    ("CRM", "Salesforce", "Tech"),
+    ("ADBE", "Adobe", "Tech"),
+    ("TXN", "Texas Instruments", "Tech"),
+    # Financials (7)
+    ("JPM", "JPMorgan Chase", "Financials"),
+    ("GS", "Goldman Sachs", "Financials"),
+    ("BAC", "Bank of America", "Financials"),
+    ("BRK-B", "Berkshire Hathaway", "Financials"),
+    ("MS", "Morgan Stanley", "Financials"),
+    ("BLK", "BlackRock", "Financials"),
+    ("SPGI", "S&P Global", "Financials"),
+    # Health Care (6)
+    ("UNH", "UnitedHealth Group", "HealthCare"),
+    ("JNJ", "Johnson & Johnson", "HealthCare"),
+    ("LLY", "Eli Lilly", "HealthCare"),
+    ("ABBV", "AbbVie", "HealthCare"),
+    ("MRK", "Merck & Co.", "HealthCare"),
+    ("TMO", "Thermo Fisher Scientific", "HealthCare"),
+    # Consumer Discretionary (5)
+    ("AMZN", "Amazon.com", "ConsDisc"),
+    ("HD", "Home Depot", "ConsDisc"),
+    ("MCD", "McDonald's", "ConsDisc"),
+    ("LOW", "Lowe's", "ConsDisc"),
+    ("NKE", "Nike", "ConsDisc"),
+    # Consumer Staples (5)
+    ("PG", "Procter & Gamble", "ConsStaples"),
+    ("KO", "Coca-Cola", "ConsStaples"),
+    ("PEP", "PepsiCo", "ConsStaples"),
+    ("COST", "Costco Wholesale", "ConsStaples"),
+    ("WMT", "Walmart", "ConsStaples"),
+    # Industrials (5)
+    ("CAT", "Caterpillar", "Industrials"),
+    ("HON", "Honeywell", "Industrials"),
+    ("GE", "GE Aerospace", "Industrials"),
+    ("UNP", "Union Pacific", "Industrials"),
+    ("DE", "Deere & Co.", "Industrials"),
+    # Energy (4)
+    ("XOM", "Exxon Mobil", "Energy"),
+    ("CVX", "Chevron", "Energy"),
+    ("COP", "ConocoPhillips", "Energy"),
+    ("SLB", "SLB", "Energy"),
+    # Communication Services (4)
+    ("GOOGL", "Alphabet", "CommSvcs"),
+    ("META", "Meta Platforms", "CommSvcs"),
+    ("NFLX", "Netflix", "CommSvcs"),
+    ("DIS", "Walt Disney", "CommSvcs"),
+    # Utilities (2)
+    ("NEE", "NextEra Energy", "Utilities"),
+    ("DUK", "Duke Energy", "Utilities"),
+    # Materials (2)
+    ("LIN", "Linde", "Materials"),
+    ("SHW", "Sherwin-Williams", "Materials"),
+    # Real Estate (2)
+    ("PLD", "Prologis", "RealEstate"),
+    ("AMT", "American Tower", "RealEstate"),
+)
+
+US_SECTOR_LEADERS_50 = EquityMarket(
+    key="us_50",
+    name="US sector leaders (50 large caps across 11 GICS sectors)",
+    region="US",
+    currency="USD",
+    currency_symbol="$",
+    tickers=tuple(t for t, _, _ in _US_50_MEMBERS),
+    sectors={t: s for t, _, s in _US_50_MEMBERS},
+    names={t: n for t, n, _ in _US_50_MEMBERS},
+    benchmark="SPY",
+    benchmark_label="SPY",
+    style_legs=dict(US_LARGE_CAP.style_legs),
+    risk_free="yahoo",
+    risk_free_ticker="^IRX",
+    risk_free_label="13-week US Treasury bill (^IRX)",
+    risk_free_floor=0.0,
+    risk_free_default=0.04,
+    edgar=True,
+    annual_filing_lag_days=60,
+    interim_filing_lag_days=60,
+    short_borrow_rate=0.0040,
+    members_as_of="2026-12-14",
+    members_source="50 liquid US large-cap sector leaders across all 11 GICS sectors",
     lead_ticker="AAPL",
 )
 
@@ -405,7 +497,15 @@ EUROZONE_LARGE_CAP = EquityMarket(
     interim_filing_lag_days=90,               # half-year report within three months
     # Accounts stated in US dollars (Yahoo's financialCurrency, checked 13 December 2026).
     reporting_currency={"ABI.BR": "USD", "ARGX.BR": "USD", "PRX.AS": "USD", "TTE.PA": "USD"},
-    fx_tickers={"USD": "EURUSD=X", "GBP": "EURGBP=X", "CHF": "EURCHF=X"},
+    fx_tickers={
+        "USD": "EURUSD=X",
+        "GBP": "EURGBP=X",
+        "CHF": "EURCHF=X",
+        "DKK": "EURDKK=X",
+        "SEK": "EURSEK=X",
+        "NOK": "EURNOK=X",
+        "CAD": "EURCAD=X",
+    },
     calendar_min_share=0.75,
     transaction_tax=_EUROZONE_TAX,
     short_borrow_rate=0.0040,
@@ -415,17 +515,19 @@ EUROZONE_LARGE_CAP = EquityMarket(
     lead_ticker="ASML.AS",
 )
 
-#: The markets known by key.
+#: The primary markets known by key.
 MARKETS: Mapping[str, EquityMarket] = MappingProxyType({m.key: m for m in (US_LARGE_CAP, EUROZONE_LARGE_CAP)})
 
 
 def get_market(market: Union[str, EquityMarket, None]) -> EquityMarket:
-    """Resolve a key ("us", "eurozone"), pass a definition through, and default to the US."""
+    """Resolve a key ("us", "us_50", "eurozone"), pass a definition through, and default to the US."""
     if market is None:
         return US_LARGE_CAP
     if isinstance(market, EquityMarket):
         return market
     key = str(market).strip().lower()
+    if key in {"us_50", "us50", "us_sector_leaders_50"}:
+        return US_SECTOR_LEADERS_50
     aliases = {"usa": "us", "united states": "us", "euro": "eurozone", "eu": "eurozone", "emu": "eurozone", "euro area": "eurozone"}
     key = aliases.get(key, key)
     if key not in MARKETS:

@@ -222,6 +222,7 @@ def fetch_delisting_aware_prices(
         warnings.warn(f"The first price source returned nothing ({exc}); continuing with the fallback sources.",
                       UserWarning, stacklevel=2)
         base, first_source = _empty_panel(), "yahoo" if primary is None else "primary"
+    base_splits = list(base.attrs.get("split_events") or ())
     base = base.reindex(columns=PRICE_COLUMNS)
     base, _ = keep_needed_security(base, windows, max_gap_days=max_gap_days)
     mismatches: Dict[str, Any] = {}
@@ -230,6 +231,7 @@ def fetch_delisting_aware_prices(
         if mismatches:
             base = base[~base.index.get_level_values(1).isin(set(mismatches))]
     pieces: List[Tuple[str, pd.DataFrame]] = [(first_source, base)] if len(base) else []
+    source_splits: Dict[str, list] = {first_source: base_splits} if base_splits else {}
     sources: Dict[str, str] = {t: first_source for t in _found(base)}
     days = pd.bdate_range(first, last)
     share = _needed_day_share(base, windows, days)
@@ -248,6 +250,9 @@ def fetch_delisting_aware_prices(
         offered = _needed_day_share(extra, windows, days)
         taken = {t for t in _found(extra) if t not in sources or offered.get(t, 0.0) > share.get(t, 0.0)}
         if taken:
+            extra_splits = list(extra.attrs.get("split_events") or ())
+            if extra_splits:
+                source_splits.setdefault(name, []).extend(extra_splits)
             pieces.append((name, extra[extra.index.get_level_values(1).isin(taken)]))
             sources.update({t: name for t in taken})
             share.update({t: offered.get(t, 0.0) for t in taken})
@@ -316,6 +321,14 @@ def fetch_delisting_aware_prices(
     counts["missing"] = len(missing)
     panel.attrs = {}
     set_split_events(panel)
+    merged_splits = list(panel.attrs.get("split_events") or ())
+    for src_name, ev_list in source_splits.items():
+        for ev in ev_list:
+            if len(ev) == 3 and sources.get(str(ev[1])) == src_name:
+                merged_splits.append((str(ev[0]), str(ev[1]), float(ev[2])))
+    if merged_splits:
+        deduped = sorted({(d, t, r) for d, t, r in merged_splits})
+        panel.attrs["split_events"] = SharedList(deduped)
     panel.attrs["price_sources"] = SharedDict(sources)
     panel.attrs["source_counts"] = SharedDict(counts)
     panel.attrs["missing_tickers"] = SharedList(missing)

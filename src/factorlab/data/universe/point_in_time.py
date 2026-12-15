@@ -274,14 +274,16 @@ class PointInTimeUniverse:
         open_end: Dict[str, pd.Timestamp] = {str(alias.get(str(i), str(i))): pd.NaT for i in current_members}
         rows: List[Tuple[str, pd.Timestamp, pd.Timestamp]] = []
         notes: List[str] = []
-        for date, added_raw, removed_raw in log.itertuples(index=False, name=None):
-            added, removed = _clean(added_raw), _clean(removed_raw)
-            if added is not None:
+        for date, day_rows in log.groupby("date", sort=False):
+            added_day = [a for a in (_clean(x) for x in day_rows["added"]) if a is not None]
+            removed_day = [r for r in (_clean(x) for x in day_rows["removed"]) if r is not None]
+            cancelled = set(added_day) & set(removed_day)
+            for added in dict.fromkeys(a for a in added_day if a not in cancelled):
                 if added in open_end:
                     rows.append((added, date, open_end.pop(added)))
                 else:
                     notes.append(f"{date.date()}: '{added}' was added but is not a member afterwards (renamed ticker?); skipped.")
-            if removed is not None:
+            for removed in dict.fromkeys(r for r in removed_day if r not in cancelled):
                 if removed in open_end:
                     notes.append(f"{date.date()}: '{removed}' was removed but is still a member afterwards; skipped.")
                 else:

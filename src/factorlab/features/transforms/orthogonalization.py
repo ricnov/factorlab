@@ -137,7 +137,7 @@ class Orthogonalize(BaseTransform):
                 arr = grp[self._cols].to_numpy(dtype=float)
                 res = np.full_like(arr, np.nan, dtype=float)
                 valid = np.all(np.isfinite(arr), axis=1)
-                if int(valid.sum()) > len(self._cols):
+                if int(valid.sum()) >= 2:
                     mu_d, s_d = self._fit_matrix(arr[valid], self.preserve_variance)
                     orth_v = (arr[valid] - mu_d) @ s_d
                     res[valid] = orth_v if self.demean else (orth_v + mu_d)

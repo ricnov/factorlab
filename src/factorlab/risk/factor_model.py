@@ -417,6 +417,7 @@ class FactorRiskModel:
         min_history: Optional[int] = None,
         ann_factor: int = 252,
         country_col: Optional[str] = None,
+        max_stale_bars: int = 0,
     ):
         self.style_factors = [str(c) for c in style_factors]
         if len(set(self.style_factors)) != len(self.style_factors):
@@ -431,6 +432,8 @@ class FactorRiskModel:
             raise ValueError("regression_weights='sqrt_cap' needs weight_col.")
         if int(exposure_lag) < 0:
             raise ValueError("exposure_lag must be >= 0.")
+        if int(max_stale_bars) < 0:
+            raise ValueError("max_stale_bars must be >= 0.")
         for name, value in (("vol_half_life", vol_half_life), ("corr_half_life", corr_half_life),
                             ("specific_half_life", specific_half_life)):
             if not float(value) > 0.0:
@@ -486,6 +489,7 @@ class FactorRiskModel:
         self.min_assets = None if min_assets is None else int(min_assets)
         self.min_history = None if min_history is None else int(min_history)
         self.ann_factor = int(ann_factor)
+        self.max_stale_bars = int(max_stale_bars)
         self._fitted = False
 
     # ------------------------------------------------------------------------------------------ data
@@ -517,26 +521,46 @@ class FactorRiskModel:
             out[di, ai] = values
             return out
 
-        d.present = wide(True, fill=False, dtype=bool)
+        def carry_stale(arr: np.ndarray, present_mask: np.ndarray, limit: int) -> np.ndarray:
+            if limit <= 0:
+                return arr
+            out = arr.copy()
+            age = np.full(N, limit + 1, dtype=np.int32)
+            for t in range(T):
+                here = present_mask[t]
+                age = np.where(here, 0, age + 1)
+                fill_mask = (~here) & (age <= limit)
+                if t > 0 and fill_mask.any():
+                    out[t, fill_mask] = out[t - 1, fill_mask]
+            return out
+
+        raw_present = wide(True, fill=False, dtype=bool)
+        stale_limit = self.max_stale_bars
+        d.present = carry_stale(raw_present, raw_present, stale_limit) if stale_limit > 0 else raw_present
         if has_ret:
             ret = wide(pd.to_numeric(panel[self.return_col], errors="coerce").to_numpy(dtype=float))
         else:
             px = wide(pd.to_numeric(panel[self.price_col], errors="coerce").to_numpy(dtype=float))
             px = np.where(px > 0.0, px, np.nan)
+            px_prev = carry_stale(px, np.isfinite(px), stale_limit) if stale_limit > 0 else px
             ret = np.full((T, N), np.nan)
-            ret[1:] = px[1:] / px[:-1] - 1.0
+            ret[1:] = np.where(np.isfinite(px[1:]), px[1:] / px_prev[:-1] - 1.0, np.nan)
         d.ret = np.where(np.isfinite(ret), ret, np.nan)
 
         if self.universe_col is not None:
             flag = panel[self.universe_col]
             flag = flag.where(flag.notna(), False).astype(bool).to_numpy()
             d.univ = wide(flag, fill=False, dtype=bool)
+            if stale_limit > 0:
+                d.univ = carry_stale(d.univ, raw_present, stale_limit)
         else:
             d.univ = d.present.copy()
 
         if self.weight_col is not None:
             cap = wide(pd.to_numeric(panel[self.weight_col], errors="coerce").to_numpy(dtype=float))
             d.cap = np.where(np.isfinite(cap) & (cap > 0.0), cap, np.nan)
+            if stale_limit > 0:
+                d.cap = carry_stale(d.cap, raw_present, stale_limit)
 
         for kind, column in (("industry", self.industry_col), ("country", self.country_col)):
             if column is None:
@@ -545,7 +569,10 @@ class FactorRiskModel:
             labels = [str(c) for c in cat.categories]
             if len(set(labels)) != len(labels):
                 raise ValueError(f"{kind.capitalize()} labels are not unique once converted to text.")
-            d.groups.append(_Group(kind, column, labels, wide(np.asarray(cat.codes, dtype=np.int32), fill=-1, dtype=np.int32)))
+            codes = wide(np.asarray(cat.codes, dtype=np.int32), fill=-1, dtype=np.int32)
+            if stale_limit > 0:
+                codes = carry_stale(codes, raw_present, stale_limit)
+            d.groups.append(_Group(kind, column, labels, codes))
 
         Ks = len(self.style_factors)
         if Ks:
@@ -555,6 +582,8 @@ class FactorRiskModel:
             members = np.maximum(d.univ.sum(axis=1), 1)
             for k, col in enumerate(self.style_factors):
                 raw = wide(pd.to_numeric(panel[col], errors="coerce").to_numpy(dtype=float))
+                if stale_limit > 0:
+                    raw = carry_stale(raw, raw_present, stale_limit)
                 if self.standardize:
                     z, active = _standardize(raw, d.univ, d.cap, self.exposure_clip)
                 else:
@@ -622,9 +651,10 @@ class FactorRiskModel:
         X = np.hstack(blocks)
         k = X.shape[1]
 
-        C: Optional[np.ndarray] = None
+        Q: Optional[np.ndarray] = None
         if constrained:
-            # sum_j share_j f_j = 0 within each group: express its largest member through the others
+            # sum_j share_j f_j = 0 within each group: express its largest member through the others,
+            # then QR-orthonormalize the nullspace basis so minimum-norm collinear fallbacks are reference-invariant.
             drops = [pos[int(np.argmax(share))] for pos, share in constrained]
             keep = [i for i in range(k) if i not in drops]
             C = np.zeros((k, len(keep)))
@@ -634,18 +664,21 @@ class FactorRiskModel:
                 for j, member in enumerate(pos):
                     if j != last:
                         C[drop, keep.index(member)] = -share[j] / share[last]
+            Q, _ = np.linalg.qr(C, mode="reduced") if C.shape[1] > 0 else (C, None)
 
         sw = np.sqrt(w / w.mean())
-        A = (X @ C if C is not None else X) * sw[:, None]
+        A = (X @ Q if Q is not None else X) * sw[:, None]
+        if A.shape[1] == 0:
+            return X, np.asarray(cols, dtype=int), np.zeros((k, n))
         gram = A.T @ A
         scale = np.sqrt(np.maximum(np.diag(gram), 1e-300))
         eig = np.linalg.eigvalsh(gram / np.outer(scale, scale))
         if eig[0] > 1e-10 * eig[-1]:
             Pg = np.linalg.solve(gram, A.T)
-        else:  # collinear exposures: minimum-norm solution
+        else:  # collinear exposures: minimum-norm solution in ||f||_2 via orthonormal nullspace basis Q
             Pg = np.linalg.pinv(A)
         Pg = Pg * sw[None, :]
-        P = C @ Pg if C is not None else Pg
+        P = Q @ Pg if Q is not None else Pg
         return X, np.asarray(cols, dtype=int), P
 
     def _regress(self, d: _Data, mode: str, spec_var: Optional[np.ndarray], want_err: bool) -> Dict[str, Any]:
@@ -670,7 +703,8 @@ class FactorRiskModel:
             idx = np.flatnonzero(est)
             w = w_all[idx]
             X, cols, P = self._cross_section(d, s, idx, w)
-            if n <= X.shape[1]:
+            n_free = max(1, X.shape[1] - self._n_constraints)
+            if n <= n_free:
                 continue
             y_raw = r[idx]
             y = y_raw
@@ -691,7 +725,8 @@ class FactorRiskModel:
             tss = float(np.sum(wn * (y - ybar) ** 2))
             rss = float(np.sum(wn * fit_res ** 2))
             R2[t] = 1.0 - rss / tss if tss > 0.0 else np.nan
-            dof = n - len(cols) + self._n_constraints
+            eff_rank = int(round(float(H[t, idx].sum())))
+            dof = n - max(eff_rank, 1)
             if dof > 0:
                 var_f = (rss / dof) * np.einsum("ki,ki->k", P / wn[None, :], P)
                 with np.errstate(divide="ignore", invalid="ignore"):
@@ -769,7 +804,7 @@ class FactorRiskModel:
             count[t] = nobs
 
         # Blend short histories with the typical variance of assets of the same size, then shrink each
-        # volatility towards the mean of its size group (deciles of capitalization when it is known).
+        # volatility towards the mean of its size group (deciles of capitalization inside the estimation universe).
         pre = np.full((T, N), np.nan)
         q = self.specific_shrinkage
         for t in range(T):
@@ -780,19 +815,37 @@ class FactorRiskModel:
             sel = np.flatnonzero(d.avail[t])
             if len(sel) == 0 or not fin[sel].any():
                 continue
+            in_u = d.univ[t, sel]
+            all_in_u = bool(in_u.all())
             grp = np.zeros(len(sel), dtype=int)
             wgt = np.ones(len(sel))
             if d.cap is not None and len(sel) >= 20:
                 size = d.cap[t, sel]
                 known = np.isfinite(size)
-                if known.sum() >= 20:
+                if all_in_u and known.sum() >= 20:
+                    size = np.where(known, size, np.median(size[known]))
+                    rank = np.argsort(np.argsort(size, kind="mergesort"), kind="mergesort")
+                    grp = np.minimum((10 * rank) // len(sel), 9)
+                    wgt = size
+                elif (known & in_u).sum() >= 20:
+                    ref_sizes = np.sort(size[known & in_u])
+                    size = np.where(known, size, np.median(ref_sizes))
+                    cuts = np.quantile(ref_sizes, np.linspace(0.1, 0.9, 9))
+                    grp = np.searchsorted(cuts, size, side="right")
+                    wgt = size
+                elif known.sum() >= 20:
                     size = np.where(known, size, np.median(size[known]))
                     rank = np.argsort(np.argsort(size, kind="mergesort"), kind="mergesort")
                     grp = np.minimum((10 * rank) // len(sel), 9)
                     wgt = size
             vs, fs = v[sel], fin[sel]
             full = fs & (count[t, sel] >= self.specific_min_obs)
-            base = full if full.sum() >= 5 else fs
+            if not all_in_u and (full & in_u).sum() >= 5:
+                base = full & in_u
+            elif not all_in_u and (fs & in_u).sum() >= 5:
+                base = fs & in_u
+            else:
+                base = full if full.sum() >= 5 else fs
             overall = float(np.median(vs[base]))
             struct = np.full(len(sel), overall)
             for g in np.unique(grp):
@@ -801,13 +854,16 @@ class FactorRiskModel:
                     struct[grp == g] = float(np.median(vs[in_g]))
             gamma = np.clip(count[t, sel] / float(self.specific_min_obs), 0.0, 1.0)
             out = np.where(fs, gamma * np.where(fs, vs, 0.0) + (1.0 - gamma) * struct, struct)
-            if q > 0.0 and len(sel) >= 20:
+            est_mask = np.ones(len(sel), dtype=bool) if (all_in_u or in_u.sum() < 20) else in_u
+            if q > 0.0 and est_mask.sum() >= 20:
                 sd = np.sqrt(out)
-                wsum = np.bincount(grp, weights=wgt, minlength=10)
-                mean = np.bincount(grp, weights=wgt * sd, minlength=10) / np.where(wsum > 0.0, wsum, 1.0)
-                cnt = np.bincount(grp, minlength=10)
+                w_est = np.where(est_mask, wgt, 0.0)
+                wsum = np.bincount(grp, weights=w_est, minlength=10)
+                mean = np.bincount(grp, weights=w_est * sd, minlength=10) / np.where(wsum > 0.0, wsum, float(np.mean(sd[est_mask])))
+                mean = np.where(wsum > 0.0, mean, float(np.mean(sd[est_mask])))
+                cnt = np.bincount(grp[est_mask], minlength=10)
                 dev = sd - mean[grp]
-                delta = np.sqrt(np.bincount(grp, weights=dev ** 2, minlength=10) / np.maximum(cnt, 1))
+                delta = np.sqrt(np.bincount(grp[est_mask], weights=(dev[est_mask] ** 2), minlength=10) / np.maximum(cnt, 1))
                 shr = q * np.abs(dev) / (delta[grp] + q * np.abs(dev) + 1e-300)
                 out = (shr * mean[grp] + (1.0 - shr) * sd) ** 2
             pre[t, sel] = out
@@ -836,13 +892,6 @@ class FactorRiskModel:
     def _eigen_bias(self, population: np.ndarray, n_obs: int, z: np.ndarray) -> np.ndarray:
         """
         Simulated bias of the eigenvalues of a factor correlation matrix, by rank (ascending eigenvalues).
-
-        ``z`` holds standard normal draws (bars x simulations x factors). Factor returns with the
-        correlation matrix ``population`` are drawn for ``n_obs`` bars, their correlations are estimated
-        from every simulated history exactly as the model estimates them (same half-life and Newey-West
-        lags), and the variance each simulated eigenvector really has under ``population`` is compared
-        with the eigenvalue the estimate gives it (USE4 methodology notes, appendix B). The result is a
-        volatility multiplier per rank.
         """
         k = population.shape[0]
         lc, L = _decay(self.corr_half_life), self.nw_lags
@@ -872,8 +921,13 @@ class FactorRiskModel:
             est = cov * (scale[:, :, None] * scale[:, None, :])        # simulated correlation estimates
             est_vals, est_vecs = np.linalg.eigh(0.5 * (est + est.transpose(0, 2, 1)))
             true_vals = ((population @ est_vecs) * est_vecs).sum(axis=1)
+            null_dir = true_vals <= 1e-10 * np.maximum(true_vals.max(axis=1, keepdims=True), 1e-300)
             with np.errstate(divide="ignore", invalid="ignore"):
-                ratio = np.where(est_vals > 0.0, true_vals / np.where(est_vals > 0.0, est_vals, 1.0), _EIGEN_CLIP ** 2)
+                ratio = np.where(
+                    null_dir,
+                    1.0,
+                    np.where(est_vals > 0.0, true_vals / np.where(est_vals > 0.0, est_vals, 1.0), _EIGEN_CLIP ** 2),
+                )
             acc += np.clip(ratio, _EIGEN_CLIP ** -2, _EIGEN_CLIP ** 2).sum(axis=0)
         return np.clip(np.sqrt(acc / n_sims), 1.0 / _EIGEN_CLIP, _EIGEN_CLIP)
 
@@ -912,19 +966,16 @@ class FactorRiskModel:
         var_prev: Optional[np.ndarray] = None
         n_valid = 0
         last: Optional[np.ndarray] = None
-        # A factor that starts late (a new industry, a style that needs a year of prices) is phased in over
-        # its first `min_history` estimated returns: `cnt` counts them, `group` says who its peers are and
-        # `exposed` which factors assets load on before the first return is in.
         cnt = np.zeros(K)
         idle = np.zeros(K)                                      # regressions in a row without a return of the factor
         group = np.asarray(self._peer_group, dtype=int)        # 0 market, then one number per group of 0/1 factors, styles last
-        # eigenfactor adjustment: simulated bias by eigen-rank, refreshed every few bars
         eig = np.full((T, K), np.nan) if self.eigen_adjust else None
         draws = _EigenDraws(names, self.eigen_simulations, self.random_state) if self.eigen_adjust else None
         n_tail = int(np.ceil(np.log(_EIGEN_TAIL) / np.log(lc))) + 1
         bias: Optional[np.ndarray] = None    # simulated volatility bias by eigen-rank
         gamma: Optional[np.ndarray] = None   # multiplier applied: the bias scaled by eigen_scale
         refresh_at = 0
+        diag_idx = np.arange(K)
 
         def ratio(a: np.ndarray, b: np.ndarray) -> np.ndarray:
             return np.where(b > 0.0, a / np.where(b > 0.0, b, 1.0), 0.0)
@@ -936,10 +987,6 @@ class FactorRiskModel:
                 idle = np.where(m, 0.0, idle + 1.0)
                 gone = np.flatnonzero((idle > self._min_history) & (cnt > 0.0))
                 if len(gone):
-                    # A factor without a return for longer than `min_history` regressions (a label that was
-                    # folded away, an industry that lost its stocks) is forgotten. Its old estimates would
-                    # otherwise stay in the correlations of the others for ever, and decide its risk on the
-                    # day it comes back; when it does, it is phased in like any new factor.
                     cnt[gone] = 0.0
                     Sv[gone], Wv[gone], Qv[gone] = 0.0, 0.0, 0.0
                     Gv[:, gone], WGv[:, gone] = 0.0, 0.0
@@ -952,7 +999,8 @@ class FactorRiskModel:
                 if lam_r is not None and var_prev is not None:
                     ok = m & (var_prev > 0.0)
                     if ok.any():
-                        num = lam_r * num + float(np.mean(f0[ok] ** 2 / var_prev[ok]))
+                        z2_f = np.minimum(f0[ok] ** 2 / var_prev[ok], _Z_CLIP ** 2)
+                        num = lam_r * num + float(np.mean(z2_f))
                         den = lam_r * den + 1.0
                 Sv, Wv = lv * Sv + f0 ** 2, lv * Wv + mf
                 Sc, Wc = lc * Sc + np.outer(f0, f0), lc * Wc + np.outer(mf, mf)
@@ -969,12 +1017,14 @@ class FactorRiskModel:
 
                 if n_valid >= self._min_history:
                     lag0_var = ratio(Sv, Wv)
-                    var_u, cov_u = lag0_var, ratio(Sc, Wc)
+                    lag0_cov = ratio(Sc, Wc)
+                    var_u, cov_u = lag0_var, lag0_cov.copy()
                     for l in range(L):
                         var_u = var_u + 2.0 * kern[l] * ratio(Gv[l], WGv[l])
                         lagged = ratio(Gc[l], WGc[l])
                         cov_u = cov_u + kern[l] * (lagged + lagged.T)
                     var_u = np.maximum(var_u, 0.25 * lag0_var)
+                    cov_u[diag_idx, diag_idx] = np.maximum(np.diag(cov_u), 0.25 * np.maximum(np.diag(lag0_cov), 0.0))
                     age = np.minimum(cnt / self._min_history, 1.0)
                     full = age >= 1.0                           # factors with a full history of their own
                     base = cov_u

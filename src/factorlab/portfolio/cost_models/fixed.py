@@ -131,21 +131,27 @@ class TransactionTaxModel(CostModelBase):
         Rate of every asset missing from ``rates``.
     """
 
-    def __init__(self, rates=None, default_rate: float = 0.0):
+    def __init__(self, rates=None, default_rate: float = 0.0, tax_short_covers: bool = True):
         super().__init__()
         self.name = "TransactionTaxModel"
         self.rates = pd.Series(dict(rates) if rates is not None else {}, dtype=float)
         self.default_rate = float(default_rate)
+        self.tax_short_covers = bool(tax_short_covers)
         if (self.rates < 0.0).any() or self.default_rate < 0.0:
             raise ValueError("Tax rates must be >= 0.")
 
     def compute_cost(self, current_weights: pd.Series, target_weights: pd.Series, prices: pd.Series, portfolio_value: float) -> float:
-        index, old_w, new_w = aligned_weight_arrays(current_weights, target_weights, drop_inf=False)
+        if portfolio_value <= 0.0:
+            return 0.0
+        index, old_w, new_w = aligned_weight_arrays(current_weights, target_weights, drop_inf=True)
         if len(index) == 0:
             return 0.0
         rate = values_on(self.rates, index) if len(self.rates) else np.full(len(index), np.nan)
         rate = np.where(np.isnan(rate), self.default_rate, rate)
         with np.errstate(all="ignore"):
-            bought = np.clip(new_w - old_w, 0.0, None)
+            if self.tax_short_covers:
+                bought = np.clip(new_w - old_w, 0.0, None)
+            else:
+                bought = np.clip(np.maximum(new_w, 0.0) - np.maximum(old_w, 0.0), 0.0, None)
             fraction = skipna_sum(bought * rate)
         return float(fraction * portfolio_value)

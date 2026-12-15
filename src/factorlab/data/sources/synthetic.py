@@ -82,7 +82,15 @@ SYNTHETIC_RATES: Dict[str, Tuple[float, float, float, float]] = {
     "EURO-SHORT-TERM-RATE": (1.0, 0.035, -1.0, 6.0),
 }
 #: Exchange rates the simulation serves: Yahoo ticker -> level it moves around.
-SYNTHETIC_FX: Dict[str, float] = {"EURUSD=X": 1.10, "EURGBP=X": 0.86, "EURCHF=X": 0.95}
+SYNTHETIC_FX: Dict[str, float] = {
+    "EURUSD=X": 1.10,
+    "EURGBP=X": 0.86,
+    "EURCHF=X": 0.95,
+    "EURDKK=X": 7.46,
+    "EURSEK=X": 11.40,
+    "EURNOK=X": 11.70,
+    "EURCAD=X": 1.48,
+}
 #: Funds that accrue an interest rate day by day: fund -> name of the rate in SYNTHETIC_RATES.
 SYNTHETIC_CASH_FUNDS: Dict[str, str] = {"XEON.DE": "EURO-SHORT-TERM-RATE"}
 _EPOCH = pd.Timestamp("2015-01-01")
@@ -140,7 +148,7 @@ def eurozone_exchange_holidays(start: DateLike = "2015-01-01", end: Optional[Dat
     out: Dict[str, List[pd.Timestamp]] = {"DE": [], "MI": [], "HE": []}
     for year in range(first, last + 1):
         year_end = [pd.Timestamp(year=year, month=12, day=24), pd.Timestamp(year=year, month=12, day=31)]
-        midsummer_eve = next(d for d in pd.date_range(f"{year}-06-19", f"{year}-06-25") if d.dayofweek == 4)
+        midsummer_eve = next(d for d in pd.date_range(f"{year}-06-19", f"{year}-06-25") if d.day_of_week == 4)
         out["DE"] += year_end
         out["MI"] += [pd.Timestamp(year=year, month=8, day=15), *year_end]
         out["HE"] += [pd.Timestamp(year=year, month=1, day=6), _easter(year) + pd.Timedelta(days=39), midsummer_eve,
@@ -383,13 +391,74 @@ def simulate_equity_market(
         q_idx, q_pos = quarter_ends[keep], q_pos[keep]
         noise = _stream(seed, "fundamentals", ticker).standard_normal((len(quarter_ends), 2))[keep]
         book = book_to_value * value_level[q_pos]
+        ni_q = book * roe / 4.0 * (1.0 + 0.25 * noise[:, 0])
+        rev_q = book * roe / margin / 4.0 * (1.0 + 0.05 * noise[:, 1])
+
+        # Extended statement lines use their own independent stream so existing columns stay bit-identical.
+        ext_par = _stream(seed, "fundamentals_ext_params", ticker).random(10)
+        ext_noise = _stream(seed, "fundamentals_ext_shocks", ticker).standard_normal((len(quarter_ends), 12))[keep]
+        lev_ratio = 0.25 + 0.45 * ext_par[0]
+        total_assets = np.maximum(book / (1.0 - lev_ratio) * (1.0 + 0.03 * ext_noise[:, 0]), book * 1.05)
+        total_liab = np.maximum(total_assets - book, 0.0)
+        cash = np.maximum(total_assets * (0.05 + 0.14 * ext_par[1]) * (1.0 + 0.08 * ext_noise[:, 1]), 0.0)
+        lt_debt = np.maximum(total_liab * (0.35 + 0.30 * ext_par[2]) * (1.0 + 0.04 * ext_noise[:, 2]), 0.0)
+        st_debt = np.maximum(total_liab * (0.05 + 0.15 * ext_par[3]) * (1.0 + 0.06 * ext_noise[:, 3]), 0.0)
+        curr_assets = cash + np.maximum(total_assets * (0.15 + 0.18 * ext_par[4]) * (1.0 + 0.04 * ext_noise[:, 4]), 0.0)
+        curr_liab = st_debt + np.maximum(total_liab * (0.18 + 0.20 * ext_par[5]) * (1.0 + 0.04 * ext_noise[:, 5]), 0.0)
+        receivables = np.maximum((curr_assets - cash) * 0.45, 0.0)
+        inventory = np.maximum((curr_assets - cash) * 0.35, 0.0)
+        payables = np.maximum((curr_liab - st_debt) * 0.55, 0.0)
+        goodwill = np.maximum(total_assets * (0.03 + 0.14 * ext_par[6]), 0.0)
+
+        gp_margin = float(np.clip(margin + 0.18 + 0.20 * ext_par[7], 0.15, 0.80))
+        gross_profit = rev_q * gp_margin * (1.0 + 0.03 * ext_noise[:, 6])
+        cost_of_rev = np.maximum(rev_q - gross_profit, 0.0)
+        rd_share = (0.07 + 0.10 * ext_par[8]) if sector in ("Tech", "HealthCare", "CommSvcs") else (0.005 + 0.025 * ext_par[8])
+        rd_exp = np.maximum(rev_q * rd_share * (1.0 + 0.04 * ext_noise[:, 7]), 0.0)
+        depreciation = np.maximum(total_assets * (0.007 + 0.007 * ext_par[9]), 0.0)
+        op_income = ni_q * 1.28 + total_assets * 0.0025 * ext_noise[:, 8]
+        sga_exp = np.maximum(gross_profit - op_income - rd_exp - depreciation, rev_q * 0.03)
+
+        # Yahoo reports cash outflows (capex, dividends paid, buybacks, debt repayment) as negative numbers.
+        ocf = ni_q + depreciation + total_assets * 0.0035 * ext_noise[:, 9]
+        capex = -np.abs(depreciation * (0.85 + 0.45 * ext_par[4]) * (1.0 + 0.08 * ext_noise[:, 10]))
+        div_paid = -np.abs(np.maximum(ni_q, 0.0) * (0.28 if div_yield > 0.0 else 0.0))
+        buybacks = -np.abs(np.maximum(ni_q, 0.0) * (0.10 + 0.25 * ext_par[5]) * np.maximum(1.0 + 0.15 * ext_noise[:, 11], 0.0))
+        stock_issued = np.abs(total_assets * 0.0008 * np.maximum(ext_noise[:, 0], 0.0))
+        debt_issued = np.abs(total_assets * 0.0035 * np.maximum(ext_noise[:, 2], 0.0))
+        debt_repaid = -np.abs(total_assets * 0.0035 * np.maximum(-ext_noise[:, 2], 0.0))
+
         fund = pd.DataFrame(
             {
                 "shares": reported_shares[q_pos],
                 "shares_restated": shares_adj[q_pos],
                 "book_equity": book,
-                "net_income": book * roe / 4.0 * (1.0 + 0.25 * noise[:, 0]),
-                "revenue": book * roe / margin / 4.0 * (1.0 + 0.05 * noise[:, 1]),
+                "net_income": ni_q,
+                "revenue": rev_q,
+                "total_assets": total_assets,
+                "total_liabilities": total_liab,
+                "cash": cash,
+                "current_assets": curr_assets,
+                "current_liabilities": curr_liab,
+                "long_term_debt": lt_debt,
+                "short_term_debt": st_debt,
+                "receivables": receivables,
+                "inventory": inventory,
+                "payables": payables,
+                "goodwill": goodwill,
+                "cost_of_revenue": cost_of_rev,
+                "gross_profit": gross_profit,
+                "operating_income": op_income,
+                "rd_expense": rd_exp,
+                "sga_expense": sga_exp,
+                "depreciation": depreciation,
+                "operating_cash_flow": ocf,
+                "capex": capex,
+                "dividends_paid": div_paid,
+                "buybacks": buybacks,
+                "stock_issued": stock_issued,
+                "debt_issued": debt_issued,
+                "debt_repaid": debt_repaid,
                 "filed": q_idx + pd.Timedelta(days=40),
             },
             index=pd.DatetimeIndex(q_idx, name="period_end"),
@@ -473,17 +542,59 @@ def _is_not_a_stock(symbol: str) -> bool:
 
 
 class _SyntheticTicker:
-    """The four statement tables of ``yfinance.Ticker`` that the library reads."""
+    """The statement and earnings tables of ``yfinance.Ticker`` that the library reads."""
 
     _BALANCE = {"Ordinary Shares Number": "shares", "Stockholders Equity": "book_equity"}
+    _BALANCE_RICH = {
+        "Ordinary Shares Number": "shares",
+        "Stockholders Equity": "book_equity",
+        "Total Assets": "total_assets",
+        "Total Liabilities Net Minority Interest": "total_liabilities",
+        "Cash And Cash Equivalents": "cash",
+        "Current Assets": "current_assets",
+        "Current Liabilities": "current_liabilities",
+        "Long Term Debt": "long_term_debt",
+        "Current Debt": "short_term_debt",
+        "Accounts Receivable": "receivables",
+        "Inventory": "inventory",
+        "Accounts Payable": "payables",
+        "Goodwill": "goodwill",
+    }
     _INCOME = {"Net Income": "net_income", "Total Revenue": "revenue"}
+    _INCOME_RICH = {
+        "Net Income": "net_income",
+        "Total Revenue": "revenue",
+        "Cost Of Revenue": "cost_of_revenue",
+        "Gross Profit": "gross_profit",
+        "Operating Income": "operating_income",
+        "Research And Development": "rd_expense",
+        "Selling General And Administration": "sga_expense",
+        "Reconciled Depreciation": "depreciation",
+    }
+    _CASHFLOW = {
+        "Operating Cash Flow": "operating_cash_flow",
+        "Capital Expenditure": "capex",
+        "Cash Dividends Paid": "dividends_paid",
+        "Repurchase Of Capital Stock": "buybacks",
+        "Issuance Of Capital Stock": "stock_issued",
+        "Issuance Of Debt": "debt_issued",
+        "Repayment Of Debt": "debt_repaid",
+    }
 
-    def __init__(self, fundamentals: Optional[pd.DataFrame], as_of: pd.Timestamp, history: str, restated: bool = False):
+    def __init__(
+        self,
+        fundamentals: Optional[pd.DataFrame],
+        as_of: pd.Timestamp,
+        history: str,
+        restated: bool = False,
+        rich: bool = False,
+    ):
         if fundamentals is not None and restated:
             fundamentals = fundamentals.assign(shares=fundamentals["shares_restated"])
         self._fund = fundamentals
         self._as_of = as_of
         self._history = history
+        self._rich = bool(rich)
 
     def _table(self, rows: Mapping[str, str], annual: bool, flow: bool) -> pd.DataFrame:
         if self._fund is None or self._fund.empty:
@@ -491,16 +602,19 @@ class _SyntheticTicker:
         known = self._fund[self._fund["filed"] <= self._as_of]
         if known.empty:
             return pd.DataFrame()
+        present_rows = {k: v for k, v in rows.items() if v in known.columns}
+        if not present_rows:
+            return pd.DataFrame()
         if annual:
-            data = known[list(rows.values())]
+            data = known[list(present_rows.values())]
             data = data.rolling(4, min_periods=4).sum() if flow else data
             data = data[data.index.month == 12].dropna()
         else:
-            data = known[list(rows.values())]
+            data = known[list(present_rows.values())]
         if self._history == "yahoo":
             # Yahoo serves only the last four fiscal years and the last five quarters.
             data = data.tail(4 if annual else 5)
-        out = data.rename(columns={v: k for k, v in rows.items()}).T
+        out = data.rename(columns={v: k for k, v in present_rows.items()}).T
         out = out[sorted(out.columns, reverse=True)]
         # Like Yahoo's tables: plain dates, newest first, no name and no frequency on the columns.
         out.columns = pd.DatetimeIndex(out.columns.to_numpy())
@@ -508,19 +622,50 @@ class _SyntheticTicker:
 
     @property
     def balance_sheet(self) -> pd.DataFrame:
-        return self._table(self._BALANCE, annual=True, flow=False)
+        return self._table(self._BALANCE_RICH if self._rich else self._BALANCE, annual=True, flow=False)
 
     @property
     def quarterly_balance_sheet(self) -> pd.DataFrame:
-        return self._table(self._BALANCE, annual=False, flow=False)
+        return self._table(self._BALANCE_RICH if self._rich else self._BALANCE, annual=False, flow=False)
 
     @property
     def income_stmt(self) -> pd.DataFrame:
-        return self._table(self._INCOME, annual=True, flow=True)
+        return self._table(self._INCOME_RICH if self._rich else self._INCOME, annual=True, flow=True)
 
     @property
     def quarterly_income_stmt(self) -> pd.DataFrame:
-        return self._table(self._INCOME, annual=False, flow=False)
+        return self._table(self._INCOME_RICH if self._rich else self._INCOME, annual=False, flow=False)
+
+    @property
+    def cashflow(self) -> pd.DataFrame:
+        return self._table(self._CASHFLOW, annual=True, flow=True)
+
+    @property
+    def quarterly_cashflow(self) -> pd.DataFrame:
+        return self._table(self._CASHFLOW, annual=False, flow=False)
+
+    def get_earnings_dates(self, limit: int = 24) -> pd.DataFrame:
+        if self._fund is None or self._fund.empty:
+            return pd.DataFrame()
+        known = self._fund[self._fund["filed"] <= self._as_of]
+        if known.empty:
+            return pd.DataFrame()
+        sub = known.tail(int(limit))
+        stamps = pd.DatetimeIndex(pd.to_datetime(sub["filed"]) + pd.Timedelta(hours=8), name="Earnings Date")
+        eps = (sub["net_income"] / sub["shares_restated"].where(sub["shares_restated"] > 0.0)).to_numpy(dtype=float)
+        return pd.DataFrame({"EPS Estimate": eps * 0.98, "Reported EPS": eps}, index=stamps).iloc[::-1]
+
+    @property
+    def earnings_dates(self) -> pd.DataFrame:
+        return self.get_earnings_dates(limit=24)
+
+    @property
+    def fast_info(self) -> Dict[str, Any]:
+        if self._fund is None or self._fund.empty or "shares_restated" not in self._fund.columns:
+            return {}
+        known = self._fund[self._fund["filed"] <= self._as_of]
+        src = known if not known.empty else self._fund
+        return {"shares": float(src["shares_restated"].iloc[-1])}
 
 
 class SyntheticYahoo:
@@ -545,6 +690,11 @@ class SyntheticYahoo:
         jump at a stock split. ``True`` restates them to the current split basis instead.
     unavailable : iterable of str
         Tickers that return no data at all, as Yahoo does for delisted companies.
+    rich_statements : bool
+        When ``True``, balance-sheet and income-statement tables include the full set of
+        working-capital, debt, R&D, SG&A, and depreciation lines alongside cash-flow and
+        earnings-date tables. Defaults to ``False`` to preserve the minimal 2-row schema
+        pinned by existing unit tests.
     **simulation
         Passed to :func:`simulate_equity_market` (``sectors``, ``delist``, ...).
     """
@@ -556,6 +706,7 @@ class SyntheticYahoo:
         statement_history: str = "full",
         restate_shares: bool = False,
         unavailable: Iterable[str] = (),
+        rich_statements: bool = False,
         **simulation,
     ):
         if statement_history not in ("full", "yahoo"):
@@ -565,6 +716,7 @@ class SyntheticYahoo:
         self.today = pd.Timestamp(today).normalize() if today is not None else None
         self.statement_history = statement_history
         self.unavailable = set(unavailable)
+        self.rich_statements = bool(rich_statements)
         self.simulation = dict(simulation)
         self.calls: List[dict] = []
         self._fundamentals: Dict[str, pd.DataFrame] = {}
@@ -601,8 +753,14 @@ class SyntheticYahoo:
 
     def Ticker(self, symbol: str) -> _SyntheticTicker:  # noqa: N802 - mirrors yfinance
         if symbol in self.unavailable or _is_not_a_stock(symbol):
-            return _SyntheticTicker(None, self._now(), self.statement_history)
+            return _SyntheticTicker(None, self._now(), self.statement_history, rich=self.rich_statements)
         if symbol not in self._fundamentals:
             market = self._simulate([symbol], _EPOCH, None)
             self._fundamentals.update(market.fundamentals)
-        return _SyntheticTicker(self._fundamentals.get(symbol), self._now(), self.statement_history, self.restate_shares)
+        return _SyntheticTicker(
+            self._fundamentals.get(symbol),
+            self._now(),
+            self.statement_history,
+            self.restate_shares,
+            rich=self.rich_statements,
+        )

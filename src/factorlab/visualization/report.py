@@ -77,7 +77,12 @@ def _text(value: Any) -> str:
 
 def _format_cell(value: Any, fmt: Optional[Format]) -> Tuple[str, bool]:
     """Returns the cell text and whether it is text (left-aligned) rather than a number."""
-    if value is None or (isinstance(value, (float, np.floating)) and not np.isfinite(value)) or value is pd.NaT:
+    if (
+        value is None
+        or value is pd.NA
+        or value is pd.NaT
+        or (isinstance(value, (float, np.floating)) and not np.isfinite(value))
+    ):
         return "", False
     if isinstance(value, (bool, np.bool_)):
         return ("Yes" if value else "No"), True

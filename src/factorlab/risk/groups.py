@@ -43,75 +43,16 @@ def fold_thin_groups(
     other: str = "Other",
     pool_suffix: str = ": other",
     return_table: bool = False,
+    lookback_bars: int = 1,
 ) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
     """
     Fold the labels of ``group_col`` that have too few stocks into larger groups, point in time.
 
     The labels are reviewed on the first date of the panel and then on the first date of every
     month in ``review_months`` (once a year by default). A review counts the stocks of each label
-    on that date and decides the labels of all rows until the next review, so nothing depends on
-    later data: folding a longer panel never changes the labels of earlier dates.
-
-    At a review
-
-    1. a label gets a factor of its own with ``min_names`` stocks or more, and keeps it for as long
-       as it has at least ``min_keep``. The two thresholds stop a label near the limit from
-       appearing and disappearing every year;
-    2. the stocks of the other labels are pooled by ``parent_col`` (the sector of an industry, the
-       region of a country) under the label ``"<parent><pool_suffix>"``, for example
-       ``"Manuf: other"``. The parent is read stock by stock, so the fine classification does not
-       have to be nested in the coarse one. A pool is kept by the same two thresholds;
-    3. the stocks of a pool that is too small join the kept label that has the most stocks of the
-       same parent, and when the parent has none, the common label ``other``. Without
-       ``parent_col`` every thin label goes to ``other`` directly.
-
-    Parameters
-    ----------
-    panel : pd.DataFrame
-        Indexed by ``(date, asset)``.
-    group_col : str
-        Column with the labels to fold (fine industries, countries).
-    parent_col : str, optional
-        Column with a coarser label of the same stock (sector, region).
-    min_names : int
-        Stocks a label or a pool needs to get a factor of its own.
-    min_keep : int, optional
-        Stocks below which a label or a pool loses its factor again. Default
-        ``max(3, min_names // 2)``; pass ``min_names`` for no memory.
-    universe_col : str, optional
-        Boolean column of the estimation universe. Only its stocks are counted; every row is
-        folded. Give the model's ``universe_col``.
-    review_months : sequence of int
-        Calendar months (1 to 12) whose first date is a review. Empty: one review on the first
-        date only.
-    other : str
-        Label of the common pool.
-    pool_suffix : str
-        Text added to a parent label to name its pool.
-    return_table : bool
-        Also return what every review decided.
-
-    Returns
-    -------
-    folded : pd.Series
-        Indexed like the panel. Rows without a label keep a missing value.
-    table : pd.DataFrame
-        Only with ``return_table``: one row per review date, parent and label with ``n_names``
-        (stocks of the universe on the review date) and ``folded`` (the label they got).
-
-    Notes
-    -----
-    ``other`` collects stocks that have nothing in common, and it is kept however small it is: a
-    warning tells when it is thin. A fine label that equals a pool label or ``other`` shares its
-    factor. The folded labels change at reviews; the factor of a label that appears is phased in
-    by the model like any factor that starts late.
-
-    Examples
-    --------
-    >>> panel["industry49"] = fold_thin_groups(panel, "ff49", parent_col="ff12", min_names=10,
-    ...                                        universe_col="in_universe")              # doctest: +SKIP
-    >>> FactorRiskModel(styles, industry_col="industry49", weight_col="mkt_cap",
-    ...                 universe_col="in_universe").fit(panel)                          # doctest: +SKIP
+    on that date (or across the last ``lookback_bars`` trading days, taking each asset's latest
+    observation so an exchange holiday on the review date never hides a country's stocks) and
+    decides the labels of all rows until the next review, so nothing depends on later data.
     """
     if not isinstance(panel, pd.DataFrame) or not isinstance(panel.index, pd.MultiIndex) or panel.index.nlevels != 2:
         raise TypeError("panel must be a DataFrame indexed by (date, asset).")
@@ -124,6 +65,9 @@ def fold_thin_groups(
     min_keep = min(max(min_names, 1), max(3, min_names // 2)) if min_keep is None else int(min_keep)
     if min_names < 1 or not 1 <= min_keep <= min_names:
         raise ValueError("min_names must be >= 1 and min_keep between 1 and min_names.")
+    if int(lookback_bars) < 1:
+        raise ValueError("lookback_bars must be >= 1.")
+    lookback_bars = int(lookback_bars)
     months = sorted({int(m) for m in review_months})
     if any(m < 1 or m > 12 for m in months):
         raise ValueError("review_months must hold calendar months, 1 to 12.")
@@ -152,12 +96,18 @@ def fold_thin_groups(
         raise TypeError("The first index level of the panel must hold dates.")
     date_code, dates = pd.factorize(pd.DatetimeIndex(level), sort=True)
     dates = pd.DatetimeIndex(dates)
+    assets_code, _ = pd.factorize(panel.index.get_level_values(1), sort=False)
     order = np.argsort(date_code, kind="stable")
     starts = np.searchsorted(date_code[order], np.arange(len(dates) + 1))
     period = dates.year * 12 + dates.month
     first_of_month = np.r_[True, period[1:] != period[:-1]]
     reviews = np.flatnonzero(first_of_month & np.isin(dates.month, months))
-    reviews = np.unique(np.r_[0, reviews])
+    eligible_rows = univ & (lab >= 0)
+    if eligible_rows.any():
+        first_active = int(date_code[eligible_rows].min())
+        reviews = np.unique(np.r_[0, first_active, reviews])
+    else:
+        reviews = np.unique(np.r_[0, reviews])
 
     out = np.full(len(panel), -1, dtype=np.int64)
     kept_l = np.zeros(L, dtype=bool)
@@ -179,8 +129,19 @@ def fold_thin_groups(
         return res
 
     for i, rc in enumerate(reviews):
-        day = order[starts[rc]:starts[rc + 1]]
-        day = day[univ[day] & (lab[day] >= 0)]
+        if lookback_bars == 1:
+            day = order[starts[rc]:starts[rc + 1]]
+            day = day[univ[day] & (lab[day] >= 0)]
+        else:
+            r0 = max(0, rc - lookback_bars + 1)
+            win_rows = order[starts[r0]:starts[rc + 1]]
+            win_rows = win_rows[univ[win_rows] & (lab[win_rows] >= 0)]
+            if len(win_rows):
+                # Take the most recent row per asset inside [r0, rc]
+                _, rev_idx = np.unique(assets_code[win_rows][::-1], return_index=True)
+                day = win_rows[len(win_rows) - 1 - rev_idx]
+            else:
+                day = win_rows
         n_l = np.bincount(lab[day], minlength=L)
         kept_l = n_l >= np.where(kept_l, min_keep, min_names)
         if P:

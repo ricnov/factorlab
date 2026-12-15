@@ -48,6 +48,7 @@ class BacktestEngine:
         strict: bool = False,
         registry=None,
         trial_params: Optional[dict] = None,
+        holiday_hold_bars: int = 0,
     ):
         """
         Parameters (execution realism; all defaults reproduce the original engine behaviour)
@@ -86,9 +87,15 @@ class BacktestEngine:
         trial_params : dict, optional
             Research choices to record with the trial that the engine configuration does not show
             (for example the factor definition or the universe).
+        holiday_hold_bars : int, default 0
+            For multi-exchange panels (e.g. Eurozone, use 3): hold existing positions unchanged across
+            missing observation bars of up to this length under `fill="next_open"` or `signal_lag >= 1`
+            rather than liquidating on a single-exchange holiday.
         """
         if int(signal_lag) < 0:
             raise ValueError("signal_lag must be >= 0.")
+        if int(holiday_hold_bars) < 0:
+            raise ValueError("holiday_hold_bars must be >= 0.")
         if fill not in {"close", "next_open"}:
             raise ValueError("fill must be 'close' or 'next_open'.")
         if max_stale_bars is not None and int(max_stale_bars) < 0:
@@ -104,6 +111,7 @@ class BacktestEngine:
         if fit_window is not None and int(fit_window) < 2:
             raise ValueError("fit_window must be >= 2 when specified.")
         self.signal_lag = int(signal_lag)
+        self.holiday_hold_bars = int(holiday_hold_bars)
         self.fill = fill
         self.max_stale_bars = None if max_stale_bars is None else int(max_stale_bars)
         self.delisting_return = float(delisting_return)
@@ -167,8 +175,10 @@ class BacktestEngine:
 
     @staticmethod
     def _collect_target_horizons(pipe) -> Dict[str, int]:
-        """Collects `{target_col: max_forward_horizon}` across supervised/fixed-IC steps whose `fit()` consumes `target_col`."""
+        """Collects `{target_col: max_forward_horizon}` across Target producers and supervised/fixed-IC consumers."""
         horizons: Dict[str, int] = {}
+        produced_horizons: Dict[str, int] = {}
+        consumed_cols: set = set()
 
         def _visit(node) -> None:
             if node is None:
@@ -177,24 +187,41 @@ class BacktestEngine:
                 for _, step_t in node.steps:
                     _visit(step_t)
                 return
+            for attr_name in ("_transformer", "base_transform"):
+                sub_t = getattr(node, attr_name, None)
+                if sub_t is not None and sub_t is not node:
+                    _visit(sub_t)
+
+            # Record horizons of Target steps that produce forward-looking labels
+            out_col = getattr(node, "output_col", None)
+            if isinstance(out_col, str) and out_col and getattr(node, "target_id", None) is not None:
+                t_h = 0
+                for h_attr in ("horizon", "max_holding"):
+                    raw_th = getattr(node, h_attr, None)
+                    if isinstance(raw_th, (int, np.integer)) and not isinstance(raw_th, bool) and int(raw_th) > 0:
+                        t_h = max(t_h, int(raw_th))
+                if t_h > 0:
+                    produced_horizons[out_col] = max(produced_horizons.get(out_col, 0), t_h)
+
             # Rolling/Expanding wrappers handle window slicing themselves
             if node.__class__.__name__ in {"RollingTransform", "ExpandingTransform"}:
                 return
-            sub_t = getattr(node, "_transformer", None)
-            if sub_t is not None:
-                _visit(sub_t)
 
             t_col = getattr(node, "target_col", None)
             if isinstance(t_col, str) and t_col:
                 cls_name = node.__class__.__name__
                 if cls_name == "OptimalICFactorCombiner" and getattr(node, "window_type", None) != "fixed":
                     return
+                consumed_cols.add(t_col)
                 raw_h = getattr(node, "horizon", 0)
                 h = int(raw_h) if raw_h is not None else 0
                 if h > 0:
                     horizons[t_col] = max(horizons.get(t_col, 0), h)
 
         _visit(pipe)
+        for col in consumed_cols:
+            if col in produced_horizons:
+                horizons[col] = max(horizons.get(col, 0), produced_horizons[col])
         return horizons
 
     @staticmethod
@@ -413,9 +440,11 @@ class BacktestEngine:
                 raise ValueError(f"max_participation requires a '{self.adv_col}' column (dollar ADV) in the pipeline output.")
             self.adv = _wide(self.adv_col).astype(float).replace([np.inf, -np.inf], np.nan)
         self.tradable = None
+        self._tradable_explicit_false = None
         if self.tradable_col and self.tradable_col in self.pipeline.columns:
             raw_tr = _wide(self.tradable_col)
             self.tradable = raw_tr.where(raw_tr.notna(), False).astype(bool)
+            self._tradable_explicit_false = raw_tr.notna() & (~self.tradable)
 
     def _initialize_state(self) -> None:
         self.dates = self.signals.index.intersection(self.returns.index).unique().sort_values()
@@ -488,7 +517,12 @@ class BacktestEngine:
         freq_raw = getattr(self.config, "rebal_freq", "daily")
         is_period_end_freq = (
             isinstance(freq_raw, str)
-            and freq_raw.strip().lower() in {"month_end", "monthly", "m", "me", "1m", "quarter_end", "quarterly", "q", "qe", "1q"}
+            and freq_raw.strip().lower()
+            in {
+                "month_end", "monthly", "m", "me", "1m",
+                "quarter_end", "quarterly", "q", "qe", "1q",
+                "year_end", "yearly", "annual", "y", "ye", "1y",
+            }
         )
 
         # ------------------------------------------------------------------------------------------
@@ -519,6 +553,11 @@ class BacktestEngine:
         zero_row = np.zeros(n_assets, dtype=float)
         adv_m = self._float_matrix(self.adv) if self.adv is not None else None
         tradable_m = self._aligned(self.tradable).to_numpy(dtype=bool) if self.tradable is not None else None
+        tradable_false_m = (
+            self._aligned(self._tradable_explicit_false).to_numpy(dtype=bool)
+            if self._tradable_explicit_false is not None
+            else None
+        )
 
         # Split of each bar return into the part earned before the fill and the part earned after it
         pre_rets_m = None
@@ -641,8 +680,8 @@ class BacktestEngine:
 
                         # Freeze held positions that have missing/untradable execution prices
                         exec_isna = open_isna[i] if next_open else px_isna[prev]
-                        frozen_mask = exec_isna & (np.abs(w) > 1e-12)
-                        any_frozen = bool(frozen_mask.any())
+                        held_now = np.abs(w) > 1e-12
+                        frozen_mask = exec_isna & held_now
                         sig_pos = prev - self.signal_lag
                         if sig_pos >= 0:
                             tradable_mask = ~exec_isna & px_notna[prev] & sig_notna[sig_pos]
@@ -650,9 +689,28 @@ class BacktestEngine:
                                 tradable_mask &= ret_notna[prev]
                             if tradable_m is not None:
                                 tradable_mask &= tradable_m[prev]
+                            # Single-exchange holiday guard: when a held position is open at execution (e.g. next_open
+                            # after an exchange holiday, or signal_lag >= 1 when sig_pos fell on a 1-3 bar holiday),
+                            # hold it unchanged rather than liquidating on a missing observation bar.
+                            holiday_cap = (
+                                self.holiday_hold_bars
+                                if self.max_stale_bars is None
+                                else min(self.holiday_hold_bars, self.max_stale_bars)
+                            )
+                            if holiday_cap > 0 and held_now.any():
+                                holiday_gap = (stale_streak[prev] > 0) & (stale_streak[prev] <= holiday_cap)
+                                if self.signal_lag > 0:
+                                    holiday_gap |= (stale_streak[sig_pos] > 0) & (stale_streak[sig_pos] <= holiday_cap)
+                                holiday_hold = held_now & (~tradable_mask) & holiday_gap
+                                if tradable_false_m is not None:
+                                    holiday_hold &= ~tradable_false_m[prev]
+                                if write_off is not None:
+                                    holiday_hold &= ~write_off
+                                frozen_mask |= holiday_hold
                             active_pos = np.flatnonzero(tradable_mask)
                         else:
                             active_pos = np.empty(0, dtype=np.intp)
+                        any_frozen = bool(frozen_mask.any())
 
                         if len(active_pos) == 0:
                             target = np.zeros(n_assets, dtype=float)
@@ -683,8 +741,51 @@ class BacktestEngine:
                             target = np.where(np.isfinite(target), target, 0.0)
                             if any_frozen:
                                 frozen_weights = w[frozen_mask]
-                                avail_scale = max(0.0, 1.0 - skipna_sum(np.abs(frozen_weights)))
-                                target = target * avail_scale
+                                frozen_gross = skipna_sum(np.abs(frozen_weights))
+                                active_gross = skipna_sum(np.abs(target[~frozen_mask]))
+                                if bool(getattr(self.config.optimizer, "dollar_neutral", False)) and active_gross > 1e-12:
+                                    raw_budget = float(getattr(self.config.optimizer, "budget", 1.0)) * float(
+                                        getattr(self.config.optimizer, "leverage", 1.0)
+                                    )
+                                    opt_budget = raw_budget if (np.isfinite(raw_budget) and raw_budget > 0.0) else 1.0
+                                    if getattr(self.config.optimizer, "vol_target", None) is not None:
+                                        max_lev = getattr(self.config.optimizer, "max_leverage", None)
+                                        gross_cap = (
+                                            float(max_lev)
+                                            if (max_lev is not None and np.isfinite(float(max_lev)) and float(max_lev) > 0.0)
+                                            else max(opt_budget, active_gross)
+                                        )
+                                    else:
+                                        gross_cap = max(active_gross, opt_budget) if active_gross <= opt_budget + 1e-12 else active_gross
+
+                                    pos_mask = (~frozen_mask) & (target > 0.0)
+                                    neg_mask = (~frozen_mask) & (target < 0.0)
+                                    frozen_pos = skipna_sum(np.where(frozen_weights > 0.0, frozen_weights, 0.0))
+                                    frozen_neg = skipna_sum(np.where(frozen_weights < 0.0, -frozen_weights, 0.0))
+                                    pos_sum = skipna_sum(target[pos_mask])
+                                    neg_sum = skipna_sum(-target[neg_mask])
+                                    # Match total long and short sides while keeping active leg multipliers in [0, 1]
+                                    # so neither budget nor per-asset box bounds can be exceeded.
+                                    side_cap = 0.5 * min(gross_cap, active_gross + frozen_gross)
+                                    matched_side = min(side_cap, frozen_pos + pos_sum, frozen_neg + neg_sum)
+                                    if matched_side >= max(frozen_pos, frozen_neg) - 1e-12:
+                                        if pos_sum > 1e-12:
+                                            target[pos_mask] *= min(1.0, max(0.0, matched_side - frozen_pos) / pos_sum)
+                                        if neg_sum > 1e-12:
+                                            target[neg_mask] *= min(1.0, max(0.0, matched_side - frozen_neg) / neg_sum)
+                                    else:
+                                        rem_gross = max(0.0, gross_cap - frozen_gross)
+                                        if frozen_pos >= frozen_neg:
+                                            target[pos_mask] = 0.0
+                                            if neg_sum > 1e-12:
+                                                target[neg_mask] *= min(1.0, rem_gross / neg_sum)
+                                        else:
+                                            target[neg_mask] = 0.0
+                                            if pos_sum > 1e-12:
+                                                target[pos_mask] *= min(1.0, rem_gross / pos_sum)
+                                else:
+                                    avail_scale = max(0.0, 1.0 - frozen_gross)
+                                    target = target * avail_scale
                                 target[frozen_mask] = frozen_weights
 
                         if has_trade_limits:

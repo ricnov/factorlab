@@ -148,12 +148,15 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         factor_exposures: Optional[pd.DataFrame] = None,
         factor_bounds: Optional[Mapping[str, Bounds]] = None,
         groups: Any = None,
-        group_bounds: Optional[Mapping[Any, Bounds]] = None,
+        group_bounds: Optional[Mapping[Any, Any]] = None,
         relative: Optional[bool] = None,
         active_risk: Optional[bool] = None,
         max_active_weight: Optional[float] = None,
         max_turnover: Optional[float] = None,
         on_infeasible: str = "relax",
+        buy_cost: Any = None,
+        sell_cost: Any = None,
+        holding_period: int = 1,
         **kwargs: Any,
     ):
         if not _HAS_CVXPY:  # pragma: no cover
@@ -164,6 +167,8 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                             ("max_active_weight", max_active_weight), ("max_turnover", max_turnover)):
             if value is not None and not float(value) > 0.0:
                 raise ValueError(f"{name} must be > 0 when given.")
+        if int(holding_period) < 1:
+            raise ValueError("holding_period must be >= 1.")
         if benchmark is None and (tracking_error is not None or max_active_weight is not None):
             raise ValueError("tracking_error and max_active_weight need a benchmark.")
         if benchmark is None and (relative or active_risk):
@@ -184,6 +189,8 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             except Exception:  # a model that is not fitted yet, or one without these attributes
                 pass
         super().__init__(**kwargs)
+        if self.dollar_neutral and benchmark is not None and isinstance(benchmark, str):
+            raise ValueError("dollar_neutral=True cannot be combined with a long-only 'equal' benchmark.")
 
         self.name = "ConstrainedMeanVarianceOptimizer"
         self.description = "Mean-variance optimizer with a factor risk model and benchmark, factor, group and turnover constraints."
@@ -194,12 +201,24 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         self.factor_exposures = factor_exposures
         self.factor_bounds = {str(k): _as_bounds(v, f"factor_bounds[{k!r}]") for k, v in (factor_bounds or {}).items()}
         self.groups = groups
-        self.group_bounds = {k: _as_bounds(v, f"group_bounds[{k!r}]") for k, v in (group_bounds or {}).items()}
+        if isinstance(groups, Mapping):
+            parsed_gb: Dict[Any, Any] = {}
+            for k, v in (group_bounds or {}).items():
+                if k in groups and isinstance(v, Mapping):
+                    parsed_gb[k] = {gk: _as_bounds(gv, f"group_bounds[{k!r}][{gk!r}]") for gk, gv in v.items()}
+                else:
+                    parsed_gb[k] = _as_bounds(v, f"group_bounds[{k!r}]")
+            self.group_bounds = parsed_gb
+        else:
+            self.group_bounds = {k: _as_bounds(v, f"group_bounds[{k!r}]") for k, v in (group_bounds or {}).items()}
         self.relative = (benchmark is not None) if relative is None else bool(relative)
         self.active_risk = (benchmark is not None) if active_risk is None else bool(active_risk)
         self.max_active_weight = None if max_active_weight is None else float(max_active_weight)
         self.max_turnover = None if max_turnover is None else float(max_turnover)
         self.on_infeasible = on_infeasible
+        self.buy_cost = buy_cost
+        self.sell_cost = sell_cost
+        self.holding_period = int(holding_period)
         self.diagnostics_: Dict[str, Any] = {}
         self._date_cache: Dict[str, Tuple[Any, pd.Index]] = {}
 
@@ -209,7 +228,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         clone = self.__class__.__new__(self.__class__)
         memo[id(self)] = clone
         for key, value in self.__dict__.items():
-            setattr(clone, key, value if key in _SHARED_INPUTS else copy.deepcopy(value, memo))
+            setattr(clone, key, value if key in (*_SHARED_INPUTS, "buy_cost", "sell_cost") else copy.deepcopy(value, memo))
         clone._date_cache = {}
         return clone
 
@@ -235,7 +254,28 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             return self._as_of(obj, as_of, what)          # wide: one row per date
         if isinstance(obj, pd.Series):
             return self._as_of(obj, as_of, what) if isinstance(obj.index, pd.MultiIndex) else obj
+        if isinstance(obj, Mapping):
+            return pd.Series(dict(obj), dtype=object)
         raise TypeError(f"{self.name}: {what} must be a pandas Series or DataFrame.")
+
+    def _cost_vector(self, spec: Any, assets: Sequence[Any], as_of: Any, what: str) -> Optional[np.ndarray]:
+        if spec is None:
+            return None
+        if isinstance(spec, (int, float, np.integer, np.floating)) and not isinstance(spec, bool):
+            val = float(spec)
+            if val < 0.0:
+                raise ValueError(f"{self.name}: {what} must be >= 0.")
+            return np.full(len(assets), val, dtype=float)
+        if isinstance(spec, Mapping):
+            s = pd.Series(dict(spec), dtype=float)
+        elif isinstance(spec, (pd.Series, pd.DataFrame)):
+            s = self._by_asset(spec, as_of, what).astype(float)
+        else:
+            raise TypeError(f"{self.name}: {what} must be a non-negative float, dict, Series or DataFrame.")
+        vec = s.reindex(assets).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
+        if (vec < 0.0).any():
+            raise ValueError(f"{self.name}: {what} must be >= 0.")
+        return vec
 
     # ----------------------------------------------------------------------------------- estimators
     def _compute_estimators(self, returns: pd.DataFrame) -> Dict[str, Any]:
@@ -297,7 +337,11 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         if self.ic is not None:
             mu = self.ic * np.sqrt(np.maximum(np.diag(cov), 0.0)) * mu
         prev = clean(current_weights)
-        has_prev = current_weights is not None and float(np.abs(prev).sum()) > 1e-10
+        dropped_turnover = 0.0
+        if current_weights is not None:
+            outside = current_weights.drop(index=assets, errors="ignore").astype(float).replace([np.inf, -np.inf], np.nan).fillna(0.0)
+            dropped_turnover = 0.5 * float(outside.abs().sum())
+        has_prev = current_weights is not None and (float(np.abs(prev).sum()) + 2.0 * dropped_turnover) > 1e-10
         lb, ub = self._effective_bounds(n)
 
         # benchmark, restricted to the optimized assets and rescaled to the budget
@@ -312,6 +356,8 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             bench = raw.reindex(assets).fillna(0.0).to_numpy(dtype=float)
             if total <= 0.0 or float(np.abs(bench).sum()) <= 0.0:
                 raise ValueError(f"{self.name}: the benchmark has no weight on the optimized assets on {pd.Timestamp(as_of).date()}.")
+            if self.dollar_neutral and abs(float(bench.sum())) > 1e-8:
+                raise ValueError(f"{self.name}: dollar_neutral=True cannot be combined with a non-zero-sum benchmark.")
             coverage = float(np.abs(bench).sum()) / total
             bench = bench / bench.sum() * self.budget if abs(bench.sum()) > 1e-12 else bench
         ref = bench if self.relative else np.zeros(n)
@@ -334,7 +380,15 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                 return chol_t @ x
 
         per_bar = 1.0 / np.sqrt(float(self.ann_factor))
-        obj_scale = max(self.risk_aversion * v_scale, float(np.max(np.abs(mu))) if n else 0.0, self.turnover_penalty, 1e-30)
+        amort = 1.0 / float(self.holding_period)
+        buy_vec = self._cost_vector(self.buy_cost, assets, as_of, "buy_cost")
+        sell_vec = self._cost_vector(self.sell_cost, assets, as_of, "sell_cost")
+        max_cost = max(
+            self.turnover_penalty * amort,
+            float(np.max(buy_vec)) * amort if buy_vec is not None and n else 0.0,
+            float(np.max(sell_vec)) * amort if sell_vec is not None and n else 0.0,
+        )
+        obj_scale = max(self.risk_aversion * v_scale, float(np.max(np.abs(mu))) if n else 0.0, max_cost, 1e-30)
 
         # portfolio-level (soft) constraints: (name, builder(w, slack) -> list of constraints, scale of the slack)
         w = cp.Variable(n)
@@ -350,7 +404,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             soft.append(("max_active_weight", lambda s, lim=lim: [cp.abs(w - bench) <= lim + s], lim))
         if self.max_turnover is not None and has_prev:
             lim = self.max_turnover
-            soft.append(("max_turnover", lambda s, lim=lim: [0.5 * cp.norm1(w - prev) <= lim + s], lim))
+            soft.append(("max_turnover", lambda s, lim=lim, dto=dropped_turnover: [0.5 * cp.norm1(w - prev) + dto <= lim + s], lim))
 
         expo: Optional[pd.DataFrame] = None
         if self.factor_bounds:
@@ -371,16 +425,38 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                 soft.append((f"factor:{k}", self._two_sided(a, w, ref, lo, hi), scale))
 
         labels: Optional[pd.Series] = None
-        if self.groups is not None:
+        multi_labels: Optional[Dict[str, pd.Series]] = None
+        if isinstance(self.groups, Mapping):
+            multi_labels = {
+                str(gname): self._by_asset(gobj, as_of, f"groups[{gname!r}]").reindex(assets)
+                for gname, gobj in self.groups.items()
+            }
+            if self.group_bounds:
+                global_default = self.group_bounds.get("*") if isinstance(self.group_bounds.get("*"), tuple) else None
+                for gname, glab in multi_labels.items():
+                    sub_spec = self.group_bounds.get(gname)
+                    if isinstance(sub_spec, dict):
+                        def_b = sub_spec.get("*", global_default)
+                        lookup = sub_spec
+                    else:
+                        def_b = global_default
+                        lookup = self.group_bounds
+                    for g in pd.unique(glab.dropna()):
+                        bounds = lookup.get(g, def_b)
+                        if not isinstance(bounds, tuple):
+                            continue
+                        member = (glab == g).to_numpy(dtype=float)
+                        soft.append((f"group:{gname}:{g}", self._two_sided(member, w, ref, bounds[0], bounds[1]), max(self.budget, 1e-6) * 0.05))
+        elif self.groups is not None:
             labels = self._by_asset(self.groups, as_of, "groups").reindex(assets)
-        if self.group_bounds and labels is not None:
-            default = self.group_bounds.get("*")
-            for g in pd.unique(labels.dropna()):
-                bounds = self.group_bounds.get(g, default)
-                if bounds is None:
-                    continue
-                member = (labels == g).to_numpy(dtype=float)
-                soft.append((f"group:{g}", self._two_sided(member, w, ref, bounds[0], bounds[1]), max(self.budget, 1e-6) * 0.05))
+            if self.group_bounds and labels is not None:
+                default = self.group_bounds.get("*")
+                for g in pd.unique(labels.dropna()):
+                    bounds = self.group_bounds.get(g, default)
+                    if bounds is None:
+                        continue
+                    member = (labels == g).to_numpy(dtype=float)
+                    soft.append((f"group:{g}", self._two_sided(member, w, ref, bounds[0], bounds[1]), max(self.budget, 1e-6) * 0.05))
 
         hard = [w >= lb, w <= ub]
         if self.dollar_neutral:
@@ -393,7 +469,11 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         x_risk = w - bench if self.active_risk else w
         objective = (self.risk_aversion * v_scale / obj_scale) * cp.sum_squares(root(x_risk)) - (mu / obj_scale) @ w
         if self.turnover_penalty > 0.0 and current_weights is not None:
-            objective = objective + (self.turnover_penalty / obj_scale) * cp.norm1(w - prev)
+            objective = objective + (self.turnover_penalty * amort / obj_scale) * cp.norm1(w - prev)
+        if buy_vec is not None and current_weights is not None:
+            objective = objective + ((buy_vec * amort) / obj_scale) @ cp.pos(w - prev)
+        if sell_vec is not None and current_weights is not None:
+            objective = objective + ((sell_vec * amort) / obj_scale) @ cp.pos(prev - w)
 
         zero = [0.0] * len(soft)
         status, relaxed = "optimal", {}
@@ -429,6 +509,22 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         weights = np.clip(np.asarray(value, dtype=float), lb, ub)
         weights[np.abs(weights) < 1e-10] = 0.0
         active = weights - bench
+        if multi_labels is not None:
+            grp_diag: Any = {
+                gname: pd.Series(weights - ref, index=assets).groupby(glab.to_numpy()).sum()
+                for gname, glab in multi_labels.items()
+            }
+        elif labels is not None:
+            grp_diag = pd.Series(weights - ref, index=assets).groupby(labels.to_numpy()).sum()
+        else:
+            grp_diag = None
+        est_trade_cost = None
+        if current_weights is not None and (buy_vec is not None or sell_vec is not None or self.turnover_penalty > 0.0):
+            dw = weights - prev
+            c_buy = float((buy_vec * np.clip(dw, 0.0, None)).sum()) if buy_vec is not None else 0.0
+            c_sell = float((sell_vec * np.clip(-dw, 0.0, None)).sum()) if sell_vec is not None else 0.0
+            c_sym = float(self.turnover_penalty * np.abs(dw).sum())
+            est_trade_cost = c_buy + c_sell + c_sym
         self.diagnostics_ = {
             "status": status,
             "as_of": pd.Timestamp(as_of),
@@ -436,9 +532,10 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             "dropped_assets": dropped,
             "predicted_vol": float(np.sqrt(max(weights @ cov @ weights, 0.0) * self.ann_factor)),
             "tracking_error": float(np.sqrt(max(active @ cov @ active, 0.0) * self.ann_factor)) if self.benchmark is not None else None,
-            "turnover": float(0.5 * np.abs(weights - prev).sum()) if has_prev else None,
+            "turnover": float(0.5 * np.abs(weights - prev).sum() + dropped_turnover) if has_prev else None,
+            "expected_trade_cost": est_trade_cost,
             "factor_exposures": None if expo is None else pd.Series(expo.to_numpy().T @ (weights - ref), index=expo.columns),
-            "group_weights": None if labels is None else pd.Series(weights - ref, index=assets).groupby(labels.to_numpy()).sum(),
+            "group_weights": grp_diag,
             "benchmark_coverage": None if self.benchmark is None else coverage,
             "relaxed": relaxed,
         }
@@ -476,6 +573,6 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                 if also is not None and (also.value is None or not np.all(np.isfinite(also.value))):
                     continue
                 return np.asarray(w.value, dtype=float)
-            if prob.status in {cp.INFEASIBLE, cp.INFEASIBLE_INACCURATE}:
+            if prob.status == cp.INFEASIBLE:
                 return None
         return None

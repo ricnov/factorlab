@@ -35,6 +35,7 @@ from factorlab.data.universe.point_in_time import PointInTimeUniverse, _ts
 __all__ = [
     "SP500_WIKIPEDIA_URL",
     "SP500_CHANGES_WIKIPEDIA_URL",
+    "SP500_TICKER_ALIASES",
     "read_sp500_tables",
     "sp500_universe",
     "fetch_sp500_universe",
@@ -43,6 +44,25 @@ __all__ = [
 SP500_WIKIPEDIA_URL = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
 #: The log of additions and removals, which Wikipedia moved out of the list article.
 SP500_CHANGES_WIKIPEDIA_URL = "https://en.wikipedia.org/wiki/Historical_components_of_the_S%26P_500"
+
+#: Major corporate ticker renames of S&P 500 companies (old ticker -> current ticker).
+SP500_TICKER_ALIASES: Dict[str, str] = {
+    "FB": "META",
+    "ANTM": "ELV",
+    "FLT": "CPAY",
+    "PKI": "RVTY",
+    "RE": "EG",
+    "TMK": "GL",
+    "ABC": "COR",
+    "BLL": "BALL",
+    "WLTW": "WTW",
+    "CDAY": "DAY",
+    "COG": "CTRA",
+    "HFC": "DINO",
+    "VIAC": "PARA",
+    "CBS": "PARA",
+    "CTL": "LUMN",
+}
 
 
 _SYMBOL = re.compile(r"[A-Z0-9]+(?:[.\-][A-Z0-9]+)*")

@@ -10,6 +10,7 @@ from typing import Dict, List, Type
 from factorlab.portfolio.optimization.base import PortfolioOptimizerBase
 from factorlab.portfolio.optimization.black_litterman import BlackLittermanOptimizer
 from factorlab.portfolio.optimization.constrained_mvo import ConstrainedMeanVarianceOptimizer
+from factorlab.portfolio.optimization.garleanu_pedersen import GarleanuPedersenOptimizer
 from factorlab.portfolio.optimization.cdar import CDaROptimizer
 from factorlab.portfolio.optimization.cvar import CVaROptimizer
 from factorlab.portfolio.optimization.equal_weighted import EqualWeighted
@@ -38,6 +39,7 @@ class PortfolioOptimizer:
         "max_diversification": MaxDiversification,
         "mean_variance": MeanVarianceOptimizer,
         "constrained_mean_variance": ConstrainedMeanVarianceOptimizer,
+        "garleanu_pedersen": GarleanuPedersenOptimizer,
         "black_litterman": BlackLittermanOptimizer,
         "hrp": HRP,
         "herc": HERC,

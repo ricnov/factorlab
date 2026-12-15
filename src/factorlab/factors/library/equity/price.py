@@ -24,6 +24,8 @@ __all__ = [
     "seasonality", "turnover_momentum", "intraday_momentum", "overnight_momentum", "tug_of_war", "left_tail",
     "market_correlation", "abnormal_volume", "volume_variability", "capital_gains_overhang",
     "pairs_return_divergence", "residual_peer_lead", "similar_stock_momentum", "volume_weighted_momentum",
+    "frog_in_the_pan", "high_52_week", "realized_semibeta", "signed_jump_asymmetry", "illiquidity_shock",
+    "salience_theory", "overnight_reversal_1m", "smart_money_accumulation", "cross_industry_network_lead",
 ]
 
 
@@ -179,9 +181,21 @@ def turnover_momentum(v: PanelView, window: int = 21, min_coverage: float = 0.8)
 def _day_night(v: PanelView) -> Tuple[np.ndarray, np.ndarray]:
     def build() -> np.ndarray:
         opening = v.wide("open")
+        if v.price_col != "close" and v.has("close"):
+            raw_close = v.wide("close")
+            with np.errstate(invalid="ignore", divide="ignore"):
+                adj_ratio = np.where(raw_close > 0.0, v.price / raw_close, np.nan)
+            opening = opening * adj_ratio
+        carried_price = v.price.copy()
+        for _ in range(3):
+            miss = ~np.isfinite(carried_price)
+            if not miss.any():
+                break
+            carried_price = np.where(miss, lagged(carried_price, 1), carried_price)
+        prev_price = lagged(carried_price, 1)
         with np.errstate(invalid="ignore", divide="ignore"):
             day = np.log(np.where((opening > 0.0) & v.present, v.price / opening, np.nan))
-            night = np.log(np.where(opening > 0.0, opening / lagged(v.price, 1), np.nan))
+            night = np.log(np.where((opening > 0.0) & v.present, opening / prev_price, np.nan))
         return np.stack([day, night])
     both = v._memo("__day_night", build)
     return both[0], both[1]
@@ -315,45 +329,66 @@ def _formation_rows(n_rows: int, first: int, step: int) -> List[int]:
     return list(range(first, n_rows, step))
 
 
-def _top_correlated(returns: np.ndarray, n_peers: int) -> Tuple[np.ndarray, np.ndarray]:
-    """For each column: indices of the ``n_peers`` most correlated other columns (returns have no NaN)."""
-    x = returns - returns.mean(axis=0)
+def _top_correlated(
+    returns: np.ndarray,
+    n_peers: int,
+    exclude_same_group: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """For each column: indices of the ``n_peers`` most correlated other columns (finite-demeaned)."""
+    valid = np.isfinite(returns)
+    counts = np.maximum(valid.sum(axis=0, keepdims=True), 1)
+    mean = np.where(valid, returns, 0.0).sum(axis=0, keepdims=True) / counts
+    x = np.where(valid, returns - mean, 0.0)
     norm = np.sqrt((x * x).sum(axis=0))
-    x = x / np.where(norm > 0.0, norm, np.inf)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        x = x / np.where(norm > 0.0, norm, np.inf)
     corr = x.T @ x
     np.fill_diagonal(corr, -np.inf)
+    if exclude_same_group is not None:
+        same = (exclude_same_group[:, None] == exclude_same_group[None, :]) & (exclude_same_group[:, None] >= 0)
+        corr = np.where(same, -np.inf, corr)
     k = min(n_peers, corr.shape[0] - 1)
     peers = np.argpartition(-corr, k - 1, axis=1)[:, :k]
     return peers, corr
 
 
 def _peer_signal(v: PanelView, base: np.ndarray, payoff: np.ndarray, n_peers: int, window: int, step: int,
-                 min_coverage: float, with_beta: bool) -> np.ndarray:
+                 min_coverage: float, with_beta: bool, horizon_lag: int = 0) -> np.ndarray:
     """
     Shared engine of the correlation-peer factors. Every ``step`` bars the peers of each universe member are
-    the ``n_peers`` members whose ``base`` series correlated most with its own over the last ``window`` bars.
-    Until the next formation the value is ``beta x (mean payoff of the peers) - own payoff``. A universe with
-    fewer than ``2 x n_peers + 1`` members uses half of the other members as peers.
+    the ``n_peers`` members whose ``base`` series correlated most with its own over the ``window`` bars ending
+    ``horizon_lag`` bars before formation (disjoint from the current payoff window). Until the next formation
+    the value is ``beta x (mean payoff of the peers) - own payoff``.
     """
-    n_rows, n_assets = v.shape
+    n_rows, _ = v.shape
     out = np.full(v.shape, np.nan)
     finite = np.isfinite(base)
-    for f in _formation_rows(n_rows, window - 1, step):
-        block = slice(f - window + 1, f + 1)
+    lag = max(int(horizon_lag), 0)
+    first_row = min(window + lag - 1, n_rows)
+    for f in _formation_rows(n_rows, first_row, step):
+        end_pos = f - lag + 1
+        start_pos = end_pos - window
+        if start_pos < 0:
+            continue
+        block = slice(start_pos, end_pos)
         ok = v.member[f] & (finite[block].sum(axis=0) >= min_coverage * window)
         cols = np.flatnonzero(ok)
         k = min(n_peers, (len(cols) - 1) // 2)             # in a small universe: at most half of the others
         if k < 1:
             continue
-        history = np.where(finite[block][:, cols], base[block][:, cols], 0.0)
-        peers, _ = _top_correlated(history, k)
+        raw_hist = base[block][:, cols]
+        peers, _ = _top_correlated(raw_hist, k)
         beta = np.ones(len(cols))
         if with_beta:
+            valid_h = np.isfinite(raw_hist)
+            h_mean = np.where(valid_h, raw_hist, 0.0).sum(axis=0, keepdims=True) / np.maximum(valid_h.sum(axis=0, keepdims=True), 1)
+            history = np.where(valid_h, raw_hist - h_mean, 0.0)
             basket = history[:, peers].mean(axis=2)
             centred = basket - basket.mean(axis=0)
             var = (centred * centred).sum(axis=0)
-            cov = (centred * (history - history.mean(axis=0))).sum(axis=0)
-            beta = np.where(var > 0.0, cov / np.where(var > 0.0, var, 1.0), 1.0)
+            cov = (centred * history).sum(axis=0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                beta = np.where(var > 0.0, cov / np.where(var > 0.0, var, 1.0), 1.0)
         rows = slice(f, min(f + step, n_rows))
         value = payoff[rows][:, cols]
         with warnings.catch_warnings():
@@ -372,7 +407,7 @@ def pairs_return_divergence(v: PanelView, n_peers: int = 50, window: int = 252, 
     """
     total, count = window_sum(v.logret, horizon)
     recent = np.expm1(_masked(total, count, 0.8 * horizon))
-    return _peer_signal(v, v.ret, recent, n_peers, window, step, min_coverage, with_beta=True)
+    return _peer_signal(v, v.ret, recent, n_peers, window, step, min_coverage, with_beta=True, horizon_lag=horizon)
 
 
 def residual_peer_lead(v: PanelView, n_peers: int = 20, window: int = 252, step: int = 21, horizon: int = 5,
@@ -387,7 +422,7 @@ def residual_peer_lead(v: PanelView, n_peers: int = 20, window: int = 252, step:
     residual = v.ret - _industry_return(v)
     total, count = window_sum(residual, horizon)
     recent = _masked(total, count, horizon - 1)
-    return _peer_signal(v, residual, recent, n_peers, window, step, min_coverage, with_beta=False)
+    return _peer_signal(v, residual, recent, n_peers, window, step, min_coverage, with_beta=False, horizon_lag=horizon)
 
 
 def similar_stock_momentum(v: PanelView, n_peers: int = 50, horizon: int = 21, step: int = 21,
@@ -420,15 +455,225 @@ def similar_stock_momentum(v: PanelView, n_peers: int = 50, horizon: int = 21, s
         k = min(n_peers, (len(cols) - 1) // 2)
         if k < 1:
             continue
-        z = np.column_stack([np.nan_to_num(cs_zscore(c[f:f + 1, cols])[0], nan=0.0) for c in characteristics])
+        c_row = max(f - horizon, 0)
+        z = np.column_stack([np.nan_to_num(cs_zscore(c[c_row : c_row + 1, cols])[0], nan=0.0) for c in characteristics])
         square = (z * z).sum(axis=1)
         distance = square[:, None] + square[None, :] - 2.0 * z @ z.T
         np.fill_diagonal(distance, np.inf)
         peers = np.argpartition(distance, k - 1, axis=1)[:, :k]
         rows = slice(f, min(f + step, n_rows))
         value = recent[rows][:, cols][:, peers]
-        weight = np.where(np.isfinite(value), np.nan_to_num(v.cap[f, cols])[peers][None, :, :], 0.0)
+        cap_base = np.where(np.isfinite(v.cap[c_row, cols]), v.cap[c_row, cols], v.cap[f, cols])
+        weight = np.where(np.isfinite(value), np.nan_to_num(cap_base)[peers][None, :, :], 0.0)
         with np.errstate(invalid="ignore", divide="ignore"):
             basket = (np.where(np.isfinite(value), value, 0.0) * weight).sum(axis=2) / weight.sum(axis=2)
         out[rows, cols] = np.where(weight.sum(axis=2) > 0.0, basket, np.nan)
+    return out
+
+
+# --------------------------------------------------------------------------------------------- SOTA & novel extensions
+def frog_in_the_pan(v: PanelView, window: int = 252, skip: int = 21, min_coverage: float = 0.8) -> np.ndarray:
+    """
+    Continuous-information momentum (Da, Gurun and Warachka 2014, "Frog in the Pan"): 12-1 month log momentum
+    scaled by ``(1 - ID) / 2``, where information discreteness ``ID = sign(PRET) * (%neg - %pos)`` penalises
+    returns that arrived in a few discrete jumps and rewards steady daily drift to which investors underreact.
+    """
+    r = v.ret
+    pret, count = window_sum(v.logret, window, skip)
+    pos_sum, _ = window_sum(np.where(np.isfinite(r), (r > 0.0).astype(float), np.nan), window, skip)
+    neg_sum, _ = window_sum(np.where(np.isfinite(r), (r < 0.0).astype(float), np.nan), window, skip)
+    need = min_coverage * (window - skip)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        pct_pos = pos_sum / np.where(count > 0.0, count, np.nan)
+        pct_neg = neg_sum / np.where(count > 0.0, count, np.nan)
+        info_disc = np.sign(pret) * (pct_neg - pct_pos)
+        score = pret * 0.5 * (1.0 - info_disc)
+    return np.where(count >= need, score, np.nan)
+
+
+def high_52_week(v: PanelView, window: int = 252, min_periods: int = 126) -> np.ndarray:
+    """
+    Current split- and dividend-adjusted price relative to its trailing ``window``-bar high (George and Hwang
+    2004): investors anchor on the 52-week high and underreact to good news as a stock approaches it.
+    """
+    high_max = v.frame(v.price).rolling(window, min_periods=min_periods).max().to_numpy()
+    return ratio(v.price, high_max)
+
+
+def realized_semibeta(v: PanelView, window: int = 252, min_periods: int = 126) -> np.ndarray:
+    """
+    Concordant upside realized semibeta ``sum(max(r_i, 0) * max(r_m, 0)) / sum(r_m^2)`` over the last
+    ``window`` bars (Bollerslev, Patton and Quaedvlieg 2022). Stocks with high upside co-movement with market
+    rallies earn lower subsequent risk-adjusted returns.
+    """
+    r = v.ret
+    m = np.where(np.isfinite(r), v.market[:, None], np.nan)
+    r_pos = np.where(np.isfinite(r), np.maximum(r, 0.0), np.nan)
+    m_pos = np.where(np.isfinite(m), np.maximum(m, 0.0), np.nan)
+    num, n = window_sum(r_pos * m_pos, window)
+    den, _ = window_sum(m * m, window)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        beta_plus = np.where((n >= min_periods) & (den > 1e-18), num / np.where(den > 1e-18, den, 1.0), np.nan)
+    return beta_plus
+
+
+def signed_jump_asymmetry(v: PanelView, window: int = 63, min_periods: int = 42) -> np.ndarray:
+    """
+    Relative signed jump variation ``(RV+ - RV-) / RV`` over the last ``window`` bars, where ``RV+`` and
+    ``RV-`` sum squared positive and squared negative daily returns (Bollerslev, Li and Zhao 2020; Patton and
+    Sheppard 2015). Positively skewed jump volatility commands a negative return premium.
+    """
+    r = v.ret
+    rv_pos, n = window_sum(np.where(np.isfinite(r), np.where(r > 0.0, r * r, 0.0), np.nan), window)
+    rv_neg, _ = window_sum(np.where(np.isfinite(r), np.where(r < 0.0, r * r, 0.0), np.nan), window)
+    rv = rv_pos + rv_neg
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rsj = np.where((n >= min_periods) & (rv > 1e-18), (rv_pos - rv_neg) / np.where(rv > 1e-18, rv, 1.0), np.nan)
+    return rsj
+
+
+def illiquidity_shock(v: PanelView, recent_window: int = 21, baseline_window: int = 252) -> np.ndarray:
+    """
+    Negative log shock to Amihud (2002) illiquidity ``-log(ILLIQ_21 / ILLIQ_252_prior)`` (Bali, Peng, Shen
+    and Tang 2014). An improvement in stock liquidity (falling price impact per dollar traded) predicts
+    positive return continuation over the following month.
+    """
+    dv = np.where(v.dollar_volume > 0.0, v.dollar_volume, np.nan)
+    amihud = ratio(np.abs(v.ret), dv)
+    recent = rolling_mean(amihud, recent_window, min_periods=max(int(0.7 * recent_window), 5))
+    baseline = rolling_mean(amihud, baseline_window, min_periods=baseline_window // 2, skip=recent_window)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        shock = -np.log(ratio(np.where(recent > 0.0, recent, np.nan), np.where(baseline > 0.0, baseline, np.nan)))
+    return shock
+
+
+def salience_theory(
+    v: PanelView, window: int = 21, min_periods: int = 15, theta: float = 0.10, delta: float = 0.70
+) -> np.ndarray:
+    """
+    Salience-weighted return distortion over the last ``window`` bars (Cosemans and Frehen 2021, after
+    Bordalo, Gennaioli and Shleifer 2012). Days whose return stood out against the market receive decision
+    weight ``delta ** rank``; stocks with positive covariance between salience weights and returns attract
+    behavioral demand and earn lower future returns.
+    """
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    r = v.ret
+    m = v.market[:, None]
+    n_rows, _ = r.shape
+    out = np.full(r.shape, np.nan)
+    eff_w = int(window)
+    if n_rows < max(eff_w, int(min_periods)):
+        return out
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sal = np.abs(r - m) / (np.abs(r) + np.abs(m) + float(theta))
+    ok = np.isfinite(r) & np.isfinite(sal)
+    r_win = sliding_window_view(r, eff_w, axis=0)
+    s_win = sliding_window_view(sal, eff_w, axis=0)
+    ok_win = sliding_window_view(ok, eff_w, axis=0)
+    counts = ok_win.sum(axis=2)
+    s_masked = np.where(ok_win, s_win, -np.inf)
+    order = np.argsort(-s_masked, axis=2, kind="mergesort")
+    ranks = np.empty_like(order)
+    np.put_along_axis(ranks, order, np.arange(1, eff_w + 1)[None, None, :], axis=2)
+    raw_w = np.where(ok_win, float(delta) ** ranks, 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        w_sum = raw_w.sum(axis=2, keepdims=True)
+        pi = np.where(ok_win & (w_sum > 0.0), raw_w * (counts[:, :, None] / np.where(w_sum > 0.0, w_sum, 1.0)), 0.0)
+        r_clean = np.where(ok_win, r_win, 0.0)
+        r_mean = r_clean.sum(axis=2, keepdims=True) / np.where(counts[:, :, None] > 0, counts[:, :, None], 1.0)
+        cov = np.where(ok_win, (pi - 1.0) * (r_clean - r_mean), 0.0).sum(axis=2) / np.where(
+            counts > 1, counts - 1.0, 1.0
+        )
+    out[eff_w - 1 :] = np.where(counts >= int(min_periods), cov, np.nan)
+    return out
+
+
+def overnight_reversal_1m(v: PanelView, window: int = 21, min_coverage: float = 0.75) -> np.ndarray:
+    """
+    One-month overnight minus intraday cumulative log return spread (Lou, Polk and Skouras 2019). Short-term
+    retail buying pressure at the open versus daytime institutional liquidity provision reverses strongly over
+    the following month.
+    """
+    day, night = _day_night(v)
+    spread = night - day
+    total, count = window_sum(spread, window)
+    return _masked(total, count, min_coverage * window)
+
+
+def smart_money_accumulation(v: PanelView, window: int = 63, min_coverage: float = 0.75) -> np.ndarray:
+    """
+    NEW (factorlab). Institutional daytime accumulation versus retail overnight noise over ``window`` bars.
+    Each day's open-to-close return is weighted by relative dollar volume ``clip(DV_t / mean(DV_{t-63..t-1}),
+    0.25, 4.0)`` and contrasted against half the cumulative overnight gap return, scaled by trailing return
+    volatility. The hypothesis: high-volume daytime advances without overnight hype reflect informed execution
+    splitting and persist over medium horizons.
+    """
+    day, night = _day_night(v)
+    dv = np.where(v.dollar_volume > 0.0, v.dollar_volume, np.nan)
+    dv_base = rolling_mean(dv, window, min_periods=window // 2, skip=1)
+    rel_vol = np.clip(ratio(dv, dv_base), 0.25, 4.0)
+    flow_day = np.where(np.isfinite(day) & np.isfinite(rel_vol), day * rel_vol, np.nan)
+    day_sum, count = window_sum(flow_day, window)
+    night_sum, _ = window_sum(night, window)
+    vol = rolling_std(v.logret, window, min_periods=max(int(min_coverage * window), 10))
+    need = min_coverage * window
+    with np.errstate(invalid="ignore", divide="ignore"):
+        denom = np.sqrt(float(window)) * np.where(vol > 1e-12, vol, np.nan)
+        raw = (day_sum - 0.5 * night_sum) / denom
+    return np.where(count >= need, raw, np.nan)
+
+
+def cross_industry_network_lead(
+    v: PanelView,
+    n_peers: int = 10,
+    window: int = 252,
+    step: int = 21,
+    horizon: int = 10,
+    min_coverage: float = 0.85,
+) -> np.ndarray:
+    """
+    NEW (factorlab). Cross-sector economic network lead-lag momentum. Every ``step`` bars, each stock is
+    linked to its ``n_peers`` most correlated peers *strictly outside its own industry* over a pre-payoff
+    ``window``-bar correlation window. The signal is the correlation-weighted ``horizon``-bar return of those
+    cross-industry partners minus half the stock's own return: supply-chain and customer shocks that diffuse
+    across sector boundaries with a short lag.
+    """
+    ind_codes = v.industry
+    total, count = window_sum(v.logret, horizon)
+    recent = np.expm1(_masked(total, count, 0.7 * horizon))
+    n_rows, _ = v.shape
+    out = np.full(v.shape, np.nan)
+    finite = np.isfinite(v.ret)
+    first_row = min(window + horizon - 1, n_rows)
+    for f in _formation_rows(n_rows, first_row, step):
+        end_pos = f - horizon + 1
+        start_pos = end_pos - window
+        if start_pos < 0:
+            continue
+        block = slice(start_pos, end_pos)
+        ok = v.member[f] & (ind_codes[f] >= 0) & (finite[block].sum(axis=0) >= min_coverage * window)
+        cols = np.flatnonzero(ok)
+        if len(cols) < 4:
+            continue
+        groups_f = ind_codes[f, cols]
+        if len(np.unique(groups_f)) < 2:
+            continue
+        max_other = int(len(cols) - np.bincount(groups_f).max())
+        k = min(n_peers, max(max_other, 0))
+        if k < 1:
+            continue
+        peers, corr = _top_correlated(v.ret[block][:, cols], k, exclude_same_group=groups_f)
+        peer_corr = np.take_along_axis(corr, peers, axis=1)
+        pos_w = np.where(np.isfinite(peer_corr) & (peer_corr > 0.0), peer_corr, 0.0)
+        rows = slice(f, min(f + step, n_rows))
+        own_val = recent[rows][:, cols]
+        peer_val = own_val[:, peers]
+        eff_w = np.where(np.isfinite(peer_val), pos_w[None, :, :], 0.0)
+        w_sum = eff_w.sum(axis=2)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            basket = (np.where(np.isfinite(peer_val), peer_val, 0.0) * eff_w).sum(axis=2) / np.where(
+                w_sum > 0.0, w_sum, 1.0
+            )
+        out[rows, cols] = np.where((w_sum > 0.0) & np.isfinite(own_val), basket - 0.5 * own_val, np.nan)
     return out

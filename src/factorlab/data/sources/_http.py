@@ -244,7 +244,7 @@ class HttpClient:
 
         if path is not None:
             path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + f".{os.getpid()}.tmp")
+            tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
             tmp.write_bytes(payload)
             os.replace(tmp, path)  # atomic, so a crash never leaves a half-written cache file
         return payload

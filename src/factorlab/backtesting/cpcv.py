@@ -272,10 +272,19 @@ def _warn_windowed_steps_between_fits(suffix: Any) -> None:
 
 
 def _clone(obj: Any) -> Any:
+    if obj is None:
+        return None
     try:
         return copy.deepcopy(obj)
-    except Exception:
-        return obj
+    except Exception as first_exc:
+        try:
+            from sklearn.base import clone as sk_clone
+
+            return sk_clone(obj)
+        except Exception:
+            raise TypeError(
+                f"run_cpcv cannot clone stateful object of type {type(obj).__name__}: {first_exc}"
+            ) from first_exc
 
 
 def _fit_split_blocks(suffix: Any, base: pd.DataFrame, dates: pd.Index, tasks: List[tuple]) -> Dict[Tuple[int, int], pd.DataFrame]:

@@ -16,9 +16,13 @@ class FundingCostModel(CostModelBase):
         rates: Optional[Union[float, pd.Series, pd.DataFrame]] = None,
         mode: str = "perpetual",
         default_rate: float = 0.0,
+        rates_are_annual: bool = False,
+        ann_factor: int = 252,
     ):
         if mode not in {"perpetual", "short_borrow"}:
             raise ValueError("mode must be 'perpetual' or 'short_borrow'.")
+        if int(ann_factor) <= 0:
+            raise ValueError("ann_factor must be > 0.")
         super().__init__(name="FundingCostModel")
         if isinstance(rates, pd.DataFrame):
             if isinstance(rates.index, pd.MultiIndex):
@@ -31,6 +35,8 @@ class FundingCostModel(CostModelBase):
             self.rates = rates
         self.mode = mode
         self.default_rate = float(default_rate)
+        self.rates_are_annual = bool(rates_are_annual)
+        self.ann_factor = int(ann_factor)
         self._current_rates: Optional[Union[float, pd.Series]] = None
 
     def update_market_state(
@@ -58,11 +64,13 @@ class FundingCostModel(CostModelBase):
                 source = self.rates
 
         if source is None:
-            return np.full(len(assets), self.default_rate, dtype=float)
-        if np.isscalar(source):
-            return np.full(len(assets), float(source) if np.isfinite(source) else self.default_rate, dtype=float)
-        raw = values_on(source, assets)
-        return np.where(np.isfinite(raw), raw, self.default_rate)
+            out = np.full(len(assets), self.default_rate, dtype=float)
+        elif np.isscalar(source):
+            out = np.full(len(assets), float(source) if np.isfinite(source) else self.default_rate, dtype=float)
+        else:
+            raw = values_on(source, assets)
+            out = np.where(np.isfinite(raw), raw, self.default_rate)
+        return (out / float(self.ann_factor)) if self.rates_are_annual else out
 
     def _resolve_rates(self, assets: pd.Index, prices: Optional[pd.Series]) -> pd.Series:
         return pd.Series(self._resolve_rate_values(assets, prices), index=assets, dtype=float)

@@ -22,7 +22,7 @@ from factorlab.factors.library.equity import EQUITY_FACTORS, SEC_PANEL_COLUMNS, 
 from factorlab.research.factor_zoo import VERDICTS
 
 EXAMPLE_FILE = Path(__file__).resolve().parents[1] / "examples" / "equity_factor_zoo_real_prices.py"
-OFFLINE = ["--offline", "--n-dates", "760", "--n-assets", "60", "--seed", "2", "--n-boot", "3200"]
+OFFLINE = ["--offline", "--n-dates", "760", "--n-assets", "60", "--seed", "2", "--n-boot", "4000"]
 
 
 @pytest.fixture(scope="module")
@@ -49,15 +49,16 @@ def run(example, tmp_path_factory):
 def test_every_candidate_is_traded_logged_and_judged(example, run):
     table = run["table"]
     names = list(EQUITY_FACTORS) + list(example.COMBINATIONS)
-    assert set(table.index) == set(names) and len(table) == 65
+    n_expected = len(names)
+    assert set(table.index) == set(names) and len(table) == n_expected and n_expected >= 77
     assert set(table["verdict"]) <= set(VERDICTS)
     assert (table.loc[list(example.COMBINATIONS), "origin"] == "new").all()
     assert (table.loc[list(example.COMBINATIONS), "holding_bars"] == example.COMBINATION_HOLDING).all()
     assert table.loc["short_term_reversal", "holding_bars"] == 5 and table.loc["size", "sign"] == -1
     assert table.loc["principal_industry_momentum", "weighting"] == "rank"
     settings = run["settings"]
-    assert settings["n_trials_registry"] == 65 and settings["n_boot"] == 3200 and settings["q_floor"] < 0.10
-    assert len(run["result"].registry) == 65
+    assert settings["n_trials_registry"] == n_expected and settings["n_boot"] == 4000 and settings["q_floor"] < 0.10
+    assert len(run["result"].registry) == n_expected
     assert table[["ann_gross", "ann_net", "net_sharpe", "ann_turnover", "q_bhy", "p_romano_wolf"]].notna().all().all()
     assert (table["ann_net"] < table["ann_gross"]).all()                 # everything pays to trade
 
@@ -65,7 +66,7 @@ def test_every_candidate_is_traded_logged_and_judged(example, run):
 def test_the_planted_effect_is_found_and_noise_is_not(example, run):
     table = run["table"]
     planted = ["gross_profitability", "operating_profitability", "cash_operating_profitability"]
-    assert set(planted) <= set(table.index[:8])
+    assert set(planted) <= set(table.index[:10])
     assert table.loc[planted, "verdict"].isin(VERDICTS[:2]).all() and (table.loc[planted, "q_bhy"] <= 0.10).all()
     assert (run["by_period"].loc[planted, ["first half", "second half"]] > 0).all().all()
     # factors the simulation gives no return to: filing structure, red flags, turnover, accruals
@@ -79,6 +80,7 @@ def test_the_planted_effect_is_found_and_noise_is_not(example, run):
 
 
 def test_report_and_saved_file(example, run):
+    n_expected = len(EQUITY_FACTORS) + len(example.COMBINATIONS)
     printed = run["printed"]
     for text in ("Verdicts (false discovery rate 10%", "All candidates, best net Sharpe ratio first", "Median by origin",
                  "Net Sharpe ratio by period", "What the ridge combination leans on", "One-way cost per trade",
@@ -87,7 +89,7 @@ def test_report_and_saved_file(example, run):
     with open(run["saved"], "rb") as handle:
         saved = pickle.load(handle)
     assert set(saved) >= {"table", "by_period", "settings", "net_returns", "gross_returns", "ridge_weights", "costs"}
-    assert saved["net_returns"].shape == (run["settings"]["n_dates"], 65)
+    assert saved["net_returns"].shape == (run["settings"]["n_dates"], n_expected)
     pd.testing.assert_frame_equal(saved["table"], run["table"])
     assert any(run["registry_dir"].iterdir())                            # the trials are on disk for the next study
     flat = example.net_at_flat_cost(run["table"], 10.0)

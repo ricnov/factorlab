@@ -413,7 +413,7 @@ def _fetch_single_ticker_pit_fundamentals(
         "Net Income From Continuing Operation Net Minority Interest",
         "Normalized Income",
     )
-    revenue_rows = ("Operating Revenue", "Total Revenue", "Gross Profit", "Operating Income")
+    revenue_rows = ("Operating Revenue", "Total Revenue")
 
     try:
         tk = (yf_module or yf).Ticker(ticker)
@@ -626,15 +626,15 @@ def _risk_free_annual_rate(
             client = ecb or EcbClient()
             published = client.risk_free_rate(start=trading_dates[0], calendar=trading_dates, annual=True)
             if published.notna().any():
-                rate = published.bfill()
+                rate = published.ffill().fillna(default)
                 source = market.risk_free_label
             else:
                 raise RuntimeError("the ECB Data Portal returned no observation for the window")
         except Exception as exc:  # a daily job must not die because one host is down
             fund = market.risk_free_fallback_fund
             if fund and fund in adj_close_all.columns and adj_close_all[fund].notna().sum() > 63:
-                accrual = adj_close_all[fund].reindex(trading_dates).ffill().pct_change().rolling(63, min_periods=21).mean()
-                rate = ((1.0 + accrual) ** 252.0 - 1.0).bfill().fillna(default)
+                accrual = adj_close_all[fund].reindex(trading_dates).ffill().pct_change().rolling(63, min_periods=1).mean()
+                rate = ((1.0 + accrual) ** 252.0 - 1.0).ffill().fillna(default)
                 source = f"return of {fund} over the last three months (the ECB could not be reached)"
                 warnings.warn(
                     f"The {market.risk_free_label} could not be read ({exc}). The risk-free rate is taken from the "
@@ -874,17 +874,48 @@ def fetch_yfinance_equities_and_macro_factors(
     if use_edgar:
         pit_map = _edgar_pit_fundamentals(tuple(held), trading_dates, close_all, split_all, edgar or EdgarClient())
     else:
-        # The currency of the accounts is asked of Yahoo only for tickers the market definition does not know
-        ask_currency = {sym: bool(mkt.fx_tickers) and not simulated and sym not in mkt.tickers for sym in held}
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            pit_futures = {
-                sym: pool.submit(
-                    _fetch_single_ticker_pit_fundamentals, sym, trading_dates, annual_lag,
-                    split_all[sym] if sym in split_all.columns else None, source, interim_lag, ask_currency[sym],
-                )
-                for sym in held
-            }
-            pit_map = {sym: fut.result() for sym, fut in pit_futures.items()}
+        # The currency of the accounts is asked of Yahoo for tickers not explicitly pinned in reporting_currency
+        ask_currency = {sym: bool(mkt.fx_tickers) and not simulated and sym not in mkt.reporting_currency for sym in held}
+
+        def _fetch_pit_one(sym_k: str) -> Dict[str, Any]:
+            return _fetch_single_ticker_pit_fundamentals(
+                sym_k,
+                trading_dates,
+                annual_lag,
+                split_all[sym_k] if sym_k in split_all.columns else None,
+                source,
+                interim_lag,
+                ask_currency[sym_k],
+            )
+
+        if simulated or len(held) <= 1:
+            pit_map = {sym: _fetch_pit_one(sym) for sym in held}
+        else:
+            import time
+
+            pit_map = {held[0]: _fetch_pit_one(held[0])}
+            with ThreadPoolExecutor(max_workers=3) as pool:
+                pit_futures = {sym: pool.submit(_fetch_pit_one, sym) for sym in held[1:]}
+                for sym, fut in pit_futures.items():
+                    pit_map[sym] = fut.result()
+            for attempt in range(2):
+                incomplete = [
+                    sym
+                    for sym in held
+                    if not pit_map[sym]["book_equity"].notna().any()
+                    or not pit_map[sym]["shares"].notna().any()
+                    or not pit_map[sym]["earnings"].notna().any()
+                ]
+                if not incomplete:
+                    break
+                for sym in incomplete:
+                    time.sleep(0.35 * (attempt + 1))
+                    retried = _fetch_pit_one(sym)
+                    for fld_k in ("shares", "book_equity", "earnings", "revenue"):
+                        if not pit_map[sym][fld_k].notna().any() and retried[fld_k].notna().any():
+                            pit_map[sym][fld_k] = retried[fld_k]
+                    if pit_map[sym].get("currency") is None and retried.get("currency") is not None:
+                        pit_map[sym]["currency"] = retried.get("currency")
 
     # Accounts stated in another currency than the share price are converted at the day's exchange rate
     converted: Dict[str, str] = {}
@@ -1034,7 +1065,6 @@ def run_core_and_feature_engineering_stage(
                 TotalReturn(
                     ret_col="ret",
                     financing_col="rf_daily",
-                    dividend_col="dividend_yield_bar",
                     output_col="excess_total_ret",
                 ),
             ),
@@ -1080,6 +1110,8 @@ def run_core_and_feature_engineering_stage(
         price_col="raw_close", volume_col="volume", filter_col="ret", window_size=21, rank=True, n_assets=n_liq, lags=1
     ).fit_transform(df)
     df["ret_liq_screened"] = df["ret"]
+    has_screen = df["ret_liq_screened"].notna().groupby(level=0).transform("any")
+    df["tradable"] = np.where(has_screen, df["ret_liq_screened"].notna(), df["close"].notna())
     df["ret"] = df["close"].groupby(level=1).pct_change()
     df = EqualWeightedMarketReturn(return_col="ret", output_col="ew_universe_mkt").fit_transform(df)
     df = Weights(metric_col="mkt_cap", output_col="mcap_weight_lag1", lags=1).fit_transform(df)
@@ -1115,14 +1147,53 @@ def run_core_and_feature_engineering_stage(
 # ---------------------------------------------------------------------------
 
 
-#: Names of the factors computed by Stage 3, in order. The daily signal report tests every one of them.
-FACTOR_ALIASES: List[str] = []
+#: Names of the 40 factors computed by Stage 3, in order. The daily signal report tests every one of them.
+FACTOR_ALIASES: Tuple[str, ...] = (
+    "mom_126_21",
+    "trend_ewma_42",
+    "trend_tewma_30",
+    "trend_intensity_42",
+    "trend_breakout_63",
+    "trend_adx_14",
+    "trend_rsi_14",
+    "alpha_mom_63",
+    "trend_snr_42",
+    "trend_slope_63",
+    "overnight_intraday_63",
+    "fip_mom_126_21",
+    "high_52w_252",
+    "rev_lindev_21",
+    "rev_idiodev_21",
+    "rev_rsidet_21",
+    "val_bm_pit",
+    "val_ep_pit",
+    "val_rev_resid",
+    "carry_div_yield",
+    "yz_vol_21",
+    "gk_vol_21",
+    "park_vol_21",
+    "rs_vol_21",
+    "atr_14",
+    "ivol_63",
+    "lowrisk_beta_63",
+    "downside_beta_63",
+    "maxdd_63",
+    "edge_spread_21",
+    "hl_spread_21",
+    "amihud_21",
+    "ps_liquidity_63",
+    "roll_spread_21",
+    "skew_63",
+    "iskew_63",
+    "maxmin_21",
+    "salience_21",
+    "coskewness_63",
+    "size_smb_score",
+)
 
 
 def _compute_factor_col(work: pd.DataFrame, factor_obj: Any, alias: str) -> pd.DataFrame:
     """Computes `factor_obj` on `work` and assigns the newly generated factor series to `work[alias]`."""
-    if alias not in FACTOR_ALIASES:
-        FACTOR_ALIASES.append(alias)
     prev_cols = set(work.columns)
     out = factor_obj.compute(work)
     if alias not in out.columns:
@@ -1130,6 +1201,19 @@ def _compute_factor_col(work: pd.DataFrame, factor_obj: Any, alias: str) -> pd.D
         src_col = added[-1] if added else getattr(factor_obj, "output_col", out.columns[-1])
         out[alias] = out[src_col]
     return out
+
+
+def _weighted_z_blend(work: pd.DataFrame, parts: List[Tuple[str, float]]) -> pd.Series:
+    """Cross-sectional z-score blend weighted only over the descriptors each (date, ticker) actually has."""
+    num = pd.Series(0.0, index=work.index, dtype=float)
+    den = pd.Series(0.0, index=work.index, dtype=float)
+    for col, weight in parts:
+        z = _cs_zscore(work[col])
+        ok = z.notna()
+        num = num + np.where(ok, float(weight) * z.fillna(0.0), 0.0)
+        den = den + np.where(ok, abs(float(weight)), 0.0)
+    raw = (num / den.where(den > 0.0)).where(den > 0.0)
+    return _cs_zscore(raw)
 
 
 def run_alpha_factor_library_stage(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
@@ -1164,12 +1248,12 @@ def run_alpha_factor_library_stage(df: pd.DataFrame) -> Tuple[pd.DataFrame, List
     )
     work = _compute_factor_col(work, RSIDetrended(short_window=5, long_window=21), "rev_rsidet_21")
 
-    # 3. Value Family (3 factors: SEC +60d filing-lagged Book-to-Market, Earnings-to-Price & Fundamental Fair-Value Residual)
+    # 3. Value Family (3 factors: filing-lagged Book-to-Market, Earnings-to-Price & Cross-Sectional Log Fair-Value Residual)
     work = _compute_factor_col(work, ValueRatio(fundamental_col="pit_book_equity", price_col="mkt_cap"), "val_bm_pit")
     work["pit_pos_earnings"] = work["pit_earnings"].where(work["pit_earnings"] > 0.0, np.nan)
     work = _compute_factor_col(work, ValueRatio(fundamental_col="pit_pos_earnings", price_col="mkt_cap"), "val_ep_pit")
     work = _compute_factor_col(
-        work, ValueResidual(fundamental_col="pit_revenue", price_col="mkt_cap", window_size=126), "val_rev_resid"
+        work, ValueResidual(fundamental_col="pit_revenue", price_col="mkt_cap", axis="cs", log_space=True), "val_rev_resid"
     )
 
     # 4. Carry / Cash-Yield Family (1 factor: Trailing 12M Realized Cash Dividend Yield)
@@ -1229,17 +1313,13 @@ def run_alpha_factor_library_stage(df: pd.DataFrame) -> Tuple[pd.DataFrame, List
         + 0.15 * _cs_zscore(work["overnight_intraday_63"]).fillna(0.0)
         + 0.15 * _cs_zscore(work["alpha_mom_63"])
     ).where(work["mom_126_21"].notna())
-    work["sleeve_value"] = _cs_zscore(
-        0.45 * _cs_zscore(work["val_ep_pit"]).fillna(0.0)
-        + 0.35 * _cs_zscore(work["val_bm_pit"]).fillna(0.0)
-        + 0.20 * _cs_zscore(work["val_rev_resid"]).fillna(0.0)
+    work["sleeve_value"] = _weighted_z_blend(
+        work, [("val_ep_pit", 0.45), ("val_bm_pit", 0.35), ("val_rev_resid", 0.20)]
     ).where(work["close"].notna())
     work["sleeve_carry"] = _cs_zscore(work["carry_div_yield"])
-    work["sleeve_quality"] = _cs_zscore(
-        0.55 * _cs_zscore(work["pit_roe"]).fillna(0.0)
-        + 0.15 * _cs_zscore(work["ps_liquidity_63"]).fillna(0.0)
-        - 0.15 * _cs_zscore(work["edge_spread_21"]).fillna(0.0)
-        - 0.15 * _cs_zscore(work["roll_spread_21"]).fillna(0.0)
+    work["sleeve_quality"] = _weighted_z_blend(
+        work,
+        [("pit_roe", 0.55), ("ps_liquidity_63", 0.15), ("edge_spread_21", -0.15), ("roll_spread_21", -0.15)],
     ).where(work["close"].notna())
     work["sleeve_low_risk"] = _cs_zscore(
         -0.30 * _cs_zscore(work["ivol_63"])
@@ -1603,7 +1683,7 @@ def run_learning_and_econometrics_stage(
         target_lookahead=0,
         feature_lags=1,
         oos=True,
-        target_horizon=5,
+        target_horizon=10,
     )
     yprob_clf = clf.predict_proba()
     auc_clf = clf.compute_score("roc_auc")
@@ -1928,6 +2008,7 @@ def run_backtesting_and_optimizers_stage(
             initial_capital=initial_capital,
             verbose=False,
             ann_factor=252,
+            holiday_hold_bars=3 if mkt.calendar_min_share is not None else 0,
         )
         res = engine.run_backtest()
         strategy_returns[strat_name] = res["returns"].rename(strat_name)
@@ -2371,14 +2452,15 @@ def run_signal_monitor_stage(
     regimes = stage7["sjm_online_regimes"]
     stress = regimes["bull_prob"] < 0.5
     state_path = Path(report_dir) / "signal_state.json"
-    latest_date = df.index.get_level_values(0).max()
-    if as_of is not None:
-        latest_date = min(latest_date, pd.Timestamp(as_of))
+    base_df = df.loc[df.index.get_level_values(0) <= pd.Timestamp(as_of)] if as_of is not None else df
+    if base_df.empty:
+        raise ValueError(f"No panel rows on or before as_of={as_of!r}.")
+    latest_date = base_df.index.get_level_values(0).max()
 
     # Several exchanges, several holiday calendars: a stock without a bar keeps its latest scores
-    report_df = df
+    report_df = base_df
     if mkt.calendar_min_share is not None:
-        report_df, carried = carry_scores_over_closed_exchanges(df, tested)
+        report_df, carried = carry_scores_over_closed_exchanges(base_df, tested)
         today_carried = sorted(carried.get_level_values(1)[carried.get_level_values(0) == latest_date]) if len(carried) else []
         if today_carried:
             closed = sorted({mkt.exchange_of(sym) or sym for sym in today_carried})
@@ -2403,7 +2485,7 @@ def run_signal_monitor_stage(
 
     # A simple way to trade the score, net of costs: top quintile minus bottom quintile, held 21 days in
     # overlapping cohorts, traded one bar after the signal, 10 bps one way.
-    portfolio = net_factor_returns(df[score], df["ret"], quantiles=5, cost_bps=10.0, holding_period=int(horizon), lag=1)
+    portfolio = net_factor_returns(report_df[score], report_df["ret"], quantiles=5, cost_bps=10.0, holding_period=int(horizon), lag=1)
     market_curve = (1.0 + spy_ret.dropna()).cumprod().rename(bench_label)
     market_vol = (spy_ret.rolling(21).std() * np.sqrt(252.0)).dropna()
     paths = write_signal_report(

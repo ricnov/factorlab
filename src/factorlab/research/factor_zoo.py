@@ -92,13 +92,15 @@ def spanning_alpha(y: pd.Series, controls: pd.DataFrame, ann_factor: int = 252,
     coef, *_ = np.linalg.lstsq(design, target, rcond=None)
     resid = target - design @ coef
     lag = int(np.floor(4.0 * (n / 100.0) ** (2.0 / 9.0))) if lags is None else int(lags)
+    lag = min(max(lag, 0), max(n - 2, 0))
     bread = np.linalg.pinv(design.T @ design)
     scores = design * resid[:, None]
     meat = scores.T @ scores
     for j in range(1, lag + 1):
         gamma = scores[j:].T @ scores[:-j]
         meat += (1.0 - j / (lag + 1.0)) * (gamma + gamma.T)
-    cov = bread @ meat @ bread
+    dof_scale = float(n) / float(max(n - design.shape[1], 1))
+    cov = (bread @ meat @ bread) * dof_scale
     se = float(np.sqrt(max(cov[0, 0], 0.0)))
     total = float(((target - target.mean()) ** 2).sum())
     return {
@@ -294,10 +296,14 @@ def evaluate_factor_zoo(
     window = all_dates[(all_dates >= first) & (all_dates <= last)]
     if len(window) < 30:
         raise ValueError("The test window has fewer than 30 dates.")
-    keep = None if universe is None else universe.reindex(factors.index).fillna(False).astype(bool).to_numpy()
+    if universe is None:
+        keep = None
+    else:
+        u_al = universe.reindex(factors.index)
+        keep = u_al.where(u_al.notna(), False).astype(bool).to_numpy()
     cost_text = f"{float(cost_bps):g} bps" if np.isscalar(cost_bps) else "per asset and date"
 
-    gross, net, rows = {}, {}, {}
+    gross, net, net_active, gross_active, rows = {}, {}, {}, {}, {}
     for name in names:
         sign, hold = sign_of[name], hold_of[name]
         values = factors[name].astype("float64") * sign
@@ -312,6 +318,7 @@ def evaluate_factor_zoo(
         invested = g.notna()
         n_net = (res["net_series"].reindex(window) - float(borrow_bps) / 1e4 / ann_factor).where(invested)
         turnover = res["turnover_series"].reindex(window)
+        gross_active[name], net_active[name] = g, n_net
         gross[name], net[name] = g.fillna(0.0), n_net.fillna(0.0)
         g_live, n_live = g[invested], n_net[invested]
         mean_to = float(turnover.dropna().mean()) if turnover.notna().any() else np.nan
@@ -339,6 +346,7 @@ def evaluate_factor_zoo(
             rows[name]["trial_id"] = reg.log(net[name], name=name, params=params, tags=tags)
 
     net_frame, gross_frame = pd.DataFrame(net, index=window), pd.DataFrame(gross, index=window)
+    gross_active_frame = pd.DataFrame(gross_active, index=window)
 
     # ---- information coefficient over each factor's own holding period, in the expected direction
     in_window = (factors.index.get_level_values(0) >= window[0]) & (factors.index.get_level_values(0) <= window[-1])
@@ -354,14 +362,14 @@ def evaluate_factor_zoo(
             rows[name]["ic"] = float(series.mean()) if len(series) else np.nan
             rows[name]["ic_t"] = _nw_t(series, lags=hold - 1)
 
-    # ---- what each factor adds to the controls
+    # ---- what each factor adds to the controls (evaluated strictly on active invested dates)
     control_names = [c for c in (controls or []) if c in names]
     market_series = None if market is None else market.reindex(window).rename("__market")
     for name in names:
         others = [c for c in control_names if c != name]
-        parts = ([market_series] if market_series is not None else []) + ([gross_frame[others]] if others else [])
+        parts = ([market_series] if market_series is not None else []) + ([gross_active_frame[others]] if others else [])
         if parts:
-            rows[name].update(spanning_alpha(net_frame[name], pd.concat(parts, axis=1), ann_factor=ann_factor))
+            rows[name].update(spanning_alpha(net_active[name], pd.concat(parts, axis=1), ann_factor=ann_factor))
         else:
             rows[name].update({"alpha_ann": np.nan, "alpha_t": np.nan, "r2": np.nan})
 

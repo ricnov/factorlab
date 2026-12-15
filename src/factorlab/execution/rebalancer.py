@@ -130,6 +130,29 @@ class Rebalancer:
                         return True
                 return False
 
+            if f in {'year_start', 'ys'}:
+                if current_index == 0:
+                    return date_t.month == 1 and date_t.day <= 7
+                prev_date = dates[current_index - 1]
+                return prev_date.year != date_t.year
+
+            if f in {'year_end', 'yearly', 'annual', 'y', 'ye', '1y'}:
+                trail_start = max(0, current_index - 13)
+                has_weekends = self._has_weekend_bar(dates, trail_start, current_index + 1)
+                step = _ONE_DAY if has_weekends else _ONE_BDAY
+                expected_next = date_t + step
+                if (date_t.month == 12) and (date_t.year != expected_next.year):
+                    return True
+                if current_index > 0:
+                    prev_date = dates[current_index - 1]
+                    if (
+                        prev_date.month == 12
+                        and prev_date.year != date_t.year
+                        and (prev_date + step).year == prev_date.year
+                    ):
+                        return True
+                return False
+
             raise ValueError(f"Unsupported rebalancing frequency: {freq!r}.")
 
         raise ValueError(f"Unsupported rebalancing frequency type: {freq!r}.")

@@ -71,6 +71,14 @@ from factorlab.data.sources.yahoo import (
     split_event_table,
     yfinance_to_panel,
 )
+from factorlab.data.sources.yahoo_fundamentals import (
+    YAHOO_BALANCE_CONCEPTS,
+    YAHOO_CASHFLOW_CONCEPTS,
+    YAHOO_FUNDAMENTAL_FIELDS,
+    YAHOO_INCOME_CONCEPTS,
+    fetch_yahoo_pit_fundamentals,
+    shares_on_current_split_basis,
+)
 
 __all__ = [
     "SyntheticMarket",
@@ -119,4 +127,10 @@ __all__ = [
     "fetch_yfinance_prices",
     "split_event_table",
     "yfinance_to_panel",
+    "YAHOO_BALANCE_CONCEPTS",
+    "YAHOO_INCOME_CONCEPTS",
+    "YAHOO_CASHFLOW_CONCEPTS",
+    "YAHOO_FUNDAMENTAL_FIELDS",
+    "shares_on_current_split_basis",
+    "fetch_yahoo_pit_fundamentals",
 ]
