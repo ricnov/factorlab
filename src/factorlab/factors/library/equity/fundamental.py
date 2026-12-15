@@ -24,6 +24,8 @@ __all__ = [
     "ebitda_to_ev", "intangible_value", "rd_to_market", "operating_leverage", "profit_growth", "quality",
     "earnings_surprise", "revenue_surprise",
     "cash_conversion_momentum", "margin_turnover_acceleration", "stakeholder_payout_yield",
+    "sales_growth", "capex_growth", "ohlson_o_score",
+    "rd_cash_self_funding", "operating_cash_roic_momentum", "balance_sheet_runway_delta",
 ]
 
 YEAR = 252
@@ -423,3 +425,166 @@ def stakeholder_payout_yield(v: PanelView) -> np.ndarray:
     net_debt = debt - _zero(v.optional("cash"))
     d_net_debt_yield = np.where(has_lag_assets, ratio(net_debt - lagged(net_debt, YEAR), v.cap), 0.0)
     return np.where(np.isfinite(issuance) & has_lag_assets, _zero(div_yield) - issuance - _zero(d_net_debt_yield), np.nan)
+
+
+def sales_growth(v: PanelView) -> np.ndarray:
+    """
+    One-year trailing revenue growth ``revenue / lagged(revenue, 252) - 1`` (Lakonishok, Shleifer and Vishny
+    1994, *JF*). Investors extrapolate past top-line glamour growth too far, leading high-sales-growth firms
+    to underperform value peers when growth mean-reverts.
+    """
+    rev = np.where(v.wide("revenue") > 0.0, v.wide("revenue"), np.nan)
+    rev_lag = np.where(lagged(rev, YEAR) > 0.0, lagged(rev, YEAR), np.nan)
+    return ratio(rev, rev_lag) - 1.0
+
+
+def capex_growth(v: PanelView) -> np.ndarray:
+    """
+    One-year capital investment expansion ``(capex / total_assets) - lagged(capex / total_assets, 252)``
+    (Titman, Wei and Xie 2004, *JFQA*; Anderson and Garcia-Feijoo 2006, *JF*). Empire-building capital
+    expenditure surges predict lower subsequent stock returns (financial companies excluded).
+    """
+    cx = _outflow(v.wide("capex"))
+    assets = v.wide("total_assets")
+    intensity = np.where(v.financial, np.nan, ratio(cx, assets))
+    return intensity - lagged(intensity, YEAR)
+
+
+def ohlson_o_score(v: PanelView) -> np.ndarray:
+    """
+    Size-neutral accounting bankruptcy distress index adapted from Ohlson (1980, *JAR*) and Dichev (1998,
+    *JF*): combines total leverage ``TL/TA``, working-capital deficit ``-(CA - CL)/TA``, short-term liquidity
+    ratio ``CL/CA``, negative return on assets ``-NI/TA``, negative funds-to-debt ``-OCF/TL``, two-year loss
+    indicator, and Chinloy net-income deterioration ``-(NI - NI_{t-252}) / (|NI| + |NI_{t-252}|)`` (financial
+    companies excluded; log-size omitted so distress is not confounded with the size control). Uses explicit
+    ``total_liabilities`` when present on the panel and ``total_assets - book_equity`` otherwise. Higher
+    distress predicts lower subsequent equity returns.
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    be = v.wide("book_equity")
+    tl_opt = v.optional("total_liabilities")
+    raw_tl = np.where(np.isfinite(tl_opt), tl_opt, ta - be)
+    tl_pos = np.where(np.isfinite(raw_tl) & np.isfinite(ta), np.maximum(raw_tl, 0.01 * ta), np.nan)
+    ni = v.wide("net_income")
+    ocf = v.wide("operating_cash_flow")
+    ca = v.optional("current_assets")
+    cl = v.optional("current_liabilities")
+
+    tl_ta = np.clip(ratio(np.maximum(raw_tl, 0.0), ta), 0.0, 2.5)
+    wc_ta = np.where(np.isfinite(ca) & np.isfinite(cl), np.clip(ratio(ca - cl, ta), -1.5, 1.5), 0.0)
+    cl_ca = np.where(np.isfinite(ca) & np.isfinite(cl) & (ca > 0.0), np.clip(ratio(cl, ca), 0.0, 4.0), 1.0)
+    ni_ta = np.clip(ratio(ni, ta), -1.5, 1.5)
+    futl = np.clip(ratio(ocf, tl_pos), -2.0, 2.0)
+    oeneg = np.where(np.isfinite(raw_tl) & np.isfinite(ta), ((raw_tl > ta) | (be < 0.0)).astype(float), 0.0)
+
+    ni_lag = lagged(ni, YEAR)
+    has_lag = np.isfinite(ni_lag)
+    intwo = np.where(has_lag, ((ni < 0.0) & (ni_lag < 0.0)).astype(float), (ni < 0.0).astype(float) * 0.5)
+    denom_ch = np.abs(ni) + np.abs(ni_lag)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        chin = np.where(has_lag & (denom_ch > 0.0), (ni - ni_lag) / np.where(denom_ch > 0.0, denom_ch, 1.0), 0.0)
+
+    score = (
+        -1.32
+        + 6.03 * tl_ta
+        - 1.43 * wc_ta
+        + 0.076 * cl_ca
+        - 1.72 * oeneg
+        - 2.37 * ni_ta
+        - 1.83 * futl
+        + 0.285 * intwo
+        - 0.521 * chin
+    )
+    ok = np.isfinite(ta) & np.isfinite(raw_tl) & np.isfinite(ni) & np.isfinite(ocf) & (~v.financial)
+    return np.where(ok, score, np.nan)
+
+
+def rd_cash_self_funding(v: PanelView) -> np.ndarray:
+    """
+    NEW (factorlab). Internally cash-funded innovation and organic reinvestment capacity over total assets
+    (financial companies excluded): ``(min(RD, max(OCF, 0)) + 0.5 * max(OCF - CapEx - RD, 0)) / TotalAssets``.
+    Distinguishes self-funding R&D compounders from cash-burning speculative issuers whose innovation relies
+    on dilutive external capital.
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    ocf = v.wide("operating_cash_flow")
+    rd = np.maximum(_zero(v.optional("rd_expense")), 0.0)
+    cx = np.maximum(_zero(_outflow(v.optional("capex"))), 0.0)
+    pos_ocf = np.maximum(ocf, 0.0)
+    funded_rd = np.minimum(rd, pos_ocf)
+    surplus_fcf = np.maximum(ocf - cx - funded_rd, 0.0)
+    cap = ratio(funded_rd + 0.5 * surplus_fcf, ta)
+    return np.where(np.isfinite(ocf) & np.isfinite(ta) & (~v.financial), cap, np.nan)
+
+
+def operating_cash_roic_momentum(v: PanelView) -> np.ndarray:
+    """
+    NEW (factorlab). Cash Return on Invested Capital level-and-trajectory composite (financial companies
+    excluded). Defines ``CashROIC = (OCF - maint_reinv) / max(BookEquity + TotalDebt - Cash, 0.25 * Assets)``
+    where ``maint_reinv = min(Depreciation, CapEx)`` (falling back to ``0.5 * CapEx`` or ``Depreciation``),
+    and blends cross-sectional z-scores of current ``CashROIC`` and its 1-year expansion ``Delta(CashROIC)``.
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    be = v.wide("book_equity")
+    ocf = v.wide("operating_cash_flow")
+    debt = _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt"))
+    cash = _zero(v.optional("cash"))
+    dep = v.optional("depreciation")
+    cx = _outflow(v.optional("capex"))
+    maint = np.where(
+        np.isfinite(dep) & np.isfinite(cx),
+        np.minimum(np.maximum(dep, 0.0), cx),
+        np.where(np.isfinite(dep), np.maximum(dep, 0.0), 0.5 * _zero(cx)),
+    )
+    inv_cap = np.maximum(be + debt - cash, 0.25 * ta)
+    croic = np.where(v.financial, np.nan, np.clip(ratio(ocf - maint, inv_cap), -1.5, 2.0))
+    d_croic = croic - lagged(croic, YEAR)
+    z_lvl = cs_zscore(croic, v.member)
+    z_chg = cs_zscore(d_croic, v.member)
+    raw_comp = np.where(np.isfinite(z_lvl) & np.isfinite(z_chg), 0.5 * (z_lvl + z_chg), z_lvl)
+    z_comp = cs_zscore(raw_comp, v.member)
+    return np.where(np.isfinite(z_comp), z_comp, raw_comp)
+
+
+def balance_sheet_runway_delta(v: PanelView) -> np.ndarray:
+    """
+    NEW (factorlab). One-year balance-sheet de-leveraging and liquidity runway improvement (financial
+    companies excluded): equal-weighted cross-sectional z-score composite of 1-year net-cash-to-assets
+    expansion ``Delta((Cash - TotalDebt) / TotalAssets)`` and 1-year current-ratio expansion
+    ``Delta(CurrentAssets / CurrentLiabilities)`` (falling back in standardized z-score space to 1-year
+    equity-ratio expansion ``Delta(BookEquity / TotalAssets)`` where current lines are omitted).
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    be = v.wide("book_equity")
+    raw_lt = v.optional("long_term_debt")
+    raw_st = v.optional("short_term_debt")
+    raw_cash = v.optional("cash")
+    has_cd = np.isfinite(raw_lt) | np.isfinite(raw_st) | np.isfinite(raw_cash)
+    debt = _zero(raw_lt) + _zero(raw_st)
+    cash = _zero(raw_cash)
+    net_cash_ta = np.where((~v.financial) & has_cd, np.clip(ratio(cash - debt, ta), -2.0, 2.0), np.nan)
+    d_net_cash = net_cash_ta - lagged(net_cash_ta, YEAR)
+
+    ca = v.optional("current_assets")
+    cl = v.optional("current_liabilities")
+    curr_ratio = np.where(
+        (~v.financial) & np.isfinite(ca) & np.isfinite(cl) & (cl > 0.0),
+        np.clip(ratio(ca, cl), 0.0, 6.0),
+        np.nan,
+    )
+    eq_ratio = np.where(v.financial, np.nan, np.clip(ratio(be, ta), -1.0, 1.0))
+    d_curr = curr_ratio - lagged(curr_ratio, YEAR)
+    d_eq = eq_ratio - lagged(eq_ratio, YEAR)
+
+    z_nc = cs_zscore(d_net_cash, v.member)
+    z_curr = cs_zscore(d_curr, v.member)
+    z_eq = cs_zscore(d_eq, v.member)
+    z_lq = np.where(np.isfinite(d_curr), z_curr, z_eq)
+    raw_runway = np.where(
+        np.isfinite(z_nc) & np.isfinite(z_lq),
+        0.5 * (z_nc + z_lq),
+        np.where(np.isfinite(z_nc), z_nc, z_lq),
+    )
+    z_runway = cs_zscore(raw_runway, v.member)
+    return np.where(np.isfinite(z_runway), z_runway, raw_runway)
+

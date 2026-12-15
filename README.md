@@ -718,7 +718,7 @@ Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything he
 | `FredClient` | FRED | Treasury yields and a per-period risk-free rate. |
 | `EcbClient` | ECB Data Portal (no key) | The euro short-term rate as the euro risk-free rate, published-next-morning lag applied, EONIA minus 8.5 basis points before October 2019, negative values kept; any other series of the portal. |
 | `EquityMarket`, `US_LARGE_CAP`, `US_SECTOR_LEADERS_50`, `EUROZONE_LARGE_CAP` (`factorlab.data`) | Library | What a pipeline needs to know about one market (`"us"`, `"us_50"`, `"eurozone"`): stocks with sector and country, benchmark fund, style funds, risk-free source, reporting lags, currencies, trading-calendar rule, purchase taxes. |
-| `fetch_yahoo_pit_fundamentals` | Yahoo Finance statements + FX | 34 balance-sheet, income-statement, and cash-flow concepts plus earnings dates, with EU/US publication lags, 4-quarter and 2-period semi-annual IFRS TTM aggregation, positive cash-outflow normalization, split-aligned share counts, and IAS 21 FX translation into the share-price currency. |
+| `fetch_yahoo_pit_fundamentals` | Yahoo Finance statements + FX | 35 balance-sheet, income-statement, and cash-flow concepts plus earnings dates, with EU/US publication lags, 4-quarter and 2-period semi-annual IFRS TTM aggregation, positive cash-outflow normalization, split-aligned share counts, and IAS 21 FX translation into the share-price currency. |
 | `fetch_yfinance_prices` | Yahoo Finance | Daily OHLCV, dividends, splits and a `split_factor` that recovers the traded price. **Survivors only.** |
 | `TiingoClient` | Tiingo (free key, `TIINGO_API_KEY`) | Daily prices back to the 1960s **including delisted stocks**, with dividends and splits. Cannot serve a company whose ticker was later reused. 50 requests an hour; one request per ticker, cached. |
 | `MassiveClient` | Massive, formerly Polygon.io (free key, `MASSIVE_API_KEY`) | Daily prices of every US stock, delisted included, for the last two years; the list of delisted tickers; the whole market for one day in one request. 5 requests a minute. |
@@ -788,7 +788,7 @@ The evidence is in-sample and the daily check is repeated, so a factor that has 
 
 Guide: `docs/equity_factor_zoo.md`. Three pieces that answer one question: which equity factors are still worth trading after costs, when many were tried?
 
-**`factorlab.factors.library.equity`**: **71** equity factors computed on dense `dates x assets` arrays (all of them in well under half a minute on 2.25 million rows): 8 textbook styles, 49 published SOTA anomalies (profitability, investment, issuance, value, momentum/anchoring/information-discreteness variants, realized semibeta, signed jump asymmetry, illiquidity shock, salience theory, seasonality, earnings, peers) and 14 novel FactorLab factors (smart-money intraday accumulation, cross-industry network lead, cash-conversion momentum, DuPont margin-turnover acceleration, stakeholder payout yield, volume-weighted momentum, residual peer lead, earnings gap/intraday reaction, and SEC XBRL filing red flags). The catalogue (`equity_factor_table()`) fixes the direction and the holding period of each factor before any test.
+**`factorlab.factors.library.equity`**: **85** equity factors computed on dense `dates x assets` arrays (all of them in well under half a minute on 2.25 million rows): 8 textbook styles, 57 published SOTA anomalies (profitability, investment, capex/sales growth, Ohlson bankruptcy distress, issuance, value, momentum/echo/anchoring/information-discreteness variants, MAX lottery demand, systematic coskewness, relative downside beta, Amihud illiquidity & illiquidity shock, realized semibeta, signed jump asymmetry, salience theory, seasonality, earnings, peers) and 20 novel FactorLab factors (intraday range efficiency, downside liquidity resilience, volatility-compressed breakouts, self-funded R&D capacity, Cash-ROIC momentum, balance-sheet runway expansion, smart-money intraday accumulation, cross-industry network lead, cash-conversion momentum, DuPont margin-turnover acceleration, stakeholder payout yield, volume-weighted momentum, residual peer lead, earnings gap/intraday reaction, and SEC XBRL filing red flags). The catalogue (`equity_factor_table()`) fixes the direction and the holding period of each factor before any test.
 
 ```python
 from factorlab.factors.library.equity import compute_equity_factors, equity_factor_table, sec_filing_panel
@@ -1071,7 +1071,7 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 
 ### 7.6 Which Equity Factors Survive Costs and Multiple Testing
 
-`examples/equity_factor_zoo_real_prices.py` runs the **71 catalogue factors** (including **14 novel FactorLab hypotheses**) and six combinations of them (equal-weight composites, factor momentum, a walk-forward ridge, walk-forward boosted trees, principal portfolios of industry momentum) through `evaluate_factor_zoo` on the point-in-time S&P 500 of section 7.5, extended with 45 fundamentals as known on each date and with the SEC filing columns. Top fifth minus bottom fifth, traded one bar after the signal, with a per-stock cost of 1 bp commission plus half a spread (median 2.7 bp one way) and a 30 bp borrow fee.
+`examples/equity_factor_zoo_real_prices.py` runs the **85 catalogue factors** (including **20 novel FactorLab hypotheses**) and six combinations of them (equal-weight composites, factor momentum, a walk-forward ridge, walk-forward boosted trees, principal portfolios of industry momentum) through `evaluate_factor_zoo` on the point-in-time S&P 500 of section 7.5, extended with 45 fundamentals as known on each date and with the SEC filing columns. Top fifth minus bottom fifth, traded one bar after the signal, with a per-stock cost of 1 bp commission plus half a spread (median 2.7 bp one way) and a 30 bp borrow fee.
 
 ```bash
 python3 examples/equity_factor_zoo_real_prices.py              # about 15 minutes of downloads the first time, then 12
@@ -1087,7 +1087,7 @@ Benchmark run of 14 December 2026 on the initial 59-factor release (2,752 days f
 | positive, not significant | 19 |
 | net return at or below zero | 45 |
 
-The median candidate has a Sharpe ratio of -0.03 before costs and -0.11 after, and the best Sharpe ratio expected from this many trials without any skill is 0.64. Twelve-month momentum and book-to-price lose money before costs; one-week reversal earns 5.6% a year before costs and 2.7% after; none of the initial nine new factors in that run and none of the combinations comes close (the best, boosted trees, has a Sharpe ratio of 0.26; the expanded 71-factor catalogue adds 7 peer-reviewed SOTA factors and 5 new institutional flow, supply-chain, cash-conversion, and payout hypotheses documented in `docs/equity_factor_zoo.md`). The factor returns agree with Ken French's published factors (daily correlation 0.92 for momentum, 0.82 for value, 0.83 for reversal), and the same code finds a planted effect on a simulated market. Eleven years of the 500 most followed companies cannot show an effect with a Sharpe ratio of 0.5, so the result reads "not shown here", not "does not exist". The full 71-factor table, the periods and the checks are in `docs/equity_factor_zoo.md`.
+The median candidate has a Sharpe ratio of -0.03 before costs and -0.11 after, and the best Sharpe ratio expected from this many trials without any skill is 0.64. Twelve-month momentum and book-to-price lose money before costs; one-week reversal earns 5.6% a year before costs and 2.7% after; none of the initial nine new factors in that run and none of the combinations comes close (the best, boosted trees, has a Sharpe ratio of 0.26; the expanded 85-factor catalogue adds 15 peer-reviewed SOTA factors and 11 new institutional flow, microstructure range-efficiency, liquidity-resilience, volatility-compression, supply-chain, cash-conversion, Cash-ROIC, self-funded R&D, balance-sheet-runway, and payout hypotheses documented in `docs/equity_factor_zoo.md`). The factor returns agree with Ken French's published factors (daily correlation 0.92 for momentum, 0.82 for value, 0.83 for reversal), and the same code finds a planted effect on a simulated market. Eleven years of the 500 most followed companies cannot show an effect with a Sharpe ratio of 0.5, so the result reads "not shown here", not "does not exist". The full 85-factor table, the periods and the checks are in `docs/equity_factor_zoo.md`.
 
 ### 7.7 Finer Industries & Country Factors on Simulated Markets
 
@@ -1110,14 +1110,14 @@ A model without the factor under-predicts the risk of the bet on it (an industry
 
 ### 7.8 Daily Alpha Forecasting & Tax-/Cost-Aware Portfolio Construction (`US`, `US_50`, `S&P 500 PIT` & `Eurozone`)
 
-`examples/daily_alpha_forecast_and_portfolio.py` ties the entire equity stack into a single end-to-end daily alpha forecasting and portfolio execution script for US (`--market us`, `--market us_50`, or `--universe sp500_pit`) and Eurozone (`--market eurozone`, 50 EURO STOXX 50 members across 7 exchanges) investing:
+`examples/daily_alpha_forecast_and_portfolio.py` ties the entire equity stack into a single end-to-end daily alpha forecasting, Euler risk attribution, walk-forward backtesting, and portfolio execution script for US (`--market us`, `--market us_50`, or `--universe sp500_pit`) and Eurozone (`--market eurozone`, 50 EURO STOXX 50 members across 7 exchanges) investing (also scheduled automatically via the `alpha-portfolio` job in `.github/workflows/daily-signals.yml`):
 
 ```bash
 # Live US 50-stock 11-sector daily forecast & $100,000 benchmark-relative portfolio + order blotter
 python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 --capital 100000
 
-# Live Eurozone EURO STOXX 50 daily forecast & €250,000 FTT-aware portfolio + EUR order blotter
-python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000
+# Live Eurozone EURO STOXX 50 daily forecast, €250,000 FTT-aware portfolio & walk-forward backtest
+python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000 --backtest
 
 # Rebalance from an existing holdings CSV (ticker,shares or ticker,weight) into a market-neutral book
 python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 \
@@ -1127,7 +1127,7 @@ python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 \
 python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offline
 ```
 
-- **8 Stages Executed per Run:** (1) live OHLCV/dividends/splits/FX + ECB €STR or `^IRX` + 34-field PIT accounting (`EdgarClient` + `sec_filing_panel` or `fetch_yahoo_pit_fundamentals` with IAS 21 FX translation); (2) full 71-factor `EQUITY_FACTORS` catalogue with closed-exchange holiday carry; (3) wide Barra `style_characteristics` + `fold_thin_groups` + `FactorRiskModel` + online `StatisticalJumpModel` & `turbulence_index` regime risk scalar; (4) out-of-sample walk-forward combinations (`5d`, `21d`, `63d`) across equal-weight, factor momentum, Ridge, `HistGradientBoostingRegressor`, and `principal_portfolios`; (5) calibrated `%` active/total return forecasts via Empirical-Bayes shrunk OOS IC $\times$ stock specific volatility $\hat{\sigma}_{\text{spec},i}\sqrt{h}$ vs. round-trip spread + FTT breakeven hurdles and `evaluate_factor_zoo` multiple-testing scorecard; (6) side-by-side `ConstrainedMeanVarianceOptimizer` and `GarleanuPedersenOptimizer` portfolio construction across `benchmark_relative`, `long_only`, or `market_neutral` mandates; (7) whole-share `BUY`/`SELL` order blotter (`latest_orders.csv`); and (8) self-contained `latest.html`, `latest_forecasts.csv`, `whats_new.md`, `latest.json`, and persistent `signal_state.json`.
+- **End-to-End Stages Executed per Run:** (1) live OHLCV/dividends/splits/FX + ECB €STR or `^IRX` + 35-field PIT accounting (`EdgarClient` + `sec_filing_panel` or `fetch_yahoo_pit_fundamentals` with IAS 21 FX translation); (2) full 85-factor `EQUITY_FACTORS` catalogue with closed-exchange holiday carry; (3) wide Barra `style_characteristics` + `fold_thin_groups` + `FactorRiskModel` + online `StatisticalJumpModel` & `turbulence_index` regime risk scalar; (4) out-of-sample walk-forward combinations (`5d`, `21d`, `63d`) across equal-weight, factor momentum, Ridge, `HistGradientBoostingRegressor`, `horizon=23`-purged `IPCA` (**Kelly, Pruitt & Su 2019**), `horizon=23`-purged `RandomFourierFeaturesRidge` (**Kelly, Malamud & Zhou 2024**), and `principal_portfolios` (**Kelly, Malamud & Pedersen 2023**); (5) calibrated `%` active/total return forecasts via Empirical-Bayes shrunk OOS IC $\times$ stock specific volatility $\hat{\sigma}_{\text{spec},i}\sqrt{h}$ vs. round-trip spread + FTT breakeven hurdles and `evaluate_factor_zoo` multiple-testing scorecard; (6) side-by-side `ConstrainedMeanVarianceOptimizer` and `GarleanuPedersenOptimizer` portfolio construction across `benchmark_relative`, `long_only`, or `market_neutral` mandates with exact `FactorRiskModel.decompose` Euler asset & factor/specific variance attribution (`100.0%` sum) and Ledoit-Wolf `qis_covariance` cross-check; (7) whole-share `BUY`/`SELL` order blotter (`latest_orders.csv`) plus optional `--backtest` / `--cpcv` historical `BacktestEngine` + `PSR`/`DSR`/`MinTRL`/`CPCV` validation; and (8) self-contained `latest.html`, `latest_forecasts.csv`, `whats_new.md`, `latest.json`, and persistent `signal_state.json`.
 
 ---
 
@@ -1136,7 +1136,7 @@ python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offli
 ```text
 factorlab/
 ├── examples/
-│   ├── daily_alpha_forecast_and_portfolio.py # End-to-end daily alpha forecasting, FactorRiskModel, GP/Conic MVO & order blotter (US, US_50, S&P 500 PIT, Eurozone)
+│   ├── daily_alpha_forecast_and_portfolio.py # End-to-end daily alpha forecasting, FactorRiskModel, Euler risk, GP/Conic MVO, blotter & --backtest (US, US_50, S&P 500 PIT, Eurozone)
 │   ├── equities_etf_end_to_end_yfinance.py   # 11-stage US Equities & Style ETF showcase (live yfinance or --offline), daily signal report, --market us|eurozone
 │   ├── equities_etf_end_to_end_eurozone.py   # The same eleven stages on the EURO STOXX 50 members in euro (entry script)
 │   ├── crypto_multifactor_benchmark.py       # Digital-asset perpetuals & C-4 multi-factor benchmark
@@ -1145,7 +1145,7 @@ factorlab/
 │   ├── factor_risk_model_calibration.py      # Factor risk model vs rolling covariances on a market with a known covariance
 │   ├── factor_risk_model_real_prices.py      # The same scorecard and backtest on the point-in-time S&P 500 (or --offline)
 │   ├── factor_risk_model_industries_countries.py # Finer industries, folded thin industries and country factors against a known truth
-│   ├── equity_factor_zoo_real_prices.py      # 71 equity factors and six combinations net of costs, judged together (or --offline)
+│   ├── equity_factor_zoo_real_prices.py      # 85 equity factors and six combinations net of costs, judged together (or --offline)
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
@@ -1157,7 +1157,7 @@ factorlab/
 │   ├── execution/                            # Causal holiday-aware Rebalancer
 │   ├── factors/
 │   │   ├── analysis/                         # Newey-West HAC IC, IC decay, quantile spreads, turnover, net-of-cost returns, tearsheets
-│   │   └── library/                          # carry, liquidity, low_risk, reversal, size, skew, trend, value, volatility, equity (71 stock factors, SEC filing columns)
+│   │   └── library/                          # carry, liquidity, low_risk, reversal, size, skew, trend, value, volatility, equity (85 stock factors, SEC filing columns)
 │   ├── features/                             # Betas, Residuals, Ratios + transforms/ (normalization, Lowdin orth, etc.)
 │   ├── learning/                             # IPCA, RandomFourierFeaturesRidge, PurgedKFold, CPCV, Regression, SPCA, PPCA, TSA
 │   ├── portfolio/
@@ -1200,7 +1200,7 @@ factorlab/
 │   ├── test_daily_alpha_forecast_and_portfolio.py # Multi-statement Yahoo PIT + IAS 21 FX, GarleanuPedersenOptimizer & daily alpha runner (US & Eurozone)
 │   ├── test_research_charts.py               # Research charts and their colour rules
 │   ├── test_signal_monitor.py                # Factor evidence, snapshot, what-is-new logic, state file, HTML report
-│   ├── test_equity_factor_library.py         # Every equity factor (71): closed forms, no future data, filings, simulated market
+│   ├── test_equity_factor_library.py         # Every equity factor (85): closed forms, no future data, filings, simulated market
 │   ├── test_factor_zoo.py                    # Planted factor found, noise not, costs, corrections, registry
 │   ├── test_factor_combination.py            # Composites, walk-forward models and principal portfolios against known answers
 │   ├── test_equity_factor_zoo_example.py     # The factor zoo example offline, its cost model, panel assembly without network
@@ -1256,14 +1256,16 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Corwin, S. A., & Schultz, P. (2012).** *A Simple Way to Estimate Bid-Ask Spreads from Daily High and Low Prices.* Journal of Finance, 67(2), 719–760.
 - **Cosemans, M., & Frehen, R. (2021).** *Salience theory and stock prices (`Salience`, `salience_theory`).* Journal of Financial Economics, 140(2), 460–483.
 - **Da, Z., Gurun, U. G., & Warachka, M. (2014).** *Frog in the Pan: Continuous Information and Momentum (`InformationDiscreteness`, `frog_in_the_pan`).* Review of Financial Studies, 27(7), 2171–2218.
+- **Dichev, I. D. (1998).** *Is the Risk of Bankruptcy a Systematic Risk? (`ohlson_o_score`).* Journal of Finance, 53(3), 1131–1147.
 - **Engle, R., & Colacito, R. (2006).** *Testing and Valuing Dynamic Correlations for Asset Allocation (minimum-variance test in `evaluate_risk_model`).* Journal of Business & Economic Statistics, 24(2), 238–253.
 - **Fama, E. F., & French, K. R. (1997).** *Industry Costs of Equity (`sic_to_industry`, `KenFrenchLibrary`).* Journal of Financial Economics, 43(2), 153–193.
 - **Fama, E. F., & MacBeth, J. D. (1973).** *Risk, Return, and Equilibrium: Empirical Tests.* Journal of Political Economy, 81(3), 607–636.
 - **Gârleanu, N., & Pedersen, L. H. (2013).** *Dynamic Trading with Predictable Returns and Transaction Costs (`GarleanuPedersenOptimizer`).* Journal of Finance, 68(6), 2309–2340.
 - **George, T. J., & Hwang, C.-Y. (2004).** *The 52-Week High and Momentum Investing (`High52Week`, `high_52_week`).* Journal of Finance, 59(5), 2145–2176.
 - **Gerber, S., Markowitz, H., Ernst, P. A., Miao, Y., Javid, B., & Sargen, P. (2022).** *The Gerber Statistic: A Robust Co-Movement Measure for Portfolio Optimization (`gerber_statistic`, `gerber_covariance`).* Journal of Portfolio Management, 48(3), 87–102.
+- **Goyal, A., & Wahal, S. (2015).** *Is Momentum an Echo? (`echo_momentum`).* Journal of Financial Economics, 116(2), 279–297.
 - **Harvey, C. R., Liu, Y., & Zhu, H. (2016).** *... and the Cross-Section of Expected Returns (Multiple Testing & BHY FDR).* Review of Financial Studies, 29(1), 5–68.
-- **Harvey, C. R., & Siddique, A. (2000).** *Conditional Skewness in Asset Pricing Tests (`Coskewness`).* Journal of Finance, 55(3), 1263–1295.
+- **Harvey, C. R., & Siddique, A. (2000).** *Conditional Skewness in Asset Pricing Tests (`Coskewness`, `coskewness`).* Journal of Finance, 55(3), 1263–1295.
 - **Huang, D., Jiang, F., Tong, G., Tu, J., & Zhou, G. (2022).** *Scaled PCA: A New Approach to Dimension Reduction (`SPCA`).* Management Science, 68(3), 1678–1695.
 - **Idzorek, T. M. (2005).** *A Step-by-Step Guide to the Black-Litterman Model: Incorporating User-Specified Confidence Levels.* Zephyr Associates.
 - **Jagannathan, R., & Ma, T. (2003).** *Risk Reduction in Large Portfolios: Why Imposing the Wrong Constraints Helps (`ConstrainedMeanVarianceOptimizer`).* Journal of Finance, 58(4), 1651–1683.
@@ -1274,6 +1276,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Kinlaw, W., & Turkington, D. (2013).** *Correlation Surprise.* Journal of Asset Management, 14(6), 385–399.
 - **Klein, R. F., & Chow, V. (2013).** *Orthogonalized Factors and Systematic Risk Decompositions (Symmetric Löwdin Orthogonalization).* Quarterly Review of Economics and Finance, 53(2), 175–187.
 - **Kritzman, M., & Li, Y. (2010).** *Skulls, Financial Turbulence, and Risk Management.* Financial Analysts Journal, 66(5), 30–41.
+- **Lakonishok, J., Shleifer, A., & Vishny, R. W. (1994).** *Contrarian Investment, Extrapolation, and Risk (`sales_growth`, `cash_flow_yield`, `free_cash_flow_yield`).* Journal of Finance, 49(5), 1541–1578.
 - **Ledoit, O., & Wolf, M. (2004).** *A well-conditioned estimator for large-dimensional covariance matrices.* Journal of Multivariate Analysis, 88(2), 365–411.
 - **Ledoit, O., & Wolf, M. (2008).** *Robust Performance Hypothesis Testing with the Sharpe Ratio (`sharpe_difference_test`).* Journal of Empirical Finance, 15(5), 850–859.
 - **Ledoit, O., & Wolf, M. (2020).** *Analytical nonlinear shrinkage of large-dimensional covariance matrices.* Annals of Statistics, 48(5), 3043–3065.
@@ -1287,6 +1290,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Menchero, J., Orr, D. J., & Wang, J. (2011).** *The Barra US Equity Model (USE4): Methodology Notes (`FactorRiskModel`).* MSCI.
 - **Menchero, J., Wang, J., & Orr, D. J. (2012).** *Improving Risk Forecasts for Optimized Portfolios (eigenfactor adjustment).* Financial Analysts Journal, 68(3), 40–50.
 - **Novy-Marx, R., & Velikov, M. (2016).** *A Taxonomy of Anomalies and Their Trading Costs (`net_factor_returns`, `cost_sensitivity`).* Review of Financial Studies, 29(1), 104–147.
+- **Ohlson, J. A. (1980).** *Financial Ratios and the Probabilistic Prediction of Bankruptcy (`ohlson_o_score`).* Journal of Accounting Research, 18(1), 109–131.
 - **Paleologo, G. A. (2025).** *The Elements of Quantitative Investing (`FactorRiskModel`, `evaluate_risk_model`).* Wiley.
 - **Pástor, L., & Stambaugh, R. F. (2003).** *Liquidity Risk and Expected Stock Returns (`PastorStambaughLiquidity`).* Journal of Political Economy, 111(3), 642–685.
 - **Patton, A. J. (2011).** *Volatility Forecast Comparison Using Imperfect Volatility Proxies (`qlike`).* Journal of Econometrics, 160(1), 246–256.
@@ -1299,6 +1303,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Shu, Y., Yu, C., & Mulvey, J. M. (2024).** *Downside Risk Reduction Using Regime-Switching Signals: A Statistical Jump Model Approach (`StatisticalJumpModel`).* Journal of Asset Management, 25, 493–507.
 - **Spinu, F. (2013).** *An Algorithm for Computing Risk Parity Weights.* SSRN Working Paper 2297383.
 - **Tipping, M. E., & Bishop, C. M. (1999).** *Probabilistic Principal Component Analysis (`PPCA`).* Journal of the Royal Statistical Society: Series B, 61(3), 611–622.
+- **Titman, S., Wei, K. C. J., & Xie, F. (2004).** *Capital Investments and Stock Returns (`capex_growth`).* Journal of Financial and Quantitative Analysis, 39(4), 677–700.
 - **Treynor, J. L., & Black, F. (1973).** *How to Use Security Analysis to Improve Portfolio Selection (Appraisal Ratio).* Journal of Business, 46(1), 66–86.
 - **Yang, D., & Zhang, Q. (2000).** *Drift-Independent Volatility Estimation Based on High, Low, Open, and Close Prices.* Journal of Business, 73(3), 477–492.
 

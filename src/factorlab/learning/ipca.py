@@ -167,22 +167,22 @@ class IPCA(BaseTransform):
     def _fit_als_moments(
         self,
         dates_list: list,
-        w_list: List[np.ndarray],
-        x_list: List[np.ndarray],
+        w_list: Union[List[np.ndarray], np.ndarray],
+        x_list: Union[List[np.ndarray], np.ndarray],
         l_dim: int,
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray, int]:
         t_cnt = len(dates_list)
         k = min(self.n_factors, l_dim)
         reg_rel = max(self.reg_alpha, 1e-12)
 
-        x_mat = np.vstack(x_list)  # (T x L)
+        w_stack = np.asarray(w_list, dtype=float)  # (T x L x L)
+        x_mat = np.asarray(x_list, dtype=float) if isinstance(x_list, np.ndarray) else np.vstack(x_list)  # (T x L)
         x_scale = float(np.sqrt(np.mean(x_mat ** 2)))
         if not np.isfinite(x_scale) or x_scale <= 1e-30:
             return np.eye(l_dim, k, dtype=float), np.zeros(l_dim, dtype=float), np.zeros((t_cnt, k), dtype=float), 1
 
         # Solve ALS on dimensionless unit-RMS moments x_t / x_scale so stopping tolerance `self.tol`,
         # mixed (f_t, 1) Kronecker conditioning, and iteration count `n_iter_` are invariant to return units.
-        x_scaled_list = [xt / x_scale for xt in x_list]
         x_mat_scaled = x_mat / x_scale
 
         x_cov = (x_mat_scaled.T @ x_mat_scaled) / float(max(t_cnt, 1))
@@ -194,37 +194,31 @@ class IPCA(BaseTransform):
         eye_k = np.eye(k, dtype=float)
         eye_l = np.eye(l_dim, dtype=float)
         k_aug = (k + 1) if self.include_alpha else k
+        ones_t = np.ones((t_cnt, 1), dtype=float)
 
         def _solve_step_a(gb_curr: np.ndarray, ga_curr: np.ndarray) -> np.ndarray:
-            f_out = np.empty((t_cnt, k), dtype=float)
-            for t_i in range(t_cnt):
-                wt = w_list[t_i]
-                xt = x_scaled_list[t_i]
-                gwg = gb_curr.T @ wt @ gb_curr
-                gwg = 0.5 * (gwg + gwg.T)
-                tr_scale = max(float(np.trace(gwg)) / float(k), 1e-12)
-                lhs_f = gwg + (reg_rel * tr_scale) * eye_k
-                rhs_f = gb_curr.T @ (xt - wt @ ga_curr) if self.include_alpha else (gb_curr.T @ xt)
-                f_out[t_i, :] = np.linalg.solve(lhs_f, rhs_f)
-            return f_out
+            gwg = np.einsum("li,tlm,mj->tij", gb_curr, w_stack, gb_curr)
+            gwg = 0.5 * (gwg + np.swapaxes(gwg, 1, 2))
+            tr_scale = np.maximum(np.trace(gwg, axis1=1, axis2=2) / float(k), 1e-12)
+            lhs_f = gwg + (reg_rel * tr_scale)[:, None, None] * eye_k[None, :, :]
+            x_eff = (x_mat_scaled - (w_stack @ ga_curr)) if self.include_alpha else x_mat_scaled
+            rhs_f = x_eff @ gb_curr
+            return np.linalg.solve(lhs_f, rhs_f[:, :, None])[..., 0]
 
         n_it = 0
         for it in range(1, self.max_iter + 1):
             n_it = it
             gb_prev = gb.copy()
             ga_prev = ga.copy()
+            proj_prev = gb_prev @ gb_prev.T
 
-            # Step A: Update latent factor realizations f_t per date with dimensionless trace-scaled ridge
+            # Step A: Update latent factor realizations f_t across all dates simultaneously
             f_mat = _solve_step_a(gb, ga)
 
-            # Step B: Update Gamma_beta (and Gamma_alpha) jointly via Kronecker normal equations
-            lhs_g = np.zeros((l_dim * k_aug, l_dim * k_aug), dtype=float)
-            rhs_g = np.zeros(l_dim * k_aug, dtype=float)
-            for t_i in range(t_cnt):
-                ft_aug = np.append(f_mat[t_i, :], 1.0) if self.include_alpha else f_mat[t_i, :]
-                ff_outer = np.outer(ft_aug, ft_aug)
-                lhs_g = lhs_g + np.kron(ff_outer, w_list[t_i])
-                rhs_g = rhs_g + np.kron(ft_aug, x_scaled_list[t_i])
+            # Step B: Update Gamma_beta (and Gamma_alpha) jointly via vectorized Kronecker normal equations
+            f_aug = np.hstack([f_mat, ones_t]) if self.include_alpha else f_mat
+            lhs_g = np.einsum("tp,tq,tij->piqj", f_aug, f_aug, w_stack).reshape(l_dim * k_aug, l_dim * k_aug)
+            rhs_g = (f_aug.T @ x_mat_scaled).reshape(l_dim * k_aug)
 
             # Dimensionless per-block trace regularization so factor and alpha blocks remain scale-equivariant
             for blk_j in range(k_aug):
@@ -244,7 +238,10 @@ class IPCA(BaseTransform):
 
             gb, ga, f_mat = self._identify_and_anchor(gb_raw, ga_raw, f_mat)
 
-            diff_b = float(np.max(np.abs(gb - gb_prev)))
+            diff_b = min(
+                float(np.max(np.abs(gb - gb_prev))),
+                float(np.max(np.abs((gb @ gb.T) - proj_prev))),
+            )
             diff_a = float(np.max(np.abs(ga - ga_prev))) if self.include_alpha else 0.0
             if max(diff_b, diff_a) < self.tol:
                 break
@@ -388,58 +385,77 @@ class IPCA(BaseTransform):
         if self.target_col not in df_s.columns:
             raise ValueError(f"target_col {self.target_col!r} required in X for rolling_predict.")
 
-        u_dates = df_s.index.get_level_values(0).unique().sort_values()
+        # _build_instruments is purely cross-sectional within each date (level=0), with zero cross-date coupling
+        z_df, inst_names = self._build_instruments(df_s, feat_cols)
+        l_dim = len(inst_names)
+        if self.n_factors > l_dim:
+            raise ValueError(
+                f"n_factors ({self.n_factors}) cannot exceed number of instruments ({l_dim})."
+            )
+
         lvl0 = df_s.index.get_level_values(0)
-        preds = pd.Series(np.nan, index=df_s.index, name=self.output_col, dtype=float)
+        u_dates = lvl0.unique().sort_values()
+        n_dates = len(u_dates)
+        lvl0_arr = lvl0.to_numpy()
+        u_arr = u_dates.to_numpy()
+        date_starts = np.searchsorted(lvl0_arr, u_arr, side="left")
+        date_ends = np.searchsorted(lvl0_arr, u_arr, side="right")
 
-        # Count valid cross-sectional observations per date so leading NaN warmup dates cannot satisfy min_obs
+        z_full = z_df.to_numpy(dtype=float, copy=True)
+        y_full = df_s[self.target_col].to_numpy(dtype=float, copy=True)
+        y_full[~np.isfinite(y_full)] = np.nan
+        z_row_ok = ~np.isnan(z_full).any(axis=1)
+        both_ok = z_row_ok & ~np.isnan(y_full)
+
+        # Precompute per-date cross-sectional moments W_t and X_t once (strictly within each date t)
         min_cs = max(self.n_factors + 1, 3)
-        sub_num = df_s[[*feat_cols, self.target_col]].astype(float).replace([np.inf, -np.inf], np.nan)
-        row_valid = pd.Series(sub_num.notna().all(axis=1).to_numpy(dtype=int), index=df_s.index)
-        cs_valid_counts = row_valid.groupby(level=0).sum().reindex(u_dates, fill_value=0).to_numpy(dtype=int)
-        valid_date_flag = cs_valid_counts >= min_cs
+        w_per_date = np.zeros((n_dates, l_dim, l_dim), dtype=float)
+        x_per_date = np.zeros((n_dates, l_dim), dtype=float)
+        valid_date_flag = np.zeros(n_dates, dtype=bool)
+        for i in range(n_dates):
+            s_pos, e_pos = date_starts[i], date_ends[i]
+            ok_i = both_ok[s_pos:e_pos]
+            n_t = int(ok_i.sum())
+            if n_t < min_cs:
+                continue
+            z_np = z_full[s_pos:e_pos][ok_i]
+            r_np = y_full[s_pos:e_pos][ok_i]
+            w_per_date[i] = (z_np.T @ z_np) / float(n_t)
+            x_per_date[i] = (z_np.T @ r_np) / float(n_t)
+            valid_date_flag[i] = True
 
-        curr_model: Optional[IPCA] = None
+        pred_vals = np.full(len(df_s), np.nan, dtype=float)
+        curr_coef: Optional[np.ndarray] = None
         steps_since_fit = int(refit_step)
         h = self.horizon
         w = int(window_size)
         m_dates = max(int(min_obs), self.n_factors + 2, 5)
 
-        for i, dt in enumerate(u_dates):
+        for i in range(n_dates):
             max_train_i = i - h
             if max_train_i < 0:
                 continue
             lo_i = 0 if expanding else max(0, max_train_i - w + 1)
-            if int(np.sum(valid_date_flag[lo_i : max_train_i + 1])) < m_dates:
+            valid_idx = np.flatnonzero(valid_date_flag[lo_i : max_train_i + 1]) + lo_i
+            if len(valid_idx) < m_dates:
                 continue
 
-            if curr_model is None or steps_since_fit >= int(refit_step):
-                train_start = u_dates[lo_i]
-                train_end = u_dates[max_train_i]
-                train_slice = df_s.loc[(lvl0 >= train_start) & (lvl0 <= train_end)]
-                model = IPCA(
-                    feature_cols=feat_cols,
-                    target_col=self.target_col,
-                    output_col=self.output_col,
-                    n_factors=self.n_factors,
-                    include_alpha=self.include_alpha,
-                    rank_standardize=self.rank_standardize,
-                    add_intercept_instrument=self.add_intercept_instrument,
-                    reg_alpha=self.reg_alpha,
-                    max_iter=self.max_iter,
-                    tol=self.tol,
-                    horizon=self.horizon,
+            if curr_coef is None or steps_since_fit >= int(refit_step):
+                gb, ga, f_mat, _ = self._fit_als_moments(
+                    valid_idx.tolist(),
+                    w_per_date[valid_idx],
+                    x_per_date[valid_idx],
+                    l_dim,
                 )
-                try:
-                    model.fit(train_slice)
-                    curr_model = model
-                    steps_since_fit = 0
-                except ValueError:
-                    if curr_model is None:
-                        continue
+                curr_coef = ga + (gb @ np.mean(f_mat, axis=0))
+                steps_since_fit = 0
 
-            dt_slice = df_s.loc[lvl0 == dt]
-            preds.loc[dt_slice.index] = curr_model.predict(dt_slice)
+            s_pos, e_pos = date_starts[i], date_ends[i]
+            ok_z = z_row_ok[s_pos:e_pos]
+            if ok_z.any():
+                sub_pred = np.full(e_pos - s_pos, np.nan, dtype=float)
+                sub_pred[ok_z] = z_full[s_pos:e_pos][ok_z] @ curr_coef
+                pred_vals[s_pos:e_pos] = sub_pred
             steps_since_fit += 1
 
-        return preds.reindex(X.index)
+        return pd.Series(pred_vals, index=df_s.index, name=self.output_col, dtype=float).reindex(X.index)

@@ -219,23 +219,33 @@ class RandomFourierFeaturesRidge(BaseTransform):
         is_mi = isinstance(df_s.index, pd.MultiIndex)
         lvl0 = df_s.index.get_level_values(0) if is_mi else df_s.index
         u_dates = lvl0.unique().sort_values()
+        n_dates = len(u_dates)
+        # Positional row boundaries [date_starts[i] : date_ends[i]] for sorted level-0 index
+        lvl0_arr = lvl0.to_numpy()
+        u_arr = u_dates.to_numpy()
+        date_starts = np.searchsorted(lvl0_arr, u_arr, side="left")
+        date_ends = np.searchsorted(lvl0_arr, u_arr, side="right")
 
         # Precompute valid non-NaN observation dates so leading NaN warmup periods do not satisfy min_obs
-        sub_num = df_s[[*feat_cols, self.target_col]].astype(float).replace([np.inf, -np.inf], np.nan)
-        row_valid = sub_num.notna().all(axis=1)
-        if is_mi:
-            date_has_valid = row_valid.groupby(level=0).any().reindex(u_dates, fill_value=False).to_numpy(dtype=bool)
-        else:
-            date_has_valid = row_valid.reindex(u_dates, fill_value=False).to_numpy(dtype=bool)
+        x_full = df_s[feat_cols].to_numpy(dtype=float, copy=True)
+        x_full[~np.isfinite(x_full)] = np.nan
+        y_full = df_s[self.target_col].to_numpy(dtype=float, copy=True)
+        y_full[~np.isfinite(y_full)] = np.nan
+        x_row_ok = ~np.isnan(x_full).any(axis=1)
+        row_valid = x_row_ok & ~np.isnan(y_full)
+        date_has_valid = np.array(
+            [bool(row_valid[date_starts[i] : date_ends[i]].any()) for i in range(n_dates)],
+            dtype=bool,
+        )
 
-        preds = pd.Series(np.nan, index=df_s.index, name=self.output_col, dtype=float)
+        pred_vals = np.full(len(df_s), np.nan, dtype=float)
         curr_model: Optional[RandomFourierFeaturesRidge] = None
         steps_since_fit = int(refit_step)
         h = self.horizon
         w = int(window_size)
         m_dates = max(int(min_obs), 3)
 
-        for i, dt in enumerate(u_dates):
+        for i in range(n_dates):
             max_train_i = i - h
             if max_train_i < 0:
                 continue
@@ -244,8 +254,7 @@ class RandomFourierFeaturesRidge(BaseTransform):
                 continue
 
             if curr_model is None or steps_since_fit >= int(refit_step):
-                t_start, t_end = u_dates[lo_i], u_dates[max_train_i]
-                tr_slice = df_s.loc[(lvl0 >= t_start) & (lvl0 <= t_end)]
+                tr_slice = df_s.iloc[date_starts[lo_i] : date_ends[max_train_i]]
                 model = RandomFourierFeaturesRidge(
                     feature_cols=feat_cols,
                     target_col=self.target_col,
@@ -266,8 +275,14 @@ class RandomFourierFeaturesRidge(BaseTransform):
                     if curr_model is None:
                         continue
 
-            dt_slice = df_s.loc[lvl0 == dt]
-            preds.loc[dt_slice.index] = curr_model.predict(dt_slice)
+            s_pos, e_pos = date_starts[i], date_ends[i]
+            ok_i = x_row_ok[s_pos:e_pos]
+            if ok_i.any():
+                x_norm = (x_full[s_pos:e_pos][ok_i] - curr_model.x_mean_[None, :]) / curr_model.x_std_[None, :]
+                phi = curr_model._rff_map(x_norm)
+                sub_pred = np.full(e_pos - s_pos, np.nan, dtype=float)
+                sub_pred[ok_i] = curr_model.intercept_ + (phi @ curr_model.coef_)
+                pred_vals[s_pos:e_pos] = sub_pred
             steps_since_fit += 1
 
-        return preds.reindex(X.index)
+        return pd.Series(pred_vals, index=df_s.index, name=self.output_col, dtype=float).reindex(X.index)

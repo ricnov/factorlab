@@ -684,3 +684,158 @@ def test_simulated_market_has_every_column_and_one_planted_effect():
     assert abs(cross_sectional_ic(flat_factors, flat["ret"].groupby(level=1).shift(-1)).mean().iloc[0]) < 0.02
     with pytest.raises(ValueError, match="at least"):
         simulate_equity_panel(n_dates=1)
+
+
+def test_wave2_price_sota_and_novel_factors_match_definitions():
+    rng = np.random.default_rng(19)
+    n = 340
+    r = rng.normal(0.0004, 0.014, (n, 4))
+    r[:, 0] += 0.001                                            # steady uptrend
+    r[310:315, 1] = 0.06                                        # lottery right-tail spikes on asset B
+    close = 100.0 * np.cumprod(1.0 + r, axis=0)
+    opening = np.vstack([close[:1], close[:-1]]) * np.exp(rng.normal(0.0, 0.003, (n, 4)))
+    high = np.maximum(opening, close) * 1.008
+    low = np.minimum(opening, close) * 0.992
+    dv = rng.uniform(5.0e7, 2.0e8, (n, 4))
+    # Give asset C strong downside liquidity resilience (huge volume on down days, light volume on up days)
+    dv[:, 2] = np.where(r[:, 2] < 0.0, 4.0e8, 4.0e7)
+    # Test dividend/split adjustment consistency when price_col='adj_close' != 'close'
+    adj_mult = np.linspace(0.85, 1.0, n)[:, None]
+    panel = tiny(
+        {
+            "close": close,
+            "adj_close": close * adj_mult,
+            "open": opening,
+            "high": high,
+            "low": low,
+            "dollar_volume": dv,
+            "mkt_cap": close * 1.0e7,
+        },
+        n,
+        ("A", "B", "C", "D"),
+    )
+    view = PanelView(panel, price_col="adj_close")
+    t = 320
+
+    # 1. max_daily_return: exact top-5 simple return average over [t-20..t]
+    ret_mat = view.ret
+    win_r = ret_mat[t - 20 : t + 1]
+    expected_max5 = np.sort(win_r, axis=0)[-5:].mean(axis=0)
+    assert np.allclose(price.max_daily_return(view)[t], expected_max5)
+    assert price.max_daily_return(view)[316, 1] > price.max_daily_return(view)[316, 0]
+
+    # 2. echo_momentum: log(P_{t-126} / P_{t-252}) - log(P_{t-21} / P_{t-126})
+    adj_px = close * adj_mult
+    exp_echo = np.log(adj_px[t - 126] / adj_px[t - 252]) - np.log(adj_px[t - 21] / adj_px[t - 126])
+    assert np.allclose(price.echo_momentum(view)[t], exp_echo)
+
+    # 3. amihud_illiquidity: log(mean(|r| / dollar_volume)) over 252 bars
+    exp_amihud = np.log((np.abs(ret_mat[t - 251 : t + 1]) / dv[t - 251 : t + 1]).mean(axis=0))
+    assert np.allclose(price.amihud_illiquidity(view)[t], exp_amihud)
+
+    # 4. coskewness & relative_downside_beta: finite after warmup and match direct OLS residual formula
+    cosk = price.coskewness(view)[t]
+    rdb = price.relative_downside_beta(view)[t]
+    assert np.isfinite(cosk).all() and np.isfinite(rdb).all()
+    rw = ret_mat[t - 251 : t + 1, 0]
+    mw = view.market[t - 251 : t + 1]
+    rc, mc = rw - rw.mean(), mw - mw.mean()
+    beta0 = float((rc @ mc) / (mc @ mc))
+    eps0 = rc - beta0 * mc
+    exp_cosk0 = float(np.mean(eps0 * (mc ** 2)) / (np.sqrt(np.mean(eps0 ** 2)) * np.mean(mc ** 2)))
+    assert np.isclose(cosk[0], exp_cosk0, atol=1e-10)
+
+    # 5. intraday_range_efficiency: invariant to adj_close != close scaling because _day_night & _adjusted_hl rescale O/H/L
+    ire = price.intraday_range_efficiency(view)[t]
+    day_log = np.log(close / opening)
+    hl_log = np.log(high / low)
+    exp_ire = np.clip(day_log[t - 20 : t + 1].sum(axis=0) / hl_log[t - 20 : t + 1].sum(axis=0), -1.5, 1.5)
+    assert np.allclose(ire, exp_ire)
+
+    # 6. downside_liquidity_resilience: asset C has ~10x higher upside impact than downside impact -> positive log ratio
+    dlr = price.downside_liquidity_resilience(view)[t]
+    assert np.isfinite(dlr).all() and dlr[2] > 1.5
+
+    # 7. volatility_compressed_breakout: bounded in [-3.0, 3.0] and positive near channel highs
+    vcb = price.volatility_compressed_breakout(view)[t]
+    assert np.isfinite(vcb).all() and (np.abs(vcb) <= 3.0 + 1e-12).all()
+
+
+def test_wave2_fundamental_sota_and_novel_factors_match_definitions():
+    n = 400
+    step_rev = np.column_stack(
+        [
+            np.r_[np.full(200, 100.0), np.full(200, 125.0)],
+            np.r_[np.full(200, 100.0), np.full(200, 90.0)],
+            np.r_[np.full(200, 100.0), np.full(200, 110.0)],
+        ]
+    )
+    ta = np.full((n, 3), 200.0)
+    be = np.column_stack([np.full(n, 100.0), np.full(n, 40.0), np.full(n, 80.0)])
+    capex = np.column_stack(
+        [
+            np.r_[np.full(200, 8.0), np.full(200, 14.0)],
+            np.r_[np.full(200, 12.0), np.full(200, 6.0)],
+            np.full(n, 10.0),
+        ]
+    )
+    ni = np.column_stack([np.full(n, 24.0), np.full(n, -15.0), np.full(n, 12.0)])
+    ocf = np.column_stack([np.full(n, 32.0), np.full(n, -8.0), np.full(n, 18.0)])
+    rd = np.column_stack([np.full(n, 12.0), np.full(n, 15.0), np.full(n, 4.0)])
+    cash = np.column_stack(
+        [
+            np.r_[np.full(200, 20.0), np.full(200, 45.0)],
+            np.r_[np.full(200, 20.0), np.full(200, 10.0)],
+            np.full(n, 25.0),
+        ]
+    )
+    debt = np.column_stack([np.full(n, 20.0), np.full(n, 110.0), np.full(n, 40.0)])
+    ca = np.column_stack([np.full(n, 80.0), np.full(n, 30.0), np.full(n, 60.0)])
+    cl = np.column_stack([np.full(n, 30.0), np.full(n, 50.0), np.full(n, 35.0)])
+    panel = tiny(
+        {
+            "close": np.full((n, 3), 50.0),
+            "mkt_cap": np.full((n, 3), 1000.0),
+            "total_assets": ta,
+            "book_equity": be,
+            "revenue": step_rev,
+            "capex": capex,
+            "depreciation": np.full((n, 3), 6.0),
+            "net_income": ni,
+            "operating_cash_flow": ocf,
+            "rd_expense": rd,
+            "cash": cash,
+            "long_term_debt": debt,
+            "short_term_debt": np.zeros((n, 3)),
+            "current_assets": ca,
+            "current_liabilities": cl,
+            "in_universe": np.ones((n, 3), dtype=bool),
+        },
+        n,
+        ("A_GOOD", "B_DIST", "C_MID"),
+    )
+    view = PanelView(panel, universe_col="in_universe")
+    t = 350
+    f = fundamental
+
+    # sales_growth & capex_growth
+    assert np.allclose(f.sales_growth(view)[t], [0.25, -0.10, 0.10])
+    assert np.allclose(f.capex_growth(view)[t], [(14.0 - 8.0) / 200.0, (6.0 - 12.0) / 200.0, 0.0])
+
+    # ohlson_o_score: distressed loss-making high-leverage firm scores strictly higher distress than healthy firm
+    oscore = f.ohlson_o_score(view)[t]
+    assert np.isfinite(oscore).all() and oscore[1] > oscore[2] > oscore[0]
+    # Explicit total_liabilities gives identical result when equal to total_assets - book_equity
+    panel_tl = panel.copy()
+    panel_tl["total_liabilities"] = panel_tl["total_assets"] - panel_tl["book_equity"]
+    assert np.allclose(f.ohlson_o_score(PanelView(panel_tl, universe_col="in_universe"))[t], oscore)
+
+    # rd_cash_self_funding: GOOD funds all 12 R&D + 0.5*(32 - 14 - 12)=3 -> 15/200; DISTRESSED has OCF<0 -> 0.0
+    assert np.allclose(f.rd_cash_self_funding(view)[t], [(12.0 + 0.5 * (32.0 - 14.0 - 12.0)) / 200.0, 0.0, (4.0 + 0.5 * (18.0 - 10.0 - 4.0)) / 200.0])
+
+    # operating_cash_roic_momentum & balance_sheet_runway_delta: GOOD > DISTRESSED
+    croic_m = f.operating_cash_roic_momentum(view)[t]
+    runway = f.balance_sheet_runway_delta(view)[t]
+    assert np.isfinite(croic_m).all() and croic_m[0] > croic_m[1]
+    assert np.isfinite(runway).all() and runway[0] > runway[1]
+

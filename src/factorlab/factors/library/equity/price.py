@@ -26,6 +26,8 @@ __all__ = [
     "pairs_return_divergence", "residual_peer_lead", "similar_stock_momentum", "volume_weighted_momentum",
     "frog_in_the_pan", "high_52_week", "realized_semibeta", "signed_jump_asymmetry", "illiquidity_shock",
     "salience_theory", "overnight_reversal_1m", "smart_money_accumulation", "cross_industry_network_lead",
+    "max_daily_return", "coskewness", "relative_downside_beta", "amihud_illiquidity", "echo_momentum",
+    "intraday_range_efficiency", "downside_liquidity_resilience", "volatility_compressed_breakout",
 ]
 
 
@@ -677,3 +679,209 @@ def cross_industry_network_lead(
             )
         out[rows, cols] = np.where((w_sum > 0.0) & np.isfinite(own_val), basket - 0.5 * own_val, np.nan)
     return out
+
+
+def _adjusted_hl(v: PanelView) -> Tuple[np.ndarray, np.ndarray]:
+    """High and Low prices placed on the exact same split/dividend adjustment basis as ``v.price``."""
+    def build() -> np.ndarray:
+        hi = v.wide("high")
+        lo = v.wide("low")
+        if v.price_col != "close" and v.has("close"):
+            raw_close = v.wide("close")
+            with np.errstate(invalid="ignore", divide="ignore"):
+                adj_ratio = np.where(raw_close > 0.0, v.price / raw_close, np.nan)
+            hi = hi * adj_ratio
+            lo = lo * adj_ratio
+        ok = v.present & np.isfinite(hi) & np.isfinite(lo) & (hi > 0.0) & (lo > 0.0) & (hi >= lo - 1e-12)
+        hi_c = np.where(ok, np.maximum(hi, lo), np.nan)
+        lo_c = np.where(ok, np.minimum(hi, lo), np.nan)
+        return np.stack([hi_c, lo_c])
+
+    both = v._memo("__adjusted_hl", build)
+    return both[0], both[1]
+
+
+def max_daily_return(v: PanelView, window: int = 21, top_k: int = 5, min_periods: int = 15) -> np.ndarray:
+    """
+    Lottery-demand anomaly ``MAX(k)`` (Bali, Cakici and Whitelaw 2011, *JFE*): the average of the ``top_k``
+    highest daily simple returns over the last ``window`` bars. Retail and lottery-preference investors
+    overpay for extreme right-tail daily payoffs, leading to lower subsequent risk-adjusted returns.
+    """
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    r = v.ret
+    n_rows, _ = r.shape
+    out = np.full(r.shape, np.nan)
+    eff_w = int(window)
+    k = max(1, min(int(top_k), eff_w))
+    if n_rows < max(eff_w, int(min_periods)):
+        return out
+    ok = np.isfinite(r)
+    r_win = sliding_window_view(r, eff_w, axis=0)
+    ok_win = sliding_window_view(ok, eff_w, axis=0)
+    counts = ok_win.sum(axis=2)
+    masked = np.where(ok_win, r_win, -np.inf)
+    top_vals = -np.partition(-masked, kth=k - 1, axis=2)[:, :, :k]
+    valid_top = np.isfinite(top_vals)
+    top_cnt = valid_top.sum(axis=2)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        avg_top = np.where(valid_top, top_vals, 0.0).sum(axis=2) / np.where(top_cnt > 0, top_cnt, 1.0)
+    out[eff_w - 1 :] = np.where((counts >= int(min_periods)) & (top_cnt >= k), avg_top, np.nan)
+    return out
+
+
+def coskewness(v: PanelView, window: int = 252, min_periods: int = 126) -> np.ndarray:
+    """
+    Systematic CAPM coskewness ``E[eps_i * eps_m^2] / (sqrt(E[eps_i^2]) * E[eps_m^2])`` over the last
+    ``window`` bars (Harvey and Siddique 2000, *JF*). Assets with negative coskewness suffer sharper losses
+    when market volatility spikes and command a positive risk premium (high coskewness earns less).
+    """
+    r = v.ret
+    m = np.where(np.isfinite(r), v.market[:, None], np.nan)
+    sr, n = window_sum(r, window)
+    sm, _ = window_sum(m, window)
+    srr, _ = window_sum(r * r, window)
+    srm, _ = window_sum(r * m, window)
+    smm, _ = window_sum(m * m, window)
+    srm2, _ = window_sum(r * m * m, window)
+    sm3, _ = window_sum(m * m * m, window)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mu_r = sr / n
+        mu_m = sm / n
+        # Centered moments E[(m - mu_m)^2], E[(m - mu_m)^3], Cov(r, m), Cov(r, (m - mu_m)^2)
+        var_m = (smm / n) - mu_m * mu_m
+        m3_c = (sm3 / n) - 3.0 * mu_m * (smm / n) + 2.0 * (mu_m ** 3)
+        cov_rm = (srm / n) - mu_r * mu_m
+        beta = cov_rm / np.where(var_m > 1e-18, var_m, np.nan)
+        var_eps = np.clip(((srr / n) - mu_r * mu_r) - beta * beta * var_m, 0.0, None)
+        # E[(r - mu_r) * (m - mu_m)^2] = E[r m^2] - 2 mu_m E[r m] + mu_m^2 mu_r - mu_r var_m
+        e_r_dm2 = (srm2 / n) - 2.0 * mu_m * (srm / n) + (mu_m * mu_m) * mu_r - mu_r * var_m
+        num = e_r_dm2 - beta * m3_c
+        den = np.sqrt(var_eps) * var_m
+        cosk = np.where((n >= int(min_periods)) & (den > 1e-18), num / np.where(den > 1e-18, den, 1.0), np.nan)
+    return cosk
+
+
+def relative_downside_beta(v: PanelView, window: int = 252, min_periods: int = 126) -> np.ndarray:
+    """
+    Relative downside beta ``beta_minus - beta`` conditioned on down-market sessions ``r_m < mean(r_m)``
+    over the last ``window`` bars (Ang, Chen and Xing 2006, *RFS*). Isolates pure crash-state market
+    sensitivity beyond unconditional CAPM beta; stocks with higher downside beta command a positive premium.
+    """
+    r = v.ret
+    m_vec = v.market
+    m_mean = pd.Series(m_vec).rolling(window, min_periods=max(min_periods // 2, 20)).mean().to_numpy()
+    down = np.isfinite(r) & np.isfinite(m_vec[:, None]) & np.isfinite(m_mean[:, None]) & (m_vec[:, None] < m_mean[:, None])
+    r_d = np.where(down, r, np.nan)
+    m_d = np.where(down, m_vec[:, None], np.nan)
+    sr, n_d = window_sum(r_d, window)
+    sm, _ = window_sum(m_d, window)
+    srm, _ = window_sum(r_d * m_d, window)
+    smm, _ = window_sum(m_d * m_d, window)
+    beta_all = market_beta(v, window=window, min_periods=min_periods)
+    min_down = max(int(0.30 * min_periods), 25)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        var_md = smm - (sm * sm) / n_d
+        beta_minus = (srm - (sr * sm) / n_d) / np.where(var_md > 1e-18, var_md, np.nan)
+    return np.where((n_d >= min_down) & np.isfinite(beta_all), beta_minus - beta_all, np.nan)
+
+
+def amihud_illiquidity(v: PanelView, window: int = 252, min_periods: int = 126) -> np.ndarray:
+    """
+    Log of trailing ``window``-bar Amihud (2002, *JFM*) price-impact illiquidity ``mean(|r_t| / DollarVolume_t)``.
+    Less liquid stocks with higher price impact per dollar traded earn a structural illiquidity premium.
+    """
+    dv = np.where(v.dollar_volume > 0.0, v.dollar_volume, np.nan)
+    illiq = rolling_mean(ratio(np.abs(v.ret), dv), window, min_periods=min_periods)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.log(np.where(illiq > 0.0, illiq, np.nan))
+
+
+def echo_momentum(
+    v: PanelView, far_window: int = 252, split_bar: int = 126, skip: int = 21, min_coverage: float = 0.8
+) -> np.ndarray:
+    """
+    Intermediate-vs-recent momentum term-structure contrast ``log_ret(t-252..t-126) - log_ret(t-126..t-21)``
+    (Novy-Marx 2012, *JFE*; Goyal and Wahal 2015, *JFE*). Isolates the 12-to-7 month US return echo relative
+    to recent 6-to-2 month continuation (note Goyal and Wahal document that outside the US, 6-to-2 month
+    continuation remains at least as strong as 12-to-7 month echo).
+    """
+    older = momentum(v, window=far_window, skip=split_bar, min_coverage=min_coverage)
+    recent = momentum(v, window=split_bar, skip=skip, min_coverage=min_coverage)
+    return older - recent
+
+
+def intraday_range_efficiency(v: PanelView, window: int = 21, min_coverage: float = 0.75) -> np.ndarray:
+    """
+    NEW (factorlab). Microstructure intraday path efficiency over ``window`` bars: signed cumulative
+    open-to-close log return divided by cumulative intraday high-to-low log range ``sum(log(C/O)) /
+    sum(log(H/L))``. High positive efficiency means daytime institutional buying advanced price cleanly near
+    session highs with minimal intraday rejection or whipsaw, predicting medium-term continuation.
+    """
+    day, _ = _day_night(v)
+    hi, lo = _adjusted_hl(v)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        hl_range = np.log(np.where((hi > 0.0) & (lo > 0.0), hi / lo, np.nan))
+    valid = np.isfinite(day) & np.isfinite(hl_range)
+    day_sum, count = window_sum(np.where(valid, day, np.nan), window)
+    rng_sum, _ = window_sum(np.where(valid, hl_range, np.nan), window)
+    need = min_coverage * window
+    with np.errstate(invalid="ignore", divide="ignore"):
+        eff = np.where((count >= need) & (rng_sum > 1e-8), day_sum / np.where(rng_sum > 1e-8, rng_sum, 1.0), np.nan)
+    return np.clip(eff, -1.5, 1.5)
+
+
+def downside_liquidity_resilience(v: PanelView, window: int = 63, min_side_bars: int = 12) -> np.ndarray:
+    """
+    NEW (factorlab). Asymmetric Kyle's-lambda liquidity resilience over ``window`` bars:
+    ``log(mean(|r_t| / DV_t | r_t > 0) / mean(|r_t| / DV_t | r_t < 0))``. When sell-offs require heavy dollar
+    volume to move price (low downside price impact) while advances occur easily on light ask-side supply
+    (higher upside price impact), patient limit-buy liquidity is absorbing supply ahead of upward revaluation.
+    """
+    r = v.ret
+    dv = np.where(v.dollar_volume > 0.0, v.dollar_volume, np.nan)
+    imp = ratio(np.abs(r), dv)
+    up_imp = np.where(np.isfinite(imp) & (r > 0.0), imp, np.nan)
+    dn_imp = np.where(np.isfinite(imp) & (r < 0.0), imp, np.nan)
+    up_sum, n_up = window_sum(up_imp, window)
+    dn_sum, n_dn = window_sum(dn_imp, window)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        up_mean = up_sum / np.where(n_up > 0, n_up, np.nan)
+        dn_mean = dn_sum / np.where(n_dn > 0, n_dn, np.nan)
+        res = np.log(ratio(np.where(up_mean > 0.0, up_mean, np.nan), np.where(dn_mean > 0.0, dn_mean, np.nan)))
+    ok = (n_up >= int(min_side_bars)) & (n_dn >= int(min_side_bars)) & np.isfinite(res)
+    return np.where(ok, np.clip(res, -3.0, 3.0), np.nan)
+
+
+def volatility_compressed_breakout(
+    v: PanelView, short_vol_window: int = 21, long_vol_window: int = 126, channel_window: int = 63
+) -> np.ndarray:
+    """
+    NEW (factorlab). Coiled-spring range compression breakout: relative position of price inside its
+    ``channel_window``-bar high-low channel ``(P - 0.5*(H_63 + L_63)) / (0.5*(H_63 - L_63))`` multiplied by
+    strictly positive Parkinson range-volatility compression ``clip(sigma_PK(126) / sigma_PK(21), 0.25, 3.0)``.
+    Breakouts emerging from multi-month volatility contraction exhibit stronger short-horizon follow-through
+    than high-volatility exhaustion spikes.
+    """
+    hi, lo = _adjusted_hl(v)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        log_hl_sq = np.log(np.where((hi > 0.0) & (lo > 0.0), hi / lo, np.nan)) ** 2
+    pk_short = np.sqrt(
+        np.clip(rolling_mean(log_hl_sq, short_vol_window, min_periods=int(0.75 * short_vol_window)), 0.0, None)
+    )
+    pk_long = np.sqrt(
+        np.clip(
+            rolling_mean(log_hl_sq, long_vol_window, min_periods=long_vol_window // 2, skip=short_vol_window),
+            0.0,
+            None,
+        )
+    )
+    ch_hi = v.frame(hi).rolling(channel_window, min_periods=int(0.75 * channel_window)).max().to_numpy()
+    ch_lo = v.frame(lo).rolling(channel_window, min_periods=int(0.75 * channel_window)).min().to_numpy()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        half_span = 0.5 * (ch_hi - ch_lo)
+        mid = 0.5 * (ch_hi + ch_lo)
+        pos = np.where(half_span > 1e-10, np.clip((v.price - mid) / np.where(half_span > 1e-10, half_span, 1.0), -1.0, 1.0), np.nan)
+        compression = np.clip(ratio(np.where(pk_long > 1e-12, pk_long, np.nan), np.where(pk_short > 1e-12, pk_short, np.nan)), 0.25, 3.0)
+    return pos * compression
+

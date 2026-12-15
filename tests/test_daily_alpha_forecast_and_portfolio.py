@@ -1,6 +1,6 @@
 """
 Comprehensive unit and end-to-end offline tests for:
-1. ``factorlab.data.sources.yahoo_fundamentals`` (34-field PIT Yahoo extractor, IAS 21 FX translation,
+1. ``factorlab.data.sources.yahoo_fundamentals`` (35-field PIT Yahoo extractor, IAS 21 FX translation,
    semi-annual IFRS & quarterly TTM flows, positive cash-outflow normalization, causal earnings dates).
 2. ``factorlab.portfolio.optimization.GarleanuPedersenOptimizer`` (exact Riccati trade rate,
    multi-horizon sleeve decay attenuation, asymmetric FTT buy/sell costs, partial adjustment).
@@ -64,7 +64,7 @@ def daily_runner():
 
 
 def test_yahoo_pit_fundamentals_rich_statements_and_positive_outflows():
-    assert len(EQUITY_FACTORS) == 71
+    assert len(EQUITY_FACTORS) == 85
     assert len(US_SECTOR_LEADERS_50.tickers) == 50
     assert get_market("us_50") is US_SECTOR_LEADERS_50
 
@@ -235,12 +235,37 @@ def test_daily_alpha_runner_us_modes_and_holdings_blotter(daily_runner, tmp_path
             verbose=False,
         )
 
-    # Rich multi-statement Yahoo populates >= 64 of the 71 EQUITY_FACTORS (all except the 5 SEC XBRL text/Benford flags)
-    assert len(out["factors"]["available_names"]) >= 62
-    assert {"frog_in_the_pan", "high_52_week", "realized_semibeta", "smart_money_accumulation",
-            "cash_conversion_momentum", "margin_turnover_acceleration", "stakeholder_payout_yield"} <= set(
-        out["factors"]["available_names"]
-    )
+    # Rich multi-statement Yahoo populates >= 76 of the 85 EQUITY_FACTORS (all except the 5 SEC XBRL text/Benford flags)
+    assert len(out["factors"]["available_names"]) >= 76
+    assert {
+        "frog_in_the_pan",
+        "high_52_week",
+        "realized_semibeta",
+        "smart_money_accumulation",
+        "max_daily_return",
+        "coskewness",
+        "relative_downside_beta",
+        "amihud_illiquidity",
+        "echo_momentum",
+        "intraday_range_efficiency",
+        "downside_liquidity_resilience",
+        "volatility_compressed_breakout",
+        "sales_growth",
+        "capex_growth",
+        "ohlson_o_score",
+        "rd_cash_self_funding",
+        "operating_cash_roic_momentum",
+        "balance_sheet_runway_delta",
+        "cash_conversion_momentum",
+        "margin_turnover_acceleration",
+        "stakeholder_payout_yield",
+    } <= set(out["factors"]["available_names"])
+
+    # Walk-forward IPCA and RandomFourierFeaturesRidge sleeves populate cleanly
+    combs = out["alphas"]["combinations"]
+    assert {"wf_ipca_21d", "wf_rff_21d"} <= set(combs.columns)
+    assert combs["wf_ipca_21d"].notna().sum() > 100
+    assert combs["wf_rff_21d"].notna().sum() > 100
 
     ft = out["forecasts"]["forecast_table"]
     assert set(ft.index) == set(US_SUBSET)
@@ -253,14 +278,22 @@ def test_daily_alpha_runner_us_modes_and_holdings_blotter(daily_runner, tmp_path
     assert out["portfolio"]["cmvo_diagnostics"]["status"] == "optimal"
     assert out["portfolio"]["cmvo_diagnostics"]["relaxed"] == {}
 
+    # Exact Euler risk & systematic/specific variance decomposition sums to 100.0%
+    ra = out["portfolio"]["risk_attribution"]
+    assert float(ra["euler_risk_share_pct"].sum()) == pytest.approx(100.0, abs=1e-4)
+    assert float(ra["euler_total_risk_share_pct"].sum()) == pytest.approx(100.0, abs=1e-4)
+    assert float(ra["factor_risk_share_pct"] + ra["specific_risk_share_pct"]) == pytest.approx(100.0, abs=1e-4)
+    assert out["portfolio"]["predicted_vol_qis_ann"] > 0.0
+
     blotter = out["blotter"]["blotter"]
+    assert "euler_risk_share_pct" in blotter.columns
     assert blotter.loc["AAPL", "current_shares"] == 40
     assert (blotter["ftt_tax_cost"] == 0.0).all()  # US has zero purchase FTT
     assert all(Path(p).is_file() for p in out["paths"].values())
     html_text = Path(out["paths"]["html"]).read_text(encoding="utf-8")
     assert html_text.count("data:image/png;base64,") == 5
 
-    # Market-neutral long-short mode check (reusing the cached panel!)
+    # Market-neutral long-short mode + walk-forward BacktestEngine & CPCV check (reusing the cached panel!)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         mn = daily_runner.run_daily_alpha_forecast_and_portfolio(
@@ -275,11 +308,30 @@ def test_daily_alpha_runner_us_modes_and_holdings_blotter(daily_runner, tmp_path
             report_dir=str(tmp_path / "us_mn_report"),
             cache_dir=str(tmp_path / "cache"),
             n_boot=80,
+            run_backtest=True,
+            run_cpcv=True,
             verbose=False,
         )
     w_mn = mn["portfolio"]["target_weights"]
     assert abs(float(w_mn.sum())) < 1e-5
     assert (w_mn > 0).any() and (w_mn < 0).any()
+    bt = mn["backtest"]
+    assert bt is not None and bt["available"] is True
+    assert bt["garleanu_pedersen"]["n_days"] > 100
+    assert bt["constrained_mvo"]["n_days"] > 100
+    assert 0.0 <= bt["garleanu_pedersen"]["psr"] <= 1.0
+    assert 0.0 <= bt["garleanu_pedersen"]["dsr"] <= 1.0
+    assert bt["cpcv"] is not None and bt["cpcv"]["n_paths"] == 4
+    mn_html = Path(mn["paths"]["html"]).read_text(encoding="utf-8")
+    assert mn_html.count("data:image/png;base64,") == 6
+    mn_md = Path(mn["paths"]["whats_new_md"]).read_text(encoding="utf-8")
+    assert "```text" in mn_md
+    mn_json = json.loads(
+        Path(mn["paths"]["json"]).read_text(encoding="utf-8"),
+        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-RFC-8259 JSON constant: {c}")),
+    )
+    assert isinstance(mn_json["ic_calibration"]["21"]["n_dates"], int) and mn_json["ic_calibration"]["21"]["n_dates"] > 0
+    assert mn_json["walk_forward_backtest"]["cpcv"]["available"] is True
 
 
 def test_daily_alpha_runner_eurozone_ftt_holiday_carry_and_strict_causality(daily_runner, tmp_path):

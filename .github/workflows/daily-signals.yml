@@ -138,3 +138,96 @@ jobs:
           name: ${{ steps.plan.outputs.artifact }}
           path: ${{ steps.plan.outputs.dir }}
           retention-days: 90
+
+  alpha-portfolio:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - name: Choose market, mandate capital, and state cache key
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+          MARKET_INPUT: ${{ inputs.market }}
+          TICKERS: ${{ inputs.tickers }}
+        run: |
+          base_market=us
+          if [ "${EVENT}" = "schedule" ] && [ "${SCHEDULE}" = "${EUROZONE_CRON}" ]; then base_market=eurozone; fi
+          if [ "${EVENT}" = "workflow_dispatch" ] && [ -n "${MARKET_INPUT}" ]; then base_market="${MARKET_INPUT}"; fi
+          if [ "${base_market}" = "us" ]; then
+            run_market=us_50
+            capital=100000
+            dir=reports/alpha-portfolio-us
+            state=daily-alpha-portfolio-state-us
+            artifact=daily-alpha-portfolio
+          else
+            run_market=eurozone
+            capital=250000
+            dir="reports/alpha-portfolio-${base_market}"
+            state="daily-alpha-portfolio-state-${base_market}"
+            artifact="daily-alpha-portfolio-${base_market}"
+          fi
+          if [ -n "${TICKERS}" ]; then
+            variant="custom-$(printf '%s' "${TICKERS}" | sha1sum | cut -c1-10)"
+            state="${variant}-${state}"
+            artifact="${artifact}-${variant}"
+          fi
+          {
+            echo "run_market=${run_market}"
+            echo "capital=${capital}"
+            echo "dir=${dir}"
+            echo "state=${state}"
+            echo "artifact=${artifact}"
+          } >> "$GITHUB_OUTPUT"
+          echo "Alpha portfolio market: ${run_market} (capital=${capital}). Folder: ${dir}. State key: ${state}."
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+      - name: Restore previous alpha forecast & portfolio state
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.plan.outputs.dir }}/signal_state.json
+          key: ${{ steps.plan.outputs.state }}-${{ github.run_id }}
+          restore-keys: |
+            ${{ steps.plan.outputs.state }}-
+      - name: Run daily alpha forecast & dynamic portfolio construction
+        env:
+          MPLBACKEND: Agg
+          OPENBLAS_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          TICKERS: ${{ inputs.tickers }}
+          RUN_MARKET: ${{ steps.plan.outputs.run_market }}
+          CAPITAL: ${{ steps.plan.outputs.capital }}
+          REPORT_DIR: ${{ steps.plan.outputs.dir }}
+        run: |
+          args=(--market "${RUN_MARKET}" --capital "${CAPITAL}" --report-dir "${REPORT_DIR}" --n-boot 500)
+          if [ -n "${TICKERS}" ]; then args+=(--tickers "${TICKERS}"); fi
+          python examples/daily_alpha_forecast_and_portfolio.py "${args[@]}"
+      - name: Publish daily alpha forecast & order blotter summary
+        if: always()
+        env:
+          REPORT_DIR: ${{ steps.plan.outputs.dir }}
+        run: |
+          if [ -f "${REPORT_DIR}/whats_new.md" ]; then
+            cat "${REPORT_DIR}/whats_new.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The daily alpha forecast & portfolio report was not written. See the log above." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Save alpha forecast & portfolio state for next run
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.plan.outputs.dir }}/signal_state.json
+          key: ${{ steps.plan.outputs.state }}-${{ github.run_id }}
+      - name: Upload daily alpha forecast, HTML dashboard & order blotter
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.plan.outputs.artifact }}
+          path: ${{ steps.plan.outputs.dir }}
+          retention-days: 90

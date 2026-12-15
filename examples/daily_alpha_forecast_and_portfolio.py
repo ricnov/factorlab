@@ -11,8 +11,8 @@ after market close (or schedule via cron / GitHub Actions) on US large caps
 ``--universe sp500_pit``) or Eurozone equities (50 EURO STOXX 50 members across
 7 exchanges in ``eurozone``).
 
-End-to-End 8-Stage Daily Workflow
----------------------------------
+End-to-End Daily Workflow
+-------------------------
 1. **Live Market & Multi-Statement Point-in-Time Data Ingestion**:
    - Daily OHLCV, cash dividends, stock splits, style/benchmark ETFs, and FX
      pairs from Yahoo Finance (or ``SyntheticYahoo(..., rich_statements=True)``
@@ -22,15 +22,18 @@ End-to-End 8-Stage Daily Workflow
      in EUR.
    - Enriched PIT fundamentals: SEC EDGAR XBRL + 8-K/10-K/10-Q filing red-flag
      panel when ``SEC_USER_AGENT`` is configured in the US; otherwise the
-     34-field multi-statement ``fetch_yahoo_pit_fundamentals`` extractor with
+     35-field multi-statement ``fetch_yahoo_pit_fundamentals`` extractor with
      EU/US publication lags, quarterly & semi-annual IFRS TTM aggregation,
      positive cash-outflow normalization, and IAS 21 FX translation into EUR.
-2. **Full 71-Factor Equity Catalogue & Multi-Exchange Holiday Carry**:
-   - Computes every available factor in ``EQUITY_FACTORS`` (up to all 71 factors
-     with SEC EDGAR; ~66 factors on Yahoo multi-statement panels including SOTA
-     published factors and FactorLab's novel DuPont, cash-conversion,
-     stakeholder-payout, smart-money accumulation, and cross-industry network
-     factors).
+2. **Full 85-Factor Equity Catalogue & Multi-Exchange Holiday Carry**:
+   - Computes every available factor in ``EQUITY_FACTORS`` (up to all 85 factors
+     with SEC EDGAR; ~80 factors on Yahoo multi-statement panels including 8
+     textbook styles, 57 published SOTA factors, and 20 novel FactorLab
+     hypotheses spanning DuPont acceleration, cash-conversion & Cash-ROIC
+     momentum, self-funded R&D, balance-sheet runway, stakeholder payout,
+     intraday range efficiency, downside liquidity resilience, volatility-
+     compressed breakouts, smart-money accumulation, and cross-industry
+     network lead-lag).
    - Carries scores up to 3 trading days across single-exchange Eurozone
      holidays without inventing returns on closed days.
 3. **Fundamental Multi-Factor Risk Model & Market Regime Detection**:
@@ -40,12 +43,15 @@ End-to-End 8-Stage Daily Workflow
      Newey-West factor covariance, ``max_stale_bars=3`` holiday carry).
    - Causal ``StatisticalJumpModel.predict_online`` + rolling Mahalanobis
      ``RiskMetrics.turbulence_index`` regime risk budget scalar.
-4. **Walk-Forward Multi-Horizon Alpha Combination (``5d``, ``21d``, ``63d``)**:
+4. **Walk-Forward Multi-Horizon & High-Complexity ML Alpha Combination (``5d``, ``21d``, ``63d``)**:
    - Strictly out-of-sample blends of ``equal_weight_composite``,
      ``factor_momentum_composite``, ``walk_forward_combination`` (Ridge and
-     ``HistGradientBoostingRegressor`` with ``lag=1`` and ``embargo=1``), and
-     Kelly-Malamud-Pedersen (2023) ``principal_portfolios(...,
-     singular_value_weighted=True)`` cross-predictability signals.
+     ``HistGradientBoostingRegressor`` with ``lag=1`` and ``embargo=1``),
+     ``IPCA`` (Kelly, Pruitt & Su 2019 *JFE* instrumented latent beta/alpha
+     panel model, ``horizon=23`` purged), ``RandomFourierFeaturesRidge``
+     (Kelly, Malamud & Zhou 2024 *JF* "Virtue of Complexity" nonlinear random
+     Fourier Ridge, ``horizon=23`` purged), and Kelly-Malamud-Pedersen (2023)
+     ``principal_portfolios(..., singular_value_weighted=True)``.
 5. **Calibrated ``%`` Expected Return Forecasts & Multiple-Testing Evidence**:
    - Converts standardized multi-horizon alpha scores into calibrated ``5d``,
      ``21d``, ``63d``, and annualized expected active returns (``%``) via the
@@ -56,17 +62,28 @@ End-to-End 8-Stage Daily Workflow
    - Evaluates the factor catalogue and combinations with ``TrialRegistry`` and
      ``evaluate_factor_zoo`` (``DSR``, Romano-Wolf ``p_romano_wolf``,
      Benjamini-Yekutieli ``q_bhy``, and textbook-style ``spanning_alpha``).
-6. **Tax- & Cost-Aware Conic + Dynamic Multi-Period Portfolio Construction**:
+6. **Tax- & Cost-Aware Conic + Dynamic Multi-Period Portfolio & Euler Risk Attribution**:
    - Solves BOTH ``ConstrainedMeanVarianceOptimizer`` (asymmetric ``buy_cost``
      including 40 bps French / 20 bps Italian & Spanish FTT and ``sell_cost``,
      simultaneous ``sector`` & ``country`` active bounds, tracking-error cap)
      AND ``GarleanuPedersenOptimizer`` (Gârleanu & Pedersen 2013 *JF* closed-form
      Riccati partial trade rate toward a decay-attenuated multi-horizon aim
      portfolio across ``alpha_5d``, ``alpha_21d``, ``alpha_63d``).
-7. **Holdings-to-Order Execution Blotter**:
+   - Computes exact **Euler Risk & Factor Attribution Decomposition**
+     (``FactorRiskModel.decompose`` per-asset ``%`` risk shares summing to
+     ``100.0%`` and systematic market/industry/country/style vs specific
+     variance shares) cross-checked against Ledoit-Wolf (2022) nonlinear
+     ``qis_covariance``.
+7. **Holdings-to-Order Execution Blotter & Optional Walk-Forward Backtest / CPCV (``--backtest``, ``--cpcv``)**:
    - Reads optional ``--holdings`` (CSV or JSON of current shares or weights)
      and ``--capital``, generating a whole-share ``BUY`` / ``SELL`` order list
      with itemized commission, half-spread, and FTT purchase tax estimates.
+   - With ``--backtest`` (and optional ``--cpcv``), runs ``BacktestEngine``
+     comparing ``GarleanuPedersenOptimizer`` vs ``ConstrainedMeanVarianceOptimizer``
+     net of ``CompositeCostModel`` (commission + ``EDGE`` spread +
+     ``TransactionTaxModel`` FTT + ``FundingCostModel`` short borrow), reporting
+     ``PSR``, ``DSR`` (against the full ``TrialRegistry``), ``MinTRL``,
+     Ledoit-Wolf HAC Sharpe difference test, and CPCV path Sharpe distribution.
 8. **Self-Contained Daily HTML Dashboard, CSVs & Run-Over-Run State Tracking**:
    - Writes ``latest.html``, ``forecast_<as_of>.html``, ``latest_forecasts.csv``,
      ``latest_orders.csv``, ``whats_new.md``, ``latest.json``, and
@@ -79,8 +96,8 @@ Usage Examples
     # Live US 50-stock 11-sector daily forecast & $100k benchmark-relative portfolio
     python examples/daily_alpha_forecast_and_portfolio.py --market us_50 --capital 100000
 
-    # Live Eurozone EURO STOXX 50 daily forecast & €250k FTT-aware portfolio
-    python examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000
+    # Live Eurozone EURO STOXX 50 daily forecast, €250k FTT-aware portfolio & walk-forward backtest
+    python examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000 --backtest
 
     # Rebalance from existing holdings CSV into market-neutral long-short book
     python examples/daily_alpha_forecast_and_portfolio.py --market us_50 \\
@@ -106,6 +123,9 @@ import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
 
+from factorlab.backtesting import BacktestEngine
+from factorlab.core.base_transform import BaseTransform
+from factorlab.core.pipeline import Pipeline
 from factorlab.data import (
     EUROZONE_LARGE_CAP,
     US_LARGE_CAP,
@@ -136,6 +156,15 @@ from factorlab.factors.library.equity import (
     sec_filing_panel,
 )
 from factorlab.factors.library.liquidity import EDGE
+from factorlab.learning.ipca import IPCA
+from factorlab.learning.rff import RandomFourierFeaturesRidge
+from factorlab.portfolio.cost_models import (
+    CompositeCostModel,
+    FixedCommissionModel,
+    FundingCostModel,
+    SpreadCostModel,
+    TransactionTaxModel,
+)
 from factorlab.portfolio.optimization import (
     ConstrainedMeanVarianceOptimizer,
     GarleanuPedersenOptimizer,
@@ -144,18 +173,23 @@ from factorlab.research import (
     StatisticalJumpModel,
     TrialRegistry,
     cross_sectional_ic,
+    deflated_sharpe_table,
     equal_weight_composite,
     evaluate_factor_zoo,
     factor_evidence,
     factor_momentum_composite,
     load_signal_state,
+    minimum_track_record_length,
     previous_summary,
     principal_portfolios,
+    qis_covariance,
+    sharpe_difference_test,
     update_signal_state,
     walk_forward_combination,
 )
 from factorlab.risk import FactorRiskModel, RiskMetrics, fold_thin_groups
 from factorlab.risk.characteristics import style_characteristics
+from factorlab.strategy.strategy import Strategy
 from factorlab.visualization.report import HtmlReport
 
 ANN_FACTOR = 252
@@ -889,7 +923,7 @@ def ingest_market_and_pit_panel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Full 71-Factor Equity Catalogue & Closed-Exchange Holiday Carry
+# Stage 2: Full 85-Factor Equity Catalogue & Closed-Exchange Holiday Carry
 # ---------------------------------------------------------------------------
 
 
@@ -898,7 +932,7 @@ def compute_full_factor_catalogue(
     market: EquityMarket,
 ) -> Dict[str, Any]:
     """
-    Compute all available equity factors from the 71-factor ``EQUITY_FACTORS`` catalogue.
+    Compute all available equity factors from the 85-factor ``EQUITY_FACTORS`` catalogue.
 
     Raw factor values are returned alongside their pre-committed ``signs`` and
     ``holding_bars`` so downstream combiners and ``evaluate_factor_zoo`` orient
@@ -1254,9 +1288,12 @@ def combine_multi_horizon_alphas(
         )
         pp_cross_21d = pp_pos.stack(future_stack=True).reindex(full_idx).rename("pp_cross_21d")
     else:
-        # For large universes (e.g. 500+ S&P 500 names), run Principal Portfolios on industry portfolios
+        # For large universes (e.g. 500+ S&P 500 names), run Principal Portfolios on PIT-masked industry portfolios
         ind_map = panel["industry"].reindex(full_idx).groupby(level=1).ffill()
-        tmp = pd.DataFrame({"sig": ew_all, "ret": ret_aligned, "ind": ind_map}, index=full_idx).dropna(subset=["ind"])
+        tmp = pd.DataFrame(
+            {"sig": ew_all.where(in_univ), "ret": ret_aligned.where(in_univ), "ind": ind_map},
+            index=full_idx,
+        ).dropna(subset=["ind"])
         ind_sig = tmp.groupby([tmp.index.get_level_values(0), "ind"])["sig"].mean().unstack("ind")
         ind_ret = tmp.groupby([tmp.index.get_level_values(0), "ind"])["ret"].mean().unstack("ind")
         common_cols = sorted(set(ind_sig.columns) & set(ind_ret.columns))
@@ -1276,9 +1313,129 @@ def combine_multi_horizon_alphas(
         lookup_idx = pd.MultiIndex.from_arrays(
             [full_idx.get_level_values(0), ind_map.to_numpy()], names=["date", "ind"]
         )
-        pp_cross_21d = pd.Series(ind_long.reindex(lookup_idx).to_numpy(dtype=float), index=full_idx, name="pp_cross_21d")
+        pp_cross_21d = (
+            pd.Series(ind_long.reindex(lookup_idx).to_numpy(dtype=float), index=full_idx, name="pp_cross_21d")
+            .where(in_univ)
+        )
 
-    # 5. Assemble Horizon Sleeves (alpha_5d, alpha_21d, alpha_63d) & Master Multi-Horizon Composite
+    # 5. Strictly Causal (horizon=23 purged: lag=1 + h=21 + embargo=1) Walk-Forward IPCA & Random Fourier Features Ridge
+    #    - Kelly, Pruitt & Su (2019, JFE) Instrumented Principal Component Analysis (IPCA)
+    #    - Kelly, Malamud & Zhou (2024, JF) "Virtue of Complexity" RandomFourierFeaturesRidge
+    theme_groups = {
+        "momentum": ("momentum",),
+        "value": ("value",),
+        "profitability": ("profitability",),
+        "quality": ("quality", "accruals"),
+        "investment": ("investment", "issuance"),
+        "risk": ("risk", "size"),
+        "volume": ("volume",),
+        "reversal": ("reversal",),
+        "events_peers": ("peers", "earnings", "seasonality", "filings"),
+    }
+    sleeve_dict: Dict[str, pd.Series] = {}
+    for g_name, g_themes in theme_groups.items():
+        g_cols = [c for c in raw_factors.columns if c in EQUITY_FACTORS and EQUITY_FACTORS[c].theme in g_themes]
+        if g_cols:
+            sleeve_dict[f"sleeve_{g_name}"] = equal_weight_composite(
+                raw_factors[g_cols],
+                signs=signs,
+                universe=in_univ,
+                min_factors=1,
+                name=f"sleeve_{g_name}",
+            )
+
+    wf_ipca_21d = pd.Series(np.nan, index=full_idx, name="wf_ipca_21d", dtype=float)
+    wf_rff_21d = pd.Series(np.nan, index=full_idx, name="wf_rff_21d", dtype=float)
+    ml_df_out = pd.DataFrame(index=full_idx)
+    sleeve_cols_out: List[str] = []
+    if len(sleeve_dict) >= 2:
+        sleeve_raw = pd.DataFrame(sleeve_dict, index=full_idx)
+        sleeve_cols = [c for c in sleeve_raw.columns if sleeve_raw[c].notna().sum() >= 30]
+        if len(sleeve_cols) >= 2:
+            sub_sleeves = sleeve_raw[sleeve_cols]
+            min_known_sleeves = max(2, len(sleeve_cols) // 3)
+            row_ok = in_univ & (sub_sleeves.notna().sum(axis=1) >= min_known_sleeves)
+            # Impute missing theme sleeves (e.g. financial banks on non-financial themes) to neutral rank 0.0
+            ml_feats = sub_sleeves.fillna(0.0).where(row_ok, np.nan)
+
+            u_dates_ml = full_idx.get_level_values(0).unique().sort_values()
+            px_wide_ml = (
+                panel["close"]
+                .unstack(level=1)
+                .reindex(index=u_dates_ml)
+                .ffill(limit=max(closed_bars, 1))
+            )
+            univ_wide_ml = (
+                in_univ.unstack(level=1)
+                .reindex(index=u_dates_ml, columns=px_wide_ml.columns)
+                .where(lambda d: d.notna(), False)
+                .astype(bool)
+            )
+            fwd_lag1_21 = (px_wide_ml.shift(-22) / px_wide_ml.shift(-1) - 1.0).where(univ_wide_ml)
+            fwd_cs_21 = fwd_lag1_21.sub(fwd_lag1_21.mean(axis=1), axis=0)
+            target_21d = fwd_cs_21.stack(future_stack=True).reindex(full_idx).where(row_ok).rename("target_21d")
+
+            ml_df = ml_feats.copy()
+            ml_df["target_21d"] = target_21d
+            ml_df_out = ml_df
+            sleeve_cols_out = list(sleeve_cols)
+            purge_horizon_21d = 21 + 1 + 1  # lag=1 + h=21 + embargo=1 -> max_train_i = i - 23 (ends at i - 1)
+            ml_win = min(252, max(84, min_train))
+            ml_min_obs = min(ml_win, max(45, min(min_train // 2, max(30, n_dates - purge_horizon_21d - 15))))
+
+            # IPCA requires cross-sectional N_t > n_instruments (L + 1); cap feature sleeves on small test subsets
+            max_ipca_cols = max(2, min(len(sleeve_cols), max(2, n_assets - 4)))
+            ipca_cols = sleeve_cols[:max_ipca_cols]
+            n_ipca_k = min(3, max(1, min(len(ipca_cols) // 2, max(1, (n_assets - 2) // 4))))
+            if n_assets >= n_ipca_k + 3 and n_dates > purge_horizon_21d + ml_min_obs:
+                ipca_model = IPCA(
+                    feature_cols=ipca_cols,
+                    target_col="target_21d",
+                    output_col="wf_ipca_21d",
+                    n_factors=n_ipca_k,
+                    include_alpha=True,
+                    rank_standardize=True,
+                    reg_alpha=1e-3,
+                    max_iter=50,
+                    tol=1e-5,
+                    horizon=purge_horizon_21d,
+                )
+                wf_ipca_21d = (
+                    ipca_model.rolling_predict(
+                        ml_df[[*ipca_cols, "target_21d"]],
+                        window_size=ml_win,
+                        min_obs=ml_min_obs,
+                        refit_step=42,
+                        expanding=True,
+                    )
+                    .where(in_univ)
+                    .rename("wf_ipca_21d")
+                )
+
+            if n_dates > purge_horizon_21d + ml_min_obs:
+                rff_model = RandomFourierFeaturesRidge(
+                    feature_cols=sleeve_cols,
+                    target_col="target_21d",
+                    output_col="wf_rff_21d",
+                    n_random_features=128,
+                    gamma=(0.5, 1.0, 2.0),
+                    shrinkage=2.0,
+                    horizon=purge_horizon_21d,
+                    random_state=42,
+                )
+                wf_rff_21d = (
+                    rff_model.rolling_predict(
+                        ml_df,
+                        window_size=ml_win,
+                        min_obs=ml_min_obs,
+                        refit_step=42,
+                        expanding=False,
+                    )
+                    .where(in_univ)
+                    .rename("wf_rff_21d")
+                )
+
+    # 6. Assemble Horizon Sleeves (alpha_5d, alpha_21d, alpha_63d) & Master Multi-Horizon Composite
     alpha_5d = _weighted_cs_blend(
         [(wf_ridge_5d, 0.50), (ew_fast, 0.35), (pp_cross_21d, 0.15)],
         index=full_idx,
@@ -1287,11 +1444,13 @@ def combine_multi_horizon_alphas(
     )
     alpha_21d = _weighted_cs_blend(
         [
-            (wf_ridge_21d, 0.35),
-            (wf_gbdt_21d, 0.20),
-            (ew_all, 0.25),
-            (fmom_all, 0.10),
-            (pp_cross_21d, 0.10),
+            (wf_ridge_21d, 0.25),
+            (wf_gbdt_21d, 0.15),
+            (wf_ipca_21d, 0.15),
+            (wf_rff_21d, 0.15),
+            (ew_all, 0.15),
+            (fmom_all, 0.08),
+            (pp_cross_21d, 0.07),
         ],
         index=full_idx,
         universe=in_univ,
@@ -1322,6 +1481,8 @@ def combine_multi_horizon_alphas(
             "wf_ridge_21d": wf_ridge_21d,
             "wf_ridge_63d": wf_ridge_63d,
             "wf_gbdt_21d": wf_gbdt_21d,
+            "wf_ipca_21d": wf_ipca_21d,
+            "wf_rff_21d": wf_rff_21d,
             "pp_cross_21d": pp_cross_21d,
             "alpha_5d": alpha_5d,
             "alpha_21d": alpha_21d,
@@ -1334,6 +1495,8 @@ def combine_multi_horizon_alphas(
         "combinations": combinations,
         "in_universe": in_univ,
         "ridge_weights_21d": ridge_weights_21d,
+        "ml_frame": ml_df_out,
+        "sleeve_cols": sleeve_cols_out,
     }
 
 
@@ -1525,9 +1688,17 @@ def calibrate_return_forecasts_and_evidence(
     forecast_table["rank"] = np.arange(1, len(forecast_table) + 1)
 
     # Multiple-testing factor evidence & honest net-of-cost factor zoo scorecard
-    eval_cols = ["ew_all", "fmom_all", "wf_ridge_21d", "wf_gbdt_21d", "alpha_composite"]
+    eval_cols = [
+        "ew_all",
+        "fmom_all",
+        "wf_ridge_21d",
+        "wf_gbdt_21d",
+        "wf_ipca_21d",
+        "wf_rff_21d",
+        "alpha_composite",
+    ]
     zoo_factors = pd.concat(
-        [raw_factors, combs[[c for c in eval_cols if combs[c].notna().sum() >= 30]]],
+        [raw_factors, combs[[c for c in eval_cols if c in combs.columns and combs[c].notna().sum() >= 30]]],
         axis=1,
     )
     all_signs = {**signs, **{c: +1 for c in eval_cols}}
@@ -1685,6 +1856,19 @@ def parse_current_holdings(
     sh = np.trunc((w * float(capital)) / px_all.where(px_all > 0.0)).fillna(0.0)
     sh.attrs["resolved_prices"] = px_all.to_dict()
     return sh, w, float(capital)
+
+
+def _euler_decompose_fallback(
+    weights_vec: np.ndarray,
+    cov_mat: np.ndarray,
+    tickers: Sequence[str],
+) -> pd.Series:
+    """Exact Euler percentage risk contributions ``100 * (h_i * (Sigma h)_i) / (h' Sigma h)``."""
+    var_tot = float(weights_vec @ cov_mat @ weights_vec)
+    if var_tot <= 1e-18:
+        return pd.Series(0.0, index=tickers, dtype=float)
+    rc = (weights_vec * (cov_mat @ weights_vec)) / var_tot * 100.0
+    return pd.Series(rc, index=tickers, dtype=float)
 
 
 def construct_optimal_portfolios(
@@ -1873,8 +2057,83 @@ def construct_optimal_portfolios(
     act_arr = w_arr - b_arr
     pred_vol_ann = float(np.sqrt(max(float(w_arr @ cov_mat @ w_arr), 0.0) * float(ANN_FACTOR)))
     pred_te_ann = float(np.sqrt(max(float(act_arr @ cov_mat @ act_arr), 0.0) * float(ANN_FACTOR)))
-    exp_port_active_21d_pct = float(np.dot(act_arr if portfolio_mode == "benchmark_relative" else w_arr, ftable["exp_active_21d_pct"].reindex(tickers)))
-    exp_port_active_ann_pct = float(np.dot(act_arr if portfolio_mode == "benchmark_relative" else w_arr, ftable["exp_active_ann_pct"].reindex(tickers)))
+    exp_port_active_21d_pct = float(
+        np.dot(act_arr if portfolio_mode == "benchmark_relative" else w_arr, ftable["exp_active_21d_pct"].reindex(tickers))
+    )
+    exp_port_active_ann_pct = float(
+        np.dot(act_arr if portfolio_mode == "benchmark_relative" else w_arr, ftable["exp_active_ann_pct"].reindex(tickers))
+    )
+
+    # Exact Euler Risk & Systematic/Specific Variance Attribution (FactorRiskModel.decompose)
+    try:
+        total_decomp = risk_model.decompose(w_target, latest_date, benchmark=None)
+        euler_total_pct = total_decomp["asset_contribution"].reindex(tickers, fill_value=0.0) * 100.0
+        total_group_pct = {k: float(v) * 100.0 for k, v in total_decomp["group_contribution"].items()}
+        total_factor_contrib_pct = total_decomp["factor_contribution"] * 100.0
+    except ValueError:
+        euler_total_pct = _euler_decompose_fallback(w_arr, cov_mat, tickers)
+        total_group_pct = {"factor": 100.0, "specific": 0.0}
+        total_factor_contrib_pct = pd.Series(dtype=float)
+
+    has_active = portfolio_mode == "benchmark_relative" and float(np.abs(act_arr).sum()) > 1e-9
+    if has_active:
+        try:
+            active_decomp = risk_model.decompose(w_target, latest_date, benchmark=bench_w)
+            euler_active_pct = active_decomp["asset_contribution"].reindex(tickers, fill_value=0.0) * 100.0
+            active_group_pct = {k: float(v) * 100.0 for k, v in active_decomp["group_contribution"].items()}
+            active_factor_contrib_pct = active_decomp["factor_contribution"] * 100.0
+        except ValueError:
+            euler_active_pct = _euler_decompose_fallback(act_arr, cov_mat, tickers)
+            active_group_pct = dict(total_group_pct)
+            active_factor_contrib_pct = total_factor_contrib_pct
+    else:
+        euler_active_pct = euler_total_pct.copy()
+        active_group_pct = dict(total_group_pct)
+        active_factor_contrib_pct = total_factor_contrib_pct
+
+    euler_primary_pct = (
+        euler_active_pct if has_active else euler_total_pct
+    ).rename("euler_risk_share_pct")
+    primary_group_pct = active_group_pct if has_active else total_group_pct
+    spec_share_pct = float(primary_group_pct.get("specific", 0.0))
+    factor_share_pct = float(sum(v for k, v in primary_group_pct.items() if k != "specific"))
+
+    # Ledoit & Wolf (2022) Nonlinear Quadratic-Inverse Shrinkage (QIS) volatility & TE cross-check
+    try:
+        ret_qis_in = ret_wide.dropna(how="all")
+        min_qis_obs = max(30, len(ret_qis_in) // 2)
+        well_covered = [
+            t for t in tickers if t in ret_qis_in.columns and int(ret_qis_in[t].notna().sum()) >= min_qis_obs
+        ]
+        if len(well_covered) >= 2:
+            qis_raw = qis_covariance(ret_qis_in[well_covered])
+            qis_df = pd.DataFrame(cov_mat, index=tickers, columns=tickers, dtype=float)
+            covered_in = [t for t in well_covered if t in qis_raw.index]
+            if len(covered_in) >= 2:
+                qis_df.loc[covered_in, covered_in] = qis_raw.loc[covered_in, covered_in]
+            qis_mat = qis_df.to_numpy(dtype=float)
+            pred_vol_qis_ann = float(np.sqrt(max(float(w_arr @ qis_mat @ w_arr), 0.0) * float(ANN_FACTOR)))
+            pred_te_qis_ann = float(np.sqrt(max(float(act_arr @ qis_mat @ act_arr), 0.0) * float(ANN_FACTOR)))
+        else:
+            pred_vol_qis_ann = pred_vol_ann
+            pred_te_qis_ann = pred_te_ann
+    except ValueError:
+        pred_vol_qis_ann = pred_vol_ann
+        pred_te_qis_ann = pred_te_ann
+
+    risk_attribution = {
+        "basis": "active_tracking_error" if has_active else "total_volatility",
+        "factor_risk_share_pct": factor_share_pct,
+        "specific_risk_share_pct": spec_share_pct,
+        "group_risk_share_pct": primary_group_pct,
+        "total_group_risk_share_pct": total_group_pct,
+        "factor_contributions_pct": active_factor_contrib_pct,
+        "euler_risk_share_pct": euler_primary_pct,
+        "euler_total_risk_share_pct": euler_total_pct.rename("euler_total_risk_share_pct"),
+        "euler_active_risk_share_pct": euler_active_pct.rename("euler_active_risk_share_pct"),
+        "predicted_vol_qis_ann": pred_vol_qis_ann,
+        "predicted_te_qis_ann": pred_te_qis_ann,
+    }
 
     return {
         "target_weights": w_target.rename("target_weight"),
@@ -1890,6 +2149,9 @@ def construct_optimal_portfolios(
         "primary_diagnostics": primary_diag,
         "predicted_vol_ann": pred_vol_ann,
         "predicted_te_ann": pred_te_ann,
+        "predicted_vol_qis_ann": pred_vol_qis_ann,
+        "predicted_te_qis_ann": pred_te_qis_ann,
+        "risk_attribution": risk_attribution,
         "exp_portfolio_active_21d_pct": exp_port_active_21d_pct,
         "exp_portfolio_active_ann_pct": exp_port_active_ann_pct,
     }
@@ -1991,6 +2253,13 @@ def build_holdings_and_order_blotter(
         cty_col.loc[ex_t] = str(cls_extra.loc[ex_t, "country"]) if ex_t in cls_extra.index else ""
         exch_col.loc[ex_t] = str(cls_extra.loc[ex_t, "exchange"]) if ex_t in cls_extra.index else ""
 
+    euler_col = (
+        portfolio_bundle.get("risk_attribution", {})
+        .get("euler_risk_share_pct", pd.Series(0.0, index=tickers))
+        .reindex(tickers)
+        .fillna(0.0)
+    )
+
     blotter = pd.DataFrame(
         {
             "company": comp_col,
@@ -2006,6 +2275,7 @@ def build_holdings_and_order_blotter(
             "target_weight_pct": w_target * 100.0,
             "executed_weight_pct": exec_weights * 100.0,
             "active_weight_pct": (w_target - w_bench) * 100.0,
+            "euler_risk_share_pct": euler_col,
             "trade_value": trade_value,
             "comm_spread_cost": comm_and_spread,
             "ftt_tax_cost": ftt_cost,
@@ -2047,6 +2317,520 @@ def build_holdings_and_order_blotter(
 
 
 # ---------------------------------------------------------------------------
+# Stage 7.5: Optional Walk-Forward Historical Backtest & CPCV Validation
+# ---------------------------------------------------------------------------
+
+
+class _CSZScoreStep(BaseTransform):
+    """Stateless cross-sectional MAD-winsorized z-score step for CPCV ML pipelines."""
+
+    is_stateful = False
+
+    def __init__(
+        self,
+        input_col: str = "raw_ml_sig",
+        output_col: str = "signal",
+        universe_col: str = "in_universe",
+    ) -> None:
+        super().__init__(name="CSZScoreStep", description="Cross-sectional MAD-winsorized z-score.")
+        self.input_col = input_col
+        self.output_col = output_col
+        self.universe_col = universe_col
+
+    def fit(self, X: Union[pd.Series, pd.DataFrame], y: Any = None) -> "_CSZScoreStep":
+        self._is_fitted = True
+        return self
+
+    def transform(self, X: pd.DataFrame) -> pd.DataFrame:
+        out = X.copy()
+        univ = out[self.universe_col] if self.universe_col in out.columns else None
+        out[self.output_col] = _cs_zscore_series(out[self.input_col], universe=univ)
+        return out
+
+
+def _summarize_walk_forward_series(
+    net_ret: pd.Series,
+    gross_ret: pd.Series,
+    bench_ret: pd.Series,
+    rf_daily: pd.Series,
+    turnover_s: pd.Series,
+    costs_s: pd.Series,
+    portfolio_mode: str,
+    capital: float,
+) -> Dict[str, Any]:
+    """Compute net, gross, excess, and active performance metrics over an out-of-sample window."""
+    r = net_ret.astype(float).replace([np.inf, -np.inf], np.nan).dropna()
+    n_obs = len(r)
+    if n_obs < 5:
+        return {"n_days": int(n_obs)}
+    g = gross_ret.reindex(r.index).fillna(0.0)
+    b = bench_ret.reindex(r.index).fillna(0.0)
+    rf = rf_daily.reindex(r.index).fillna(0.0)
+
+    eq = (1.0 + r).cumprod()
+    total_ret = float(eq.iloc[-1] - 1.0)
+    cagr = float(max(float(eq.iloc[-1]), 1e-12) ** (float(ANN_FACTOR) / float(n_obs)) - 1.0)
+    ann_vol = float(r.std(ddof=1) * np.sqrt(float(ANN_FACTOR))) if n_obs > 1 else 0.0
+    ex_r = r - (0.0 if portfolio_mode == "market_neutral" else rf)
+    ex_vol = float(ex_r.std(ddof=1) * np.sqrt(float(ANN_FACTOR))) if n_obs > 1 else 0.0
+    net_sharpe = float((ex_r.mean() * float(ANN_FACTOR)) / ex_vol) if ex_vol > 1e-12 else 0.0
+
+    ex_g = g - (0.0 if portfolio_mode == "market_neutral" else rf)
+    g_vol = float(ex_g.std(ddof=1) * np.sqrt(float(ANN_FACTOR))) if n_obs > 1 else 0.0
+    gross_sharpe = float((ex_g.mean() * float(ANN_FACTOR)) / g_vol) if g_vol > 1e-12 else 0.0
+
+    act_r = (r - b) if portfolio_mode == "benchmark_relative" else ex_r
+    # Beta-neutral active return stream for DSR comparison against dollar-neutral Stage 5 TrialRegistry trials
+    dsr_r = (r - b) if portfolio_mode in ("benchmark_relative", "long_only") else r
+    te_ann = float(act_r.std(ddof=1) * np.sqrt(float(ANN_FACTOR))) if n_obs > 1 else 0.0
+    act_ann = float(act_r.mean() * float(ANN_FACTOR))
+    info_ratio = float(act_ann / te_ann) if te_ann > 1e-12 else 0.0
+    max_dd = float(((eq / eq.cummax()) - 1.0).min())
+
+    rebal_to = turnover_s.reindex(r.index).fillna(0.0)
+    rebal_days = rebal_to[rebal_to > 1e-8]
+    avg_1w_to_pct = float(0.5 * rebal_days.mean() * 100.0) if len(rebal_days) else 0.0
+    ann_1w_to_pct = float(0.5 * rebal_to.sum() * (float(ANN_FACTOR) / float(n_obs)) * 100.0)
+    tot_cost = float(costs_s.reindex(r.index).fillna(0.0).sum())
+
+    return {
+        "n_days": int(n_obs),
+        "start": r.index[0].strftime("%Y-%m-%d"),
+        "end": r.index[-1].strftime("%Y-%m-%d"),
+        "total_return": total_ret,
+        "cagr": cagr,
+        "ann_vol": ann_vol,
+        "net_sharpe": net_sharpe,
+        "gross_sharpe": gross_sharpe,
+        "active_ann_return": act_ann,
+        "tracking_error": te_ann,
+        "information_ratio": info_ratio,
+        "max_drawdown": max_dd,
+        "avg_rebalance_one_way_turnover_pct": avg_1w_to_pct,
+        "ann_one_way_turnover_pct": ann_1w_to_pct,
+        "total_costs": tot_cost,
+        "total_costs_bps_of_initial_cap": (tot_cost / float(capital) * 1e4) if capital > 0.0 else 0.0,
+        "eval_series": act_r,
+        "dsr_series": dsr_r,
+        "net_returns": r,
+        "equity_curve": eq,
+    }
+
+
+def run_walk_forward_backtest_validation(
+    panel: pd.DataFrame,
+    alpha_bundle: Dict[str, Any],
+    risk_bundle: Dict[str, Any],
+    forecast_bundle: Dict[str, Any],
+    market: EquityMarket,
+    benchmark_ret: pd.Series,
+    rf_annual: pd.Series,
+    latest_date: pd.Timestamp,
+    portfolio_mode: str = "benchmark_relative",
+    primary_optimizer: str = "garleanu_pedersen",
+    capital: float = 100_000.0,
+    run_cpcv: bool = False,
+) -> Dict[str, Any]:
+    """
+    Strictly causal walk-forward historical simulation comparing ``GarleanuPedersenOptimizer``
+    against ``ConstrainedMeanVarianceOptimizer`` and the market benchmark via ``BacktestEngine``.
+
+    Uses an ex-ante fixed IC prior (``0.030 / sqrt(21)``) and point-in-time ``FactorRiskModel``
+    forecasts so neither full-sample IC calibration nor end-of-sample volatility leaks backward,
+    and evaluates the resulting out-of-sample active/excess return stream with ``PSR``, ``DSR``
+    (against the full Stage 5 ``TrialRegistry``), ``MinTRL``, Ledoit-Wolf (2008) HAC Sharpe test,
+    and optional ``BacktestEngine.run_cpcv()`` on the stateful ``RandomFourierFeaturesRidge`` sleeve.
+    """
+    import copy
+    from factorlab.backtesting.cpcv import PrecomputedPipeline
+
+    sub = panel.loc[panel.index.get_level_values(0) <= latest_date].copy()
+    combs_hist = alpha_bundle["combinations"]
+    bt_df = sub[["open", "high", "low", "close", "ret", "in_universe"]].copy()
+    bt_df["signal"] = combs_hist["alpha_composite"].reindex(bt_df.index)
+
+    u_dates = bt_df.index.get_level_values(0).unique().sort_values()
+    tickers_all = sorted(bt_df.index.get_level_values(1).unique().astype(str))
+    n_assets = len(tickers_all)
+    risk_model: FactorRiskModel = risk_bundle["risk_model"]
+    is_multi_exchange = market.calendar_min_share is not None
+
+    # Locate earliest bar where BOTH FactorRiskModel and walk-forward alpha_composite are populated
+    sig_counts = bt_df["signal"].notna().groupby(level=0).sum().reindex(u_dates, fill_value=0).to_numpy(dtype=int)
+    k_sig = next((idx for idx, cnt in enumerate(sig_counts) if cnt >= min(3, n_assets)), len(u_dates))
+    k_risk = len(u_dates)
+    for idx in range(max(40, k_sig), len(u_dates)):
+        try:
+            b_mat, _, _ = risk_model.factor_structure(u_dates[idx], tickers_all, on_missing="drop")
+            if len(b_mat) >= min(3, n_assets):
+                k_risk = idx
+                break
+        except ValueError:
+            continue
+
+    signal_lag = 1
+    bt_window = max(63, k_risk + 1, k_sig + 1 + signal_lag)
+    if len(u_dates) <= bt_window + 20:
+        return {
+            "enabled": True,
+            "available": False,
+            "reason": f"Insufficient post-warmup history ({len(u_dates)} bars vs {bt_window} warmup).",
+        }
+
+    # Causal point-in-time cap-weighted universe benchmark (carrying mkt_cap up to 3 closed-exchange holiday bars)
+    if "mkt_cap" in sub.columns and sub["mkt_cap"].gt(0.0).any():
+        cap_wide = (
+            sub["mkt_cap"]
+            .where(sub["in_universe"])
+            .clip(lower=0.0)
+            .unstack(level=1)
+            .reindex(index=u_dates, columns=tickers_all)
+        )
+        if is_multi_exchange:
+            cap_wide = cap_wide.ffill(limit=3)
+        cap_sum = cap_wide.sum(axis=1)
+        w_bench_wide = cap_wide.div(cap_sum.where(cap_sum > 0.0), axis=0)
+        empty_d = w_bench_wide.sum(axis=1).fillna(0.0) <= 0.0
+        if empty_d.any():
+            w_bench_wide.loc[empty_d] = 1.0 / float(max(n_assets, 1))
+        w_bench_wide = w_bench_wide.fillna(0.0)
+    else:
+        w_bench_wide = pd.DataFrame(1.0 / float(max(n_assets, 1)), index=u_dates, columns=tickers_all, dtype=float)
+    hist_bench: Any = w_bench_wide.stack(future_stack=True).reindex(bt_df.index).fillna(0.0)
+
+    # Exact mark-to-market return stream of the tracked in-universe cap-weighted benchmark (matching BacktestEngine holiday hold)
+    px_wide_bt = sub["close"].unstack(level=1).reindex(index=u_dates, columns=tickers_all)
+    if is_multi_exchange:
+        px_wide_bt = px_wide_bt.ffill(limit=3)
+    else:
+        px_wide_bt = px_wide_bt.ffill(limit=1)
+    ret_wide_bt = px_wide_bt.pct_change().replace([np.inf, -np.inf], np.nan).fillna(0.0)
+    univ_bench_ret = (w_bench_wide.shift(1).fillna(w_bench_wide) * ret_wide_bt).sum(axis=1)
+
+    sector_hist = sub["sector"]
+    country_hist = sub["country"]
+    multi_country = is_multi_exchange and int(country_hist.nunique()) > 1
+    groups_hist = {"sector": sector_hist, "country": country_hist} if multi_country else {"sector": sector_hist}
+
+    # Ex-ante fixed prior IC (zero full-sample lookahead) & time-varying causal buy/sell cost schedules
+    prior_ic_1d = 0.030 / np.sqrt(21.0)
+    common_bt_kw: Dict[str, Any] = {
+        "window_size": int(bt_window),
+        "risk_model": risk_model,
+        "ic": float(prior_ic_1d),
+        "buy_cost": sub["buy_cost"],
+        "sell_cost": sub["sell_cost"],
+        "holding_period": 21,
+        "on_infeasible": "relax",
+    }
+
+    if portfolio_mode == "benchmark_relative":
+        max_act = max(0.035, min(0.08, 1.5 / float(max(n_assets, 1))))
+        g_bounds: Dict[str, Any] = {"sector": {"*": (-0.06, 0.06)}}
+        if multi_country:
+            g_bounds["country"] = {"*": (-0.08, 0.08)}
+        f_bounds = {"beta": (-0.15, 0.15)} if "beta" in risk_bundle["style_columns"] else None
+        mandate_bt_kw: Dict[str, Any] = {
+            "risk_aversion": 3.0,
+            "benchmark": hist_bench,
+            "tracking_error": 0.045,
+            "max_active_weight": max_act,
+            "min_weight": 0.0,
+            "max_weight": 1.0,
+            "budget": 1.0,
+            "fully_invested": True,
+            "dollar_neutral": False,
+            "groups": groups_hist,
+            "group_bounds": g_bounds,
+            "factor_bounds": f_bounds,
+        }
+    elif portfolio_mode == "long_only":
+        max_w = min(0.15, max(0.06, 2.5 / float(max(n_assets, 1))))
+        g_bounds = {"sector": {"*": (0.0, 0.30)}}
+        if multi_country:
+            g_bounds["country"] = {"*": (0.0, 0.40)}
+        mandate_bt_kw = {
+            "risk_aversion": 2.5,
+            "benchmark": None,
+            "max_volatility": 0.18,
+            "min_weight": 0.0,
+            "max_weight": max_w,
+            "budget": 1.0,
+            "fully_invested": True,
+            "dollar_neutral": False,
+            "groups": groups_hist,
+            "group_bounds": g_bounds,
+        }
+    else:
+        max_ls = min(0.08, max(0.04, 2.0 / float(max(n_assets, 1))))
+        g_bounds = {"sector": {"*": (-0.05, 0.05)}}
+        if multi_country:
+            g_bounds["country"] = {"*": (-0.06, 0.06)}
+        f_bounds = {k: (-0.10, 0.10) for k in ("beta", "size") if k in risk_bundle["style_columns"]}
+        mandate_bt_kw = {
+            "risk_aversion": 6.0,
+            "benchmark": None,
+            "max_volatility": 0.10,
+            "min_weight": -max_ls,
+            "max_weight": max_ls,
+            "budget": 1.0,
+            "fully_invested": False,
+            "dollar_neutral": True,
+            "groups": groups_hist,
+            "group_bounds": g_bounds,
+            "factor_bounds": f_bounds or None,
+        }
+
+    def _build_cost_model() -> CompositeCostModel:
+        models: List[Any] = [
+            FixedCommissionModel(rate=COMMISSION_RATE),
+            SpreadCostModel(
+                spreads=2.0 * sub["half_spread"],
+                half_spread_factor=0.5,
+                default_spread=2.0 * DEFAULT_HALF_SPREAD,
+            ),
+        ]
+        tax_map = {t: float(market.tax_rate_of(t)) for t in tickers_all if float(market.tax_rate_of(t)) > 0.0}
+        if tax_map:
+            models.append(TransactionTaxModel(rates=tax_map))
+        if portfolio_mode == "market_neutral" and float(market.short_borrow_rate) > 0.0:
+            models.append(
+                FundingCostModel(
+                    rates=float(market.short_borrow_rate),
+                    mode="short_borrow",
+                    rates_are_annual=True,
+                    ann_factor=ANN_FACTOR,
+                )
+            )
+        return CompositeCostModel(models)
+
+    # Pre-attenuate the 3 multi-horizon sleeves by their exact Gârleanu-Pedersen persistence multipliers m(phi_k)
+    gp_gamma = float(mandate_bt_kw["risk_aversion"])
+    gp_kappa, gp_rho = 6.0, 0.99
+    gp_a = GarleanuPedersenOptimizer.compute_optimal_trade_rate(gp_gamma, gp_kappa, gp_rho)
+    bt_df_gp = bt_df.copy()
+    if {"alpha_5d", "alpha_21d", "alpha_63d"} <= set(combs_hist.columns):
+        gp_blend = pd.Series(0.0, index=bt_df.index, dtype=float)
+        gp_has = pd.Series(False, index=bt_df.index, dtype=bool)
+        for s_key in ("alpha_5d", "alpha_21d", "alpha_63d"):
+            m_k = GarleanuPedersenOptimizer.compute_persistence_multiplier(
+                HORIZON_DECAYS[s_key], gp_gamma, gp_kappa, gp_rho, gp_a
+            )
+            s_val = combs_hist[s_key].reindex(bt_df.index)
+            gp_has = gp_has | s_val.notna()
+            gp_blend = gp_blend + float(HORIZON_PRIORS[s_key] * m_k) * s_val.fillna(0.0)
+        bt_df_gp["signal"] = gp_blend.where(gp_has, np.nan)
+
+    gp_bt_opt = GarleanuPedersenOptimizer(
+        tcost_aversion=gp_kappa,
+        alpha_decay=0.0,
+        discount_factor=gp_rho,
+        **common_bt_kw,
+        **mandate_bt_kw,
+    )
+    cmvo_bt_opt = ConstrainedMeanVarianceOptimizer(
+        turnover_penalty=0.0005,
+        **common_bt_kw,
+        **mandate_bt_kw,
+    )
+
+    strat_gp = Strategy(
+        name="WalkForward_GarleanuPedersen",
+        data_pipeline=PrecomputedPipeline(bt_df_gp),
+        optimizer=gp_bt_opt,
+        cost_model=_build_cost_model(),
+        rebal_freq=21,
+        verbose=False,
+    )
+    strat_cmvo = Strategy(
+        name="WalkForward_ConstrainedMVO",
+        data_pipeline=PrecomputedPipeline(bt_df),
+        optimizer=cmvo_bt_opt,
+        cost_model=_build_cost_model(),
+        rebal_freq=21,
+        verbose=False,
+    )
+
+    eng_kw = {
+        "initial_capital": float(capital),
+        "verbose": False,
+        "ann_factor": ANN_FACTOR,
+        "signal_lag": signal_lag,
+        "tradable_col": "in_universe",
+        "holiday_hold_bars": 3 if is_multi_exchange else 0,
+    }
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        warnings.simplefilter("ignore", UserWarning)
+        eng_gp = BacktestEngine(strat_gp, bt_df_gp, **eng_kw)
+        res_gp = eng_gp.run_backtest()
+        eng_cmvo = BacktestEngine(strat_cmvo, bt_df, **eng_kw)
+        res_cmvo = eng_cmvo.run_backtest()
+
+    rf_daily = (1.0 + rf_annual.loc[:latest_date]) ** (1.0 / float(ANN_FACTOR)) - 1.0
+    ext_b_ret = benchmark_ret.loc[:latest_date]
+    b_ret = univ_bench_ret.loc[:latest_date]
+    gp_stats = _summarize_walk_forward_series(
+        res_gp["returns"],
+        res_gp["gross_returns"],
+        b_ret,
+        rf_daily,
+        res_gp["turnover"],
+        res_gp["t-costs"],
+        portfolio_mode,
+        capital,
+    )
+    cmvo_stats = _summarize_walk_forward_series(
+        res_cmvo["returns"],
+        res_cmvo["gross_returns"],
+        b_ret,
+        rf_daily,
+        res_cmvo["turnover"],
+        res_cmvo["t-costs"],
+        portfolio_mode,
+        capital,
+    )
+    if gp_stats.get("n_days", 0) < 10:
+        return {"enabled": True, "available": False, "reason": "Fewer than 10 active out-of-sample backtest bars."}
+
+    # Tracked in-universe benchmark & external ETF benchmark reference metrics on exact same OOS window
+    oos_idx = gp_stats["net_returns"].index
+    b_oos = b_ret.reindex(oos_idx).fillna(0.0)
+    rf_oos = rf_daily.reindex(oos_idx).fillna(0.0)
+    b_eq = (1.0 + b_oos).cumprod()
+    b_vol = float(b_oos.std(ddof=1) * np.sqrt(float(ANN_FACTOR))) if len(b_oos) > 1 else 0.0
+    b_ex = b_oos - rf_oos
+    b_ex_vol = float(b_ex.std(ddof=1) * np.sqrt(float(ANN_FACTOR))) if len(b_ex) > 1 else 0.0
+    ext_oos = ext_b_ret.reindex(oos_idx).fillna(0.0)
+    ext_eq = (1.0 + ext_oos).cumprod()
+    bench_stats = {
+        "n_days": int(len(b_oos)),
+        "cagr": float(max(float(b_eq.iloc[-1]), 1e-12) ** (float(ANN_FACTOR) / float(len(b_oos))) - 1.0),
+        "ann_vol": b_vol,
+        "net_sharpe": float((b_ex.mean() * float(ANN_FACTOR)) / b_ex_vol) if b_ex_vol > 1e-12 else 0.0,
+        "max_drawdown": float(((b_eq / b_eq.cummax()) - 1.0).min()),
+        "external_etf_cagr": float(max(float(ext_eq.iloc[-1]), 1e-12) ** (float(ANN_FACTOR) / float(len(ext_oos))) - 1.0),
+        "equity_curve": b_eq,
+    }
+
+    # PSR, DSR (on beta-neutral active returns against Stage 5 TrialRegistry), MinTRL & Ledoit-Wolf HAC test
+    reg_eval = copy.deepcopy(forecast_bundle["trial_registry"])
+    tid_gp = reg_eval.log(
+        gp_stats["dsr_series"],
+        name="walk_forward_garleanu_pedersen",
+        params={"optimizer": "garleanu_pedersen", "portfolio_mode": portfolio_mode},
+    )
+    tid_cmvo = reg_eval.log(
+        cmvo_stats["dsr_series"],
+        name="walk_forward_constrained_mvo",
+        params={"optimizer": "constrained_mvo", "portfolio_mode": portfolio_mode},
+    )
+    dsr_tbl = reg_eval.deflated_sharpe(method="mc")
+    for st_dict, tid in ((gp_stats, tid_gp), (cmvo_stats, tid_cmvo)):
+        st_dict["psr"] = float(dsr_tbl.loc[tid, "psr"]) if tid in dsr_tbl.index else np.nan
+        st_dict["dsr"] = float(dsr_tbl.loc[tid, "dsr"]) if tid in dsr_tbl.index else np.nan
+        mtrl = float(
+            minimum_track_record_length(
+                st_dict["dsr_series"], benchmark_sr=0.0, confidence=0.95, ann_factor=ANN_FACTOR
+            ).iloc[0]
+        )
+        st_dict["min_trl_days"] = mtrl if np.isfinite(mtrl) else None
+        st_dict["min_trl_years"] = (mtrl / float(ANN_FACTOR)) if np.isfinite(mtrl) else None
+
+    try:
+        lw_diff = sharpe_difference_test(
+            gp_stats["dsr_series"], cmvo_stats["dsr_series"], method="hac", ann_factor=ANN_FACTOR
+        )
+    except ValueError:
+        lw_diff = None
+
+    cpcv_summary: Optional[Dict[str, Any]] = None
+    ml_frame: pd.DataFrame = alpha_bundle.get("ml_frame", pd.DataFrame())
+    sleeve_cols: List[str] = list(alpha_bundle.get("sleeve_cols", []))
+    if run_cpcv:
+        if ml_frame.empty or len(sleeve_cols) < 2 or len(u_dates) < bt_window + 60:
+            cpcv_summary = {
+                "available": False,
+                "reason": f"Insufficient post-warmup history for 5-fold CPCV ({len(u_dates)} bars vs {bt_window + 60} required).",
+            }
+        else:
+            cpcv_in = sub[["open", "high", "low", "close", "ret", "in_universe"]].join(
+                ml_frame[[*sleeve_cols, "target_21d"]], how="left"
+            )
+            cpcv_pipe = Pipeline(
+                [
+                    (
+                        "rff_alpha",
+                        RandomFourierFeaturesRidge(
+                            feature_cols=sleeve_cols,
+                            target_col="target_21d",
+                            output_col="raw_ml_sig",
+                            n_random_features=96,
+                            gamma=(0.5, 1.0, 2.0),
+                            shrinkage=2.0,
+                            horizon=22,
+                            random_state=42,
+                        ),
+                    ),
+                    ("cs_norm", _CSZScoreStep("raw_ml_sig", "signal", "in_universe")),
+                ]
+            )
+            if primary_optimizer == "garleanu_pedersen":
+                opt_cpcv: Any = GarleanuPedersenOptimizer(
+                    tcost_aversion=gp_kappa,
+                    alpha_decay=0.12,
+                    discount_factor=gp_rho,
+                    **common_bt_kw,
+                    **mandate_bt_kw,
+                )
+            else:
+                opt_cpcv = copy.deepcopy(cmvo_bt_opt)
+            strat_cpcv = Strategy(
+                name=f"CPCV_{primary_optimizer}",
+                data_pipeline=cpcv_pipe,
+                optimizer=opt_cpcv,
+                cost_model=_build_cost_model(),
+                rebal_freq=21,
+                verbose=False,
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                warnings.simplefilter("ignore", UserWarning)
+                try:
+                    eng_cpcv = BacktestEngine(strat_cpcv, cpcv_in, **eng_kw)
+                    cpcv_res = eng_cpcv.run_cpcv(n_splits=5, n_test_splits=2, embargo_pct=0.01, log=None)
+                    c_sum = cpcv_res.summary()
+                    cpcv_summary = {
+                        "available": True,
+                        "n_splits": 5,
+                        "n_test_splits": 2,
+                        "n_paths": int(c_sum.get("n_paths", len(cpcv_res.path_stats))),
+                        "n_fits": int(c_sum.get("n_fits", 0)),
+                        "purge_bars": int(cpcv_res.config.get("purge_bars", 0)),
+                        "sharpe_median": float(cpcv_res.path_stats["sharpe"].median()),
+                        "sharpe_mean": float(c_sum.get("sharpe_mean", cpcv_res.path_stats["sharpe"].mean())),
+                        "sharpe_min": float(c_sum.get("sharpe_min", cpcv_res.path_stats["sharpe"].min())),
+                        "sharpe_max": float(c_sum.get("sharpe_max", cpcv_res.path_stats["sharpe"].max())),
+                        "positive_sharpe_share": float((cpcv_res.path_stats["sharpe"] > 0.0).mean()),
+                    }
+                except Exception as exc:
+                    cpcv_summary = {"available": False, "reason": str(exc)}
+
+    return {
+        "enabled": True,
+        "available": True,
+        "n_trials_total": int(dsr_tbl.attrs.get("n_trials", reg_eval.n_trials)),
+        "n_trials_effective": float(dsr_tbl.attrs.get("n_effective", reg_eval.n_trials)),
+        "expected_max_sharpe_null": float(dsr_tbl.attrs.get("expected_max_sharpe", 0.0)),
+        "garleanu_pedersen": gp_stats,
+        "constrained_mvo": cmvo_stats,
+        "benchmark": bench_stats,
+        "sharpe_diff_gp_vs_cmvo": lw_diff,
+        "cpcv": cpcv_summary,
+    }
+
+
+# ---------------------------------------------------------------------------
 # Stage 8: Self-Contained HTML Dashboard, CSVs & Run-Over-Run State Tracking
 # ---------------------------------------------------------------------------
 
@@ -2060,8 +2844,9 @@ def _make_dashboard_figures(
     market: EquityMarket,
     portfolio_mode: str,
     latest_date: pd.Timestamp,
+    backtest_bundle: Optional[Dict[str, Any]] = None,
 ) -> List[Tuple[plt.Figure, str]]:
-    """Build 5 clean Matplotlib figures for embedding into the self-contained HTML report."""
+    """Build clean Matplotlib figures for embedding into the self-contained HTML report."""
     figs: List[Tuple[plt.Figure, str]] = []
     ccy = market.currency_symbol
 
@@ -2115,8 +2900,8 @@ def _make_dashboard_figures(
     fig2.tight_layout()
     figs.append((fig2, "Comparison of Gârleanu-Pedersen dynamic target weights, aim weights, static conic MVO, and benchmark."))
 
-    # Figure 3: Risk Model Style Exposures & Sector Allocation
-    fig3, (ax3a, ax3b) = plt.subplots(1, 2, figsize=(10.2, 4.2))
+    # Figure 3: Risk Model Style Exposures, Sector Allocation & Euler Systematic/Specific Variance Breakdown
+    fig3, (ax3a, ax3b, ax3c) = plt.subplots(1, 3, figsize=(13.2, 4.2))
     w_t = portfolio_bundle["target_weights"]
     w_b = portfolio_bundle["benchmark_weights"] if portfolio_mode == "benchmark_relative" else pd.Series(0.0, index=w_t.index)
     act_w = w_t - w_b
@@ -2126,7 +2911,7 @@ def _make_dashboard_figures(
         port_style_exp = (exp_lat[style_cols].T @ act_w).sort_values()
         ax3a.barh(port_style_exp.index, port_style_exp.to_numpy(dtype=float), color="#1b64be", alpha=0.85)
         ax3a.axvline(0.0, color="#444444", linewidth=0.9)
-        ax3a.set_title("Active Barra Style Exposures (z-score)", fontsize=10.5)
+        ax3a.set_title("Active Barra Style Exposures (z)", fontsize=10)
         ax3a.grid(axis="x", alpha=0.25)
     sec_df = pd.DataFrame(
         {
@@ -2140,11 +2925,27 @@ def _make_dashboard_figures(
         ax3b.barh(y3 - 0.16, sec_df["Benchmark"], height=0.32, color="#bdbdbd", label="Benchmark (%)")
     ax3b.set_yticks(y3)
     ax3b.set_yticklabels(list(sec_df.index), fontsize=8.5)
-    ax3b.set_title("Sector Allocation (%)", fontsize=10.5)
-    ax3b.legend(loc="lower right", frameon=False, fontsize=8.5)
+    ax3b.set_title("Sector Allocation (%)", fontsize=10)
+    ax3b.legend(loc="lower right", frameon=False, fontsize=8)
     ax3b.grid(axis="x", alpha=0.25)
+
+    ra = portfolio_bundle.get("risk_attribution", {})
+    grp_shares = pd.Series(ra.get("group_risk_share_pct", {"factor": 50.0, "specific": 50.0}), dtype=float).sort_values()
+    c3 = ["#2ca25f" if idx == "specific" else "#1b64be" for idx in grp_shares.index]
+    ax3c.barh(list(grp_shares.index), grp_shares.to_numpy(dtype=float), color=c3, alpha=0.88)
+    ax3c.axvline(0.0, color="#444444", linewidth=0.9)
+    ax3c.set_xlabel("Variance Share (%)")
+    ax3c.set_title("Euler Risk Attribution (%)", fontsize=10)
+    ax3c.grid(axis="x", alpha=0.25)
     fig3.tight_layout()
-    figs.append((fig3, "Ex-ante FactorRiskModel active style exposures and sector weights."))
+    figs.append(
+        (
+            fig3,
+            f"Ex-ante FactorRiskModel active style exposures, sector weights, and Euler risk decomposition "
+            f"(Systematic Factor {ra.get('factor_risk_share_pct', 0.0):.1f}% vs Specific {ra.get('specific_risk_share_pct', 0.0):.1f}%; "
+            f"Ledoit-Wolf QIS Vol cross-check {portfolio_bundle.get('predicted_vol_qis_ann', 0.0) * 100:.1f}%).",
+        )
+    )
 
     # Figure 4: Benchmark Wealth, Online Jump-Model Stress Probability & Rolling Turbulence
     mkt_ret = benchmark_ret.loc[:latest_date].dropna().tail(504)
@@ -2199,6 +3000,43 @@ def _make_dashboard_figures(
     fig5.tight_layout()
     figs.append((fig5, "Top 20 individual factors and walk-forward combinations evaluated net of stock-level spread, commission, borrow, and FTT."))
 
+    # Optional Figure 6: Walk-Forward Historical Backtest Net Equity Curve & Drawdown (--backtest)
+    if backtest_bundle and backtest_bundle.get("available"):
+        gp_bt = backtest_bundle["garleanu_pedersen"]
+        cm_bt = backtest_bundle["constrained_mvo"]
+        bm_bt = backtest_bundle["benchmark"]
+        fig6, (ax6a, ax6b) = plt.subplots(2, 1, figsize=(9.8, 4.8), sharex=True)
+        eq_gp = gp_bt["equity_curve"]
+        eq_cm = cm_bt["equity_curve"]
+        eq_bm = bm_bt["equity_curve"]
+        ax6a.plot(eq_gp.index, eq_gp.to_numpy(dtype=float), color="#1b64be", linewidth=1.6, label=f"Dynamic GP (Net SR {gp_bt['net_sharpe']:+.2f})")
+        ax6a.plot(eq_cm.index, eq_cm.to_numpy(dtype=float), color="#2ca25f", linewidth=1.3, label=f"Constrained Conic MVO (Net SR {cm_bt['net_sharpe']:+.2f})")
+        if portfolio_mode != "market_neutral":
+            ax6a.plot(eq_bm.index, eq_bm.to_numpy(dtype=float), color="#444444", linestyle="--", linewidth=1.1, label=f"{market.benchmark_label} (SR {bm_bt['net_sharpe']:+.2f})")
+        ax6a.set_ylabel(f"Net Wealth ({ccy}1.00)")
+        ax6a.set_title(
+            f"Walk-Forward Out-of-Sample Net Performance ({gp_bt['start']} to {gp_bt['end']}, Net of Spread/Comm/FTT)",
+            fontsize=11,
+        )
+        ax6a.legend(loc="upper left", frameon=False, fontsize=8.5)
+        ax6a.grid(alpha=0.25)
+
+        dd_gp = (eq_gp / eq_gp.cummax() - 1.0) * 100.0
+        dd_cm = (eq_cm / eq_cm.cummax() - 1.0) * 100.0
+        ax6b.plot(dd_gp.index, dd_gp.to_numpy(dtype=float), color="#1b64be", linewidth=1.2, label="Dynamic GP Drawdown (%)")
+        ax6b.plot(dd_cm.index, dd_cm.to_numpy(dtype=float), color="#2ca25f", linewidth=1.0, alpha=0.85, label="Conic MVO Drawdown (%)")
+        ax6b.set_ylabel("Drawdown (%)")
+        ax6b.legend(loc="lower left", frameon=False, fontsize=8.5)
+        ax6b.grid(alpha=0.25)
+        fig6.tight_layout()
+        figs.append(
+            (
+                fig6,
+                f"Walk-forward OOS simulation (signal_lag=1, 21d rebalance): GP DSR={gp_bt.get('dsr', np.nan):.2f} "
+                f"across {backtest_bundle['n_trials_total']} trials ({backtest_bundle['n_trials_effective']:.1f} effective).",
+            )
+        )
+
     return figs
 
 
@@ -2215,6 +3053,7 @@ def write_daily_alpha_dashboard_and_artifacts(
     benchmark_ret: pd.Series,
     portfolio_mode: str,
     primary_optimizer: str,
+    backtest_bundle: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
     Write ``latest.html``, ``forecast_<date>.html``, ``latest_forecasts.csv``,
@@ -2225,7 +3064,7 @@ def write_daily_alpha_dashboard_and_artifacts(
     as_of_str = latest_date.strftime("%Y-%m-%d")
     ccy = market.currency_symbol
 
-    # Combine forecast table with portfolio weights for CSV & HTML display
+    # Combine forecast table with portfolio weights & Euler risk contributions for CSV & HTML display
     ftable = forecast_bundle["forecast_table"].copy()
     ftable["target_weight_pct"] = portfolio_bundle["target_weights"].reindex(ftable.index) * 100.0
     ftable["gp_weight_pct"] = portfolio_bundle["gp_weights"].reindex(ftable.index) * 100.0
@@ -2234,6 +3073,10 @@ def write_daily_alpha_dashboard_and_artifacts(
     ftable["benchmark_weight_pct"] = portfolio_bundle["benchmark_weights"].reindex(ftable.index) * 100.0
     ftable["active_weight_pct"] = ftable["target_weight_pct"] - (
         ftable["benchmark_weight_pct"] if portfolio_mode == "benchmark_relative" else 0.0
+    )
+    ra = portfolio_bundle.get("risk_attribution", {})
+    ftable["euler_risk_share_pct"] = (
+        ra.get("euler_risk_share_pct", pd.Series(0.0, index=ftable.index)).reindex(ftable.index).fillna(0.0)
     )
 
     blotter = blotter_bundle["blotter"]
@@ -2311,9 +3154,36 @@ def write_daily_alpha_dashboard_and_artifacts(
             "info",
             f"Factor catalogue: {len(factor_bundle['available_names'])}/{len(EQUITY_FACTORS)} EQUITY_FACTORS active "
             f"({len(factor_bundle['by_origin']['style'])} style, {len(factor_bundle['by_origin']['published'])} published SOTA, "
-            f"{len(factor_bundle['by_origin']['new'])} novel FactorLab); {len(passing_factors)} pass BHY FDR <= 10%.",
+            f"{len(factor_bundle['by_origin']['new'])} novel FactorLab) + walk-forward Ridge/GBDT/IPCA/RFF/PP sleeves; "
+            f"{len(passing_factors)} pass BHY FDR <= 10%.",
         )
     )
+    status_items.append(
+        (
+            "info",
+            f"Euler risk attribution ({ra.get('basis', 'portfolio')}): "
+            f"{ra.get('factor_risk_share_pct', 0.0):.1f}% systematic factor risk vs "
+            f"{ra.get('specific_risk_share_pct', 0.0):.1f}% stock-specific risk "
+            f"(Ledoit-Wolf QIS vol cross-check {portfolio_bundle.get('predicted_vol_qis_ann', 0.0) * 100:.2f}%).",
+        )
+    )
+    if backtest_bundle and backtest_bundle.get("available"):
+        gp_bt = backtest_bundle["garleanu_pedersen"]
+        cm_bt = backtest_bundle["constrained_mvo"]
+        status_items.append(
+            (
+                "good" if gp_bt["net_sharpe"] > 0.0 else "info",
+                f"Walk-forward OOS backtest ({gp_bt['start']}..{gp_bt['end']}): "
+                f"GP Net Sharpe {gp_bt['net_sharpe']:+.2f} (IR {gp_bt['information_ratio']:+.2f}, "
+                f"PSR {gp_bt.get('psr', np.nan):.2f}, DSR {gp_bt.get('dsr', np.nan):.2f}, "
+                f"1-way TO {gp_bt['avg_rebalance_one_way_turnover_pct']:.1f}%) vs "
+                f"Conic MVO Net Sharpe {cm_bt['net_sharpe']:+.2f} (1-way TO {cm_bt['avg_rebalance_one_way_turnover_pct']:.1f}%).",
+            )
+        )
+    elif backtest_bundle and backtest_bundle.get("enabled"):
+        status_items.append(
+            ("watch", f"Walk-forward OOS backtest skipped: {backtest_bundle.get('reason', 'insufficient history')}")
+        )
 
     # Persist run summary into signal_state.json
     current_summary = {
@@ -2362,9 +3232,12 @@ def write_daily_alpha_dashboard_and_artifacts(
             (
                 "Ex-Ante Vol / TE",
                 f"{portfolio_bundle['predicted_vol_ann'] * 100:.1f}%",
-                f"TE {portfolio_bundle['predicted_te_ann'] * 100:.2f}% vs {market.benchmark_label}"
+                (
+                    f"TE {portfolio_bundle['predicted_te_ann'] * 100:.2f}% | "
+                    f"Specific risk {ra.get('specific_risk_share_pct', 0.0):.0f}%"
+                )
                 if portfolio_mode == "benchmark_relative"
-                else f"Mode: {portfolio_mode}",
+                else f"QIS {portfolio_bundle.get('predicted_vol_qis_ann', 0.0) * 100:.1f}% | Specific {ra.get('specific_risk_share_pct', 0.0):.0f}%",
             ),
             (
                 "GP Dynamic Trade Rate",
@@ -2406,6 +3279,7 @@ def write_daily_alpha_dashboard_and_artifacts(
         market,
         portfolio_mode,
         latest_date,
+        backtest_bundle=backtest_bundle,
     )
     html_rep.heading("Multi-Horizon Alpha Forecasts & Optimal Portfolio Weights")
     html_rep.figure(figs[0][0], caption=figs[0][1])
@@ -2429,6 +3303,7 @@ def write_daily_alpha_dashboard_and_artifacts(
         "gp_aim_weight_pct",
         "cmvo_weight_pct",
         "active_weight_pct",
+        "euler_risk_share_pct",
     ]
     forecast_formats = {
         "rank": "{:d}",
@@ -2447,12 +3322,13 @@ def write_daily_alpha_dashboard_and_artifacts(
         "gp_aim_weight_pct": "{:.2f}%",
         "cmvo_weight_pct": "{:.2f}%",
         "active_weight_pct": "{:+.2f}%",
+        "euler_risk_share_pct": "{:+.2f}%",
     }
     html_rep.table(
         ftable[forecast_cols],
         formats=forecast_formats,
         index_label="Ticker",
-        caption=f"All {len(ftable)} investable universe stocks ranked by 21-day calibrated active return forecast.",
+        caption=f"All {len(ftable)} investable universe stocks ranked by 21-day calibrated active return forecast (Euler risk shares sum to 100.0%).",
     )
 
     html_rep.heading("Actionable Order Blotter (Whole Shares)")
@@ -2468,6 +3344,7 @@ def write_daily_alpha_dashboard_and_artifacts(
         "price",
         "current_weight_pct",
         "executed_weight_pct",
+        "euler_risk_share_pct",
         "trade_value",
         "comm_spread_cost",
         "ftt_tax_cost",
@@ -2482,6 +3359,7 @@ def write_daily_alpha_dashboard_and_artifacts(
         "price": "{:,.2f}",
         "current_weight_pct": "{:.2f}%",
         "executed_weight_pct": "{:.2f}%",
+        "euler_risk_share_pct": "{:+.2f}%",
         "trade_value": "{:+,.2f}",
         "comm_spread_cost": "{:,.2f}",
         "ftt_tax_cost": "{:,.2f}",
@@ -2499,9 +3377,75 @@ def write_daily_alpha_dashboard_and_artifacts(
         ),
     )
 
-    html_rep.heading("Fundamental Factor Risk Model & Market Regime")
+    html_rep.heading("Fundamental Factor Risk Model, Euler Attribution & Market Regime")
     html_rep.figure(figs[2][0], caption=figs[2][1])
     html_rep.figure(figs[3][0], caption=figs[3][1])
+
+    if backtest_bundle and backtest_bundle.get("available") and len(figs) >= 6:
+        html_rep.heading("Walk-Forward Historical Backtest & Multiple-Testing Deflation")
+        html_rep.figure(figs[5][0], caption=figs[5][1])
+        gp_bt = backtest_bundle["garleanu_pedersen"]
+        cm_bt = backtest_bundle["constrained_mvo"]
+        bm_bt = backtest_bundle["benchmark"]
+        bt_rows = pd.DataFrame(
+            [
+                {
+                    "Strategy": "Gârleanu-Pedersen Dynamic",
+                    "CAGR": gp_bt["cagr"] * 100.0,
+                    "Ann Vol": gp_bt["ann_vol"] * 100.0,
+                    "Net Sharpe": gp_bt["net_sharpe"],
+                    "Info Ratio": gp_bt["information_ratio"],
+                    "Max DD": gp_bt["max_drawdown"] * 100.0,
+                    "1W TO / Rebal": gp_bt["avg_rebalance_one_way_turnover_pct"],
+                    "Total Costs": gp_bt["total_costs"],
+                    "PSR": gp_bt.get("psr", np.nan),
+                    "DSR": gp_bt.get("dsr", np.nan),
+                },
+                {
+                    "Strategy": "Constrained Conic MVO",
+                    "CAGR": cm_bt["cagr"] * 100.0,
+                    "Ann Vol": cm_bt["ann_vol"] * 100.0,
+                    "Net Sharpe": cm_bt["net_sharpe"],
+                    "Info Ratio": cm_bt["information_ratio"],
+                    "Max DD": cm_bt["max_drawdown"] * 100.0,
+                    "1W TO / Rebal": cm_bt["avg_rebalance_one_way_turnover_pct"],
+                    "Total Costs": cm_bt["total_costs"],
+                    "PSR": cm_bt.get("psr", np.nan),
+                    "DSR": cm_bt.get("dsr", np.nan),
+                },
+                {
+                    "Strategy": f"Benchmark ({market.benchmark_label})",
+                    "CAGR": bm_bt["cagr"] * 100.0,
+                    "Ann Vol": bm_bt["ann_vol"] * 100.0,
+                    "Net Sharpe": bm_bt["net_sharpe"],
+                    "Info Ratio": 0.0,
+                    "Max DD": bm_bt["max_drawdown"] * 100.0,
+                    "1W TO / Rebal": 0.0,
+                    "Total Costs": 0.0,
+                    "PSR": np.nan,
+                    "DSR": np.nan,
+                },
+            ]
+        ).set_index("Strategy")
+        html_rep.table(
+            bt_rows,
+            formats={
+                "CAGR": "{:+.2f}%",
+                "Ann Vol": "{:.2f}%",
+                "Net Sharpe": "{:+.2f}",
+                "Info Ratio": "{:+.2f}",
+                "Max DD": "{:.2f}%",
+                "1W TO / Rebal": "{:.1f}%",
+                "Total Costs": "{:,.2f}",
+                "PSR": "{:.2f}",
+                "DSR": "{:.2f}",
+            },
+            index_label="Strategy",
+            caption=(
+                f"Out-of-sample walk-forward simulation ({gp_bt['start']} to {gp_bt['end']}, {gp_bt['n_days']} trading days); "
+                f"DSR deflated against {backtest_bundle['n_trials_total']} logged trials."
+            ),
+        )
 
     html_rep.heading("Factor Zoo Multiple-Testing Scorecard (Net of Costs & Spanning Controls)")
     html_rep.figure(figs[4][0], caption=figs[4][1])
@@ -2571,7 +3515,9 @@ def write_daily_alpha_dashboard_and_artifacts(
         f"- **Expected 21-Day Active Return**: `{portfolio_bundle['exp_portfolio_active_21d_pct']:+.2f}%` "
         f"(`{portfolio_bundle['exp_portfolio_active_ann_pct']:+.2f}%` annualized)",
         f"- **Ex-Ante Annualized Vol / Tracking Error**: `{portfolio_bundle['predicted_vol_ann'] * 100:.2f}%` / "
-        f"`{portfolio_bundle['predicted_te_ann'] * 100:.2f}%`",
+        f"`{portfolio_bundle['predicted_te_ann'] * 100:.2f}%` (Ledoit-Wolf QIS Vol `{portfolio_bundle.get('predicted_vol_qis_ann', 0.0) * 100:.2f}%`)",
+        f"- **Euler Risk Attribution**: `{ra.get('factor_risk_share_pct', 0.0):.1f}%` systematic factor risk vs "
+        f"`{ra.get('specific_risk_share_pct', 0.0):.1f}%` stock-specific risk",
         f"- **Gârleanu-Pedersen Trade Rate**: `a = {portfolio_bundle['gp_trade_rate']:.3f}`",
         f"- **Orders**: `{bsum['n_buys']} BUY`, `{bsum['n_sells']} SELL`, 1-way turnover `{bsum['one_way_turnover_pct']:.1f}%`, "
         f"total cost `{ccy}{bsum['total_execution_cost']:,.2f}` (incl. FTT `{ccy}{bsum['total_ftt_tax_cost']:,.2f}`)",
@@ -2580,6 +3526,7 @@ def write_daily_alpha_dashboard_and_artifacts(
         *[f"- **[{lvl.upper()}]** {txt}" for lvl, txt in status_items],
         "",
         f"## Top {min(10, len(ftable))} Alpha Convictions ({as_of_str})",
+        "```text",
         ftable[
             [
                 "rank",
@@ -2589,14 +3536,59 @@ def write_daily_alpha_dashboard_and_artifacts(
                 "exp_active_21d_pct",
                 "net_edge_21d_bps",
                 "target_weight_pct",
+                "euler_risk_share_pct",
             ]
         ]
         .head(10)
         .round(3)
         .to_string(),
+        "```",
         "",
     ]
     md_p.write_text("\n".join(md_lines), encoding="utf-8")
+
+    def _clean_json_scalar(val: Any, digits: int = 5) -> Any:
+        if isinstance(val, bool):
+            return bool(val)
+        if isinstance(val, (int, np.integer)):
+            return int(val)
+        if isinstance(val, (float, np.floating)):
+            return round(float(val), digits) if np.isfinite(val) else None
+        return val
+
+    def _clean_bt_metrics(d: Mapping[str, Any]) -> Dict[str, Any]:
+        skip = {"eval_series", "dsr_series", "net_returns", "equity_curve"}
+        out_m: Dict[str, Any] = {}
+        for k_m, v_m in d.items():
+            if k_m in skip:
+                continue
+            out_m[k_m] = _clean_json_scalar(v_m, 5)
+        return out_m
+
+    bt_payload: Optional[Dict[str, Any]] = None
+    if backtest_bundle and backtest_bundle.get("enabled"):
+        if backtest_bundle.get("available"):
+            bt_payload = {
+                "available": True,
+                "n_trials_total": int(backtest_bundle["n_trials_total"]),
+                "n_trials_effective": _clean_json_scalar(backtest_bundle["n_trials_effective"], 3),
+                "expected_max_sharpe_null": _clean_json_scalar(backtest_bundle["expected_max_sharpe_null"], 4),
+                "garleanu_pedersen": _clean_bt_metrics(backtest_bundle["garleanu_pedersen"]),
+                "constrained_mvo": _clean_bt_metrics(backtest_bundle["constrained_mvo"]),
+                "benchmark": _clean_bt_metrics(backtest_bundle["benchmark"]),
+                "sharpe_diff_gp_vs_cmvo": (
+                    _clean_bt_metrics(backtest_bundle["sharpe_diff_gp_vs_cmvo"])
+                    if isinstance(backtest_bundle.get("sharpe_diff_gp_vs_cmvo"), Mapping)
+                    else None
+                ),
+                "cpcv": (
+                    _clean_bt_metrics(backtest_bundle["cpcv"])
+                    if isinstance(backtest_bundle.get("cpcv"), Mapping)
+                    else None
+                ),
+            }
+        else:
+            bt_payload = {"available": False, "reason": backtest_bundle.get("reason", "")}
 
     payload = {
         "as_of": as_of_str,
@@ -2608,24 +3600,30 @@ def write_daily_alpha_dashboard_and_artifacts(
         "primary_optimizer": primary_optimizer,
         "regime": {
             "label": risk_bundle["regime_label"],
-            "bull_prob": round(float(risk_bundle["bull_prob"]), 4),
-            "stress_prob": round(float(risk_bundle["stress_prob"]), 4),
-            "turbulence_percentile": round(float(risk_bundle["turbulence_percentile"]), 4),
-            "risk_scalar": round(float(risk_bundle["regime_scalar"]), 4),
+            "bull_prob": _clean_json_scalar(risk_bundle["bull_prob"], 4),
+            "stress_prob": _clean_json_scalar(risk_bundle["stress_prob"], 4),
+            "turbulence_percentile": _clean_json_scalar(risk_bundle["turbulence_percentile"], 4),
+            "risk_scalar": _clean_json_scalar(risk_bundle["regime_scalar"], 4),
         },
         "ic_calibration": {
-            str(k): {sk: (round(float(sv), 5) if isinstance(sv, float) and np.isfinite(sv) else None) for sk, sv in v.items()}
+            str(k): {sk: _clean_json_scalar(sv, 5) for sk, sv in v.items()}
             for k, v in forecast_bundle["ic_calibration"].items()
         },
         "portfolio_metrics": {
             "predicted_vol_ann": round(float(portfolio_bundle["predicted_vol_ann"]), 5),
             "predicted_te_ann": round(float(portfolio_bundle["predicted_te_ann"]), 5),
+            "predicted_vol_qis_ann": round(float(portfolio_bundle.get("predicted_vol_qis_ann", portfolio_bundle["predicted_vol_ann"])), 5),
+            "predicted_te_qis_ann": round(float(portfolio_bundle.get("predicted_te_qis_ann", portfolio_bundle["predicted_te_ann"])), 5),
+            "factor_risk_share_pct": round(float(ra.get("factor_risk_share_pct", 0.0)), 4),
+            "specific_risk_share_pct": round(float(ra.get("specific_risk_share_pct", 0.0)), 4),
+            "group_risk_share_pct": {k: round(float(v), 4) for k, v in ra.get("group_risk_share_pct", {}).items()},
             "exp_portfolio_active_21d_pct": round(float(portfolio_bundle["exp_portfolio_active_21d_pct"]), 4),
             "exp_portfolio_active_ann_pct": round(float(portfolio_bundle["exp_portfolio_active_ann_pct"]), 4),
             "gp_trade_rate": round(float(portfolio_bundle["gp_trade_rate"]), 5),
             "gp_sleeve_multipliers": {k: round(float(v), 5) for k, v in portfolio_bundle["gp_sleeve_multipliers"].items()},
         },
         "execution_summary": bsum,
+        "walk_forward_backtest": bt_payload,
         "top_convictions": top_names,
         "bottom_convictions": bot_names,
         "passing_factors": passing_factors,
@@ -2667,10 +3665,12 @@ def run_daily_alpha_forecast_and_portfolio(
     refresh: bool = False,
     on_bias: str = "warn",
     n_boot: int = 1000,
+    run_backtest: bool = False,
+    run_cpcv: bool = False,
     verbose: bool = True,
 ) -> Dict[str, Any]:
     """
-    Execute the complete 8-stage daily alpha forecasting & portfolio construction workflow.
+    Execute the complete end-to-end daily alpha forecasting & portfolio construction workflow.
     """
     # Stage 1: Data & Enriched Multi-Statement PIT Fundamentals
     ingested = ingest_market_and_pit_panel(
@@ -2695,7 +3695,7 @@ def run_daily_alpha_forecast_and_portfolio(
     if report_dir is None:
         report_dir = f"factorlab_daily_alpha_{mkt.key}"
 
-    # Stage 2: Full 71-Factor Equity Catalogue
+    # Stage 2: Full 85-Factor Equity Catalogue
     factor_bundle = compute_full_factor_catalogue(panel, mkt)
 
     # Stage 3: Fundamental FactorRiskModel & Online Regime Detection
@@ -2703,7 +3703,7 @@ def run_daily_alpha_forecast_and_portfolio(
         panel, mkt, ingested["benchmark_ret"], latest_date
     )
 
-    # Stage 4: Multi-Horizon Walk-Forward Alpha Combinations (5d, 21d, 63d)
+    # Stage 4: Multi-Horizon & ML Walk-Forward Alpha Combinations (5d, 21d, 63d; Ridge, GBDT, IPCA, RFF, PP)
     alpha_bundle = combine_multi_horizon_alphas(panel, factor_bundle, mkt)
 
     # Stage 5: Calibrated % Expected Return Forecasts & Multiple-Testing Evidence
@@ -2734,7 +3734,7 @@ def run_daily_alpha_forecast_and_portfolio(
         fallback_prices=all_latest_px,
     )
 
-    # Stage 6: Tax- & Cost-Aware Conic MVO + Gârleanu-Pedersen Dynamic Portfolio Construction
+    # Stage 6: Tax- & Cost-Aware Conic MVO + Gârleanu-Pedersen Dynamic Portfolio + Euler Risk Attribution
     portfolio_bundle = construct_optimal_portfolios(
         panel,
         forecast_bundle,
@@ -2757,6 +3757,24 @@ def run_daily_alpha_forecast_and_portfolio(
         market=mkt,
     )
 
+    # Optional Stage 7.5: Walk-Forward Historical Backtest & CPCV Validation (--backtest, --cpcv)
+    backtest_bundle: Optional[Dict[str, Any]] = None
+    if run_backtest or run_cpcv:
+        backtest_bundle = run_walk_forward_backtest_validation(
+            panel=panel,
+            alpha_bundle=alpha_bundle,
+            risk_bundle=risk_bundle,
+            forecast_bundle=forecast_bundle,
+            market=mkt,
+            benchmark_ret=ingested["benchmark_ret"],
+            rf_annual=ingested["rf_annual"],
+            latest_date=latest_date,
+            portfolio_mode=portfolio_mode,
+            primary_optimizer=primary_optimizer,
+            capital=eff_capital,
+            run_cpcv=bool(run_cpcv),
+        )
+
     # Stage 8: Self-Contained HTML Dashboard, CSVs & Persistent State
     paths = write_daily_alpha_dashboard_and_artifacts(
         report_dir=report_dir,
@@ -2771,12 +3789,14 @@ def run_daily_alpha_forecast_and_portfolio(
         benchmark_ret=ingested["benchmark_ret"],
         portfolio_mode=portfolio_mode,
         primary_optimizer=primary_optimizer,
+        backtest_bundle=backtest_bundle,
     )
 
     if verbose:
         ccy = mkt.currency_symbol
         bsum = blotter_bundle["summary"]
         ft = forecast_bundle["forecast_table"]
+        ra = portfolio_bundle.get("risk_attribution", {})
         print("=" * 100)
         print(
             f"FACTORLAB DAILY ALPHA FORECAST & PORTFOLIO RUNNER [{mkt.region.upper()} | {as_of or latest_date.strftime('%Y-%m-%d')}] "
@@ -2801,11 +3821,24 @@ def run_daily_alpha_forecast_and_portfolio(
         )
         print(
             f"[6-7] Portfolio ({portfolio_mode}, {primary_optimizer}): "
-            f"Vol={portfolio_bundle['predicted_vol_ann'] * 100:.2f}%, TE={portfolio_bundle['predicted_te_ann'] * 100:.2f}%, "
+            f"Vol={portfolio_bundle['predicted_vol_ann'] * 100:.2f}% (QIS {portfolio_bundle.get('predicted_vol_qis_ann', 0.0) * 100:.2f}%), "
+            f"TE={portfolio_bundle['predicted_te_ann'] * 100:.2f}%, "
+            f"Specific Risk={ra.get('specific_risk_share_pct', 0.0):.1f}%, "
             f"GP trade rate a={portfolio_bundle['gp_trade_rate']:.2f} | "
             f"Orders: {bsum['n_buys']} BUY / {bsum['n_sells']} SELL on {ccy}{bsum['capital']:,.0f} "
             f"(est. cost {ccy}{bsum['total_execution_cost']:,.2f}, FTT {ccy}{bsum['total_ftt_tax_cost']:,.2f})"
         )
+        if backtest_bundle and backtest_bundle.get("available"):
+            gp_bt = backtest_bundle["garleanu_pedersen"]
+            cm_bt = backtest_bundle["constrained_mvo"]
+            print(
+                f"[7.5] Walk-Forward OOS Backtest ({gp_bt['start']}..{gp_bt['end']}): "
+                f"GP Net SR={gp_bt['net_sharpe']:+.2f} (IR={gp_bt['information_ratio']:+.2f}, "
+                f"PSR={gp_bt.get('psr', np.nan):.2f}, DSR={gp_bt.get('dsr', np.nan):.2f}) | "
+                f"Conic MVO Net SR={cm_bt['net_sharpe']:+.2f}"
+            )
+        elif backtest_bundle and backtest_bundle.get("enabled"):
+            print(f"[7.5] Walk-Forward OOS Backtest skipped: {backtest_bundle.get('reason', 'insufficient history')}")
         print(f"[8]   Artifacts written to {report_dir}:")
         print(f"      - HTML dashboard : {paths['html']}")
         print(f"      - Forecasts CSV  : {paths['forecasts_csv']}")
@@ -2829,6 +3862,7 @@ def run_daily_alpha_forecast_and_portfolio(
         "forecasts": forecast_bundle,
         "portfolio": portfolio_bundle,
         "blotter": blotter_bundle,
+        "backtest": backtest_bundle,
         "paths": paths,
     }
 
@@ -2876,6 +3910,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cache-dir", default=None, help="Optional cache directory for downloaded market/fundamental panels.")
     p.add_argument("--refresh", action="store_true", help="Ignore today's cache and force a fresh download.")
     p.add_argument("--n-boot", type=int, default=1000, help="Stationary block-bootstrap draws for Romano-Wolf / BHY multiple testing.")
+    p.add_argument("--backtest", action="store_true", help="Run causal walk-forward historical BacktestEngine validation (GP vs Conic MVO + PSR/DSR/MinTRL).")
+    p.add_argument("--cpcv", action="store_true", help="Also run Combinatorial Purged Cross-Validation (CPCV) on the nonlinear RFF sleeve.")
     p.add_argument("--offline", action="store_true", help="Run offline on SyntheticYahoo(..., rich_statements=True).")
     p.add_argument("--seed", type=int, default=7, help="Random seed for --offline SyntheticYahoo simulation.")
     p.add_argument("--quiet", action="store_true", help="Suppress console summary printout.")
@@ -2910,6 +3946,8 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         cache_dir=args.cache_dir,
         refresh=args.refresh,
         n_boot=args.n_boot,
+        run_backtest=args.backtest,
+        run_cpcv=args.cpcv,
         verbose=not args.quiet,
     )
 
