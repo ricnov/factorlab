@@ -41,6 +41,15 @@ Estimation choices, with their sources:
   assets with a short history and shrunk towards the mean of their size group.
 * A volatility regime adjustment rescales both parts by the recent ratio of
   realised to predicted cross-sectional variance (USE4).
+* Optionally the market factor gets a volatility forecast of its own
+  (``market_vol``), a GARCH(1,1) fitted to its returns, and the factor
+  covariance is scaled to it as in the Barra Risk Model Handbook
+  ("Covariance matrix scaling: computing market volatility"): every other
+  factor keeps its sensitivity to the market factor and the covariance of
+  what that sensitivity does not explain. The level of market volatility
+  moves apart from the level of the other factors, which the one multiplier
+  of the regime adjustment cannot follow, and a GARCH forecast has a level
+  to return to, so it can be made for a horizon (``horizon``).
 * The sampling-error correction is bounded in every direction, not only for
   single factors: no combination of factors keeps less than a tenth of the
   variance of its estimated returns. Without the bound a short history can
@@ -65,12 +74,15 @@ report annualized volatilities.
 """
 from __future__ import annotations
 
+import copy
 import warnings
 import zlib
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
+
+from factorlab.risk.volatility import GarchVolatility
 
 __all__ = ["FactorRiskModel"]
 
@@ -355,6 +367,41 @@ class FactorRiskModel:
         gives a noisy factor: fold thin countries first
         (:func:`~factorlab.risk.groups.fold_thin_groups`). Rows without a
         label are left out, as for industries.
+    market_vol : {"garch", "gjr"} or a forecaster, optional
+        Give the market factor a volatility forecast of its own. ``"garch"``
+        fits a GARCH(1,1) to the market factor's returns, ``"gjr"`` its
+        asymmetric extension, both out of sample
+        (:class:`~factorlab.risk.volatility.GarchVolatility`); pass a
+        configured ``GarchVolatility``, or any object with ``fit(returns)``
+        and ``forecast(horizon)`` (a series of variances per bar, each made
+        with the returns up to its date), to set it up differently. The
+        factor covariance is then scaled as in the Barra Risk Model Handbook:
+        the market factor's variance becomes the forecast, every other factor
+        keeps its sensitivity to the market factor (their covariance over the
+        market variance), and what that sensitivity does not explain keeps
+        its covariance. So a portfolio's predicted variance changes by its
+        squared sensitivity to the market factor times the change of the
+        market variance, and a portfolio without that sensitivity is not
+        touched. The forecast is one of estimated returns: the variance of
+        their sampling error is taken off it, as for every factor. Dates
+        before the forecaster's first forecast keep the model's own. Needs
+        ``market_factor``. Default ``None``: the market factor is treated
+        like every other factor.
+
+        On S&P 500 stocks, 2016 to 2026, ``"garch"`` took the mean absolute
+        deviation of the index's 12-month bias statistics from 0.14 to 0.08
+        and its QLIKE from 1.81 to 1.63, lower in six of seven periods (the
+        minimum-variance portfolio: 0.12 to 0.08 and 1.54 to 1.44); long-short
+        portfolios and predicted betas did not change. The asymmetric model
+        was not significantly better at one day and no better over a month
+        (``examples/factor_risk_model_real_prices.py``).
+    horizon : int
+        Bars the forecast is made for. The covariance stays per bar: it is
+        the mean over the next ``horizon`` bars, so multiply by ``horizon``
+        for the risk over the whole horizon. Only the market factor's own
+        forecast depends on it (after a shock a GARCH forecast for the
+        average day of next month is closer to the long-run level than the
+        forecast for tomorrow), so any value but 1 needs ``market_vol``.
 
     Attributes
     ----------
@@ -375,6 +422,12 @@ class FactorRiskModel:
         t-statistics of the factor returns.
     regime_multiplier_ : pd.DataFrame
         Variance multipliers of the regime adjustment (``factor``, ``specific``).
+        With ``market_vol`` there is a column ``market``: the market factor's
+        variance over the one it would have without any adjustment.
+    market_vol_ : forecaster or None
+        With ``market_vol``: the fitted forecaster of the market factor's
+        variance (for a ``GarchVolatility``, ``parameters_`` holds the
+        estimates date by date).
     eigen_bias_ : pd.DataFrame or None
         With ``eigen_adjust``: the volatility multiplier applied to each
         eigenvector of the factor correlations (dates x rank; rank 0 is the
@@ -418,6 +471,8 @@ class FactorRiskModel:
         ann_factor: int = 252,
         country_col: Optional[str] = None,
         max_stale_bars: int = 0,
+        market_vol: Any = None,
+        horizon: int = 1,
     ):
         self.style_factors = [str(c) for c in style_factors]
         if len(set(self.style_factors)) != len(self.style_factors):
@@ -457,6 +512,18 @@ class FactorRiskModel:
             raise ValueError("eigen_simulations and eigen_refresh must be >= 1.")
         if int(random_state) < 0:
             raise ValueError("random_state must be >= 0.")
+        if isinstance(market_vol, str):
+            if market_vol not in {"garch", "gjr"}:
+                raise ValueError("market_vol must be 'garch', 'gjr', a forecaster with fit() and forecast(), or None.")
+        elif market_vol is not None and not (callable(getattr(market_vol, "fit", None))
+                                             and callable(getattr(market_vol, "forecast", None))):
+            raise ValueError("market_vol must be 'garch', 'gjr', a forecaster with fit() and forecast(), or None.")
+        if market_vol is not None and not market_factor:
+            raise ValueError("market_vol needs market_factor=True: it is the market factor's volatility forecast.")
+        if int(horizon) < 1:
+            raise ValueError("horizon must be >= 1.")
+        if int(horizon) != 1 and market_vol is None:
+            raise ValueError("horizon only changes the market factor's own forecast: set market_vol, or leave horizon at 1.")
 
         self.industry_col = industry_col
         self.country_col = country_col
@@ -490,6 +557,8 @@ class FactorRiskModel:
         self.min_history = None if min_history is None else int(min_history)
         self.ann_factor = int(ann_factor)
         self.max_stale_bars = int(max_stale_bars)
+        self.market_vol = market_vol
+        self.horizon = int(horizon)
         self._fitted = False
 
     # ------------------------------------------------------------------------------------------ data
@@ -948,8 +1017,9 @@ class FactorRiskModel:
         return out
 
     def _factor_cov(
-        self, F: np.ndarray, ERR: Optional[np.ndarray], names: Sequence[str], exposed: Optional[np.ndarray] = None
-    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        self, F: np.ndarray, ERR: Optional[np.ndarray], names: Sequence[str], exposed: Optional[np.ndarray] = None,
+        market_var: Optional[np.ndarray] = None,
+    ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
         T, K = F.shape
         lv, lc, L = _decay(self.vol_half_life), _decay(self.corr_half_life), self.nw_lags
         kern = [1.0 - (l + 1.0) / (L + 1.0) for l in range(L)]
@@ -976,6 +1046,8 @@ class FactorRiskModel:
         gamma: Optional[np.ndarray] = None   # multiplier applied: the bias scaled by eigen_scale
         refresh_at = 0
         diag_idx = np.arange(K)
+        market_mult = np.ones(T) if market_var is not None else None
+        market_serial, market_noise = 1.0, 0.0                  # the model's corrections of the market factor's variance
 
         def ratio(a: np.ndarray, b: np.ndarray) -> np.ndarray:
             return np.where(b > 0.0, a / np.where(b > 0.0, b, 1.0), 0.0)
@@ -1107,12 +1179,28 @@ class FactorRiskModel:
                     # factors stay out of it: a return divided by a variance from a handful of bars has no
                     # finite mean, and one such ratio would rescale every factor for months.
                     var_prev = np.where(seen & full, var_u, 0.0)
+                    if market_var is not None:
+                        # serial correlation scales with the variance; the sampling error of the estimated return
+                        # comes from specific risk and does not
+                        market_serial = float(var_u[0] / lag0_var[0]) if lag0_var[0] > 0.0 else 1.0
+                        market_noise = float(var_u[0] - var[0])
             if last is not None:
                 mult[t] = num / den if lam_r is not None else 1.0
                 out[t] = last * mult[t]
+                if market_mult is not None:
+                    market_mult[t] = mult[t]
+                    target = market_var[t] * market_serial
+                    target = max(target - market_noise, _MIN_VAR_RATIO * target)
+                    if last[0, 0] > 0.0 and np.isfinite(target) and target > 0.0:
+                        # Covariance scaling of the Barra handbook, with the market factor in the place of the
+                        # market portfolio: the market factor's variance becomes the forecast, every factor keeps
+                        # its sensitivity to the market factor and what that does not explain keeps its covariance.
+                        sens = out[t][:, 0] / out[t][0, 0]
+                        out[t] = out[t] + (target - out[t][0, 0]) * np.outer(sens, sens)
+                        market_mult[t] = target / last[0, 0]
                 if eig is not None and gamma is not None:
                     eig[t, : len(gamma)] = gamma
-        return out, mult, eig
+        return out, mult, eig, market_mult
 
     # --------------------------------------------------------------------------------------------- fit
     def fit(self, panel: pd.DataFrame) -> "FactorRiskModel":
@@ -1171,7 +1259,20 @@ class FactorRiskModel:
         if mode == "inv_specific_var" or self.bias_correction:
             res = self._regress(d, mode, spec, want_err=self.bias_correction)
             spec, spec_mult = self._specific(d, res["E"], res["H"])
-        fcov, f_mult, eig = self._factor_cov(res["F"], res["ERR"], names, self._exposed(d, mode, spec))
+        forecaster, market_var = None, None
+        if self.market_vol is not None:
+            # a copy, so that the caller's object is not fitted and the model can be fitted again
+            forecaster = (GarchVolatility(asymmetric=self.market_vol == "gjr") if isinstance(self.market_vol, str)
+                          else copy.deepcopy(self.market_vol))
+            forecaster.fit(pd.Series(res["F"][:, 0], index=d.dates, name="market"))
+            forecast = forecaster.forecast(self.horizon)
+            if isinstance(forecast, pd.Series):
+                market_var = forecast.reindex(d.dates).to_numpy(dtype=float)
+            else:
+                market_var = np.asarray(forecast, dtype=float).ravel()
+                if len(market_var) != len(d.dates):
+                    raise ValueError("market_vol: forecast() must return one variance per date of the returns it was fitted on.")
+        fcov, f_mult, eig, m_mult = self._factor_cov(res["F"], res["ERR"], names, self._exposed(d, mode, spec), market_var)
 
         self._d = d
         self._spec = spec
@@ -1192,6 +1293,9 @@ class FactorRiskModel:
         self.r2_ = pd.Series(res["R2"], index=d.dates, name="r2")
         self.n_obs_ = pd.Series(res["NOBS"], index=d.dates, name="n_obs")
         self.regime_multiplier_ = pd.DataFrame({"factor": f_mult, "specific": spec_mult}, index=d.dates)
+        if m_mult is not None:
+            self.regime_multiplier_["market"] = m_mult
+        self.market_vol_ = forecaster
         self.eigen_bias_ = None if eig is None else pd.DataFrame(eig, index=d.dates, columns=pd.RangeIndex(self._K, name="rank"))
         self._fitted = True
         return self
