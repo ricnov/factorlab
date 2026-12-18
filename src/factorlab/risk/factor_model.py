@@ -21,7 +21,10 @@ Estimation choices, with their sources:
 
 * Exposures are winsorized and standardized in each cross-section, centred on
   the capitalization-weighted mean when capitalizations are given, so that the
-  market factor is the return of the cap-weighted estimation universe.
+  market factor is the return of the cap-weighted estimation universe. An
+  asset without a value for a characteristic (a stock too young for a beta)
+  gets the neutral exposure, zero, or with ``missing_exposures="fit"`` the
+  value fitted from its industry and its size (USE4 notes, section 2.2).
 * With a market factor and industries the regression is not identified; the
   cap-weighted industry factor returns are constrained to sum to zero (Menchero,
   Orr & Wang 2011, "The Barra US Equity Model (USE4)"). Countries, when given,
@@ -43,10 +46,17 @@ Estimation choices, with their sources:
   Regression weights, the sampling-error correction and the regime
   adjustment stay those of one bar.
 * Specific variances are exponentially weighted, corrected for the degrees of
-  freedom the regression uses, blended with a cross-sectional estimate for
-  assets with a short history and shrunk towards the mean of their size group.
+  freedom the regression uses and shrunk towards the mean of their size group.
+  An asset with a short history is given the structural variance of the USE4
+  notes (section 5.1): what a regression on exposures and size says of assets
+  like it, plus the risk of the factors it has no exposure to yet, which stays
+  in its specific returns until it has them. Its own variance takes over as
+  its returns come in (``specific_structural``).
 * A volatility regime adjustment rescales both parts by the recent ratio of
-  realised to predicted cross-sectional variance (USE4).
+  realised to predicted cross-sectional variance (USE4). For specific risk the
+  ratio is read from the assets with a full history when there are enough of
+  them: what a stand-in gets wrong about a young asset is no news about the
+  level of volatility.
 * The market factor gets a volatility forecast of its own (``market_vol``),
   a GARCH(1,1) fitted to its returns, and the factor covariance is scaled
   to it as in the Barra Risk Model Handbook ("Covariance matrix scaling:
@@ -96,6 +106,10 @@ __all__ = ["FactorRiskModel"]
 _PRE_CLIP = 5.0          # robust pre-clip of raw characteristics, in MAD-based standard deviations
 _MAX_LEVERAGE = 0.9      # cap on the regression leverage used in the degrees-of-freedom correction
 _Z_CLIP = 6.0            # cap on standardized specific returns in the regime statistic
+_STRUCTURAL_MIN_ASSETS = 30      # assets with a full history that the structural specific risk regression needs
+_STRUCTURAL_MIN_PER_FACTOR = 3   # and how many of them for each factor in it
+_OWN_HALF = 40.0                 # weight of the structural specific variance, in returns of the asset's own
+_OWN_FULL = 252.0                # returns after which the asset's own variance is used alone
 _REGIME_PRIOR = 20.0     # pseudo-observations at 1.0 that anchor the regime multiplier early in the sample
 _MIN_VAR_RATIO = 0.1     # a bias-corrected factor variance is never below this share of the uncorrected one
 _CORR_FLOOR = 1e-8       # smallest eigenvalue allowed in a factor correlation matrix
@@ -210,6 +224,116 @@ def _standardize(x: np.ndarray, univ: np.ndarray, cap: Optional[np.ndarray], cli
     return z, active
 
 
+def _fitted_exposures(Z: np.ndarray, est: np.ndarray, cap: Optional[np.ndarray], codes: Optional[np.ndarray],
+                      n_groups: int) -> np.ndarray:
+    """
+    Standardized exposures of one date (assets x styles, NaN where an asset has no value) fitted to every
+    asset from its industry and its size.
+
+    For each style, the assets ``est`` that have a value give the mean of each industry and one slope on
+    the logarithm of capitalization, estimated inside the industries with root-capitalization weights
+    (the weights of the factor regressions). An asset gets the mean of its industry plus the slope times
+    the distance of its size from that of the industry; in an industry with fewer than three values, or
+    without an industry, the mean and the size of the whole cross-section take their place. A style with
+    fewer than three values is NaN for every asset.
+    """
+    n = Z.shape[0]
+    has = np.isfinite(Z) & est[:, None]
+    if cap is not None:
+        sized = np.isfinite(cap) & (cap > 0.0)
+        x = np.log(np.where(sized, cap, 1.0))[:, None]
+        w = np.sqrt(np.where(sized, cap, 0.0))
+        has &= sized[:, None]
+    else:
+        sized = np.zeros(n, dtype=bool)
+        x = np.zeros((n, 1))
+        w = np.ones(n)
+    W = np.where(has, w[:, None], 0.0)
+    Zs = np.where(has, Z, 0.0)
+    total = W.sum(axis=0)
+    safe_total = np.where(total > 0.0, total, 1.0)
+    mean_x = (W * x).sum(axis=0) / safe_total
+    mean_z = (W * Zs).sum(axis=0) / safe_total
+    dx = x - mean_x[None, :]
+    num = (W * dx * (Zs - mean_z[None, :])).sum(axis=0)
+    den = (W * dx * dx).sum(axis=0)
+    grouped = n_groups > 0 and codes is not None
+    if grouped:
+        lab = codes >= 0
+        at = np.where(lab, codes, 0)
+        dummies = np.zeros((n, n_groups))
+        dummies[np.flatnonzero(lab), codes[lab]] = 1.0
+        hl = has & lab[:, None]
+        WL = np.where(hl, W, 0.0)
+        count = dummies.T @ hl.astype(float)
+        sw = dummies.T @ WL
+        safe = np.where(sw > 0.0, sw, 1.0)
+        gx = (dummies.T @ (WL * x)) / safe
+        gz = (dummies.T @ (WL * Zs)) / safe
+        gxi, gzi = gx[at], gz[at]
+        dxi = x - gxi
+        inside = hl.sum(axis=0) - (count > 0.0).sum(axis=0) >= 3       # enough values to estimate the slope inside industries
+        num = np.where(inside, (WL * dxi * (Zs - gzi)).sum(axis=0), num)
+        den = np.where(inside, (WL * dxi * dxi).sum(axis=0), den)
+    ok = (den > 1e-12 * total) if cap is not None else np.zeros(Z.shape[1], dtype=bool)
+    slope = np.where(ok, num / np.where(ok, den, 1.0), 0.0)
+    fit = mean_z[None, :] + slope[None, :] * (np.where(sized[:, None], x, mean_x[None, :]) - mean_x[None, :])
+    if grouped:
+        own = lab[:, None] & (count[at] >= 3.0)
+        fit = np.where(own, gzi + slope[None, :] * (np.where(sized[:, None], x, gxi) - gxi), fit)
+    fit[:, has.sum(axis=0) < 3] = np.nan
+    return fit
+
+
+def _fill_exposures(Z: np.ndarray, present: np.ndarray, univ: np.ndarray, cap: Optional[np.ndarray],
+                    codes: Optional[np.ndarray], clip: Optional[float], fit: bool, moments: bool) -> Optional[np.ndarray]:
+    """
+    Work on the missing standardized exposures (dates x assets x styles, NaN where missing) of assets on the
+    panel, date by date.
+
+    With ``fit`` they are replaced, in place, by fitted values (USE4 methodology notes, section 2.2): see
+    :func:`_fitted_exposures`. The estimation universe supplies the industry means and the slope on size,
+    and a value stays missing on a date when fewer than three assets have one. A fitted value is kept
+    within ``clip`` standard deviations, or without ``clip`` within the values the universe has on the
+    date: a slope times the size of a very small company is no reason for an exposure no stock has.
+
+    With ``moments`` the function returns what the value put in place of a missing exposure leaves
+    unexplained: for every date with a missing exposure, the second moments (styles x styles) of the
+    exposures of the members of the universe that have them all, less their fitted values with ``fit``
+    (a missing exposure is otherwise read as zero).
+    """
+    Ks = Z.shape[2]
+    need = present[:, :, None] & ~np.isfinite(Z)
+    second = np.zeros((Z.shape[0], Ks, Ks), dtype=np.float32) if moments else None
+    n_groups = int(codes.max()) + 1 if codes is not None and codes.size and int(codes.max()) >= 0 else 0
+    for t in np.flatnonzero(need.any(axis=(1, 2))):
+        cols = np.arange(Ks) if moments else np.flatnonzero(need[t].any(axis=0))
+        block = Z[t][:, cols].astype(float)
+        fitted = None
+        if fit:
+            fitted = _fitted_exposures(block, univ[t], None if cap is None else cap[t], codes[t] if n_groups else None, n_groups)
+            if clip is not None:
+                fitted = np.clip(fitted, -float(clip), float(clip))
+            else:
+                seen = np.where(univ[t][:, None], block, np.nan)
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", RuntimeWarning)     # a style without a value on the date
+                    fitted = np.clip(fitted, np.nanmin(seen, axis=0), np.nanmax(seen, axis=0))
+        if second is not None:
+            live = np.isfinite(block).sum(axis=0) >= 3
+            if fitted is not None:
+                live &= np.isfinite(fitted).all(axis=0)
+            whole = univ[t] & np.isfinite(block[:, live]).all(axis=1)
+            if live.any() and int(whole.sum()) >= 3:
+                err = block[whole][:, live]
+                if fitted is not None:
+                    err = err - fitted[whole][:, live]
+                second[t][np.ix_(cols[live], cols[live])] = err.T @ err / float(whole.sum())
+        if fitted is not None:
+            Z[t][:, cols] = np.where(need[t][:, cols] & np.isfinite(fitted), fitted, block)
+    return second
+
+
 class _Group:
     """One group of 0/1 factors (industries, countries): a label code per (date, asset), -1 where the label is missing."""
 
@@ -237,6 +361,8 @@ class _Data:
         self.Z: Optional[np.ndarray] = None
         self.style_active: Optional[np.ndarray] = None
         self.style_coverage: Optional[np.ndarray] = None
+        self.missing: Optional[np.ndarray] = None       # exposures an asset on the panel has no value for (dates x assets x styles)
+        self.exposure_error: Optional[np.ndarray] = None  # second moments of what stands in for them leaves out (dates x styles x styles)
         self.avail: np.ndarray
 
 
@@ -319,16 +445,20 @@ class FactorRiskModel:
         Newey-West lags for specific variances. Default: ``nw_lags``. Serial
         correlation enters as a multiple of each asset's variance of one bar
         (its Newey-West variance over its variance without lags, not below
-        0.25), blended with the median multiple while the asset's history is
-        shorter than ``specific_min_obs``. The regressions are weighted by the
+        0.25), blended with the median multiple for a short history, with
+        the weight its variance has against its stand-in
+        (``specific_structural``). The regressions are weighted by the
         variances of one bar. The specific returns of S&P 500 stocks have no
         serial correlation to speak of (five lags measure a multiple of
         0.99), and lags on them raised the bias statistic of optimized
         portfolios from 1.02 to 1.05: set ``specific_nw_lags=0`` next to
         ``nw_lags`` unless the specific returns of the universe call for them.
     specific_min_obs : int
-        Observations after which an asset's own specific variance is used
-        alone. Before that it is blended with the cross-sectional median.
+        Specific returns that make a full history. The assets with as many
+        set the typical variance of their size group, and the structural
+        variance of short histories is fitted on them. With
+        ``specific_structural=False`` it is also the number of returns after
+        which an asset's own variance is used alone.
     specific_shrinkage : float
         Intensity of the shrinkage of specific volatilities towards the mean of
         their size decile (0: none; USE4 uses 0.1).
@@ -474,6 +604,91 @@ class FactorRiskModel:
         a longer half-life than the one of the variance gives the same
         correction on average with less scatter from stock to stock (USE4
         uses 252 against 84). Without ``specific_nw_lags`` it has no effect.
+    missing_exposures : str
+        What an asset gets for a style it has no value for: a stock too
+        young for a beta or a momentum, a characteristic its accounts do not
+        give. ``"zero"`` (default): the neutral exposure, the mean of the
+        estimation universe. ``"fit"``: the value fitted from its industry
+        and its size (USE4 notes, section 2.2), which is the mean
+        standardized exposure of its industry (the first group of 0/1
+        factors) plus a common slope on the logarithm of capitalization,
+        estimated inside industries on the estimation universe with the
+        weights of the factor regressions. An industry with fewer than three
+        values gives way to the whole cross-section, and a fitted value
+        stays inside ``exposure_clip`` (inside the range of the universe's
+        values on the date when the model does not standardize or clip).
+        An asset that has a value keeps it, so without missing values the two
+        settings are one model. On S&P 500 stocks listed late in a test
+        (2,000 listings, see ``specific_structural``) the fitted values are
+        closer than zero to the exposures the stocks have with their whole
+        history, for every style (mean squared distance 0.50 of zero's for
+        liquidity, 0.71 to 0.85 for the four that need returns), they leave
+        less factor risk in the specific returns (squared, 1.20 times those
+        with the whole history in the first five returns against 1.29), and
+        the total risk of those stocks has a slightly lower QLIKE through
+        the first 120 returns (by 0.004 to 0.012, t -2.0 to -4.0). For the
+        33 stocks that really entered that index young since 2016, most of
+        them spin-offs, it was slightly higher instead (by 0.009 to 0.021
+        between 5 and 120 returns, t 2.1 to 2.5), and in the first year of a
+        model the minimum-variance portfolio lost about what the least risky
+        eigenfactors gained (t 2.2 and -2.4). The evidence is mixed, so the
+        neutral exposure stays the default.
+    specific_structural : bool
+        How an asset with a short history gets its specific variance.
+        ``True`` (default): the structural model of the USE4 notes (section
+        5.1). The logarithm of the specific volatility of the assets with a
+        full history (``specific_min_obs`` returns) is regressed on their
+        factor exposures and on the logarithm of their capitalization, with
+        the weights of the factor regressions, and a young asset gets the
+        value fitted to its own, from a regression on the styles it has a
+        value for. To that is added the risk of the factors it has no
+        exposure to yet, whose returns stay in its specific returns until it
+        has one: the factor covariance of the missing styles times the
+        cross-sectional second moments of what the value in their place
+        leaves unexplained. The asset's own variance takes over with a
+        weight of ``h / (h + 40)`` after ``h`` returns, scaled to reach 1
+        at 252 returns, or at the length of the longest history when the
+        model itself is younger: an asset as old as the model keeps its own
+        variance. ``False``: the rule of earlier versions, the median
+        variance of the asset's size decile, replaced by the asset's own in
+        a straight line over ``specific_min_obs`` returns. That rule also
+        stays in force where no structural value can be fitted (fewer than
+        30 assets with a full history, or fewer than three for each factor
+        of the regression).
+
+        The setting moves short histories and nothing else. Factor returns,
+        specific returns and the factor covariance are the same under both.
+        The regime adjustment of specific risk is read from the assets whose
+        forecast is all their own history (a year of returns, or as many as
+        the model has) when at least 30 of them have a return on the day,
+        and from every asset, each against its whole forecast, when there
+        are fewer: what a stand-in gets wrong about one asset is no news
+        about the volatility regime, and with capitalization weights the
+        return of one large young asset would otherwise move the specific
+        risk of every other (the notes take every stock; among thousands
+        the young ones have little weight). So an asset with a year of
+        returns keeps its variance but for what the shrinkage to the mean of
+        its size group passes on and for a regime multiplier that the young
+        assets no longer move (0.05% of the variance on average on S&P 500
+        stocks). On S&P 500 stocks listed
+        late in a test (2,000 listings: a stock loses the start of its
+        history and its characteristics are computed again from the rest),
+        the old rule under-predicts specific risk with a bias statistic of
+        1.23 in the first five returns and 1.13 in the next fifteen; the
+        structural variance reads 1.03 and 0.99 with a lower QLIKE up to 120
+        returns (t -3.6 to -5.9), and the total risk of those stocks 1.00
+        and 0.97 against 1.11 and 1.05. The old rule's gap has two causes of
+        about the same size. The median of a size decile is a low stand-in
+        for variances that are skewed to the right: the stocks with a year
+        of returns read 1.16 against it and 1.06 against their own
+        forecasts. And the specific returns of a stock without exposures
+        contain factor risk: squared, they are 1.29 times those of the same
+        stock with its whole history. The first days of a real new listing
+        stay under-predicted: 2.2 against 2.8 in the first five returns of
+        the stocks that entered that index young since 2016, most of them
+        spin-offs, whose first days no cross-section of seasoned stocks
+        describes
+        (``examples/factor_risk_model_real_prices.py --short-histories``).
 
     Attributes
     ----------
@@ -550,6 +765,8 @@ class FactorRiskModel:
         horizon: int = 1,
         corr_nw_lags: Optional[int] = None,
         specific_nw_half_life: Optional[float] = None,
+        missing_exposures: str = "zero",
+        specific_structural: bool = True,
     ):
         self.style_factors = [str(c) for c in style_factors]
         if len(set(self.style_factors)) != len(self.style_factors):
@@ -602,6 +819,8 @@ class FactorRiskModel:
             raise ValueError("market_vol must be 'auto', 'garch', 'gjr', a forecaster with fit() and forecast(), or None.")
         if market_vol is not None and not market_factor:
             raise ValueError("market_vol needs market_factor=True: it is the market factor's volatility forecast.")
+        if missing_exposures not in {"zero", "fit"}:
+            raise ValueError("missing_exposures must be 'zero' or 'fit'.")
         if int(horizon) < 1:
             raise ValueError("horizon must be >= 1.")
         if int(horizon) != 1 and market_vol is None:
@@ -643,6 +862,8 @@ class FactorRiskModel:
         self.max_stale_bars = int(max_stale_bars)
         self.market_vol = market_vol
         self.horizon = int(horizon)
+        self.missing_exposures = missing_exposures
+        self.specific_structural = bool(specific_structural)
         self._fitted = False
 
     # ------------------------------------------------------------------------------------------ data
@@ -746,7 +967,14 @@ class FactorRiskModel:
                         active = np.nanstd(np.where(d.univ, z, np.nan), axis=1) > 1e-12
                 d.style_active[:, k] = active & np.isfinite(z).any(axis=1)
                 d.style_coverage[:, k] = (np.isfinite(z) & d.univ).sum(axis=1) / members
-                d.Z[:, :, k] = np.where(np.isfinite(z), z, 0.0)
+                d.Z[:, :, k] = np.where(np.isfinite(z), z, np.nan)
+            if self.specific_structural:
+                d.missing = d.present[:, :, None] & ~np.isfinite(d.Z)
+            if self.specific_structural or self.missing_exposures == "fit":
+                d.exposure_error = _fill_exposures(d.Z, d.present, d.univ, d.cap, d.groups[0].codes if d.groups else None,
+                                                   self.exposure_clip if self.standardize else None,
+                                                   self.missing_exposures == "fit", self.specific_structural)
+            np.nan_to_num(d.Z, copy=False, nan=0.0, posinf=0.0, neginf=0.0)
 
         d.avail = d.present.copy()
         for group in d.groups:
@@ -917,11 +1145,139 @@ class FactorRiskModel:
         return B
 
     # ----------------------------------------------------------------------------------- specific risk
-    def _specific(self, d: _Data, E: np.ndarray, H: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    def _history_weight(self, count: np.ndarray, full: Optional[float] = None) -> np.ndarray:
+        """
+        Weight of an asset's own specific variance against the stand-in, from the number of its specific returns.
+
+        Against the typical variance of the size group the weight rises in a straight line to 1 at
+        ``specific_min_obs`` returns. Against the structural variance (``full`` given) it is that of ``h``
+        observations against a prior worth ``_OWN_HALF`` of them, ``h / (h + _OWN_HALF)``, scaled to reach 1
+        at ``full`` returns: the first returns count for more than under a straight line, and the stand-in
+        keeps a say for longer.
+        """
+        h = np.asarray(count, dtype=float)
+        if full is not None:
+            # exactly 1 from ``full`` returns on: rounding must not leave a trace of the stand-in
+            return np.where(h >= full, 1.0, np.minimum(1.0, h / (h + _OWN_HALF) * ((full + _OWN_HALF) / full)))
+        return np.clip(h / float(self.specific_min_obs), 0.0, 1.0)
+
+    def _structural_variance(self, d: _Data, t: int, sel: np.ndarray, variance: np.ndarray, base: np.ndarray,
+                             need: np.ndarray) -> np.ndarray:
+        """
+        Structural specific variances of the assets ``need`` among ``sel`` at date index ``t`` (USE4
+        methodology notes, equations 5.3 and 5.4).
+
+        The logarithm of the specific volatility of the assets ``base``, those with a full history of their
+        own, is regressed on their factor exposures and on the logarithm of their capitalization, and an
+        asset gets the value fitted to its own: assets with similar characteristics have similar specific
+        volatilities. The weights are those of the factor regressions. An asset that lacks style
+        exposures gets the fit of a regression on the exposures it has, so that what the missing ones would
+        have said is averaged over the assets that have them instead of being read at a value put in their
+        place. The fitted variances are scaled so that those of the assets in the regression add up to their
+        own (the constant ``E0`` of the notes, which takes out the bias of exponentiating a fitted
+        logarithm). NaN where no value can be fitted: too few assets with a full history, or an asset in a
+        group none of them is in.
+        """
+        out = np.full(len(sel), np.nan)
+        rows = np.flatnonzero(base)
+        todo = np.flatnonzero(need)
+        if len(rows) < _STRUCTURAL_MIN_ASSETS or len(todo) == 0:
+            return out
+        K0 = self._style_offset
+        if d.missing is not None:
+            miss = d.missing[t, sel, :] & d.style_active[t][None, :]
+        else:
+            miss = np.zeros((len(sel), self._K - K0), dtype=bool)
+        # the factor exposures and, last, the logarithm of capitalization: size says much about specific risk
+        # whether or not the model has a size factor
+        B = np.zeros((len(sel), self._K + 1))
+        B[:, :self._K] = self._exposure_matrix(d, t, sel)
+        w = np.ones(len(rows))
+        if d.cap is not None:
+            size = d.cap[t, sel]
+            known = np.isfinite(size) & (size > 0.0)
+            if known[rows].any():
+                logsize = np.log(np.where(known, size, 1.0))
+                B[:, self._K] = np.where(known, logsize - float(logsize[rows][known[rows]].mean()), 0.0)
+                w = np.sqrt(np.where(known[rows], size[rows], 0.0))
+                if not known[rows].all():
+                    w[~known[rows]] = float(w[known[rows]].mean())
+        y = 0.5 * np.log(variance[rows])
+        low, high = float(y.min()), float(y.max())
+        groups: Dict[bytes, List[int]] = {}
+        for i in todo:
+            groups.setdefault(miss[i].tobytes(), []).append(int(i))
+        Bw = B[rows] * w[:, None]
+        miss_rows = miss[rows]
+        for members in groups.values():
+            pattern = miss[members[0]]
+            allowed = np.ones(self._K + 1, dtype=bool)
+            allowed[K0:self._K] = ~pattern
+            # assets with a full history that have every exposure this regression uses
+            has = ~np.any(miss_rows[:, ~pattern], axis=1)
+            if int(has.sum()) < _STRUCTURAL_MIN_ASSETS:
+                continue
+            Br = B[rows[has]]
+            used = allowed & np.any(Br != 0.0, axis=0)
+            if int(has.sum()) < _STRUCTURAL_MIN_PER_FACTOR * int(used.sum()):
+                continue
+            Bu, Bwu = Br[:, used], Bw[has][:, used]
+            # weighted least squares through the normal equations; the dummies add up to the market column,
+            # which the minimum-norm solution of the small system takes care of
+            coef, *_ = np.linalg.lstsq(Bwu.T @ Bu, Bwu.T @ y[has], rcond=None)
+            wr = w[has]
+            scale = float(np.sum(wr * variance[rows[has]]) / np.sum(wr * np.exp(2.0 * (Bu @ coef))))
+            who = np.asarray(members)
+            Bm = B[who]
+            # no extrapolation beyond the volatilities the regression has seen
+            fit = np.clip(Bm[:, used] @ coef, low, high)
+            covered = ~np.any((Bm != 0.0) & (allowed & ~used)[None, :], axis=1)
+            out[who[covered]] = scale * np.exp(2.0 * fit[covered])
+        return out
+
+    def _exposure_risk(self, d: _Data, fcov: np.ndarray, share: np.ndarray) -> np.ndarray:
+        """
+        Variance that the exposures an asset lacks add to its specific returns (dates x assets), for the part
+        of the forecast that comes from the structural variance and not from the asset's own history
+        (``share``).
+
+        The return of an asset whose exposure to a factor is not known is explained with the value put in
+        its place, zero or a fitted one, and the rest of what the factor does to it ends up in its specific
+        return. The assets whose history sets the stand-in have their exposures, so the stand-in lacks that
+        part: the factor covariance of the missing exposures times the cross-sectional second moments of
+        what the value put in their place leaves unexplained, measured on the members of the estimation
+        universe that have them.
+        """
+        T, N = d.present.shape
+        out = np.zeros((T, N))
+        if d.Z is None or d.missing is None or d.exposure_error is None:
+            return out
+        K0 = self._style_offset
+        young = (share > 0.0) & d.avail
+        for t in np.flatnonzero(young.any(axis=1)):
+            idx = np.flatnonzero(young[t])
+            miss = d.missing[t, idx, :] & d.style_active[t][None, :]
+            rows = miss.any(axis=1)
+            if not rows.any():
+                continue
+            both = d.exposure_error[t].astype(float) * fcov[t][K0:, K0:]
+            m = miss[rows].astype(float)
+            add = np.einsum("ik,kl,il->i", m, np.where(np.isfinite(both), both, 0.0), m)
+            out[t, idx[rows]] = share[t, idx[rows]] * np.maximum(add, 0.0)
+        return out
+
+    def _specific(self, d: _Data, E: np.ndarray, H: np.ndarray, structural: bool = False,
+                  fcov: Optional[np.ndarray] = None
+                  ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
         """
         Specific variances of one bar (dates x assets), the variance multiplier of the regime adjustment and,
         with Newey-West lags, what serial correlation adds: the variance per bar of a return over several
-        bars as a multiple of the variance of one bar (``None`` without lags).
+        bars as a multiple of the variance of one bar (``None`` without lags). With ``structural``, short
+        histories are blended with the structural variance where one can be fitted, and the last value is
+        what the exposures those assets lack add to their forecasts (``_exposure_risk``, from the factor
+        covariance ``fcov``; ``None`` otherwise). It is returned apart, because neither the regime multiplier
+        nor the serial correlation of specific returns scales it. The regime multiplier is then read from the
+        assets whose forecast has no structural part, when ``_STRUCTURAL_MIN_ASSETS`` of them have a return.
         """
         T, N = E.shape
         lam, L = _decay(self.specific_half_life), self.specific_nw_lags
@@ -972,6 +1328,7 @@ class FactorRiskModel:
         # Blend short histories with the typical variance of assets of the same size, then shrink each
         # volatility towards the mean of its size group (deciles of capitalization inside the estimation universe).
         pre = np.full((T, N), np.nan)
+        share = np.zeros((T, N)) if structural else None
         q = self.specific_shrinkage
         for t in range(T):
             v = raw[t]
@@ -1018,7 +1375,20 @@ class FactorRiskModel:
                 in_g = base & (grp == g)
                 if in_g.sum() >= 3:
                     struct[grp == g] = float(np.median(vs[in_g]))
-            gamma = np.clip(count[t, sel] / float(self.specific_min_obs), 0.0, 1.0)
+            gamma = self._history_weight(count[t, sel])
+            if share is not None:
+                # The structural variance stands in for the history an asset lacks next to the assets it is fitted
+                # on. An asset as old as the model lacks none: in a model's first year it keeps its own variance.
+                longest = float(max(int(count[t, sel].max()), self.specific_min_obs))
+                slow = self._history_weight(count[t, sel], min(longest, max(_OWN_FULL, float(self.specific_min_obs))))
+                fitted = self._structural_variance(d, t, sel, vs, base & (count[t, sel] >= self.specific_min_obs),
+                                                   ~fs | (slow < 1.0))
+                # an asset the structural model has no value for keeps the typical variance of its size group
+                # and the weights that go with it
+                got = np.isfinite(fitted)
+                struct = np.where(got, fitted, struct)
+                gamma = np.where(got, slow, gamma)
+                share[t, sel] = np.where(got, np.where(fs, 1.0 - slow, 1.0), 0.0)
             out = np.where(fs, gamma * np.where(fs, vs, 0.0) + (1.0 - gamma) * struct, struct)
             if serial is not None:
                 # a short history says as little about serial correlation as about the variance
@@ -1038,6 +1408,9 @@ class FactorRiskModel:
                 out = (shr * mean[grp] + (1.0 - shr) * sd) ** 2
             pre[t, sel] = out
 
+        # What the exposures an asset lacks leave in its specific return is part of its forecast.
+        added = self._exposure_risk(d, fcov, share) if share is not None and fcov is not None else None
+
         # Volatility regime adjustment: realised over predicted cross-sectional variance, exponentially weighted.
         # It compares the return of one bar with the variance predicted for one bar, before the serial-correlation
         # multiple: measured against a variance that includes it, the adjustment would take the multiple back out.
@@ -1048,17 +1421,34 @@ class FactorRiskModel:
             for t in range(1, T):
                 ok = np.isfinite(adj[t]) & np.isfinite(pre[t - 1]) & (pre[t - 1] > 0.0) & (H[t] > 0.0)
                 if ok.sum() >= 5:
-                    z2 = np.minimum(adj[t, ok] ** 2 / pre[t - 1, ok], _Z_CLIP ** 2)
+                    predicted = pre[t - 1, ok]
+                    if added is not None:
+                        # an asset is scored against all of its forecast: for one without its exposures that
+                        # includes the factor risk in its specific return, which the multiplier does not scale
+                        predicted = predicted + added[t - 1, ok] / mult[t - 1]
+                    z2 = np.minimum(adj[t, ok] ** 2 / predicted, _Z_CLIP ** 2)
+                    cw = None
                     if d.cap is not None:
                         cw = d.cap[t - 1, ok]
                         cw = np.where(np.isfinite(cw), cw, 0.0)
-                        b2 = float(np.sum(cw * z2) / cw.sum()) if cw.sum() > 0.0 else float(z2.mean())
+                    if share is not None:
+                        # The adjustment asks how far volatility has moved from what the histories say, and what a
+                        # stand-in gets wrong about one asset is no news about that: with capitalization weights
+                        # the return of one large young asset would otherwise move the risk of every asset. So it
+                        # is measured on the assets whose forecast is all their own history, when there are as
+                        # many of them as the structural variance itself needs.
+                        seasoned = share[t - 1, ok] <= 0.0
+                        if not seasoned.all() and int(seasoned.sum()) >= _STRUCTURAL_MIN_ASSETS:
+                            z2 = z2[seasoned]
+                            cw = cw[seasoned] if cw is not None else None
+                    if cw is not None and cw.sum() > 0.0:
+                        b2 = float(np.sum(cw * z2) / cw.sum())
                     else:
                         b2 = float(z2.mean())
                     num = lam_r * num + b2
                     den = lam_r * den + 1.0
                 mult[t] = num / den
-        return pre * mult[:, None], mult, serial
+        return pre * mult[:, None], mult, serial, added
 
     # --------------------------------------------------------------------------------- factor covariance
     def _eigen_bias(self, population: np.ndarray, n_obs: int, z: np.ndarray) -> np.ndarray:
@@ -1367,14 +1757,14 @@ class FactorRiskModel:
                 RuntimeWarning,
                 stacklevel=2,
             )
-        # `spec` is the specific variance of one bar: the weights of the regressions and the sampling error
-        # of the factor returns of one bar come from it. Serial correlation is put on at the end.
-        spec, spec_mult, spec_serial = self._specific(d, res["E"], res["H"])
+        # The weights of the regressions and the sampling error of the factor returns of one bar come from the
+        # specific variances of one bar of a first pass. That pass does without the structural variance of
+        # short histories, so the factor returns and their covariance do not depend on ``specific_structural``.
+        # The variances that are published come last, and serial correlation is put on them at the end.
         weight_var = None                                       # the variances the published regressions were weighted by
         if mode == "inv_specific_var" or self.bias_correction:
-            weight_var = spec
-            res = self._regress(d, mode, spec, want_err=self.bias_correction)
-            spec, spec_mult, spec_serial = self._specific(d, res["E"], res["H"])
+            weight_var = self._specific(d, res["E"], res["H"])[0]
+            res = self._regress(d, mode, weight_var, want_err=self.bias_correction)
         forecaster, market_var = None, None
         if self.market_vol is not None:
             # a copy, so that the caller's object is not fitted and the model can be fitted again
@@ -1389,10 +1779,14 @@ class FactorRiskModel:
                 if len(market_var) != len(d.dates):
                     raise ValueError("market_vol: forecast() must return one variance per date of the returns it was fitted on.")
         fcov, f_mult, eig, m_mult = self._factor_cov(res["F"], res["ERR"], names, self._exposed(d, mode, weight_var), market_var)
+        # after the factor covariance: an asset that lacks exposures takes the risk of those factors from it
+        spec, spec_mult, spec_serial, added = self._specific(d, res["E"], res["H"], self.specific_structural, fcov)
 
         self._d = d
         self._weight_var = weight_var
         self._spec = spec if spec_serial is None else spec * spec_serial
+        if added is not None:
+            self._spec = self._spec + added
         self._fcov = fcov
         self._leverage = res["H"]
         self._mode = mode

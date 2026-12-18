@@ -298,6 +298,144 @@ def test_parameter_sets_are_an_option_of_the_run(example, run):
         assert (use4["corr_half_life"], use4["specific_nw_half_life"]) == (504.0, 252.0)
 
 
+# ------------------------------------------------------------------------------------------------ short histories
+def test_late_listings_take_the_start_of_a_history_away(example):
+    from factorlab.risk.characteristics import style_characteristics
+
+    panel, styles, _ = example.simulated_panel(300, 30, 2, 120)
+    dates = panel.index.get_level_values(0).unique()
+    listings = example.late_listings(panel, groups=3, edge=60, seed=5)
+    assert list(listings.index) == sorted(panel.index.get_level_values(1).unique())
+    assert listings["group"].value_counts().sort_index().tolist() == [10, 10, 10]
+    assert listings["cut"].between(60, 240).all() and listings["cut"].nunique() > 20
+    pd.testing.assert_frame_equal(listings, example.late_listings(panel, groups=3, edge=60, seed=5))
+    assert not listings.equals(example.late_listings(panel, groups=3, edge=60, seed=6))
+    assert len(example.late_listings(panel, groups=3, edge=101)) == 0          # a stock needs three times `edge` rows
+
+    # one characteristic the library can compute again from the shorter history, and the simulated ones it cannot
+    panel = panel.join(style_characteristics(panel, styles=["reversal"]))
+    cut = listings.loc[listings["group"] == 0, "cut"]
+    short = example.listed_late(panel, cut, ["reversal", *styles], hide=40)
+    assert len(short) == len(panel) - int(cut.sum())
+    untouched = ["ret", "close", "mkt_cap", "industry", "signal"]
+    for ticker in cut.index:
+        before, after = panel.xs(ticker, level=1), short.xs(ticker, level=1)
+        assert after.index[0] == dates[cut[ticker]] and len(after) == 300 - cut[ticker]
+        pd.testing.assert_frame_equal(after[untouched], before[untouched].iloc[cut[ticker]:])
+        assert after[styles].iloc[:40].isna().all().all()
+        pd.testing.assert_frame_equal(after[styles].iloc[40:], before[styles].iloc[cut[ticker] + 40:])
+        # the return of 21 bars has no value until half a window of the shorter history is there, and its old one after a full window
+        assert after["reversal"].iloc[:10].isna().all() and after["reversal"].iloc[21:].notna().all()
+        np.testing.assert_allclose(after["reversal"].iloc[21:], before["reversal"].iloc[cut[ticker] + 21:], rtol=1e-9)
+    others = ~short.index.get_level_values(1).isin(cut.index)
+    pd.testing.assert_frame_equal(short[others], panel[~panel.index.get_level_values(1).isin(cut.index)])
+
+
+def test_paired_difference_is_a_ratio_of_sums_with_a_newey_west_error(example):
+    rng = np.random.default_rng(3)
+    count = rng.integers(1, 6, size=400).astype(float)
+    difference = count * 0.1 + np.sqrt(count) * rng.standard_normal(400)
+    mean, t = example.paired_difference(difference, count, lags=0)
+    assert mean == pytest.approx(difference.sum() / count.sum())
+    u = difference - mean * count
+    assert t == pytest.approx(mean * count.sum() / np.sqrt(u @ u))
+    assert 0.05 < mean < 0.15 and t > 2.0
+    # differences that persist from date to date are less evidence than as many independent ones
+    slow = np.repeat(rng.standard_normal(40), 10) + 0.2
+    ones = np.ones(400)
+    assert abs(example.paired_difference(slow, ones, lags=10)[1]) < 0.5 * abs(example.paired_difference(slow, ones, lags=0)[1])
+    assert np.isnan(example.paired_difference(np.zeros(5), np.zeros(5))).all()
+
+
+def test_short_histories_score_stocks_listed_late(example):
+    from factorlab.risk import FactorRiskModel
+
+    panel, styles, _ = example.simulated_panel(300, 60, 2, 120)
+    dates = panel.index.get_level_values(0).unique()
+    settings = dict(first=dates[120], bins=(0, 20, 60, 120), groups=3, edge=60, hide=40)
+    result = example.short_histories(panel, styles, repeats=1, **settings)
+    a = result.attrs
+    names = list(example.SHORT_HISTORY_SETS)
+    old, new, fit = names
+    assert (old, new) == (example.SIZE_DECILE, example.DEFAULTS) and a["baseline"] == old
+    assert result.index.names == ["sample", "risk", "model", "returns"]
+    assert set(result.index.get_level_values("sample")) == {"listed late"}        # nothing enters a simulated market late
+    assert set(result.index.get_level_values("risk")) == {"specific", "total"}
+    assert list(result.index.get_level_values("returns").unique()) == ["0-19", "20-59", "60-119"]
+    assert a["n_stocks"] == {"eligible": 60, "listed late": a["n_stocks"]["listed late"], "new listings": 0}
+    assert 40 <= a["n_stocks"]["listed late"] <= 60
+    # every model is scored on the same stock-days, and the baseline is not compared with itself
+    assert (result["n_obs"].unstack("model").nunique(axis=1) == 1).all()
+    assert result.xs(old, level="model")[["qlike_diff", "qlike_t"]].isna().all().all()
+    assert result.xs(new, level="model")[["qlike_diff", "qlike_t"]].notna().all().all()
+    # fitted exposures change the specific returns: their loss is compared on the total risk only
+    assert a["own_target"] == [fit]
+    assert result.xs((fit, "specific"), level=("model", "risk"))["qlike_diff"].isna().all()
+    assert result.xs((fit, "total"), level=("model", "risk"))["qlike_diff"].notna().all()
+    assert result["bias"].between(0.5, 2.0).all()
+
+    # the hidden characteristics leave risk of the factors in the specific returns, the same with both specific risks
+    explained, distance = a["explained"], a["distance"]
+    pd.testing.assert_series_equal(explained.loc[old], explained.loc[new], check_names=False)
+    assert explained.loc[old, "0-19"] > 1.02 and explained.loc[fit].notna().all()
+    assert list(distance.columns) == styles and np.allclose(distance.loc[[old, new]], 1.0)
+    assert distance.loc[fit].between(0.5, 2.0).all() and not np.allclose(distance.loc[fit], 1.0)
+    mature = a["mature"]
+    assert list(mature.index) == names and mature["n_obs"].nunique() == 1 and np.isnan(mature.loc[old, "qlike_t"])
+
+    # the first cell again, from the models fitted here
+    listings = example.late_listings(panel, groups=3, edge=60)
+    z2 = n = 0.0
+    for group in range(3):
+        cut = listings.loc[listings["group"] == group, "cut"]
+        short = example.listed_late(panel, cut, styles, hide=40)
+        model = FactorRiskModel(**example.factor_settings(short, styles), specific_structural=False).fit(short)
+        residual = model.specific_returns_[list(cut.index)]
+        age = residual.notna().cumsum().to_numpy()
+        ratio = (residual.shift(-1) ** 2 / model.specific_variances()[list(cut.index)]).to_numpy(dtype=float)
+        use = np.isfinite(ratio) & (age < 20) & (np.arange(len(residual)) >= 120)[:, None]
+        z2, n = z2 + ratio[use].sum(), n + use.sum()
+    cell = result.loc[("listed late", "specific", old, "0-19")]
+    assert cell["n_obs"] == n and cell["bias"] == pytest.approx(np.sqrt(z2 / n), rel=1e-9)
+
+    # a second draw lists every stock late again, at another date: twice the listings, pooled with the first
+    twice = example.short_histories(panel, styles, repeats=2, **settings)
+    assert twice.attrs["repeats"] == 2 and twice.attrs["n_stocks"]["eligible"] == 60
+    assert 80 <= twice.attrs["n_stocks"]["listed late"] <= 120
+    assert (twice["n_obs"] > 1.5 * result["n_obs"].reindex(twice.index)).all()
+    assert twice.loc[("listed late", "specific", old, "0-19"), "bias"] != cell["bias"]
+    pd.testing.assert_frame_equal(twice.attrs["mature"], a["mature"])          # the complete panel is the same run
+
+    with pytest.raises(ValueError, match="at least one group"):
+        example.short_histories(panel, styles, groups=0)
+
+
+def test_short_histories_are_an_option_of_the_run(example, run):
+    assert "short_histories" not in run and "6. Short histories" not in run["printed"]
+    printed = io.StringIO()
+    # sixty stocks: with thirty, the stocks left when a group is listed late are too few for a regression
+    args = ["--offline", "--n-dates", "300", "--n-assets", "60", "--window", "120", "--seed", "2", "--processes", "1"]
+    with contextlib.redirect_stdout(printed):
+        out = example.main(args + ["--short-histories", "--skip-backtest", "--skip-use4"])
+    text = printed.getvalue()
+    result = out["short_histories"]
+    assert list(result.index.get_level_values("model").unique()) == list(example.SHORT_HISTORY_SETS)
+    assert result.attrs["bins"] == list(example.HISTORY_BINS) and result.attrs["groups"] == example.LATE_GROUPS
+    assert result.attrs["repeats"] == 1 and example.LATE_REPEATS == 4          # one draw offline, four on real prices
+    assert "6. Short histories. Each of the 60 stocks with 180 rows and more is listed late once, in 5 runs" in text
+    assert "Specific risk of the stocks listed late" in text and "Total risk of the same stocks" in text
+    assert "Squared specific returns of the stocks listed late" in text and "as a share of the distance of zero" in text
+    assert "Stocks with 252 returns and more" in text
+    assert "entered the panel after the first forecast" not in text
+    # a line in each of the two tables for every model; one more, of squared specific returns, for the baseline
+    # and for the set with other exposures; and the baseline leads the line of the stocks with a full history
+    lines = {example.SIZE_DECILE: 4, example.DEFAULTS: 2, "fitted exposures": 3}
+    assert list(lines) == list(example.SHORT_HISTORY_SETS)
+    for name, n_lines in lines.items():
+        assert text.count(f"\n   {name} ") == n_lines
+    assert all(len(line) == len(line.rstrip()) for line in text.splitlines())
+
+
 # ------------------------------------------------------------------------ finer industries and the wider style set
 def test_finer_industries_run_offline_and_are_folded(example):
     printed = io.StringIO()

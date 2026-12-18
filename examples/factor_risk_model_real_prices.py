@@ -57,12 +57,26 @@ question: is the model calibrated on real stocks, with factors that only approxi
    variance of each model's own minimum-variance portfolio. Calm and stress dates are scored apart
    (`calm_and_stress`).
 
+6. Short histories (`--short-histories`). What the model says about a stock it has hardly seen. Since 2016 only
+   33 stocks have been in the index with less than a year of prices behind them, most of them spin-offs: too few
+   to judge a forecast. So every stock is listed late, four times: its rows before a random date are taken out,
+   its characteristics are computed again from what is left (`listed_late`) and the model is fitted on the
+   shortened panel (`short_histories`). The forecasts are scored by the number of returns the stock has had: its
+   specific risk, and its total risk against its own return. Three models (`SHORT_HISTORY_SETS`): the library's
+   rule until December 2026, where the typical variance of the size decile stands in for a short history; the
+   defaults, with the structural specific risk of the USE4 notes and the factor risk of the exposures a young
+   stock does not have yet; and the defaults with fitted values for missing exposures
+   (`missing_exposures="fit"`). The 33 stocks that really were young are scored next to them, on the complete
+   panel.
+
 Run:  python examples/factor_risk_model_real_prices.py              (sections 1 to 4; about 30 minutes the first time)
       python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
       python examples/factor_risk_model_real_prices.py --industries ff49 --styles wide
                                                                     (finer industries, fifteen styles)
       python examples/factor_risk_model_real_prices.py --parameters --skip-backtest --skip-use4
                                                                     (section 5; about 15 minutes more than section 2)
+      python examples/factor_risk_model_real_prices.py --short-histories --skip-backtest --skip-use4
+                                                                    (section 6; about 8 minutes more than section 2)
       python examples/factor_risk_model_real_prices.py --help
 
 Keys and network. Yahoo, Wikipedia and data.sec.gov need no account. `TIINGO_API_KEY` (free) adds the
@@ -355,6 +369,67 @@ Section 5 (`--parameters`), same run:
        USE4S                              1.07    0.90    1.98    1.06    1.03    1.12    1.04    1.02    1.08    1.17    0.95    2.71
        USE4L                              1.08    0.91    1.97    1.05    1.02    1.26    1.02    1.00    1.19    1.15    0.92    2.84
 
+Section 6 (`--short-histories`), run of 18 December 2026 on the same panel, with the structural specific risk that
+became the library's default with it:
+
+    6. Short histories. Each of the 697 stocks with 756 rows and more is listed late 4 times, in 20 runs: it loses the
+       start of its history up to a random date, its characteristics are computed again from what is left and the
+       models are fitted on the shortened panel (2,000 late listings with a forecast that is scored).
+       Columns: the returns the stock had had when the forecast was made.
+       A cell: the bias statistic, then the QLIKE less that of the 'size-decile median' with the t-statistic of the
+       difference (by date, Newey-West); negative is better. Cells with fewer than 50 stock-days are left empty.
+
+       Specific risk of the stocks listed late (fitted exposures: other exposures, so specific returns of its
+       own and no difference in loss here)
+                             0-4                  5-19                 20-59                60-119               120-251
+       stock-days            8,639                26,042               70,574               108,358              251,330
+       size-decile median    1.23                 1.13                 1.12                 1.09                 1.03
+       library defaults      1.03 -0.122 (-3.6)   0.99 -0.047 (-3.7)   1.04 -0.041 (-5.9)   1.06 -0.020 (-4.2)   1.03 -0.001 (-6.6)
+       fitted exposures      1.04                 0.99                 1.05                 1.06                 1.04
+
+       Total risk of the same stocks: the factor risk of their exposures plus their specific risk, against their returns
+                             0-4                  5-19                 20-59                60-119               120-251
+       stock-days            8,639                26,042               70,574               108,358              251,330
+       size-decile median    1.11                 1.05                 1.04                 1.02                 1.00
+       library defaults      1.00 -0.041 (-2.7)   0.97 -0.017 (-2.4)   1.01 -0.015 (-4.4)   1.01 -0.003 (-1.9)   1.00 -0.001 (-6.8)
+       fitted exposures      1.01 -0.053 (-3.1)   0.98 -0.024 (-3.2)   1.02 -0.020 (-5.6)   1.02 -0.012 (-3.7)   1.00 -0.002 (-2.8)
+
+       Squared specific returns of the stocks listed late over those of the same stock-days with the whole history
+       (above 1: risk of factors the stock has no exposure to yet is left in its specific returns)
+                             0-4                  5-19                 20-59                60-119               120-251
+       size-decile median    1.29                 1.26                 1.18                 1.16                 1.02
+       fitted exposures      1.20                 1.18                 1.12                 1.12                 1.02
+       What 'fitted exposures' gives a stock for a characteristic it has no value for: mean squared distance to the
+       exposure the stock has with its whole history, as a share of the distance of zero:
+       beta 0.71, residual_volatility 0.73, momentum 0.74, reversal 0.85, liquidity 0.50
+
+       The 33 stocks that entered the panel after the first forecast, scored on the complete panel
+
+       Specific risk
+                             0-4                  5-19                 20-59                60-119               120-251
+       stock-days            73                   395                  1,094                1,525                2,912
+       size-decile median    2.77                 1.49                 0.95                 0.92                 1.15
+       library defaults      2.21 -2.376 (-2.1)   1.30 -0.253 (-3.7)   0.92 -0.010 (-0.9)   0.94 +0.002 (+0.3)   1.14 -0.008 (-0.9)
+       fitted exposures      2.25                 1.33                 0.92                 0.95                 1.14
+
+       Total risk
+                             0-4                  5-19                 20-59                60-119               120-251
+       stock-days            73                   395                  1,094                1,525                2,912
+       size-decile median    2.30                 1.32                 0.92                 0.95                 1.07
+       library defaults      1.95 -1.202 (-2.1)   1.19 -0.135 (-3.0)   0.91 +0.004 (+0.7)   0.97 +0.006 (+1.1)   1.07 -0.001 (-0.4)
+       fitted exposures      1.96 -1.203 (-2.1)   1.20 -0.115 (-2.6)   0.91 +0.013 (+1.9)   0.97 +0.016 (+2.4)   1.07 -0.004 (-0.7)
+
+       Stocks with 252 returns and more, specific risk on the complete panel (1,365,098 stock-days): bias statistic
+       size-decile median 1.040, library defaults 1.040 (QLIKE -0.00000, t -0.0), fitted exposures 1.040 (QLIKE -0.00013, t -2.4)
+
+On that library sections 2 and 4 print the figures of the run of 18 December above but for a few cells. Three move
+by 0.01: the minimum-variance portfolio of the default model reads 0.91 in 2023 to March 2025, the portfolios
+optimized on the model with a 42-day regime adjustment 1.01 in 2022, the robust statistic of the eighth decile
+0.76. Three rolling statistics move by 0.001: the lowest of the optimized portfolios reads 0.893 with the 21-day
+regime adjustment and with the GARCH market factor, the highest of the low eigenfactors 1.196 with the 21-day
+one. And one is what the change is for: in the last line of the specific risk test the stocks with fewer than 60
+returns read 1.07 instead of 1.16 (and those with 60 to 251 returns 1.02 instead of 1.01).
+
 What it shows, in short (the full reading is in README section 7.5):
 
 - The factor model is calibrated in calm markets on every test; the minimum-variance portfolio comes out
@@ -397,6 +472,18 @@ What it shows, in short (the full reading is in README section 7.5):
   days nothing else is distinguishable from the defaults: the minimum-variance portfolios of the lagged and
   slower models realise 6% to 8% less variance (t -1.0), the direction to expect for a monthly horizon and
   not an amount eleven years can confirm.
+- Section 6. A stock the model has hardly seen was given too little risk. With the typical variance of its size
+  decile as the stand-in, the bias statistic of its specific risk is 1.23 in its first five returns and 1.13 in
+  the next fifteen, and that of its total risk 1.11 and 1.05. Two causes of about the same size: the median of a
+  size decile is a low stand-in for variances that are skewed to the right (the stocks with a year of returns
+  read 1.16 against it and 1.06 against their own forecasts), and the stock has no exposure yet to the styles
+  that need returns, so what those factors do to it stays in its specific returns, which are 1.29 times as large
+  squared as with its whole history. The structural specific risk, the default since this run, is scaled to the
+  mean of the stocks it is fitted on and counts the factor part in: it reads 1.03 and 0.99 (total risk 1.00 and
+  0.97), with a lower QLIKE at every length of history up to 120 returns (t -3.6 to -5.9). Fitted exposures take
+  a third of the factor part out of the specific returns; they are a little better still for the stocks listed
+  late and a little worse for the 33 that really were young, so they stay an option. The first five days of
+  those 33, spin-offs for the most part, are under-predicted by any of the three (2.2 to 2.8).
 - Specific risk is 6% too low on average and a fifth too high on an ordinary day (robust statistic 0.78): the
   few days with company news make up the difference.
 - The model's betas are right where the variance is (weighted slope 1.01) and too close together in a typical
@@ -464,6 +551,18 @@ PARAMETER_HORIZONS = (1, 21)               # one day, and the one month USE4 is 
 SERIAL_LAGS = 5                            # lags over which section 5 measures serial correlation (USE4's for volatilities)
 PARAMETER_TESTS = {"cap_weight": "index", "random_long_short": "long-short", "optimized": "optimized"}
 STRESS = ("Covid crash", "Tariff shock")   # the periods of PERIODS that count as stress in section 5
+# Section 6: what the model says about a stock it has hardly seen. `SIZE_DECILE` is the library's rule until
+# December 2026 (`specific_structural=False`): the typical variance of the stock's size decile stands in for its
+# own, which is used alone from 60 returns on.
+SIZE_DECILE = "size-decile median"
+SHORT_HISTORY_SETS: Dict[str, Dict[str, Any]] = {
+    SIZE_DECILE: {"specific_structural": False},
+    DEFAULTS: {},
+    "fitted exposures": {"missing_exposures": "fit"},
+}
+HISTORY_BINS = (0, 5, 20, 60, 120, 252)    # returns a stock has had when the forecast is made
+LATE_GROUPS = 5                            # every stock is listed late in one of them,
+LATE_REPEATS = 4                           # that many times, each time at another random date
 # Periods of the scorecard, by forecast date (both ends included). The two stress windows are short on purpose.
 PERIODS = {
     "2016-Feb 2020": ("2015-12-31", "2020-02-19"),
@@ -1328,6 +1427,295 @@ def parameter_sets(panel: pd.DataFrame, styles: Sequence[str], periods: Mapping[
 
 
 # ====================================================================================================================
+# 6. Short histories
+# ====================================================================================================================
+def late_listings(panel: pd.DataFrame, groups: int = LATE_GROUPS, edge: int = ANN, seed: int = 11) -> pd.DataFrame:
+    """
+    A late listing for every stock with at least three times `edge` rows, drawn at random: the group it is listed
+    late in (`group`, 0 to `groups - 1`) and the number of its first rows that are cut then (`cut`: at least
+    `edge`, and at least `edge` rows are left).
+    """
+    rows = panel.groupby(level=1).size()
+    rows = rows[rows >= 3 * edge].sort_index()
+    rng = np.random.default_rng(seed)
+    group = np.empty(len(rows), dtype=int)
+    group[rng.permutation(len(rows))] = np.arange(len(rows)) % groups
+    cut = rng.integers(edge, rows.to_numpy() - edge + 1)
+    return pd.DataFrame({"group": group, "cut": cut}, index=rows.index)
+
+
+def listed_late(panel: pd.DataFrame, cut: pd.Series, styles: Sequence[str], hide: int = 60) -> pd.DataFrame:
+    """
+    The panel as it would be had the stocks in `cut` listed late: the first `cut[stock]` rows of each are taken
+    out and its characteristics are computed again from the rows that are left (`style_characteristics`), so a
+    beta, a momentum or a liquidity has no value until the shorter history gives one. Style columns that are not
+    characteristics of the library (those of the simulated market) cannot be computed again: they are hidden for
+    the first `hide` rows after the listing.
+    """
+    position = panel.groupby(level=1).cumcount().to_numpy()
+    first = cut.reindex(panel.index.get_level_values(1)).to_numpy(dtype=float)       # NaN: not listed late
+    keep = ~(position < first)
+    short = panel[keep].copy()
+    position, first = position[keep], first[keep]
+    late = np.isfinite(first)
+    known = [name for name in styles if name in STYLE_CHARACTERISTICS]
+    if known:
+        fresh = style_characteristics(short, styles=known, universe_col="in_universe" if "in_universe" in short.columns else None)
+        for name in known:
+            short[name] = np.where(late, fresh[name].to_numpy(dtype=float), short[name].to_numpy(dtype=float))
+    other = [name for name in styles if name not in STYLE_CHARACTERISTICS]
+    if other and hide > 0:
+        short.loc[late & (position - first < hide), other] = np.nan
+    return short
+
+
+def paired_difference(difference: np.ndarray, count: np.ndarray, lags: int = 10) -> Tuple[float, float]:
+    """
+    Mean difference in loss per stock-day and its t-statistic. `difference` and `count` hold, date by date, the
+    sum of the differences over the stocks scored that day and their number. The standard error is that of the
+    ratio of the two sums, with a Newey-West variance over `lags` dates: stocks hit by the same day, and forecasts
+    that differ for weeks on end, are not independent evidence.
+    """
+    total = float(count.sum())
+    if total <= 0.0:
+        return np.nan, np.nan
+    mean = float(difference.sum()) / total
+    u = difference - mean * count
+    variance = float(u @ u)
+    for k in range(1, min(lags, len(u) - 1) + 1):
+        variance += 2.0 * (1.0 - k / (lags + 1.0)) * float(u[k:] @ u[:-k])
+    return mean, (mean * total / float(np.sqrt(variance)) if variance > 0.0 else np.nan)
+
+
+def _losses(next_return: np.ndarray, variance: np.ndarray, where: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """QLIKE and squared standardized return of the stock-days `where` the next return and the forecast exist."""
+    ok = where & np.isfinite(next_return) & np.isfinite(variance) & (variance > 0.0)
+    safe = np.where(ok, variance, 1.0)
+    z2 = np.where(ok, next_return, 0.0) ** 2 / safe
+    return z2 + np.where(ok, np.log(safe), 0.0), z2, ok
+
+
+def _next(values: np.ndarray) -> np.ndarray:
+    out = np.full(values.shape, np.nan)
+    out[:-1] = values[1:]
+    return out
+
+
+def _young_forecasts(model: FactorRiskModel, columns: Sequence[Any], dates: pd.DatetimeIndex, start: int,
+                     limit: int) -> Dict[str, np.ndarray]:
+    """What a model says about the stocks `columns` from the date at position `start`, while they have had fewer
+    than `limit` specific returns: `specific` and `total` variances (dates x stocks), the specific return of the
+    next bar, the number of returns so far and the exposures to the style factors (dates x stocks x styles)."""
+    residual = model.specific_returns_.reindex(index=dates, columns=columns)
+    specific = model.specific_variances().reindex(index=dates, columns=columns).to_numpy(dtype=float)
+    age = residual.notna().cumsum().to_numpy()
+    styles = list(model.factor_groups_["style"])
+    total = np.full(specific.shape, np.nan)
+    exposures = np.full(specific.shape + (len(styles),), np.nan, dtype=np.float32)
+    names = pd.Index(columns)
+    for t in range(start, len(dates)):
+        now = np.flatnonzero(np.isfinite(specific[t]) & (age[t] < limit))
+        if len(now) == 0:
+            continue
+        B = model.exposures(dates[t], list(names[now]), on_missing="drop")
+        at = names.get_indexer(B.index)
+        exposures[t, at] = B[styles].to_numpy(dtype=float)
+        try:
+            F = model.factor_covariance(dates[t]).to_numpy(dtype=float)
+        except ValueError:                          # before the model's first factor covariance
+            continue
+        b = B.to_numpy(dtype=float)
+        total[t, at] = np.einsum("ik,kl,il->i", b, F, b) + specific[t, at]
+    return {"specific": specific, "total": total, "next_specific": _next(residual.to_numpy(dtype=float)), "age": age,
+            "exposures": exposures}
+
+
+def _wide(values: pd.Series, dates: pd.DatetimeIndex, columns: Sequence[Any]) -> pd.DataFrame:
+    if len(values) == 0 or len(columns) == 0:
+        return pd.DataFrame(np.nan, index=dates, columns=list(columns))
+    return values.unstack().reindex(index=dates, columns=list(columns))
+
+
+def _late_group(job: int) -> Tuple[int, Dict[str, Any]]:
+    """Fit the sets on the panel with one group of stocks listed late (job `-1`: on the complete panel; else group
+    `job % groups` of the draw `job // groups`) and score what they forecast for the stocks with a short history.
+    Sums by date, for `short_histories` to pool."""
+    s = _SHARED
+    whole, dates, bins, sets, styles = s["whole"], s["dates"], s["bins"], s["sets"], s["styles"]
+    baseline, limit, start = next(iter(sets)), int(bins[-1]), int(dates.searchsorted(s["first"]))
+    labels = [f"{low}-{high - 1}" for low, high in zip(bins[:-1], bins[1:])]
+    complete = job < 0
+    listings = None if complete else s["listings"][job // s["groups"]]
+    columns = [] if complete else list(listings.index[listings["group"] == job % s["groups"]])
+    scored = np.zeros(len(dates), dtype=bool)
+    scored[start:] = True
+    out: Dict[str, Any] = {"sums": {}, "explained": {}, "distance": {}, "mature": {}, "own_target": [], "stocks": 0}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        if complete:
+            # no stock is listed late: the young ones are those that entered the panel after the first forecast
+            panel = s["panel"]
+            seen = whole.specific_returns_.reindex(index=dates).notna().to_numpy(dtype=bool)
+            columns = list(whole.assets_[seen.any(axis=0) & ~seen[: start + 1].any(axis=0)])
+        else:
+            panel = listed_late(s["panel"], listings.loc[columns, "cut"], styles, s["hide"])
+        mine = panel[panel.index.get_level_values(1).isin(columns)]
+        here = _wide(pd.Series(1.0, index=mine.index), dates, columns).notna().to_numpy(dtype=bool)
+        member = here
+        if "in_universe" in mine.columns:
+            member = _wide(mine["in_universe"].astype(float), dates, columns).fillna(0.0).to_numpy(dtype=float) > 0.0
+        next_return = _next(_wide(mine["ret"], dates, columns).to_numpy(dtype=float))
+        where = member & scored[:, None]
+        everyone = None
+        if complete and "in_universe" in panel.columns:
+            everyone = (panel["in_universe"].astype(float).unstack().reindex(index=dates, columns=whole.assets_)
+                        .fillna(0.0).to_numpy() > 0.0)
+        done: Dict[str, Dict[str, np.ndarray]] = {}
+        for name, spec in sets.items():
+            fitted = whole if complete and not spec else FactorRiskModel(**{**s["settings"], **spec}).fit(panel)
+            done[name] = _young_forecasts(fitted, columns, dates, start, limit)
+            if complete:
+                # every stock with a full history: for those nothing should change
+                residual = fitted.specific_returns_.reindex(index=dates, columns=whole.assets_)
+                variance = fitted.specific_variances().reindex(index=dates, columns=whole.assets_).to_numpy(dtype=float)
+                old = (residual.notna().cumsum().to_numpy() >= limit) & scored[:, None]
+                if everyone is not None:
+                    old &= everyone
+                q, z2, ok = _losses(_next(residual.to_numpy(dtype=float)), variance, old)
+                out["mature"][name] = {"q": q.sum(axis=1), "z2": z2.sum(axis=1), "n": ok.sum(axis=1)}
+            del fitted
+        age = done[baseline]["age"]
+        for risk in ("specific", "total"):
+            target = {name: (f["next_specific"] if risk == "specific" else next_return) for name, f in done.items()}
+            q0, _, ok0 = _losses(target[baseline], done[baseline][risk], where)
+            if risk == "specific":
+                out["stocks"] = int((ok0 & (age < limit)).any(axis=0).sum())
+            for name, f in done.items():
+                q, z2, ok = _losses(target[name], f[risk], where)
+                # a difference in loss needs one target: a model with other exposures has specific returns of its own
+                same = risk == "total" or np.array_equal(target[name], target[baseline], equal_nan=True)
+                if not same:
+                    out["own_target"].append(name)
+                for label, low, high in zip(labels, bins[:-1], bins[1:]):
+                    m = ok & ok0 & (age >= low) & (age < high)
+                    out["sums"][(risk, name, label)] = {
+                        "d": np.where(m, q - q0, 0.0).sum(axis=1) if same else None, "n": m.sum(axis=1),
+                        "z2": float(np.where(m, z2, 0.0).sum()), "q": float(np.where(m, q, 0.0).sum())}
+        if not complete:
+            # the same stock-days with the whole history: specific returns and exposures on the complete panel
+            truth = _young_forecasts(whole, columns, dates, start, np.iinfo(np.int32).max)
+            missing = np.stack([_wide(mine[c], dates, columns).isna().to_numpy(dtype=bool) for c in styles], axis=2)
+            missing &= (here & where)[:, :, None]
+            for name, f in done.items():
+                both = where & np.isfinite(f["next_specific"]) & np.isfinite(truth["next_specific"])
+                for label, low, high in zip(labels, bins[:-1], bins[1:]):
+                    m = both & (age >= low) & (age < high)
+                    out["explained"][(name, label)] = (float((np.where(m, f["next_specific"], 0.0) ** 2).sum()),
+                                                       float((np.where(m, truth["next_specific"], 0.0) ** 2).sum()))
+                gap = f["exposures"].astype(float) - truth["exposures"].astype(float)
+                m = missing & np.isfinite(gap)
+                out["distance"][name] = ((np.where(m, gap, 0.0) ** 2).sum(axis=(0, 1)),
+                                         (np.where(m, truth["exposures"].astype(float), 0.0) ** 2).sum(axis=(0, 1)),
+                                         m.sum(axis=(0, 1)))
+    return job, out
+
+
+def short_histories(panel: pd.DataFrame, styles: Sequence[str], first: Any = None,
+                    sets: Mapping[str, Mapping[str, Any]] = SHORT_HISTORY_SETS, bins: Sequence[int] = HISTORY_BINS,
+                    groups: int = LATE_GROUPS, repeats: int = LATE_REPEATS, edge: int = ANN, hide: int = 60, seed: int = 11,
+                    lags: int = 10, processes: int = 1) -> pd.DataFrame:
+    """
+    What the model forecasts for a stock it has hardly seen, tested on stocks whose history is known.
+
+    An index has few new listings, so every stock with three times `edge` rows is listed late (`late_listings`,
+    `listed_late`): in each of `groups` runs a group of stocks loses the start of its history up to a random date,
+    and each entry of `sets` (arguments of `FactorRiskModel` that replace the defaults; the first one is the
+    baseline) is fitted on the shortened panel. That is done `repeats` times, with other groups and dates each
+    time, because the first returns of some hundred listings are few stock-days and depend on the dates drawn.
+    The forecasts from `first` on for the stock-days of the estimation universe are scored by the number of
+    specific returns the stock has had, in the groups `bins`, against the next bar: the stock's specific variance
+    against its specific return (`specific`), and the factor risk of its exposures plus its specific variance
+    against its return (`total`). One more run, on the complete panel, scores the stocks that entered the panel
+    after `first` on their own (`new listings`).
+
+    Returns a frame indexed by `(sample, risk, model, returns)` with `n_obs` (stock-days), `bias`, `qlike` and,
+    against the baseline on the same stock-days, `qlike_diff` and `qlike_t` (`paired_difference` with `lags`).
+    A set that changes the exposures has specific returns of its own, and no difference in loss for the specific
+    risk: only the total risk is one target for all. `n_obs` counts a stock-day once for every draw it is scored
+    in. `.attrs`: `explained`, by model and number of returns, the
+    squared specific returns of the stocks listed late over those of the same stock-days with the whole history
+    (above 1: risk of the factors is left in them); `distance`, by model and style, the mean squared distance of
+    the exposure the model uses for a missing characteristic to the exposure the stock has with its whole
+    history, as a share of that of zero; `mature`, the specific risk of the stocks with a full history, which
+    should not change; `n_stocks`: the stocks that can be listed late (`eligible`), the late listings with a
+    scored stock-day over all draws (`listed late`) and the stocks new on their own (`new listings`);
+    `own_target`, the sets with specific returns of their own.
+    """
+    bins = [int(b) for b in bins]
+    groups, repeats = int(groups), int(repeats)
+    if groups < 1 or repeats < 1 or len(bins) < 2:
+        raise ValueError("short_histories needs at least one group of late listings, one draw of them and two bin edges.")
+    dates = panel.index.get_level_values(0).unique().sort_values()
+    first = pd.Timestamp(first) if first is not None else dates[edge]
+    listings = [late_listings(panel, groups, edge, seed + draw) for draw in range(repeats)]
+    settings = factor_settings(panel, styles)
+    baseline = next(iter(sets))
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        whole = FactorRiskModel(**settings).fit(panel)          # the complete panel: every stock with its whole history
+    _SHARED.update(panel=panel, styles=list(styles), settings=settings, sets={name: dict(spec) for name, spec in sets.items()},
+                   listings=listings, groups=groups, whole=whole, dates=dates, first=first, bins=bins, hide=hide)
+    try:
+        finished = dict(_run(_late_group, [-1, *range(groups * repeats)], processes))
+    finally:
+        _SHARED.clear()
+    labels = [f"{low}-{high - 1}" for low, high in zip(bins[:-1], bins[1:])]
+    late = [finished[job] for job in range(groups * repeats)]
+    rows: Dict[tuple, Dict[str, float]] = {}
+    for sample, runs in (("listed late", late), ("new listings", [finished[-1]])):
+        for risk in ("specific", "total"):
+            for name in sets:
+                for label in labels:
+                    parts = [run["sums"][(risk, name, label)] for run in runs]
+                    n = sum(part["n"] for part in parts)
+                    total = float(n.sum())
+                    if total == 0.0:
+                        continue
+                    row = {"n_obs": total, "bias": float(np.sqrt(sum(part["z2"] for part in parts) / total)),
+                           "qlike": sum(part["q"] for part in parts) / total, "qlike_diff": np.nan, "qlike_t": np.nan}
+                    if name != baseline and all(part["d"] is not None for part in parts):
+                        row["qlike_diff"], row["qlike_t"] = paired_difference(sum(part["d"] for part in parts), n, lags)
+                    rows[(sample, risk, name, label)] = row
+    out = pd.DataFrame.from_dict(rows, orient="index", columns=["n_obs", "bias", "qlike", "qlike_diff", "qlike_t"])
+    out.index = pd.MultiIndex.from_tuples(list(rows), names=["sample", "risk", "model", "returns"])
+
+    explained = pd.DataFrame(np.nan, index=list(sets), columns=labels)
+    distance = pd.DataFrame(np.nan, index=list(sets), columns=list(styles))
+    for name in sets:
+        for label in labels:
+            short, full = (sum(run["explained"][(name, label)][k] for run in late) for k in (0, 1))
+            if full > 0.0:
+                explained.loc[name, label] = short / full
+        gap, size, count = (sum(run["distance"][name][k] for run in late) for k in (0, 1, 2))
+        distance.loc[name] = np.where((count > 0) & (size > 0.0), gap / np.where(size > 0.0, size, 1.0), np.nan)
+    mature = pd.DataFrame(np.nan, index=list(sets), columns=["n_obs", "bias", "qlike_diff", "qlike_t"])
+    reference = finished[-1]["mature"][baseline]
+    for name in sets:
+        mine = finished[-1]["mature"][name]
+        n = float(mine["n"].sum())
+        if n > 0.0:
+            mature.loc[name, ["n_obs", "bias"]] = n, float(np.sqrt(mine["z2"].sum() / n))
+        if name != baseline and np.array_equal(mine["n"], reference["n"]):
+            mature.loc[name, ["qlike_diff", "qlike_t"]] = paired_difference(mine["q"] - reference["q"], mine["n"].astype(float), lags)
+    out.attrs = {"baseline": baseline, "groups": groups, "repeats": repeats, "edge": int(edge), "bins": bins,
+                 "n_stocks": {"eligible": int(len(listings[0])), "listed late": int(sum(run["stocks"] for run in late)),
+                              "new listings": int(finished[-1]["stocks"])},
+                 "explained": explained, "distance": distance.dropna(axis=1, how="all"), "mature": mature,
+                 "own_target": [name for name in sets if name in late[0]["own_target"]]}
+    return out
+
+
+# ====================================================================================================================
 # Printing and the command line
 # ====================================================================================================================
 def print_survivorship(report: Dict[str, Any], info: Mapping[str, Any]) -> None:
@@ -1521,6 +1909,69 @@ def print_parameter_sets(result: pd.DataFrame) -> None:
         block("Bias statistic", models, [*PARAMETER_TESTS, "min_variance"], periods, bias, 8)
 
 
+def print_short_histories(result: pd.DataFrame) -> None:
+    a = result.attrs
+    baseline, counts, bins = a["baseline"], a["n_stocks"], a["bins"]
+    models = list(a["mature"].index)
+    labels = [f"{low}-{high - 1}" for low, high in zip(bins[:-1], bins[1:])]
+    width = 21
+    times = "once" if a["repeats"] == 1 else f"{a['repeats']} times"
+    say(f"\n6. Short histories. Each of the {counts['eligible']} stocks with {3 * a['edge']} rows and more is listed late {times}, "
+        f"in {a['groups'] * a['repeats']} runs: it loses the")
+    say("   start of its history up to a random date, its characteristics are computed again from what is left and the")
+    say(f"   models are fitted on the shortened panel ({counts['listed late']:,} late listings with a forecast that is scored).")
+    say("   Columns: the returns the stock had had when the forecast was made.")
+    say(f"   A cell: the bias statistic, then the QLIKE less that of the '{baseline}' with the t-statistic of the")
+    say("   difference (by date, Newey-West); negative is better. Cells with fewer than 50 stock-days are left empty.")
+
+    def line(name: str, cells: Iterable[str]) -> None:
+        say(("   " + f"{name:<22s}" + "".join(f"{cell:<{width}s}" for cell in cells)).rstrip())
+
+    def block(title: str, sample: str, risk: str) -> None:
+        part = result.xs((sample, risk), level=("sample", "risk"))
+        say(f"\n   {title}")
+        line("", labels)
+        n_obs = part.xs(baseline, level="model")["n_obs"].reindex(labels)
+        line("stock-days", (f"{int(n):,}" if np.isfinite(n) else "" for n in n_obs))
+        for model in models:
+            cells = []
+            for label in labels:
+                if (model, label) not in part.index or part.loc[(model, label), "n_obs"] < 50:
+                    cells.append("")
+                    continue
+                row = part.loc[(model, label)]
+                cells.append(f"{row['bias']:.2f}" + (f" {row['qlike_diff']:+.3f} ({row['qlike_t']:+.1f})"
+                                                     if np.isfinite(row["qlike_t"]) else ""))
+            line(model, cells)
+
+    own = list(a["own_target"])
+    block("Specific risk of the stocks listed late" + (f" ({', '.join(own)}: other exposures, so specific returns of its\n"
+          "   own and no difference in loss here)" if own else ""), "listed late", "specific")
+    block("Total risk of the same stocks: the factor risk of their exposures plus their specific risk, against their returns",
+          "listed late", "total")
+    say("\n   Squared specific returns of the stocks listed late over those of the same stock-days with the whole history")
+    say("   (above 1: risk of factors the stock has no exposure to yet is left in its specific returns)")
+    line("", labels)
+    for model in [baseline, *own]:
+        line(model, (f"{value:.2f}" if np.isfinite(value) else "" for value in a["explained"].loc[model].reindex(labels)))
+    for model in own:
+        row = a["distance"].loc[model].dropna()
+        if len(row):
+            say(f"   What '{model}' gives a stock for a characteristic it has no value for: mean squared distance to the")
+            say("   exposure the stock has with its whole history, as a share of the distance of zero:")
+            say("   " + ", ".join(f"{name} {value:.2f}" for name, value in row.items()))
+    if "new listings" in result.index.get_level_values("sample"):
+        say(f"\n   The {counts['new listings']} stocks that entered the panel after the first forecast, scored on the complete panel")
+        block("Specific risk", "new listings", "specific")
+        block("Total risk", "new listings", "total")
+    mature = a["mature"]
+    say(f"\n   Stocks with {bins[-1]} returns and more, specific risk on the complete panel "
+        f"({int(mature.loc[baseline, 'n_obs']):,} stock-days): bias statistic")
+    say("   " + ", ".join(f"{model} {row['bias']:.3f}" + (f" (QLIKE {row['qlike_diff']:+.5f}, t {row['qlike_t']:+.1f})"
+                                                           if np.isfinite(row["qlike_t"]) else "")
+                          for model, row in mature.iterrows()))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--offline", action="store_true", help="run on a simulated market (no network, about a minute)")
@@ -1539,6 +1990,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
                         help="run section 5: the parameter values of the USE4 notes, and the market factor without its GARCH "
                              "forecast, against the library's defaults, for one day and one month (about 15 minutes more "
                              "on real prices)")
+    parser.add_argument("--short-histories", action="store_true",
+                        help="run section 6: the forecasts for stocks the model has hardly seen, with every stock listed "
+                             "late four times (about 8 minutes more on real prices)")
     parser.add_argument("--save", default=None, metavar="FILE",
                         help="pickle the scorecard, the survivorship report and the daily backtest frames to FILE")
     parser.add_argument("--backtest-half-lives", type=float, nargs="*", default=None,
@@ -1614,6 +2068,10 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         out["parameter_sets"] = parameter_sets(panel, styles, periods, stress, window=window, first=first,
                                                processes=args.processes)
         print_parameter_sets(out["parameter_sets"])
+    if args.short_histories:
+        out["short_histories"] = short_histories(panel, styles, first=first, edge=window // 2 if args.offline else ANN,
+                                                 repeats=1 if args.offline else LATE_REPEATS, processes=args.processes)
+        print_short_histories(out["short_histories"])
     if args.save:
         with open(args.save, "wb") as handle:
             pickle.dump({key: value for key, value in out.items() if key not in ("panel", "info")}, handle)
