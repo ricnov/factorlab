@@ -161,7 +161,7 @@ def test_synthetic_yahoo_behaves_like_a_live_feed():
 def test_synthetic_statements_follow_yahoo_limits_and_the_filing_date():
     full = SyntheticYahoo(seed=1, today="2024-03-15").Ticker("S001")
     short = SyntheticYahoo(seed=1, today="2024-03-15", statement_history="yahoo").Ticker("S001")
-    assert list(full.quarterly_balance_sheet.index) == ["Ordinary Shares Number", "Stockholders Equity"]
+    assert list(full.quarterly_balance_sheet.index) == ["Ordinary Shares Number", "Stockholders Equity", "Total Assets"]
     assert list(full.income_stmt.index) == ["Net Income", "Total Revenue"]
     assert full.quarterly_income_stmt.shape[1] > 20
     assert short.quarterly_income_stmt.shape[1] == 5 and short.income_stmt.shape[1] == 4

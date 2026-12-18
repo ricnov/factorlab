@@ -99,6 +99,12 @@ def test_the_eurozone_daily_run_on_live_data(tmp_path):
     assert panel.attrs["accounts_converted"] == {"ABI.BR": "USD", "TTE.PA": "USD"}
     latest = panel.xs(panel.index.get_level_values(0).max(), level=0)
     assert 60e9 < latest.loc["TTE.PA", "pit_book_equity"] < 160e9
+    assert 150e9 < latest.loc["TTE.PA", "pit_total_assets"] < 400e9          # about 285 billion dollars, in euro
+    known = latest[["pit_total_assets", "pit_book_equity"]].dropna()
+    assert len(known) >= 10 and (known["pit_total_assets"] > known["pit_book_equity"]).all()
+    # cash dividends per share, on their ex-dates: most of these companies pay at least once a year
+    assert panel["dividends"].notna().all() and (panel["dividends"] >= 0.0).all()
+    assert ((panel["dividends"] > 0.0).groupby(level=1).sum() >= 3).sum() >= 10
     assert 100e9 < latest.loc["ASML.AS", "mkt_cap"] < 900e9 and 20e9 < latest.loc["ENEL.MI", "mkt_cap"] < 200e9
     assert set(panel["country"].unique()) == {"Netherlands", "Germany", "France", "Italy", "Spain", "Finland", "Belgium"}
 
@@ -115,4 +121,13 @@ def test_the_eurozone_daily_run_on_live_data(tmp_path):
     assert warned[0].startswith("Survivor-only universe") and not any("SIMULATED" in text for text in warned)
     page = (report_dir / "latest.html").read_text(encoding="utf-8")
     assert "FactorLab daily signal report: Eurozone" in page and "simulated" not in page.split("<body", 1)[0]
+    # The factor risk model of fourteen stocks in seven countries, and the risk of the report's long-short portfolio
+    risk = out["stage7_risk"]["factor_risk_model"]
+    assert "skipped" not in risk, risk.get("skipped")
+    assert 8 <= risk["structure"]["n_names"] <= 14 and risk["structure"]["n_free_factors"] <= risk["structure"]["max_free_factors"] <= 4
+    assert risk["scorecard"] is None                                          # the daily run does not score the forecasts
+    assert risk["model"].max_stale_bars == 3                                  # a stock keeps its place while its exchange is closed
+    assert report.risk is not None and 0.03 < report.risk["volatility"] < 1.5 and report.risk["date"] <= report.as_of
+    assert abs(sum(report.risk["sources"].values()) - 1.0) < 1e-4
+    assert any(item["kind"] == "risk" for item in report.news) and "Risk of the long-short portfolio" in page
     assert out["data_notes"]["market"] == EUROZONE_LARGE_CAP.key

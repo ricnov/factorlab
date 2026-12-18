@@ -17,16 +17,19 @@ from Yahoo Finance via `yfinance` (zero cryptocurrency data):
   Stage 6 : Leakage-Free ML — PurgedKFold, CPCV, IPCA (Kelly-Pruitt-Su 2019), Random Fourier Features Ridge
             (Kelly-Malamud-Zhou 2024), Feature Selection, Econometrics, PPCA, Ridge, SPCA & Classification
   Stage 7 : Risk Covariance Shrinkage (LW2020, QIS/LIS/GIS LW2022, Gerber GS2), Tail Co-Exceedance,
-            Marchenko-Pastur Denoising, Causal Turbulence & Online Statistical Jump Model Regimes
+            Marchenko-Pastur Denoising, Causal Turbulence & Online Statistical Jump Model Regimes;
+            Structural Factor Risk Model (market, sectors, countries and style factors, as many as the
+            universe can carry): predicted risk by source, one-day forecasts scored against rolling estimators
   Stage 8 : Event-Driven Backtesting (`BacktestEngine` + Causal `month_end` `Rebalancer` + Composite Transaction Costs)
             across 15 FactorLab Optimizer Configurations (incl. CDaR, Black-Litterman & Gerber Min-Vol)
   Stage 9 : Institutional Analytics (`Metrics`, `PSR`, `DSR`, `MinTRL`, `PBO`, Romano-Wolf Stepdown FWER & BHY FDR),
             Euler Risk/Return Attribution & Fama-MacBeth
-  Stage 10: Headless Visualizations: 19 charts (equity curves, drawdowns, rolling Sharpe, return distribution,
+  Stage 10: Headless Visualizations: 20 charts (equity curves, drawdowns, rolling Sharpe, return distribution,
             strategy tear-sheet, IC series and decay, quintile returns, factor evidence, signal heatmap,
-            holdings, risk contributions, clustered correlations, market regime)
+            holdings, risk contributions, clustered correlations, market regime, predicted risk by factor)
   Stage 11: Daily Signal Monitor: every factor tested against realised returns with a multiple-testing
-            correction, today's stock ranking, and what changed since the previous run, as one HTML report
+            correction, today's stock ranking, the predicted risk of its long-short portfolio, and what
+            changed since the previous run, as one HTML report
 
 Usage
 -----
@@ -57,7 +60,7 @@ from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import warnings
 
 import matplotlib
@@ -212,6 +215,7 @@ from factorlab.research import (
     minimum_track_record_length,
     probability_of_backtest_overfitting,
     load_signal_state,
+    long_short_weights,
     previous_summary,
     qis_covariance,
     romano_wolf_stepdown,
@@ -219,7 +223,8 @@ from factorlab.research import (
     tail_dependence_matrix,
     write_signal_report,
 )
-from factorlab.risk import RiskMetrics
+from factorlab.risk import FactorRiskModel, RiskMetrics, RollingCovariance, compare_risk_models, fold_thin_groups
+from factorlab.risk.characteristics import style_characteristics
 from factorlab.strategy import Strategy
 
 # 5. Analytics, Multi-Factor Attribution & Visualization
@@ -395,7 +400,8 @@ def _fetch_single_ticker_pit_fundamentals(
     read_currency: bool = False,
 ) -> Dict[str, Any]:
     """
-    Fetches balance-sheet & income-statement fundamentals from `yfinance` with a +60d filing lag.
+    Fetches balance-sheet & income-statement fundamentals from `yfinance` with a +60d filing lag:
+    shares, book equity, total assets, earnings and revenue.
 
     This is the fallback used when SEC EDGAR is not configured. Two limits apply and both are
     reported by the caller: Yahoo serves only the last four fiscal years and five quarters, and
@@ -407,6 +413,7 @@ def _fetch_single_ticker_pit_fundamentals(
     """
     shares_rows = ("Ordinary Shares Number", "Share Issued", "Common Stock")
     equity_rows = ("Stockholders Equity", "Common Stock Equity", "Total Equity Gross Minority Interest")
+    assets_rows = ("Total Assets",)
     earnings_rows = (
         "Net Income",
         "Net Income Common Stockholders",
@@ -423,7 +430,8 @@ def _fetch_single_ticker_pit_fundamentals(
         inc_q = tk.quarterly_income_stmt
     except Exception:
         empty = pd.Series(np.nan, index=trading_dates, dtype=float)
-        return {"shares": empty, "book_equity": empty, "earnings": empty, "revenue": empty, "currency": None}
+        return {"shares": empty, "book_equity": empty, "total_assets": empty, "earnings": empty, "revenue": empty,
+                "currency": None}
 
     currency = None
     if read_currency:
@@ -442,6 +450,10 @@ def _fetch_single_ticker_pit_fundamentals(
     be_q = _extract_pit_statement_series(bs_q, equity_rows, trading_dates, **lag_q)
     pit_book = be_q.combine_first(be_a)
 
+    ta_a = _extract_pit_statement_series(bs_a, assets_rows, trading_dates, **lag)
+    ta_q = _extract_pit_statement_series(bs_q, assets_rows, trading_dates, **lag_q)
+    pit_assets = ta_q.combine_first(ta_a)
+
     ni_a = _extract_pit_statement_series(inc_a, earnings_rows, trading_dates, **lag)
     ni_q = _extract_pit_statement_series(inc_q, earnings_rows, trading_dates, quarterly_sum_k=4, **lag_q)
     pit_earn = ni_q.combine_first(ni_a)
@@ -453,6 +465,7 @@ def _fetch_single_ticker_pit_fundamentals(
     return {
         "shares": pit_shares,
         "book_equity": pit_book,
+        "total_assets": pit_assets,
         "earnings": pit_earn,
         "revenue": pit_rev,
         "currency": currency,
@@ -473,7 +486,7 @@ def _edgar_pit_fundamentals(
     Market capitalisation is the traded price times the share count of the latest filing, with the
     share count restated only for splits that happened after its own date.
     """
-    fields = ["shares_outstanding", "weighted_shares", "book_equity", "net_income", "revenue"]
+    fields = ["shares_outstanding", "weighted_shares", "book_equity", "total_assets", "net_income", "revenue"]
     fund = edgar.fundamentals(
         list(equities), trading_dates, fields=fields, period_end_for=("shares_outstanding", "weighted_shares")
     )
@@ -496,6 +509,8 @@ def _edgar_pit_fundamentals(
         out[sym] = {
             "mkt_cap": one["mkt_cap"],
             "book_equity": one["book_equity"],
+            # a client that does not serve the field leaves it unknown
+            "total_assets": one["total_assets"] if "total_assets" in one else pd.Series(np.nan, index=trading_dates),
             "earnings": one["net_income"],
             "revenue": one["revenue"],
         }
@@ -536,6 +551,11 @@ def _retry_failed_downloads(
             if key in one.columns:
                 raw[(field, sym)] = one[key].reindex(raw.index)
     return _without_prices()
+
+
+#: Raised whenever Stage 1 adds a column, so that a panel cached without it is downloaded again.
+#: 2: cash dividends and total assets, which the factor risk model's styles are built from.
+PANEL_COLUMNS_VERSION = 2
 
 
 def _cache_is_current(meta_path: Path, request: Dict[str, Any], today: pd.Timestamp) -> bool:
@@ -720,8 +740,8 @@ def fetch_yfinance_equities_and_macro_factors(
         `spy_ret` is the daily return of the market's benchmark fund (SPY in the US).
         `panel.attrs` records the market, the data source, the fundamentals source, the risk-free
         source, the trading calendar and the survivorship audit.
-        No fundamental figure is ever made up: where shares, book equity, earnings or revenue are
-        unknown on a date they are NaN, and the factors built on them are NaN too.
+        No fundamental figure is ever made up: where shares, book equity, total assets, earnings or
+        revenue are unknown on a date they are NaN, and the factors built on them are NaN too.
     """
     if fundamentals not in ("auto", "edgar", "yfinance"):
         raise ValueError("fundamentals must be 'auto', 'edgar' or 'yfinance'.")
@@ -748,6 +768,7 @@ def fetch_yfinance_equities_and_macro_factors(
         "equities": list(equities), "start": pd.Timestamp(start).strftime("%Y-%m-%d"), "end": end,
         "filing_lag_days": annual_lag, "fundamentals": fundamentals_source,
         "source": f"simulated(seed={source.seed})" if simulated else "yahoo",
+        "panel_columns": PANEL_COLUMNS_VERSION,
     }
     if mkt.key != "us":
         request.update({"market": mkt.key, "interim_filing_lag_days": interim_lag, "funds": list(mkt.funds)})
@@ -911,7 +932,7 @@ def fetch_yfinance_equities_and_macro_factors(
                 for sym in incomplete:
                     time.sleep(0.35 * (attempt + 1))
                     retried = _fetch_pit_one(sym)
-                    for fld_k in ("shares", "book_equity", "earnings", "revenue"):
+                    for fld_k in ("shares", "book_equity", "total_assets", "earnings", "revenue"):
                         if not pit_map[sym][fld_k].notna().any() and retried[fld_k].notna().any():
                             pit_map[sym][fld_k] = retried[fld_k]
                     if pit_map[sym].get("currency") is None and retried.get("currency") is not None:
@@ -929,19 +950,19 @@ def fetch_yfinance_equities_and_macro_factors(
             fx_ticker = mkt.fx_tickers.get(currency)
             if fx_ticker and fx_ticker in close_all.columns and close_all[fx_ticker].notna().any():
                 per_unit = close_all[fx_ticker].reindex(trading_dates).ffill()   # units of `currency` per one unit of the market's
-                for key in ("book_equity", "earnings", "revenue"):
+                for key in ("book_equity", "total_assets", "earnings", "revenue"):
                     if key in info:
                         info[key] = info[key] / per_unit.where(per_unit > 0.0)
                 converted[sym] = currency
             else:
-                for key in ("book_equity", "earnings", "revenue"):
+                for key in ("book_equity", "total_assets", "earnings", "revenue"):
                     if key in info:
                         info[key] = info[key] * np.nan
                 not_converted.append(f"{sym} ({currency})")
     if not_converted:
         warnings.warn(
-            f"No exchange rate into {mkt.currency} for the accounts of {not_converted}: their book equity, earnings "
-            f"and revenue are NaN (nothing is substituted).",
+            f"No exchange rate into {mkt.currency} for the accounts of {not_converted}: their book equity, total "
+            f"assets, earnings and revenue are NaN (nothing is substituted).",
             RuntimeWarning,
             stacklevel=2,
         )
@@ -981,6 +1002,8 @@ def fetch_yfinance_equities_and_macro_factors(
         pit_earn = pit_info.get("earnings", nan_series)
         pit_rev = pit_info.get("revenue", nan_series)
         pit_rev = pit_rev.where(pit_rev > 0.0)
+        pit_assets = pit_info.get("total_assets", nan_series)
+        pit_assets = pit_assets.where(pit_assets > 0.0)
         if not mkt_cap.notna().any():
             no_fundamentals.append(sym)
 
@@ -994,6 +1017,7 @@ def fetch_yfinance_equities_and_macro_factors(
                 "close": c_adj.to_numpy(dtype=float),
                 "raw_close": c_raw.to_numpy(dtype=float),
                 "volume": v_s.to_numpy(dtype=float),
+                "dividends": div_s.to_numpy(dtype=float),      # cash per share on its ex-date, on the split basis of raw_close
                 "dividend_yield_bar": div_yield_daily.to_numpy(dtype=float),
                 "div_yield_ttm": div_yield_ttm.to_numpy(dtype=float),
                 "rf_daily": rf_daily.to_numpy(dtype=float),
@@ -1003,6 +1027,7 @@ def fetch_yfinance_equities_and_macro_factors(
                 "pit_book_equity": np.asarray(pit_book, dtype=float),
                 "pit_earnings": np.asarray(pit_earn, dtype=float),
                 "pit_revenue": np.asarray(pit_rev, dtype=float),
+                "pit_total_assets": np.asarray(pit_assets, dtype=float),
             }
         )
         rows.append(df_sym)
@@ -1726,12 +1751,12 @@ def run_learning_and_econometrics_stage(
 # ---------------------------------------------------------------------------
 
 
-def run_risk_and_turbulence_stage(
-    df: pd.DataFrame,
-    eval_start: str,
-    spy_ret: Optional[pd.Series] = None,
-) -> Dict[str, Any]:
-    """Compares condition numbers & OOS GMV vol across 12 covariance estimators + Tail Dependence, Turbulence & Online SJM."""
+def _train_test_returns(df: pd.DataFrame, eval_start: str) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Wide returns on the days every stock traded, and their split at `eval_start` into the part the
+    covariance estimators see and the part their minimum-variance portfolios are held over. A history
+    with fewer than 120 days before `eval_start` is split in the middle.
+    """
     ret_wide = df["ret"].unstack("ticker").dropna(how="any")
     eval_dt = pd.Timestamp(eval_start)
     train_ret = ret_wide.loc[ret_wide.index < eval_dt]
@@ -1739,6 +1764,34 @@ def run_risk_and_turbulence_stage(
     if len(train_ret) < 120:
         mid = len(ret_wide) // 2
         train_ret, test_ret = ret_wide.iloc[:mid], ret_wide.iloc[mid:]
+    return ret_wide, train_ret, test_ret
+
+
+def _covariance_comparison_row(name: str, cov_df: pd.DataFrame, test_ret: pd.DataFrame, hold: bool = True) -> Dict[str, Any]:
+    """
+    One row of the covariance comparison: smallest eigenvalue, condition number and, with `hold`, the
+    annualized volatility over `test_ret` of the minimum-variance portfolio the matrix implies.
+    """
+    mat = 0.5 * (cov_df.to_numpy(dtype=float) + cov_df.to_numpy(dtype=float).T)
+    eigs = np.linalg.eigvalsh(mat)
+    cond_num = float(eigs.max() / max(eigs.min(), 1e-18))
+    if hold:
+        ones = np.ones(mat.shape[0], dtype=float)
+        inv_c = np.linalg.pinv(mat)
+        w_gmv = (inv_c @ ones) / float(ones @ inv_c @ ones)
+        oos_ann_vol = float(np.std(test_ret.to_numpy(dtype=float) @ w_gmv, ddof=1) * np.sqrt(252.0))
+    else:
+        oos_ann_vol = np.nan
+    return {"Estimator": name, "MinEig": float(eigs.min()), "CondNumber": cond_num, "OOS_GMV_AnnVol": oos_ann_vol}
+
+
+def run_risk_and_turbulence_stage(
+    df: pd.DataFrame,
+    eval_start: str,
+    spy_ret: Optional[pd.Series] = None,
+) -> Dict[str, Any]:
+    """Compares condition numbers & OOS GMV vol across 12 covariance estimators + Tail Dependence, Turbulence & Online SJM."""
+    ret_wide, train_ret, test_ret = _train_test_returns(df, eval_start)
 
     estimators: Dict[str, pd.DataFrame] = {
         "SampleCov": RiskMetrics.covariance(train_ret),
@@ -1755,20 +1808,7 @@ def run_risk_and_turbulence_stage(
         "Gerber_GS2": RiskMetrics.gerber_covariance(train_ret, threshold=0.5, variant="gs2"),
     }
 
-    rows = []
-    ones = np.ones(train_ret.shape[1], dtype=float)
-    for name, cov_df in estimators.items():
-        mat = 0.5 * (cov_df.to_numpy(dtype=float) + cov_df.to_numpy(dtype=float).T)
-        eigs = np.linalg.eigvalsh(mat)
-        cond_num = float(eigs.max() / max(eigs.min(), 1e-18))
-        if name != "MP_Detoned":
-            inv_c = np.linalg.pinv(mat)
-            w_gmv = (inv_c @ ones) / float(ones @ inv_c @ ones)
-            oos_ann_vol = float(np.std(test_ret.to_numpy(dtype=float) @ w_gmv, ddof=1) * np.sqrt(252.0))
-        else:
-            oos_ann_vol = np.nan
-        rows.append({"Estimator": name, "MinEig": float(eigs.min()), "CondNumber": cond_num, "OOS_GMV_AnnVol": oos_ann_vol})
-
+    rows = [_covariance_comparison_row(name, cov_df, test_ret, hold=name != "MP_Detoned") for name, cov_df in estimators.items()]
     cov_comparison = pd.DataFrame(rows).set_index("Estimator")
 
     # Pairwise lower-tail crash co-exceedance matrix (q = 10%)
@@ -1801,6 +1841,396 @@ def run_risk_and_turbulence_stage(
         "sjm_online_regimes": sjm_online.dropna(),
         "qis_correlation": qis_corr,
     }
+
+
+# ---------------------------------------------------------------------------
+# Stage 7 (continued): Structural Factor Risk Model: Market, Sectors, Countries & Style Factors
+# ---------------------------------------------------------------------------
+
+#: Style factors of the risk model in the order in which they are given a place while the universe has
+#: room for one more factor: how often the return of each was significant on S&P 500 stocks from 2016 to
+#: 2026 with all fifteen in the model (README, section 5.7). `run_factor_risk_model_stage` skips those the
+#: data do not cover and those whose exposures do not last a month (the 21-day reversal).
+RISK_STYLE_PRIORITY: Tuple[str, ...] = (
+    "beta", "momentum", "size", "reversal", "leverage", "long_term_reversal", "residual_volatility", "liquidity",
+    "dividend_yield", "book_to_price", "nonlinear_beta", "growth", "profitability", "earnings_yield", "nonlinear_size",
+)
+
+#: The groups of factors of the risk model, as they are named in the tables and in the daily report.
+RISK_GROUP_LABELS: Dict[str, str] = {
+    "market": "Market", "industry": "Sectors", "country": "Countries", "style": "Styles", "specific": "Stock-specific",
+}
+
+_RISK_PANEL_COLUMNS = (
+    "close", "ret", "mkt_cap", "raw_close", "volume", "dividends", "pit_book_equity", "pit_earnings", "pit_revenue",
+    "pit_total_assets", "sector", "country",
+)
+
+
+def style_stability(styles: pd.DataFrame, step: int = 21, until: Optional[pd.Timestamp] = None) -> pd.Series:
+    """
+    How long a style characteristic lasts: the rank correlation across stocks between its values and its
+    values `step` bars earlier, averaged over the dates up to `until`. The Barra USE4 notes (section 2.1)
+    want a factor's exposures a month apart to correlate above 0.90 and call a factor below 0.80 too
+    unstable to be used; a 21-day reversal is close to zero by construction.
+    """
+    out: Dict[str, float] = {}
+    for name in styles.columns:
+        wide = styles[name].unstack()
+        if until is not None:
+            wide = wide.loc[:until]
+        ranks = wide.rank(axis=1)
+        lasting = ranks.corrwith(ranks.shift(int(step)), axis=1)
+        out[name] = float(lasting.mean()) if lasting.notna().any() else np.nan
+    return pd.Series(out, dtype=float)
+
+
+def run_factor_risk_model_stage(
+    df: pd.DataFrame,
+    eval_start: str,
+    styles: Optional[Sequence[str]] = None,
+    min_group_names: int = 5,
+    names_per_factor: float = 3.0,
+    min_stability: float = 0.80,
+    score: str = "composite_alpha",
+    quantile: float = 0.2,
+    scorecard: bool = True,
+    holiday_bars: int = 0,
+) -> Dict[str, Any]:
+    """
+    Fits the structural factor risk model (`factorlab.risk.FactorRiskModel`) on the panel and reads the risk
+    of the universe and of the signal's long-short portfolio off it.
+
+    The factors are the market, the sectors, the countries when the stocks come from several, and style
+    factors built by `factorlab.risk.characteristics.style_characteristics` from the panel's own columns.
+    A factor return is estimated from one day's cross-section of stocks, so the universe sets how many
+    factors there can be:
+
+    * a sector or a country is a factor of its own when it has `min_group_names` stocks; the others are
+      pooled in "Other" (`factorlab.risk.fold_thin_groups`), and a group in which a single label is left is
+      not used, because that factor would repeat the market;
+    * the regression gets one free parameter per `names_per_factor` stocks. The market and the groups come
+      first; what is left goes to the styles in the order of `RISK_STYLE_PRIORITY`. Twenty stocks carry the
+      market and five styles; fifty stocks in a few countries carry about four sectors, five countries and
+      eight styles;
+    * a style is a candidate when it is known for four stocks in five, both at the split date and on the
+      latest date, and when its values a month apart correlate above `min_stability` across stocks
+      (`style_stability`). The second rule leaves the 21-day reversal out: its exposures turn over within
+      the month, and in a universe this small its factor return is mostly noise.
+
+    Parameters
+    ----------
+    styles : sequence of str, optional
+        Style factors to use instead of that choice (names of `factorlab.risk.characteristics.STYLE_CHARACTERISTICS`).
+    score, quantile : str, float
+        The column the stocks are ranked on, and the share of names on each side of the long-short portfolio
+        whose risk is decomposed: the two groups of the daily signal report (`factorlab.research.long_short_weights`).
+    scorecard : bool
+        Also score the one-day forecasts after `eval_start` against two rolling estimators of the same
+        returns (`factorlab.risk.compare_risk_models`). The daily run skips it.
+    holiday_bars : int
+        For a market spread over several exchanges: the number of bars for which a stock without a bar
+        (its exchange was closed while the others traded) keeps its place in the model, with its latest
+        exposures and specific risk (`FactorRiskModel(max_stale_bars=...)`). The model then has a forecast
+        for every stock on such a day, and the yearly count of the stocks of each sector and country reads
+        a stock's latest bar within that span. 0, the default, for a market with one calendar.
+
+    Returns
+    -------
+    dict with `model`, `structure` (what was chosen and why), `factors` (one row per factor), `exposure_diagnostics`,
+    `risk_decomposition` (predicted volatility and its sources for each portfolio, on the latest date),
+    `risk_by_factor` (the same shares of variance factor by factor, one column per portfolio),
+    `covariance_row` (the model's row for the covariance comparison of Stage 7), `scorecard` and
+    `signal_weights` (the long-short portfolio by date). `{"skipped": reason}` when the universe is too
+    small or the history too short for a model. `structure["notes"]` holds what the model remarked on while
+    it was fitted (for example the dates on which too few stocks had a capitalization for a regression).
+    """
+    if float(names_per_factor) < 2.0:
+        raise ValueError("names_per_factor must be at least 2: a regression needs more stocks than parameters.")
+    if int(holiday_bars) < 0:
+        raise ValueError("holiday_bars must be 0 or more.")
+    work = df[[c for c in _RISK_PANEL_COLUMNS if c in df.columns]].copy()
+    if "ret" not in work.columns:
+        raise ValueError("The panel has no 'ret' column; Stage 2 computes it.")
+    if {"raw_close", "volume"} <= set(work.columns):
+        work["dollar_volume"] = work["raw_close"] * work["volume"]
+    priced = work["ret"].notna()
+    traded = priced.groupby(level=0).any()
+    dates = traded.index[traded.to_numpy()].sort_values()       # the days with a return; the latest one is "today"
+    if len(dates) == 0:
+        return {"skipped": "The panel has no return yet."}
+    last_day = dates[-1]
+    recent = work.index.get_level_values(0) >= dates[-min(len(dates), 252)]
+
+    def latest_bar(frame: pd.DataFrame) -> pd.DataFrame:
+        # Today's row of each stock, or its latest one while its exchange is closed (at most `holiday_bars` bars back)
+        lately = frame.loc[frame.index.get_level_values(0) >= dates[-min(len(dates), int(holiday_bars) + 1)]]
+        return lately.groupby(level=1).tail(1).droplevel(0)
+
+    # The stocks a day's regression can use: those with a return and, when capitalizations are known, a capitalization
+    has_cap = work["mkt_cap"] > 0.0 if "mkt_cap" in work.columns else pd.Series(False, index=work.index)
+    use_cap = bool((priced & has_cap)[recent].sum() >= 0.5 * priced[recent].sum())
+    estimated = (priced & has_cap) if use_cap else priced
+    per_day = estimated[recent].groupby(level=0).sum()
+    n_names = int(per_day.median()) if len(per_day) else 0
+    max_params = int(n_names // float(names_per_factor))
+    if max_params < 2:
+        return {"skipped": f"{n_names} stocks are too few for a factor risk model: at {names_per_factor:g} stocks per "
+                           f"factor they carry no factor besides the market."}
+
+    # Sectors and countries with enough stocks become factors; thin ones are pooled, point in time
+    group_cols: Dict[str, str] = {}
+    groups: Dict[str, Dict[str, Any]] = {}
+    left_out: Dict[str, str] = {}
+    for kind, col, rest in (("industry", "sector", "Other sectors"), ("country", "country", "Other countries")):
+        if col not in work.columns or work[col].nunique(dropna=True) < 2:
+            continue
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)      # a single label left over is handled just below
+            folded = fold_thin_groups(work, col, min_names=int(min_group_names), other=rest, lookback_bars=int(holiday_bars) + 1)
+        labels = sorted(str(v) for v in folded.dropna().unique())
+        if len(labels) < 2:
+            left_out[RISK_GROUP_LABELS[kind].lower()] = f"no {col} has {int(min_group_names)} stocks"
+            continue
+        today = latest_bar(pd.DataFrame({"own": work[col], "factor": folded}).dropna())
+        counts = today["factor"].value_counts()
+        pooled = sorted(str(v) for v in today.loc[today["own"].astype(str) != today["factor"].astype(str), "own"].unique())
+        work[f"risk_{col}"] = folded
+        group_cols[kind] = f"risk_{col}"
+        groups[kind] = {"labels": labels, "names": {str(k): int(v) for k, v in counts.items()}, "pooled": pooled}
+
+    def group_params() -> int:
+        # the factor returns of a group sum to zero against the market, so a group of n labels has n - 1 free ones
+        return 1 + sum(len(g["labels"]) - 1 for g in groups.values())
+
+    for kind in ("country", "industry"):
+        if kind in groups and group_params() > max_params:
+            left_out[RISK_GROUP_LABELS[kind].lower()] = f"{n_names} stocks leave no room for {len(groups[kind]['labels'])} more factors"
+            work = work.drop(columns=group_cols.pop(kind))
+            del groups[kind]
+
+    # Style characteristics from the panel's own columns; only those the data covers are candidates
+    available = style_characteristics(
+        work, price_col="close", return_col="ret", cap_col="mkt_cap", dollar_volume_col="dollar_volume",
+        book_col="pit_book_equity", earnings_col="pit_earnings", sales_col="pit_revenue", assets_col="pit_total_assets",
+        dividend_col="dividends", raw_price_col="raw_close",
+    )
+    ret_wide, train_ret, test_ret = _train_test_returns(df, eval_start)
+    split_day = train_ret.index[-1] if len(train_ret) else dates[len(dates) // 2]
+    cover = available.notna().groupby(level=0).mean()
+    known = cover.loc[[split_day, last_day]].min()
+    lasting = style_stability(available, until=split_day)
+    stable = lasting >= float(min_stability)
+    room = max(0, max_params - group_params())
+    if styles is not None:
+        chosen = [str(name) for name in styles]
+        unknown = [name for name in chosen if name not in available.columns]
+        if unknown:
+            raise ValueError(f"The panel cannot give the style(s) {unknown}. Available: {list(available.columns)}.")
+    else:
+        chosen = [name for name in RISK_STYLE_PRIORITY if name in available.columns and known[name] >= 0.8 and stable[name]][:room]
+    for name in RISK_STYLE_PRIORITY:
+        if name in chosen:
+            continue
+        if name not in available.columns:
+            left_out[name] = "the panel lacks the columns it is built from"
+        elif styles is not None:
+            left_out[name] = "not among the styles asked for"
+        elif known[name] < 0.8:
+            when = split_day if cover.loc[split_day, name] < 0.8 else last_day
+            left_out[name] = f"known for {cover.loc[when, name]:.0%} of the stocks on {when:%Y-%m-%d}"
+        elif not np.isfinite(lasting[name]):
+            left_out[name] = f"too little history before {split_day:%Y-%m-%d} to tell whether its values last a month"
+        elif not stable[name]:
+            left_out[name] = (f"unstable: its values a month apart correlate {round(float(lasting[name]), 2) + 0.0:.2f} "
+                              f"across stocks, below {float(min_stability):.2f}")
+        else:
+            left_out[name] = f"no room: {n_names} stocks carry {max_params} free factors"
+
+    n_params = group_params() + len(chosen)
+    min_assets = max(2, min(n_names, int(np.ceil(2.5 * n_params))))
+    panel = work.join(available[chosen])
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", RuntimeWarning)      # the model's remarks go into the stage's notes
+            model = FactorRiskModel(
+                style_factors=chosen, industry_col=group_cols.get("industry"), country_col=group_cols.get("country"),
+                weight_col="mkt_cap" if use_cap else None, return_col="ret", min_assets=min_assets,
+                max_stale_bars=int(holiday_bars),
+            ).fit(panel)
+        first_day = model.first_date()
+    except ValueError as err:
+        return {"skipped": f"No factor risk model could be fitted. {err}"}
+    notes = []
+    for item in caught:
+        if issubclass(item.category, RuntimeWarning):
+            notes.append(str(item.message).replace("FactorRiskModel: ", ""))
+        else:
+            warnings.warn_explicit(item.message, item.category, item.filename, item.lineno)
+    ann = float(model.ann_factor)
+
+    factors = model.summary()
+    factors["predicted_vol"] = np.sqrt(np.clip(np.diag(model.factor_covariance(last_day).to_numpy(dtype=float)), 0.0, None) * ann)
+    diagnostics = model.exposure_diagnostics() if chosen else pd.DataFrame()
+
+    # Predicted risk on the latest date, and where it comes from. A stock whose exchange is closed that day
+    # stays in the universe with its latest bar, as it stays in the model.
+    here = latest_bar(panel.loc[panel["ret"].notna()])
+    held = here.index
+    portfolios: Dict[str, pd.Series] = {"Equal-weighted universe": pd.Series(1.0 / len(held), index=held)}
+    if use_cap:
+        caps = here.loc[held, "mkt_cap"]
+        caps = caps[caps > 0.0]
+        portfolios["Cap-weighted universe"] = caps / caps.sum()
+    signal_weights = pd.DataFrame()
+    if score in df.columns:
+        scores = df[score]
+        if int(holiday_bars) > 0:                                # the two groups of the daily report on such a day
+            scores = carry_scores_over_closed_exchanges(df[[score]], [score], limit=int(holiday_bars))[0][score]
+        by_day = {day: long_short_weights(values.droplevel(0), quantile) for day, values in scores.groupby(level=0)}
+        signal_weights = pd.DataFrame({day: w for day, w in by_day.items() if len(w)}).T.sort_index().fillna(0.0)
+        if last_day in signal_weights.index:
+            latest = signal_weights.loc[last_day]
+            portfolios[f"Long-short on {score}"] = latest[latest != 0.0]
+    rows, by_factor = {}, {}
+    for name, weights in portfolios.items():
+        try:
+            split = model.decompose(weights, last_day)
+        except (ValueError, KeyError):
+            continue                                             # no forecast for these stocks on that date
+        shares = split["group_contribution"]
+        rows[name] = {
+            "predicted_vol": split["total_vol"],
+            **{RISK_GROUP_LABELS[key]: float(shares.get(key, 0.0)) for key in RISK_GROUP_LABELS if key in shares.index or key == "specific"},
+            "largest_factor": str(split["factor_contribution"].abs().idxmax()),
+            "n_names": int(len(weights)) - len(split["uncovered"]),
+        }
+        by_factor[name] = pd.concat([split["factor_contribution"], pd.Series({RISK_GROUP_LABELS["specific"]: split["specific_share"]})])
+    decomposition = pd.DataFrame(rows).T
+    risk_by_factor = pd.DataFrame(by_factor)
+
+    # The model's row for the covariance comparison of Stage 7: same split, same minimum-variance test
+    covariance_row = None
+    if len(train_ret) and len(test_ret) and split_day >= first_day:
+        cov = model.covariance(split_day, list(train_ret.columns), on_missing="drop")
+        if cov.shape[0] == train_ret.shape[1]:
+            covariance_row = _covariance_comparison_row("FactorRiskModel", cov.reindex(index=train_ret.columns, columns=train_ret.columns), test_ret)
+
+    # One-day forecasts after the split, against two rolling estimators of the same returns
+    card = None
+    if scorecard:
+        ret_all = df["ret"].unstack("ticker")
+        window = int(min(252, max(60, len(train_ret))))
+        rolling = {"min_periods": int(0.9 * window)}             # a stock whose exchange was closed on a few days still counts
+        rivals = {
+            "FactorRiskModel": model,
+            f"LedoitWolf({window}d)": RollingCovariance(ret_all, "ledoit_wolf", window=window, **rolling),
+            f"SampleCov({window}d)": RollingCovariance(ret_all, "covariance", window=window, **rolling),
+        }
+        tests = {"signal_long_short": signal_weights} if len(signal_weights) else None
+        try:
+            card = compare_risk_models(
+                rivals, ret_all, start=max(split_day, first_day), portfolios=tests, n_random=100,
+                caps=df["mkt_cap"].unstack("ticker") if use_cap else None,
+                min_assets=max(3, min(10, n_names // 2)), eigenfactors=False,
+            )
+        except ValueError:
+            card = None                                          # no date after the split could be scored
+
+    structure = {
+        "n_names": n_names,
+        "max_free_factors": max_params,
+        "n_factors": len(model.factors_),
+        "n_free_factors": n_params,
+        "min_assets": min_assets,
+        "regression_weights": "square root of the capitalization" if use_cap else "equal (no capitalization known)",
+        "groups": groups,
+        "styles": list(chosen),
+        "style_stability": {name: float(lasting[name]) for name in available.columns if np.isfinite(lasting[name])},
+        "left_out": left_out,
+        "notes": notes,
+        "first_date": first_day,
+        "split_date": split_day,
+        "as_of": last_day,
+    }
+    return {
+        "model": model,
+        "structure": structure,
+        "factors": factors,
+        "exposure_diagnostics": diagnostics,
+        "risk_decomposition": decomposition,
+        "risk_by_factor": risk_by_factor,
+        "covariance_row": covariance_row,
+        "scorecard": card,
+        "signal_weights": signal_weights,
+    }
+
+
+def _risk_model_factors(info: Dict[str, Any]) -> str:
+    """The factors of the fitted model in a few words: "market, 4 sectors, 5 countries, 8 styles"."""
+    groups = info["groups"]
+    parts = ["market"]
+    parts += [f"{len(groups[kind]['labels'])} {RISK_GROUP_LABELS[kind].lower()}" for kind in ("industry", "country") if kind in groups]
+    parts += [f"{len(info['styles'])} style{'s' if len(info['styles']) != 1 else ''}"] if info["styles"] else []
+    return ", ".join(parts)
+
+
+def describe_factor_risk_model(risk: Dict[str, Any], indent: str = "          ") -> List[str]:
+    """The factor risk model of `run_factor_risk_model_stage` as lines of text, for the console."""
+    if "skipped" in risk:
+        return [f"{indent}Factor risk model: not fitted. {risk['skipped']}"]
+    info, lines = risk["structure"], []
+    groups = info["groups"]
+    lines.append(
+        f"{indent}Structural Factor Risk Model: {info['n_factors']} factors for {info['n_names']} stocks ({_risk_model_factors(info)}); "
+        f"forecasts from {info['first_date']:%Y-%m-%d}; regression weights: {info['regression_weights']}"
+    )
+    for kind in ("industry", "country"):
+        if kind not in groups:
+            continue
+        group = groups[kind]
+        shown = []
+        for label in group["labels"]:
+            pooled = f": {', '.join(group['pooled'])}" if label.startswith("Other ") and group["pooled"] else ""
+            shown.append(f"{label} ({group['names'].get(label, 0)}{pooled})")
+        lines.append(f"{indent}  {RISK_GROUP_LABELS[kind]:<9}: " + ", ".join(shown))
+    if info["styles"]:
+        lines.append(f"{indent}  {'Styles':<9}: " + ", ".join(info["styles"]))
+    by_reason: Dict[str, List[str]] = {}
+    for name, reason in info["left_out"].items():
+        by_reason.setdefault(reason, []).append(name)
+    if by_reason:
+        lines.append(f"{indent}  {'Left out':<9}: " + "; ".join(f"{', '.join(names)} ({reason})" for reason, names in by_reason.items()))
+    lines += [f"{indent}  {'Note':<9}: {note}" for note in info.get("notes", [])]
+
+    table = risk["factors"][["group", "predicted_vol", "ann_vol", "mean_abs_t", "share_abs_t_above_2"]].rename(
+        columns={"group": "Group", "predicted_vol": "PredictedVol", "ann_vol": "RealisedVol", "mean_abs_t": "Mean|t|",
+                 "share_abs_t_above_2": "Share|t|>2"}
+    )
+    lines.append(f"{indent}Factor volatility predicted on {info['as_of']:%Y-%m-%d} (a year), realised over the history (estimated factor "
+                 f"returns, which carry the noise of each day's regression), and how often each factor return was significant:")
+    lines += [indent + row for row in table.round(3).to_string().splitlines()]
+
+    if not risk["risk_decomposition"].empty:
+        split = risk["risk_decomposition"].drop(columns=["n_names"]).rename(columns={"predicted_vol": "PredictedVol", "largest_factor": "LargestFactor"})
+        lines.append(f"{indent}Predicted risk on {info['as_of']:%Y-%m-%d} and where it comes from (shares of variance; a negative share offsets other risk):")
+        numeric = [c for c in split.columns if c != "LargestFactor"]
+        split[numeric] = split[numeric].astype(float).round(3) + 0.0      # no "-0.000"
+        lines += [indent + row for row in split.to_string().splitlines()]
+
+    card = risk.get("scorecard")
+    if card is not None:
+        bias = card["bias"].unstack(0)
+        bias = bias[[m for m in card.index.get_level_values(0).unique()]]
+        lines.append(
+            f"{indent}One-day risk forecasts after {info['split_date']:%Y-%m-%d}: bias statistic by test portfolio "
+            f"(1 = calibrated, above 1 = risk under-predicted), over {int(card['n_obs'].max())} days:"
+        )
+        lines += [indent + row for row in bias.round(3).to_string().splitlines()]
+        held = card.attrs["precision"]["min_variance_realized_vol"]
+        lines.append(f"{indent}Realised volatility of each model's minimum-variance portfolio (lower is better): "
+                     + ", ".join(f"{name} {value:.2%}" for name, value in held.items()))
+    return lines
 
 
 # ---------------------------------------------------------------------------
@@ -2163,7 +2593,7 @@ def run_visualization_stage(
     output_dir: str,
     market: Union[str, EquityMarket, None] = None,
 ) -> List[str]:
-    """Generates and saves 19 FactorLab charts headlessly using Matplotlib Agg."""
+    """Generates and saves 20 FactorLab charts headlessly using Matplotlib Agg (19 when Stage 7 fitted no factor risk model)."""
     mkt = get_market(market)
     bench_label, money = mkt.benchmark_label, mkt.currency_symbol
     out_path = Path(output_dir)
@@ -2335,6 +2765,22 @@ def run_visualization_stage(
                                subtitle=f"Online statistical jump model on {bench_label} returns")[0],
           "19_market_regime.png")
 
+    # 20. Predicted risk of the signal's long-short portfolio, factor by factor (the structural risk model of Stage 7)
+    risk = stage7.get("factor_risk_model") or {}
+    by_factor = risk.get("risk_by_factor")
+    if by_factor is not None and not by_factor.empty:
+        held = next((name for name in by_factor.columns if name.startswith("Long-short")), by_factor.columns[0])
+        shares = by_factor[held].rename(lambda name: str(name).replace("_", " ").capitalize() if str(name).islower() else str(name))
+        predicted = float(risk["risk_decomposition"].loc[held, "predicted_vol"])
+        whose = "signal's long-short portfolio" if held.startswith("Long-short") else held[:1].lower() + held[1:]
+        _save(plot_risk_contributions(
+            shares,
+            title=f"Predicted risk of the {whose}, by factor",
+            subtitle=f"Share of the variance the factor risk model predicts on {risk['structure']['as_of']:%Y-%m-%d} "
+                     f"({predicted:.1%} a year); a negative share offsets other risk",
+            source=f"factorlab.risk.FactorRiskModel ({_risk_model_factors(risk['structure'])})",
+        )[0], "20_factor_risk_sources.png")
+
     plt.close("all")
     return saved_files
 
@@ -2448,6 +2894,9 @@ def run_signal_monitor_stage(
             )
     if notes.get("large_moves"):
         remarks.append("One-day moves above 40%, worth a look for bad ticks: " + ", ".join(notes["large_moves"]) + ".")
+    no_risk_model = (stage7.get("factor_risk_model") or {}).get("skipped")
+    if no_risk_model:
+        remarks.append(f"No risk section: the factor risk model was not fitted. {no_risk_model}")
 
     regimes = stage7["sjm_online_regimes"]
     stress = regimes["bull_prob"] < 0.5
@@ -2481,6 +2930,8 @@ def run_signal_monitor_stage(
         run_date=run_date or as_of,
         notes=remarks,
         alerts=alerts,
+        risk_model=(stage7.get("factor_risk_model") or {}).get("model"),
+        risk_source_names=RISK_GROUP_LABELS,
     )
 
     # A simple way to trade the score, net of costs: top quintile minus bottom quintile, held 21 days in
@@ -2675,6 +3126,29 @@ def run_end_to_end_yfinance_showcase(
 
         # Stage 7
         stage7 = run_risk_and_turbulence_stage(df_sig, eval_start, spy_ret=spy_ret)
+        # The factor risk model: its forecasts are scored in the full run; the daily run needs today's risk only.
+        # Where exchanges close on different days, a stock without a bar keeps its place in the model for the
+        # three bars for which the report carries its scores and the backtests hold its position.
+        try:
+            risk_model = run_factor_risk_model_stage(
+                df_sig, eval_start, score=score if score in df_sig.columns else "composite_alpha", scorecard=not daily,
+                holiday_bars=3 if mkt.calendar_min_share is not None else 0,
+            )
+        except Exception as exc:
+            if not daily:
+                raise
+            # A daily job must not lose its report to this stage: the report is written without the risk section
+            warnings.warn(
+                f"The factor risk model stage failed and is left out of today's report ({type(exc).__name__}: {exc}).",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            risk_model = {"skipped": f"The stage failed ({type(exc).__name__}: {exc})."}
+        stage7["factor_risk_model"] = risk_model
+        if risk_model.get("covariance_row") is not None:
+            stage7["covariance_comparison"] = pd.concat(
+                [stage7["covariance_comparison"], pd.DataFrame([risk_model["covariance_row"]]).set_index("Estimator")]
+            )
         if verbose:
             print("\n[Stage 7] Risk Covariance Shrinkage, Gerber Co-Movement & MP Denoising (CondNumber & OOS GMV AnnVol):")
             print(stage7["covariance_comparison"].round(4).to_string())
@@ -2688,6 +3162,7 @@ def run_end_to_end_yfinance_showcase(
                 f"          Latest Online Statistical Jump Model {bench_label} Regime: state = {int(sjm_last['regime_state'])} "
                 f"(BullProb = {sjm_last['bull_prob']:.3f}, TargetExposure = {sjm_last['regime_exposure']:.2f})"
             )
+            print("\n".join(describe_factor_risk_model(risk_model)))
 
         # Stage 8
         stage8 = None if daily else run_backtesting_and_optimizers_stage(df_sig, eval_start=eval_start, market=mkt)

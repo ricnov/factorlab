@@ -723,7 +723,8 @@ def plot_risk_contributions(
     ax.barh(positions, share.to_numpy(), color=PALETTE[0], height=0.62, linewidth=0, zorder=3)
     for pos, value in zip(positions, share.to_numpy()):
         # Always to the right of the bar or of zero: a label left of a small negative bar would sit on the names.
-        ax.annotate(f"{value:+.1%}" if value < 0 else f"{value:.1%}", xy=(max(value, 0.0), pos), xytext=(5, 0),
+        shown = round(float(value), 3) + 0.0                # a share that rounds to zero carries no minus sign
+        ax.annotate(f"{shown:+.1%}" if shown < 0 else f"{shown:.1%}", xy=(max(value, 0.0), pos), xytext=(5, 0),
                     textcoords="offset points", ha="left", va="center", fontsize=9, color=_INK)
     ax.set_yticks(positions)
     ax.set_yticklabels([str(i) for i in share.index], fontsize=9.5, color=_INK)

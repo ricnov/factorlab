@@ -5,7 +5,7 @@ stages as the US run on the 50 members of the EURO STOXX 50, priced in euro on t
 exchanges, with free data only.
 
 ```bash
-# The full run: data, 40 factors, signals, machine learning, risk, 15 optimizer backtests, 19 charts
+# The full run: data, 40 factors, signals, machine learning, risk, 15 optimizer backtests, 20 charts
 python examples/equities_etf_end_to_end_eurozone.py --output-dir ./eurozone_charts
 
 # Once a day, after the European close: the signal report only (about a minute)
@@ -60,7 +60,26 @@ when at least 75% of the stocks have a price. A stock whose exchange was closed 
 day: no price is filled in, and the next bar carries the move. In the daily report such a stock
 keeps the scores of its latest bar for up to three days, and the report says which stocks and
 which exchange. On real prices from June 2022 to 11 December 2026 this left 1,157 trading days,
-50 missing bars and four days left out (24 and 31 December of 2024 and of 2025).
+50 missing bars and four days left out (24 and 31 December of 2024 and of 2025). The factor risk
+model of Stage 7 keeps such a stock in place for the same three bars, with its latest exposures and
+specific risk (`holiday_bars=3`, the model's `max_stale_bars`), so the predicted risk of the day's
+long-short portfolio covers it too.
+
+**Sectors and countries in the risk model.** Stage 7 fits `FactorRiskModel` on the 50 stocks. A
+factor return is estimated from one day's cross-section, so the run gives the model one free
+factor per three stocks: 16 for 50 stocks. A sector or a country is a factor of its own when it
+has five stocks. That is the case for three sectors (`ConsDisc`, `Financials`, `Industrials`) and
+four countries (France, Germany, Italy, the Netherlands); the seven other sectors are pooled as
+"Other sectors" and Belgium, Finland and Spain as "Other countries". The eight places left go to
+style factors in a fixed order, skipping a style that the accounts do not cover for four stocks
+in five and the 21-day reversal, whose exposures do not last a month. On the simulated market
+they are beta, momentum, size, leverage, residual volatility, liquidity, dividend yield and
+book-to-price. The run prints the model, the reason for every factor it left out, and the
+predicted risk of the universe and of the signal's long-short portfolio split into market,
+sectors, countries, styles and stock-specific risk; chart 20 and the daily report show the last
+of these factor by factor. A shorter `--tickers` list gets a smaller model by the same rules: 16
+stocks of which six are German carry the market, Germany against the other countries and three
+styles.
 
 **Interest rates below zero.** The euro short-term rate was negative until July 2022 (−0.59% in
 June 2022) and the run keeps it negative; only the US definition clips the rate at zero. Before
@@ -103,6 +122,10 @@ Italian budget bill for 2027 proposes 0.4%. Check them before relying on the cos
   The country is the one of the listing (Airbus counts as France, Ferrari as Italy).
 - **50 names is a small cross-section.** On the run above none of the 49 tested factors passed
   the multiple-testing check, which is the expected result for 50 stocks and four years.
+- **The risk model of Stage 7 has not been scored on live Eurozone prices.** Its rules were
+  checked on the simulated Eurozone market and on US prices (README, section 7.1). Which styles
+  the 50 stocks carry depends on what Yahoo's statements cover on the day of the run, and the run
+  prints it.
 - **The benchmark fund can lack a day.** Yahoo has no bar for `EXW1.DE` on 24 October 2025
   although every stock traded. The fund's return is zero that day and the next bar carries the
   move; the run warns.
