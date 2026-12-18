@@ -94,6 +94,53 @@ def test_backtest_can_be_skipped(example):
     assert "backtests" not in out and len(out["scorecard"])
 
 
+def test_use4_tests_are_run_and_printed(example, run):
+    # 16 seeds of this configuration: bias of the portfolios optimized on random alphas 0.95 to 1.02 for the factor
+    # model, 1.57 to 1.66 for the sample covariance and 1.12 to 1.22 for Ledoit-Wolf; MRAD of the same portfolios
+    # 0.15 to 0.20 against 0.67 to 0.79; specific risk 0.96 to 1.01 overall, 0.79 to 0.86 on the robust statistic
+    card, tests = run["scorecard"], run["use4_tests"]
+    assert card.attrs["bias_window"] == example.bias_window(TEST_DATES) == TEST_DATES // 3    # shorter than three years
+    assert example.bias_window(2752) == 252 and example.bias_window(131, horizon=21) == 12
+    whole = card.xs("all", level="period")
+    mrad = whole["mrad"].unstack("test")
+    factor, sample = "factor model, regime 21d", "sample covariance"
+    assert np.isfinite(mrad.loc[factor, list(example.ROLLING_TESTS)].to_numpy(dtype=float)).all()
+    assert np.isnan(mrad.loc[sample, "eigenfactors_low"])                              # only a factor model has eigenfactors
+    assert (whole["rolling_bias_min"] <= whole["rolling_bias_max"]).loc[whole["mrad"].notna()].all()
+    optimized = example.by_period(card, "optimized", "bias", ["calm", "shock", "after"])
+    assert np.isfinite(optimized.to_numpy(dtype=float)).all()
+    assert abs(optimized.loc[factor, "all"] - 1.0) < 0.1 < 0.4 < optimized.loc[sample, "all"] - 1.0
+    assert 1.05 < optimized.loc["Ledoit-Wolf", "all"] < optimized.loc[sample, "all"]
+    assert mrad.loc[sample, "optimized"] > 2.0 * mrad.loc[factor, "optimized"]
+
+    factors = tests["factors"]
+    groups = factors.attrs["groups"]
+    assert list(groups.index) == ["market", "industry", "style", "all factors", "industry pairs"]
+    assert list(groups["n_portfolios"]) == [1, 6, 3, 10, 15] and len(factors) == 10
+    assert abs(groups.loc["all factors", "bias"] - 1.0) < 0.08
+    specific = tests["specific"]
+    assert list(specific.index) == ["all"] + [str(k) for k in range(1, 11)]
+    assert abs(specific.loc["all", "bias"] - 1.0) < 0.08
+    assert specific.loc["all", "bias_robust"] < specific.loc["all", "bias"] - 0.08       # Student-t specific returns
+    short = tests["short_history"]
+    assert short.loc["all", "n_obs"] == specific.loc["all", "n_obs"] == short.drop(index="all")["n_obs"].sum()
+    betas = tests["betas"]
+    assert list(betas.index) == ["factor model", "historical, 120 days"] and (betas["n_dates"] == 2).all()
+    assert betas.loc["historical, 120 days", "predicted_spread"] > 1.3 * betas.loc["factor model", "predicted_spread"]
+    for text in ("4. Tests of the USE4 notes", "MRAD by test portfolio", "optimized on random alphas", "pure factor portfolio",
+                 "Specific risk by decile", "Predicted against realised betas"):
+        assert text in run["printed"]
+
+
+def test_use4_tests_can_be_skipped(example):
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        out = example.main(["--offline", "--n-dates", "220", "--n-assets", "30", "--window", "100", "--skip-backtest",
+                            "--skip-use4", "--processes", "1"])
+    assert "use4_tests" not in out and "4. Tests" not in printed.getvalue()
+    assert "optimized" in out["scorecard"].index.get_level_values("test")               # the scorecard still has them
+
+
 # ------------------------------------------------------------------------ finer industries and the wider style set
 def test_finer_industries_run_offline_and_are_folded(example):
     printed = io.StringIO()

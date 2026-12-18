@@ -27,6 +27,21 @@ precision matrix:
   third holds the hedged combinations of factors an optimizer prefers; a bias
   statistic above 1 there means their risk is under-predicted even when every
   single factor is forecast well.
+* **Rolling bias statistics** (``rolling=``): the bias statistic of every run
+  of a year of forecasts and the mean distance of those from 1, the MRAD of
+  the USE4 Methodology Notes (Menchero, Orr & Wang 2011, appendix A). A
+  statistic pooled over the sample can be 1 while risk was over-predicted for
+  some years and under-predicted for others. :func:`calibrated_bias` gives
+  what a perfect forecast would show.
+* **Optimized portfolios** (``n_optimized=``): the portfolio of least
+  predicted risk for each of many random alphas (USE4 notes, section 4.2).
+
+Three more functions score what only a factor model forecasts, or what its
+covariance implies: :func:`evaluate_factor_forecasts` (every factor on its
+pure factor portfolio, and pairs of industries),
+:func:`evaluate_specific_risk` (specific risk by decile of predicted specific
+volatility) and :func:`evaluate_predicted_beta` (predicted against realised
+betas, for any covariance).
 
 R-squared of the cross-sectional regressions is deliberately absent: it rises
 with every added factor, useful or not, and says nothing about the forecast.
@@ -38,14 +53,27 @@ that sample-based forecasts can be compared with a factor model.
 """
 from __future__ import annotations
 
+import warnings
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from scipy import integrate, stats
 
 from factorlab.risk.estimators.covariance import RiskMetrics
 
-__all__ = ["RollingCovariance", "qlike", "bias_statistic", "evaluate_risk_model", "compare_risk_models"]
+__all__ = [
+    "RollingCovariance",
+    "qlike",
+    "bias_statistic",
+    "calibrated_bias",
+    "rolling_bias_statistics",
+    "evaluate_risk_model",
+    "compare_risk_models",
+    "evaluate_factor_forecasts",
+    "evaluate_specific_risk",
+    "evaluate_predicted_beta",
+]
 
 
 def qlike(returns: Any, forecast_var: Any) -> float:
@@ -71,6 +99,152 @@ def bias_statistic(returns: Any, forecast_vol: Any) -> float:
     if ok.sum() < 2:
         return float("nan")
     return float(np.std(r[ok] / s[ok], ddof=1))
+
+
+def calibrated_bias(window: int, kurtosis: float = 3.0, n_sim: int = 20000, random_state: int = 0) -> Dict[str, Any]:
+    """
+    What a perfect risk forecast gives for a bias statistic of ``window`` observations.
+
+    A bias statistic is an estimate and scatters around 1 even when every forecast is right, the more
+    so the shorter the window and the fatter the tails of the returns. This is the yardstick for the
+    rolling statistics of :func:`rolling_bias_statistics` (USE4 Methodology Notes, appendix A).
+
+    Parameters
+    ----------
+    window : int
+        Observations per bias statistic (12 for a year of monthly returns, 252 for a year of daily ones).
+    kurtosis : float
+        Kurtosis of the returns. 3 is the normal distribution, for which the answer is exact (the
+        bias statistic follows a chi distribution). Above 3 the returns are drawn from a Student-t of
+        that kurtosis, ``n_sim`` windows of them.
+
+    Returns
+    -------
+    dict
+        ``mean``, ``p05`` and ``p95`` of the bias statistic, ``mrad`` (its mean distance from 1, the
+        floor of the mean rolling absolute deviation), ``band`` (the interval ``1 +/- sqrt(2 / window)``
+        of the notes) and ``inside_band`` (the share of bias statistics a perfect forecast leaves
+        inside that interval: about 95% for normal returns, fewer with fat tails).
+    """
+    window = int(window)
+    if window < 2:
+        raise ValueError("window must be >= 2.")
+    kurtosis = float(kurtosis)
+    if not kurtosis >= 3.0:
+        raise ValueError("kurtosis must be 3 (normal returns) or above.")
+    half = float(np.sqrt(2.0 / window))
+    band = (1.0 - half, 1.0 + half)
+    if kurtosis - 3.0 < 1e-9:
+        dof = window - 1
+        dist = stats.chi2(dof)
+
+        def moment(fn: Any) -> float:
+            # split at the mode of the integrand's kink (bias 1) and well into both tails
+            lo, hi = float(dist.ppf(1e-12)), float(dist.ppf(1.0 - 1e-12))
+            left = integrate.quad(lambda x: fn(np.sqrt(x / dof)) * dist.pdf(x), lo, dof, limit=200)[0]
+            right = integrate.quad(lambda x: fn(np.sqrt(x / dof)) * dist.pdf(x), dof, hi, limit=200)[0]
+            return float(left + right)
+
+        mean = moment(lambda b: b)
+        mrad = moment(lambda b: abs(b - 1.0))
+        p05, p95 = (float(np.sqrt(dist.ppf(q) / dof)) for q in (0.05, 0.95))
+        inside = float(dist.cdf(dof * band[1] ** 2) - dist.cdf(dof * max(band[0], 0.0) ** 2))
+    else:
+        nu = 4.0 + 6.0 / (kurtosis - 3.0)
+        rng = np.random.default_rng(random_state)
+        draws = rng.standard_t(nu, size=(int(n_sim), window)) * np.sqrt((nu - 2.0) / nu)
+        b = draws.std(axis=1, ddof=1)
+        mean, mrad = float(b.mean()), float(np.abs(b - 1.0).mean())
+        p05, p95 = (float(v) for v in np.quantile(b, [0.05, 0.95]))
+        inside = float(((b >= band[0]) & (b <= band[1])).mean())
+    return {"window": window, "kurtosis": kurtosis, "mean": mean, "p05": p05, "p95": p95, "mrad": mrad,
+            "band": band, "inside_band": inside}
+
+
+def _rolling_bias(z: np.ndarray, window: int) -> np.ndarray:
+    """
+    Bias statistic of every run of ``window`` consecutive rows of ``z`` (observations x portfolios).
+
+    Row ``i`` of the result covers observations ``i`` to ``i + window - 1``. A portfolio without a
+    value on one of them gets NaN for that window.
+    """
+    z = np.asarray(z, dtype=float)
+    if z.ndim == 1:
+        z = z[:, None]
+    n, m = z.shape
+    if n < window:
+        return np.empty((0, m))
+    ok = np.isfinite(z)
+    x = np.where(ok, z, 0.0)
+    x = x - x.mean(axis=0, keepdims=True)                      # a common shift leaves the statistic unchanged
+    zero = np.zeros((1, m))
+    c1 = np.vstack([zero, np.cumsum(x, axis=0)])
+    c2 = np.vstack([zero, np.cumsum(x * x, axis=0)])
+    cn = np.vstack([zero, np.cumsum(ok, axis=0)])
+    s1, s2, count = c1[window:] - c1[:-window], c2[window:] - c2[:-window], cn[window:] - cn[:-window]
+    var = np.maximum(s2 - s1 ** 2 / window, 0.0) / (window - 1)
+    out = np.sqrt(var)
+    out[count < window] = np.nan
+    return out
+
+
+def rolling_bias_statistics(standardized: Union[pd.Series, pd.DataFrame], window: int = 12) -> pd.DataFrame:
+    """
+    Rolling bias statistics of a family of portfolios (USE4 Methodology Notes, appendix A2).
+
+    A bias statistic over a whole sample can be 1 while risk was over-predicted for some years
+    and under-predicted for others. The rolling statistic is computed on every run of ``window``
+    consecutive observations instead, one observation forward at a time.
+
+    Parameters
+    ----------
+    standardized : pd.DataFrame or pd.Series
+        Returns divided by the volatility predicted for them, one column per portfolio
+        (dates x portfolios). Rows are observations in time order; keep them non-overlapping.
+    window : int
+        Observations per window: 12 for monthly returns (the choice of the notes), 252 for daily ones.
+
+    Returns
+    -------
+    pd.DataFrame
+        Indexed by the date of the last observation of each window: ``mean`` (mean of the
+        portfolios' bias statistics), ``p05`` and ``p95`` (their 5th and 95th percentile),
+        ``mrad`` (mean distance of the bias statistics from 1) and ``n`` (portfolios with a
+        complete window). ``.attrs["mrad"]`` is the mean rolling absolute deviation over all
+        windows, and ``.attrs["calibrated"]`` what a perfect forecast of normal returns would
+        give (:func:`calibrated_bias`): compare ``mrad`` with its ``mrad``, and the percentiles
+        with its ``p05`` and ``p95``.
+    """
+    if isinstance(standardized, pd.Series):
+        standardized = standardized.to_frame()
+    if not isinstance(standardized, pd.DataFrame):
+        raise TypeError("standardized must be a DataFrame (dates x portfolios) or a Series.")
+    window = int(window)
+    if window < 2:
+        raise ValueError("window must be >= 2.")
+    roll = _rolling_bias(standardized.to_numpy(dtype=float), window)
+    out = _rolling_table(roll, standardized.index[window - 1:] if len(standardized) >= window else standardized.index[:0])
+    out.attrs["mrad"] = float(np.nanmean(out["mrad"])) if out["mrad"].notna().any() else float("nan")
+    out.attrs["calibrated"] = calibrated_bias(window)
+    return out
+
+
+def _rolling_table(roll: np.ndarray, index: pd.Index) -> pd.DataFrame:
+    """Mean, percentiles and mean absolute deviation across portfolios of each row of rolling bias statistics."""
+    out = pd.DataFrame(index=index, columns=["mean", "p05", "p95", "mrad", "n"], dtype=float)
+    out.index.name = "window_end"
+    if roll.shape[0] == 0:
+        return out
+    count = np.isfinite(roll).sum(axis=1)
+    has = count > 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)          # windows in which no portfolio is complete
+        out["mean"] = np.nanmean(roll, axis=1)
+        out["p05"], out["p95"] = np.nanpercentile(roll, 5.0, axis=1), np.nanpercentile(roll, 95.0, axis=1)
+        out["mrad"] = np.nanmean(np.abs(roll - 1.0), axis=1)
+    out.loc[~has, ["mean", "p05", "p95", "mrad"]] = np.nan
+    out["n"] = count.astype(float)
+    return out
 
 
 class RollingCovariance:
@@ -208,6 +382,8 @@ def evaluate_risk_model(
     ann_factor: int = 252,
     periods: Optional[Mapping[str, Any]] = None,
     eigenfactors: bool = True,
+    rolling: Optional[int] = None,
+    n_optimized: int = 0,
 ) -> pd.DataFrame:
     """
     Score the covariance forecasts of ``model`` out of sample.
@@ -259,6 +435,20 @@ def evaluate_risk_model(
         lowest and with the highest predicted factor risk. They are left out
         on dates where the tested assets miss more than 5% of the weight of
         the pure factor portfolios.
+    rolling : int, optional
+        Also compute bias statistics on every run of this many consecutive
+        observations (USE4 Methodology Notes, appendix A2): 252 for a year of
+        one-day forecasts, 12 with ``step=horizon=21``. A statistic pooled
+        over the sample can be 1 while risk was over-predicted in some years
+        and under-predicted in others; unlike ``periods`` this needs no
+        choice of dates.
+    n_optimized : int
+        Number of optimized portfolios: for each of ``n_optimized`` random
+        alphas, fixed through time, the portfolio of minimum predicted risk
+        with a unit exposure to the alpha, ``S^-1 a / (a' S^-1 a)`` (USE4
+        notes, section 4.2). Like the minimum-variance portfolio they are
+        built from the forecast under test and exploit its errors, but there
+        are many of them, so their bias statistics have a distribution.
 
     Returns
     -------
@@ -272,6 +462,18 @@ def evaluate_risk_model(
         ``mahalanobis_mean`` (ideal 1), ``mahalanobis_var`` and
         ``mahalanobis_var_ideal`` (``2 / n``).
 
+        With ``rolling`` three more columns: ``mrad``, the mean rolling
+        absolute deviation (mean distance from 1 of the rolling bias
+        statistics, over all windows and all portfolios of the family), and
+        ``rolling_bias_min`` and ``rolling_bias_max``, the lowest and highest
+        value the family's mean rolling bias statistic took. ``.attrs`` gains
+        ``rolling``, the mean, 5th and 95th percentile of the rolling bias
+        statistics of each test by date of the window's last forecast
+        (columns ``(test, statistic)``), and ``rolling_calibrated``, what a
+        perfect forecast of normal returns would give
+        (:func:`calibrated_bias`). A window belongs to a period when all its
+        forecast dates do.
+
         With ``periods`` the index is ``(period, test)``: first ``"all"``,
         the whole range from ``start`` to ``end``, then each named period
         that has at least two scored dates. ``.attrs`` describes ``"all"``
@@ -281,6 +483,10 @@ def evaluate_risk_model(
         raise TypeError("returns must be a wide DataFrame (dates x assets).")
     if int(step) < 1 or int(horizon) < 1:
         raise ValueError("step and horizon must be >= 1.")
+    if rolling is not None and int(rolling) < 2:
+        raise ValueError("rolling must be >= 2 observations.")
+    if int(n_optimized) < 0:
+        raise ValueError("n_optimized must be >= 0.")
     windows = _period_windows(periods)
     returns = returns.sort_index()
     dates, assets = returns.index, returns.columns
@@ -293,6 +499,7 @@ def evaluate_risk_model(
     rng = np.random.default_rng(random_state)
     long_scores = rng.exponential(1.0, size=(int(n_random), N))
     ls_scores = rng.normal(size=(int(n_random), N))
+    alphas = rng.normal(size=(int(n_optimized), N))        # drawn last: the portfolios above do not depend on it
     uni = None if universe is None else universe.reindex(index=dates, columns=assets).fillna(False).to_numpy(dtype=bool)
     cap = None if caps is None else caps.reindex(index=dates, columns=assets).to_numpy(dtype=float)
     custom: Dict[str, Any] = {}
@@ -308,6 +515,9 @@ def evaluate_risk_model(
     rr: Dict[str, list] = {k: [] for k in single}
     fam_r: Dict[str, list] = {"random_long_only": [], "random_long_short": []}
     fam_v: Dict[str, list] = {"random_long_only": [], "random_long_short": []}
+    opt_r: List[np.ndarray] = []
+    opt_v: List[np.ndarray] = []
+    opt_when: List[int] = []
     # eigenfactor portfolios: their number can change over time and they can be missing on some dates
     eigen = bool(eigenfactors) and hasattr(model, "pure_factor_portfolios") and hasattr(model, "factor_covariance")
     eig_r: Dict[str, list] = {"eigenfactors_low": [], "eigenfactors_high": []} if eigen else {}
@@ -370,6 +580,12 @@ def evaluate_risk_model(
             maha.append(float(half @ half) / n)
             n_used.append(n)
             maha_when.append(t)
+            if len(alphas):
+                wo = np.linalg.solve(chol.T, np.linalg.solve(chol, alphas[:, pos].T)).T
+                wo = wo / np.abs(wo).sum(axis=1, keepdims=True)
+                opt_r.append(wo @ r)
+                opt_v.append(((wo @ cov) * wo).sum(axis=1))
+                opt_when.append(t)
 
         wl = long_scores[:, pos]
         wl = wl / wl.sum(axis=1, keepdims=True)
@@ -397,6 +613,20 @@ def evaluate_risk_model(
         for i, row in enumerate(rows):
             out[i, : len(row)] = row
         return out
+
+    width = None if rolling is None else int(rolling)
+
+    def rolled(roll: Optional[np.ndarray]) -> Dict[str, float]:
+        # roll: rolling bias statistics (windows x portfolios) of the windows that count
+        if width is None:
+            return {}
+        if roll is None or roll.shape[0] == 0 or not np.isfinite(roll).any():
+            return {"mrad": float("nan"), "rolling_bias_min": float("nan"), "rolling_bias_max": float("nan")}
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)      # windows in which no portfolio is complete
+            mean = np.nanmean(roll, axis=1)
+        return {"mrad": float(np.nanmean(np.abs(roll - 1.0))), "rolling_bias_min": float(np.nanmin(mean)),
+                "rolling_bias_max": float(np.nanmax(mean))}
 
     def summarize(ret: np.ndarray, var: np.ndarray) -> Dict[str, float]:
         # ret, var: (n_dates, n_portfolios)
@@ -438,7 +668,7 @@ def evaluate_risk_model(
         }
 
     order = ["equal_weight", "cap_weight", *custom, "random_long_only", "random_long_short",
-             "eigenfactors_low", "eigenfactors_high", "min_variance"]
+             "eigenfactors_low", "eigenfactors_high", "optimized", "min_variance"]
     series = {name: (np.asarray(when[name], dtype=int), np.asarray(rr[name], dtype=float)[:, None],
                      np.asarray(pv[name], dtype=float)[:, None]) for name in single if len(z[name])}
     for name in fam_r:
@@ -447,6 +677,13 @@ def evaluate_risk_model(
     for name in eig_r:
         if len(eig_r[name]):
             series[name] = (np.asarray(eig_when, dtype=int), pad(eig_r[name]), pad(eig_v[name]))
+    if len(opt_r):
+        series["optimized"] = (np.asarray(opt_when, dtype=int), np.vstack(opt_r), np.vstack(opt_v))
+    # rolling bias statistics of every test: row i covers observations i to i + width - 1
+    rolls: Dict[str, np.ndarray] = {}
+    if width is not None:
+        for name, (pos, ret, var) in series.items():
+            rolls[name] = _rolling_bias(ret / np.sqrt(var), width)
     maha_t, maha_v, n_v = np.asarray(maha_when, dtype=int), np.asarray(maha, dtype=float), np.asarray(n_used, dtype=float)
 
     def table(inside: Optional[np.ndarray]) -> Optional[pd.DataFrame]:
@@ -456,6 +693,13 @@ def evaluate_risk_model(
             keep = np.ones(len(pos), dtype=bool) if inside is None else inside[pos]
             if keep.sum() > 1:
                 rows[name] = summarize(ret[keep], var[keep])
+                if width is not None:
+                    roll = rolls[name]
+                    if inside is not None and roll.shape[0]:
+                        # a window counts when every one of its forecast dates lies in the period
+                        full = np.concatenate([[0], np.cumsum(keep)])
+                        roll = roll[(full[width:] - full[:-width]) == width]
+                    rows[name].update(rolled(roll))
         if not rows:
             return None
         tab = pd.DataFrame(rows).T.reindex([k for k in order if k in rows])
@@ -478,7 +722,19 @@ def evaluate_risk_model(
     out = table(None)
     if out is None:
         raise ValueError("No forecast date could be evaluated: check the dates, the universe and min_assets.")
+    # the rolling statistics are attached last: a table that carries a DataFrame cannot be concatenated safely
+    extra: Dict[str, Any] = {}
+    if width is not None:
+        parts = {}
+        for name in out.index:
+            pos = series[name][0]
+            ends = dates[pos[width - 1:]] if len(pos) >= width else dates[:0]
+            parts[name] = _rolling_table(rolls[name], ends)[["mean", "p05", "p95"]]
+        history = pd.concat(parts, axis=1).sort_index()
+        history.columns.names = ["test", "statistic"]
+        extra = {"rolling": history, "rolling_calibrated": calibrated_bias(width)}
     if windows is None:
+        out.attrs.update(extra)
         return out
 
     tables = {"all": out}
@@ -494,6 +750,7 @@ def evaluate_risk_model(
     combined = pd.concat(tables, names=["period", "test"])
     combined.attrs.update(out.attrs)
     combined.attrs["periods"] = {name: dict(tab.attrs) for name, tab in tables.items()}
+    combined.attrs.update(extra)
     return combined
 
 
@@ -503,7 +760,8 @@ def compare_risk_models(models: Mapping[str, Any], returns: pd.DataFrame, **kwar
 
     Returns a DataFrame indexed by ``(model, test)``. ``.attrs["precision"]`` is a table with one row
     per model: the Mahalanobis statistics and the realised volatility of each model's
-    minimum-variance portfolio (lower is better).
+    minimum-variance portfolio (lower is better). With ``rolling``, ``.attrs["rolling"]`` holds the
+    rolling bias statistics of every model, with columns ``(model, test, statistic)``.
 
     With ``periods`` (see :func:`evaluate_risk_model`) the index is ``(model, period, test)`` and the
     precision table has one row per ``(model, period)``.
@@ -523,9 +781,12 @@ def compare_risk_models(models: Mapping[str, Any], returns: pd.DataFrame, **kwar
         }
 
     by_period = kwargs.get("periods") is not None
-    tables, prec = {}, {}
+    tables, prec, histories, calibrated = {}, {}, {}, None
     for name, model in models.items():
         tab = evaluate_risk_model(model, returns, **kwargs)
+        if "rolling" in tab.attrs:
+            histories[name] = tab.attrs.pop("rolling")
+            calibrated = tab.attrs.pop("rolling_calibrated")
         tables[name] = tab
         if by_period:
             for period, attrs in tab.attrs["periods"].items():
@@ -537,4 +798,629 @@ def compare_risk_models(models: Mapping[str, Any], returns: pd.DataFrame, **kwar
     if by_period:
         table.index.names = ["model", "period"]
     out.attrs["precision"] = table
+    if histories:
+        out.attrs["rolling"] = pd.concat(histories, axis=1, names=["model", "test", "statistic"]).sort_index()
+        out.attrs["rolling_calibrated"] = calibrated
+    return out
+
+
+def _span(dates: pd.Index, start: Any, end: Any, horizon: int) -> Tuple[int, int]:
+    """Positions of the first and last forecast date between ``start`` and ``end`` that leave ``horizon`` bars to score."""
+    lo = 0 if start is None else int(dates.searchsorted(pd.Timestamp(start), side="left"))
+    hi = len(dates) - 1 if end is None else int(dates.searchsorted(pd.Timestamp(end), side="right")) - 1
+    return lo, min(hi, len(dates) - 1 - int(horizon))
+
+
+def _family_statistics(ret: np.ndarray, var: np.ndarray, ann: float, width: Optional[int]) -> pd.DataFrame:
+    """Bias statistic, QLIKE and volatilities of each column of ``ret`` (observations x portfolios), NaN where missing."""
+    ok = np.isfinite(ret) & np.isfinite(var) & (var > 0.0)
+    count = ok.sum(axis=0)
+    use = count > 1
+    with warnings.catch_warnings(), np.errstate(divide="ignore", invalid="ignore"):
+        warnings.simplefilter("ignore", RuntimeWarning)          # portfolios without an observation
+        z = np.where(ok, ret / np.sqrt(np.where(ok, var, 1.0)), np.nan)
+        out = pd.DataFrame(
+            {
+                "bias": np.where(use, np.nanstd(z, axis=0, ddof=1), np.nan),
+                "qlike": [qlike(ret[ok[:, j], j], var[ok[:, j], j]) if use[j] else np.nan for j in range(ret.shape[1])],
+                "predicted_vol": np.sqrt(np.nanmean(np.where(ok, var, np.nan), axis=0) * ann),
+                "realized_vol": np.sqrt(np.nanmean(np.where(ok, ret ** 2, np.nan), axis=0) * ann),
+                "n_obs": count.astype(float),
+            }
+        )
+        if width is not None:
+            roll = _rolling_bias(z, width)
+            if roll.shape[0]:
+                out["mrad"] = np.nanmean(np.abs(roll - 1.0), axis=0)
+                out["rolling_bias_min"], out["rolling_bias_max"] = np.nanmin(roll, axis=0), np.nanmax(roll, axis=0)
+            else:
+                out["mrad"] = out["rolling_bias_min"] = out["rolling_bias_max"] = np.nan
+    return out
+
+
+def evaluate_factor_forecasts(
+    model: Any,
+    returns: pd.DataFrame,
+    start: Any = None,
+    end: Any = None,
+    step: int = 1,
+    horizon: int = 1,
+    rolling: Optional[int] = None,
+    pairs: bool = True,
+    max_pairs: int = 500,
+    random_state: int = 0,
+    ann_factor: Optional[int] = None,
+) -> pd.DataFrame:
+    """
+    Score the risk forecast of every factor of a factor model, one at a time and in pairs.
+
+    The test portfolio of a factor is its pure factor portfolio
+    (``model.pure_factor_portfolios``), built from the exposures known on the
+    forecast date and held over the next ``horizon`` bars. Its return is the
+    regression's estimate of the factor return. Its predicted variance is that
+    of the whole portfolio, factor and specific risk together: an estimated
+    factor return carries the specific returns of the stocks behind it, most of
+    all for an industry with few stocks, so its variance is not the factor
+    variance alone (column ``specific_share`` says how much of it is specific).
+
+    A model can forecast the usual test portfolios well and one factor badly:
+    a bias statistic far from 1 on a single row names the factor whose
+    volatility forecast is off. The pairs test the correlations: the portfolio
+    long one industry (or country) factor and short another has most of its
+    risk in the correlation between the two (USE4 Methodology Notes, section 3.1).
+
+    Parameters
+    ----------
+    model : FactorRiskModel
+        A fitted factor model (it needs ``pure_factor_portfolios``,
+        ``factor_structure`` and ``factor_groups_``).
+    returns : pd.DataFrame
+        Wide realised returns (dates x assets).
+    start, end, step, horizon
+        As in :func:`evaluate_risk_model`.
+    rolling : int, optional
+        Window, in observations, of the rolling bias statistics (see
+        :func:`rolling_bias_statistics`).
+    pairs : bool
+        Score the long-short pairs of industry factors and of country factors.
+    max_pairs : int
+        At most this many pairs per group, drawn at random when there are more.
+    ann_factor : int, optional
+        Bars per year. Default: the model's.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per factor: ``group`` (market, industry, country, style),
+        ``bias``, ``qlike``, ``predicted_vol`` and ``realized_vol``
+        (annualized, of the pure factor portfolio), ``specific_share`` (mean
+        share of specific risk in its predicted variance), ``n_obs`` and, with
+        ``rolling``, ``mrad``, ``rolling_bias_min`` and ``rolling_bias_max``.
+        A factor is not scored on a date on which it has no pure portfolio or
+        on which more than 5% of its portfolio has no return.
+
+        ``.attrs["groups"]`` summarizes each group, all factors together and
+        the pairs: number of portfolios, mean bias statistic, mean distance
+        from 1, pooled QLIKE and, with ``rolling``, the mean rolling absolute
+        deviation. ``.attrs["rolling"]`` then holds the mean, 5th and 95th
+        percentile of the rolling bias statistics of each group by date, and
+        ``.attrs["rolling_calibrated"]`` what a perfect forecast would give.
+    """
+    for attr in ("pure_factor_portfolios", "factor_structure", "factor_groups_", "factors_"):
+        if not hasattr(model, attr):
+            raise TypeError("evaluate_factor_forecasts needs a fitted factor model (FactorRiskModel).")
+    if not isinstance(returns, pd.DataFrame) or isinstance(returns.index, pd.MultiIndex):
+        raise TypeError("returns must be a wide DataFrame (dates x assets).")
+    if int(step) < 1 or int(horizon) < 1:
+        raise ValueError("step and horizon must be >= 1.")
+    if rolling is not None and int(rolling) < 2:
+        raise ValueError("rolling must be >= 2 observations.")
+    width = None if rolling is None else int(rolling)
+    returns = returns.sort_index()
+    dates, assets = returns.index, returns.columns
+    R = returns.to_numpy(dtype=float)
+    lo, hi = _span(dates, start, end, horizon)
+    names = list(model.factors_)
+    group_of = {name: kind for kind, members in model.factor_groups_.items() for name in members}
+    place = {name: k for k, name in enumerate(names)}
+
+    # the pairs of each group of 0/1 factors
+    rng = np.random.default_rng(random_state)
+    pair_index: Dict[str, Tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    if pairs:
+        for kind in ("industry", "country"):
+            members = np.asarray([place[name] for name in model.factor_groups_.get(kind, [])], dtype=int)
+            if len(members) < 2:
+                continue
+            i, j = np.triu_indices(len(members), k=1)
+            if len(i) > int(max_pairs):
+                keep = np.sort(rng.choice(len(i), size=int(max_pairs), replace=False))
+                i, j = i[keep], j[keep]
+            pair_index[kind] = (members, i, j)
+
+    when: List[int] = []
+    rets, vars_, specs = [], [], []
+    pair_r: Dict[str, list] = {kind: [] for kind in pair_index}
+    pair_v: Dict[str, list] = {kind: [] for kind in pair_index}
+    for t in range(lo, hi + 1, int(step)):
+        try:
+            pure = model.pure_factor_portfolios(dates[t])
+            B, F, dvar = model.factor_structure(dates[t], list(pure.columns), on_missing="drop")
+        except (ValueError, KeyError):
+            continue
+        fwd = R[t + 1: t + 1 + int(horizon)]
+        pos = assets.get_indexer(B.index)
+        ok = pos >= 0
+        ok[ok] = np.isfinite(fwd[:, pos[ok]]).all(axis=0)
+        if not ok.any():
+            continue
+        total = np.abs(pure.to_numpy(dtype=float)).sum(axis=1)
+        W = pure.reindex(index=names, columns=B.index[ok]).to_numpy(dtype=float)
+        valid = (total > 0.0) & (np.abs(W).sum(axis=1) >= 0.95 * total)
+        if not valid.any():
+            continue
+        r = fwd[:, pos[ok]].sum(axis=0)
+        xb = W @ B.to_numpy(dtype=float)[ok]
+        f = F.to_numpy(dtype=float) * float(horizon)
+        dv = dvar.to_numpy(dtype=float)[ok] * float(horizon)
+        common = xb @ f @ xb.T                                   # factor part of the covariance between pure portfolios
+        spec = (W ** 2) @ dv
+        var = np.diag(common) + spec
+        pret = W @ r
+        good = valid & np.isfinite(var) & (var > 0.0)
+        when.append(t)
+        rets.append(np.where(good, pret, np.nan))
+        vars_.append(np.where(good, var, np.nan))
+        specs.append(np.where(good, spec, np.nan))
+        for kind, (members, i, j) in pair_index.items():
+            Wg = W[members]
+            cg = common[np.ix_(members, members)] + (Wg * dv) @ Wg.T
+            pv = cg[i, i] + cg[j, j] - 2.0 * cg[i, j]
+            both = good[members][i] & good[members][j] & (pv > 0.0)
+            pair_r[kind].append(np.where(both, pret[members][i] - pret[members][j], np.nan))
+            pair_v[kind].append(np.where(both, pv, np.nan))
+    if len(when) < 2:
+        raise ValueError("Fewer than two forecast dates could be scored: check the dates and the returns.")
+
+    ann = float(ann_factor if ann_factor is not None else getattr(model, "ann_factor", 252)) / float(horizon)
+    RET, VAR, SPEC = np.vstack(rets), np.vstack(vars_), np.vstack(specs)
+    out = _family_statistics(RET, VAR, ann, width)
+    out.index = pd.Index(names, name="factor")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        out.insert(4, "specific_share", np.nanmean(SPEC / VAR, axis=0))
+    out.insert(0, "group", [group_of.get(name, "") for name in names])
+
+    # summaries by group, with the pairs as families of their own
+    families: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+    for kind in model.factor_groups_:
+        cols = [place[name] for name in model.factor_groups_[kind]]
+        if cols:
+            families[kind] = (RET[:, cols], VAR[:, cols])
+    families["all factors"] = (RET, VAR)
+    for kind in pair_index:
+        families[f"{kind} pairs"] = (np.vstack(pair_r[kind]), np.vstack(pair_v[kind]))
+    rows: Dict[str, Dict[str, float]] = {}
+    history: Dict[str, pd.DataFrame] = {}
+    stamp = dates[np.asarray(when, dtype=int)]
+    for name, (ret, var) in families.items():
+        tab = _family_statistics(ret, var, ann, width)
+        scored = tab["n_obs"] > 1
+        if not scored.any():
+            continue
+        ok = np.isfinite(ret) & np.isfinite(var) & (var > 0.0)
+        rows[name] = {
+            "n_portfolios": float(scored.sum()),
+            "bias": float(tab.loc[scored, "bias"].mean()),
+            "bias_abs_dev": float((tab.loc[scored, "bias"] - 1.0).abs().mean()),
+            "qlike": qlike(ret[ok], var[ok]),
+        }
+        if width is not None:
+            with np.errstate(divide="ignore", invalid="ignore"):
+                roll = _rolling_bias(np.where(ok, ret / np.sqrt(np.where(ok, var, 1.0)), np.nan), width)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                rows[name]["mrad"] = float(np.nanmean(np.abs(roll - 1.0))) if np.isfinite(roll).any() else float("nan")
+            ends = stamp[width - 1:] if len(stamp) >= width else stamp[:0]
+            history[name] = _rolling_table(roll, ends)[["mean", "p05", "p95"]]
+    groups = pd.DataFrame(rows).T
+    groups.index.name = "group"
+    out.attrs["groups"] = groups
+    out.attrs["n_dates"] = len(when)
+    if width is not None:
+        hist = pd.concat(history, axis=1)
+        hist.columns.names = ["group", "statistic"]
+        out.attrs["rolling"] = hist
+        out.attrs["rolling_calibrated"] = calibrated_bias(width)
+    return out
+
+
+def evaluate_specific_risk(
+    model: Any,
+    start: Any = None,
+    end: Any = None,
+    groups: int = 10,
+    by: Optional[pd.DataFrame] = None,
+    bins: Optional[Sequence[float]] = None,
+    caps: Optional[pd.DataFrame] = None,
+    universe: Optional[pd.DataFrame] = None,
+    rolling: Optional[int] = None,
+    ann_factor: Optional[int] = None,
+) -> pd.DataFrame:
+    """
+    Score the specific risk forecasts of a factor model by group of stocks (USE4 Methodology Notes, section 5).
+
+    Each specific return is divided by the specific volatility predicted the
+    bar before (``model.standardized_specific_returns``). On every date the
+    stocks are sorted into groups, by default deciles of predicted specific
+    volatility, and the bias statistic of a group is the root of the mean
+    squared standardized return of its stocks over the sample. The notes use
+    this test to show that plain time-series forecasts are too low for the
+    calmest stocks and too high for the most volatile ones, which is what the
+    shrinkage of specific volatilities corrects. A bias statistic that falls
+    from the first decile to the last says the shrinkage is too weak; one
+    that rises says it is too strong.
+
+    Parameters
+    ----------
+    model : FactorRiskModel
+        A fitted factor model (it needs ``standardized_specific_returns`` and
+        ``specific_variances``).
+    start, end : date-like, optional
+        First and last bar scored.
+    groups : int
+        Number of groups of equal size on each date.
+    by : pd.DataFrame, optional
+        Wide values (dates x assets) to sort the stocks on, as known at the
+        close of each date; the stocks of a bar are grouped on the row before
+        it. Default: the predicted specific volatility. Pass the
+        capitalizations to test by size, or the number of returns a stock has
+        had (``model.specific_returns_.notna().cumsum()``) to test young stocks.
+    bins : sequence of float, optional
+        Edges of the groups in the units of ``by``, instead of ``groups``
+        equal ones: ``[0, 60, 250, inf]`` gives ``[0, 60)``, ``[60, 250)`` and
+        ``[250, inf)``.
+    caps : pd.DataFrame, optional
+        Wide capitalizations. With them a group's statistic is weighted by
+        capitalization within each date (the cross-sectional bias statistic of
+        the notes); without, every stock counts the same.
+    universe : pd.DataFrame, optional
+        Wide boolean mask of the stocks to test on.
+    rolling : int, optional
+        Window, in bars, of rolling bias statistics of each group.
+    ann_factor : int, optional
+        Bars per year. Default: the model's.
+
+    Returns
+    -------
+    pd.DataFrame
+        Row ``"all"`` and one row per group (1 is the lowest), with ``bias``,
+        ``bias_robust`` (the same from the median absolute standardized
+        return, which a few extreme returns do not move: far below ``bias``
+        when the tails are fat), ``kurtosis`` of the standardized returns,
+        ``predicted_vol`` and ``realized_vol`` (annualized), ``names`` (mean
+        number of stocks per date) and ``n_obs`` (stock-bars); with
+        ``rolling`` also ``mrad``, ``rolling_bias_min`` and
+        ``rolling_bias_max``, and ``.attrs["rolling"]``, the rolling bias
+        statistic of every group by date.
+    """
+    for attr in ("standardized_specific_returns", "specific_variances"):
+        if not hasattr(model, attr):
+            raise TypeError("evaluate_specific_risk needs a fitted factor model (FactorRiskModel).")
+    if bins is None and int(groups) < 1:
+        raise ValueError("groups must be >= 1.")
+    if rolling is not None and int(rolling) < 2:
+        raise ValueError("rolling must be >= 2 bars.")
+    z_df = model.standardized_specific_returns()
+    dates, assets = z_df.index, z_df.columns
+    Z = z_df.to_numpy(dtype=float)
+    spec = model.specific_variances().to_numpy(dtype=float)
+    pred = np.full(Z.shape, np.nan)
+    pred[1:] = spec[:-1]                                         # the forecast in hand before the bar
+
+    def lagged(frame: pd.DataFrame, fill: Any = np.nan, dtype: Any = float) -> np.ndarray:
+        wide = frame.reindex(index=dates, columns=assets)
+        if dtype is bool:
+            wide = wide.fillna(False)
+        arr = wide.to_numpy(dtype=dtype)
+        out = np.full(arr.shape, fill, dtype=dtype)
+        out[1:] = arr[:-1]
+        return out
+
+    key = np.sqrt(pred) if by is None else lagged(by)
+    weight = None if caps is None else lagged(caps)
+    ok = np.isfinite(Z) & np.isfinite(pred) & (pred > 0.0) & np.isfinite(key)
+    if universe is not None:
+        ok &= lagged(universe, fill=False, dtype=bool)
+    if weight is not None:
+        ok &= np.isfinite(weight) & (weight > 0.0)
+    lo = 0 if start is None else int(dates.searchsorted(pd.Timestamp(start), side="left"))
+    hi = len(dates) if end is None else int(dates.searchsorted(pd.Timestamp(end), side="right"))
+    ok[:lo] = False
+    ok[hi:] = False
+    if not ok.any():
+        raise ValueError("No specific return could be scored: check the dates and the universe.")
+
+    # group number of every stock on every date (-1: not scored)
+    T, N = Z.shape
+    label = np.full((T, N), -1, dtype=int)
+    if bins is not None:
+        edges = np.asarray(list(bins), dtype=float)
+        if len(edges) < 2 or np.any(np.diff(edges) <= 0.0):
+            raise ValueError("bins must be at least two increasing edges.")
+        G = len(edges) - 1
+        g = np.searchsorted(edges, key, side="right") - 1
+        g = np.where((key >= edges[0]) & (key < edges[-1]), g, -1)
+        label = np.where(ok, g, -1)
+        tags = [f"[{edges[k]:g}, {edges[k + 1]:g})" for k in range(G)]
+    else:
+        G = int(groups)
+        for t in np.flatnonzero(ok.any(axis=1)):
+            idx = np.flatnonzero(ok[t])
+            if len(idx) < G:
+                continue
+            rank = np.argsort(np.argsort(key[t, idx], kind="mergesort"), kind="mergesort")
+            label[t, idx] = np.minimum((G * rank) // len(idx), G - 1)
+        tags = [str(k + 1) for k in range(G)]
+    scored = label >= 0
+
+    ann = float(ann_factor if ann_factor is not None else getattr(model, "ann_factor", 252))
+    width = None if rolling is None else int(rolling)
+    w = np.where(scored, weight if weight is not None else 1.0, 0.0)
+    z2 = np.where(scored, Z ** 2, 0.0)
+    v = np.where(scored, pred, 0.0)
+
+    def summarize(mask: np.ndarray) -> Tuple[Dict[str, float], Optional[np.ndarray]]:
+        wm = np.where(mask, w, 0.0)
+        tot = wm.sum(axis=1)
+        live = tot > 0.0
+        if live.sum() < 2:
+            return {}, None
+        # squared cross-sectional bias statistic of each date
+        day = np.where(live, (wm * z2).sum(axis=1) / np.where(live, tot, 1.0), np.nan)
+        pv = (wm * v).sum(axis=1)[live] / tot[live]
+        rv = (wm * z2 * v).sum(axis=1)[live] / tot[live]
+        zz = Z[mask]
+        centred = zz - zz.mean()
+        m2 = float(np.mean(centred ** 2))
+        row = {
+            "bias": float(np.sqrt(np.nanmean(day))),
+            "bias_robust": float(np.median(np.abs(zz)) / 0.6744897501960817),
+            "kurtosis": float(np.mean(centred ** 4) / m2 ** 2) if m2 > 0.0 else float("nan"),
+            "predicted_vol": float(np.sqrt(pv.mean() * ann)),
+            "realized_vol": float(np.sqrt(rv.mean() * ann)),
+            "names": float(mask.sum() / live.sum()),
+            "n_obs": float(mask.sum()),
+        }
+        roll = None
+        if width is not None:
+            series = day[live]
+            if len(series) >= width:
+                c = np.concatenate([[0.0], np.cumsum(series)])
+                rolled = np.sqrt((c[width:] - c[:-width]) / width)
+                roll = np.full(T, np.nan)
+                roll[np.flatnonzero(live)[width - 1:]] = rolled
+                row.update({"mrad": float(np.mean(np.abs(rolled - 1.0))), "rolling_bias_min": float(rolled.min()),
+                            "rolling_bias_max": float(rolled.max())})
+            else:
+                row.update({"mrad": float("nan"), "rolling_bias_min": float("nan"), "rolling_bias_max": float("nan")})
+        return row, roll
+
+    rows: Dict[str, Dict[str, float]] = {}
+    history: Dict[str, np.ndarray] = {}
+    for name, mask in [("all", scored)] + [(tags[k], label == k) for k in range(G)]:
+        row, roll = summarize(mask)
+        if row:
+            rows[name] = row
+            if roll is not None:
+                history[name] = roll
+    out = pd.DataFrame(rows).T
+    out.index.name = "group"
+    out.attrs["n_dates"] = int(scored.any(axis=1).sum())
+    out.attrs["weights"] = "capitalization" if weight is not None else "equal"
+    if width is not None:
+        hist = pd.DataFrame(history, index=dates).dropna(how="all")
+        hist.index.name = "window_end"
+        out.attrs["rolling"] = hist
+    return out
+
+
+def evaluate_predicted_beta(
+    models: Any,
+    returns: pd.DataFrame,
+    benchmark: Optional[Union[pd.Series, pd.DataFrame]] = None,
+    caps: Optional[pd.DataFrame] = None,
+    universe: Optional[pd.DataFrame] = None,
+    start: Any = None,
+    end: Any = None,
+    horizon: int = 63,
+    step: Optional[int] = None,
+    min_assets: int = 10,
+    ann_factor: Optional[int] = None,
+) -> pd.DataFrame:
+    """
+    Compare the betas a risk model predicts with the betas realised afterwards.
+
+    The oldest test of a fundamental risk model (Rosenberg and Guy 1976;
+    Sheikh 1996): on each test date the beta of every stock to a benchmark is
+    computed from the model's covariance, ``S w / (w' S w)``, and compared
+    with the beta measured on the daily returns of the next ``horizon`` bars.
+    A hedge, a beta-neutral portfolio and the market part of a risk
+    decomposition are only as good as these betas.
+
+    Parameters
+    ----------
+    models : object or mapping
+        A risk model (anything :func:`evaluate_risk_model` accepts) or
+        ``{name: model}`` to compare several on the same stocks and dates.
+        ``RollingCovariance(returns, "covariance", window)`` gives the
+        historical beta of that window as the baseline.
+    returns : pd.DataFrame
+        Wide realised returns (dates x assets).
+    benchmark : pd.Series or pd.DataFrame, optional
+        Benchmark weights by asset, fixed or by date (the row at or before the
+        test date is used). Default: capitalization weights when ``caps`` is
+        given, else equal weights. The benchmark is rebuilt on the tested
+        stocks of each date and held with fixed weights over the window.
+    caps, universe : pd.DataFrame, optional
+        Wide capitalizations, and a wide boolean mask of the stocks to test on.
+    start, end : date-like, optional
+        First and last test date.
+    horizon : int
+        Bars over which the realised beta is measured.
+    step : int, optional
+        Spacing of the test dates. Default: ``horizon``, so that the windows
+        do not overlap.
+    min_assets : int
+        Dates with fewer stocks covered by every model are skipped.
+    ann_factor : int, optional
+        Bars per year, for ``benchmark_vol``. Default: the first model's, else 252.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per model with the means over the test dates of: ``slope`` and
+        ``intercept`` of the cross-sectional regression of realised on
+        predicted betas (1 and 0 for a perfect forecast; a slope below 1 means
+        the predicted betas are too spread out, the mark of betas fitted to
+        noise, and a slope above 1 that they are too close together),
+        ``correlation`` and ``rank_correlation`` between the two, ``rmse``
+        (root mean squared difference), ``rmse_floor`` (the part of it that is
+        the sampling error of a beta measured on ``horizon`` returns, which no
+        forecast can remove), ``error`` (what is left of ``rmse`` beyond that
+        floor: the error of the predicted betas themselves),
+        ``predicted_spread`` and ``realised_spread`` (standard deviation of
+        the betas across stocks); then ``mean_assets`` and ``n_dates``.
+
+        ``slope_weighted`` and ``error_weighted`` are ``slope`` and ``error``
+        with every test date weighted by the variance of the benchmark over
+        its window. The two readings differ when betas change with the size
+        of the market's moves. A covariance is a sum of products of returns,
+        so the betas it implies are fitted to the days on which the market
+        moves most; if the betas of stocks lie closer together on those days,
+        a forecast that is right where the variance is (``slope_weighted``
+        near 1) shows a ``slope`` above 1, because most windows hold no such
+        day. The weighted columns measure what a hedge loses, since the cost
+        of a wrong beta grows with the variance of the benchmark; the
+        unweighted ones describe the typical window.
+
+        ``.attrs["by_date"]`` holds the unweighted figures for every test
+        date, with ``benchmark_vol``, the annualized volatility of the
+        benchmark over the window.
+    """
+    if not isinstance(returns, pd.DataFrame) or isinstance(returns.index, pd.MultiIndex):
+        raise TypeError("returns must be a wide DataFrame (dates x assets).")
+    horizon = int(horizon)
+    if horizon < 3:
+        raise ValueError("horizon must be >= 3 bars: a beta cannot be measured on fewer.")
+    step = horizon if step is None else int(step)
+    if step < 1:
+        raise ValueError("step must be >= 1.")
+    named = dict(models) if isinstance(models, Mapping) else {"model": models}
+    if not named:
+        raise ValueError("models is empty.")
+    returns = returns.sort_index()
+    dates, assets = returns.index, returns.columns
+    R = returns.to_numpy(dtype=float)
+    lo, hi = _span(dates, start, end, horizon)
+    if ann_factor is None:
+        ann_factor = next((getattr(m, "ann_factor") for m in named.values() if getattr(m, "ann_factor", None)), 252)
+    ann = float(ann_factor)
+    uni = None if universe is None else universe.reindex(index=dates, columns=assets).fillna(False).to_numpy(dtype=bool)
+    cap = None if caps is None else caps.reindex(index=dates, columns=assets).to_numpy(dtype=float)
+    if isinstance(benchmark, pd.DataFrame):
+        benchmark = benchmark.reindex(columns=assets).sort_index()
+    elif benchmark is not None:
+        benchmark = pd.Series(benchmark).reindex(assets)
+
+    records: Dict[Tuple[str, pd.Timestamp], Dict[str, float]] = {}
+    for t in range(lo, hi + 1, step):
+        fwd = R[t + 1: t + 1 + horizon]
+        ok = np.isfinite(fwd).all(axis=0)
+        if uni is not None:
+            ok &= uni[t]
+        if ok.sum() < min_assets:
+            continue
+        covs = {name: _covariance_of(model, dates[t], list(assets[ok])) for name, model in named.items()}
+        if any(c is None for c in covs.values()):
+            continue
+        common = None
+        for c in covs.values():
+            good = c.index[np.isfinite(c.to_numpy(dtype=float)).all(axis=1)]
+            common = good if common is None else common.intersection(good)
+        if common is None or len(common) < min_assets:
+            continue
+        pos = assets.get_indexer(common)
+        if isinstance(benchmark, pd.DataFrame):
+            k = int(benchmark.index.searchsorted(dates[t], side="right")) - 1
+            w = benchmark.iloc[k].to_numpy(dtype=float)[pos] if k >= 0 else np.full(len(pos), np.nan)
+        elif benchmark is not None:
+            w = benchmark.to_numpy(dtype=float)[pos]
+        elif cap is not None:
+            w = cap[t, pos]
+        else:
+            w = np.ones(len(pos))
+        w = np.where(np.isfinite(w), w, 0.0)
+        if not w.sum() > 0.0:
+            continue
+        w = w / w.sum()
+        x = fwd[:, pos]
+        rb = x @ w
+        rb_c = rb - rb.mean()
+        var_b = float(rb_c @ rb_c) / (horizon - 1)
+        if not var_b > 0.0:
+            continue
+        xc = x - x.mean(axis=0)
+        realised = (xc.T @ rb_c) / (horizon - 1) / var_b
+        resid = xc - np.outer(rb_c, realised)
+        floor = float(np.sqrt(np.mean((resid ** 2).sum(axis=0) / (horizon - 2) / (var_b * (horizon - 1)))))
+        for name, c in covs.items():
+            s = c.loc[common, common].to_numpy(dtype=float)
+            sw = s @ w
+            denom = float(w @ sw)
+            if not denom > 0.0:
+                continue
+            predicted = sw / denom
+            pc, rc = predicted - predicted.mean(), realised - realised.mean()
+            spread = float(pc @ pc)
+            slope = float(pc @ rc) / spread if spread > 0.0 else float("nan")
+            rmse = float(np.sqrt(np.mean((realised - predicted) ** 2)))
+            records[(name, dates[t])] = {
+                "slope": slope,
+                "intercept": float(realised.mean() - slope * predicted.mean()) if np.isfinite(slope) else float("nan"),
+                "correlation": float(np.corrcoef(predicted, realised)[0, 1]) if spread > 0.0 else float("nan"),
+                "rank_correlation": float(stats.spearmanr(predicted, realised)[0]) if spread > 0.0 else float("nan"),
+                "rmse": rmse,
+                "rmse_floor": floor,
+                "error": float(np.sqrt(max(rmse ** 2 - floor ** 2, 0.0))),
+                "predicted_spread": float(predicted.std(ddof=1)),
+                "realised_spread": float(realised.std(ddof=1)),
+                "n_assets": float(len(common)),
+                "benchmark_vol": float(np.sqrt(var_b * ann)),
+            }
+    if not records:
+        raise ValueError("No test date could be scored: check the dates, the universe, min_assets and horizon.")
+    by_date = pd.DataFrame(records).T
+    by_date.index.names = ["model", "date"]
+
+    def per_model(values: pd.Series) -> Any:
+        return values.groupby(level="model", sort=False)
+
+    out = by_date.drop(columns="benchmark_vol").groupby(level="model", sort=False).mean()
+    # the error beyond the floor is taken on the pooled squares, not as a mean of square roots
+    excess = by_date["rmse"] ** 2 - by_date["rmse_floor"] ** 2
+    out["rmse"] = np.sqrt(per_model(by_date["rmse"] ** 2).mean())
+    out["rmse_floor"] = np.sqrt(per_model(by_date["rmse_floor"] ** 2).mean())
+    out["error"] = np.sqrt(per_model(excess).mean().clip(lower=0.0))
+    # the same with each window weighted by the variance of the benchmark over it
+    weight = by_date["benchmark_vol"] ** 2
+    sloped = weight.where(by_date["slope"].notna())
+    out["slope_weighted"] = per_model(by_date["slope"] * sloped).sum(min_count=1) / per_model(sloped).sum(min_count=1)
+    out["error_weighted"] = np.sqrt((per_model(excess * weight).sum() / per_model(weight).sum()).clip(lower=0.0))
+    out["n_dates"] = per_model(by_date["slope"]).size().astype(float)
+    out = out.rename(columns={"n_assets": "mean_assets"}).reindex(list(named))
+    out = out[["slope", "slope_weighted", "intercept", "correlation", "rank_correlation", "rmse", "rmse_floor", "error",
+               "error_weighted", "predicted_spread", "realised_spread", "mean_assets", "n_dates"]]
+    out.attrs["by_date"] = by_date
+    out.attrs["horizon"] = horizon
     return out
