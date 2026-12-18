@@ -17,12 +17,15 @@ from factorlab.research import (
     describe_regime,
     factor_evidence,
     load_signal_state,
+    long_short_weights,
     previous_summary,
     signal_changes,
+    signal_risk,
     signal_snapshot,
     update_signal_state,
     write_signal_report,
 )
+from factorlab.risk import FactorRiskModel
 from factorlab.visualization.report import HtmlReport
 
 HORIZON = 5
@@ -347,6 +350,191 @@ def test_regime_changes_are_news(panel, factor_cols):
     # Without an earlier run, a regime that changed within the last days is still pointed out.
     alone = _report(panel, factor_cols, dates[-1], regime=regime, regime_labels=labels)
     assert any(item["kind"] == "regime" and item["level"] == "new" for item in alone.news)
+
+
+# ------------------------------------------------------------------------------- risk of the long-short portfolio
+
+
+@pytest.fixture(scope="module")
+def risk_model(panel) -> FactorRiskModel:
+    """The market and two styles, fitted on the same panel: "real" moves the returns, "noise_00" does not."""
+    return FactorRiskModel(style_factors=["real", "noise_00"], return_col="ret", min_assets=20).fit(panel)
+
+
+def test_long_short_weights_are_the_two_groups_equally_weighted():
+    scores = _scores()
+    day = scores.xs(pd.Timestamp("2025-03-05"), level=0)
+    snap = signal_snapshot(scores, quantile=0.3)
+    weights = long_short_weights(day, quantile=0.3)
+    assert weights.to_dict() == {"C": 0.5, "B": 0.5, "F": -0.5, "E": -0.5}
+    assert set(weights.index[weights > 0]) == set(snap.index[snap["side"] == "long"])
+    assert set(weights.index[weights < 0]) == set(snap.index[snap["side"] == "short"])
+    assert long_short_weights(day, top_n=1).to_dict() == {"C": 1.0, "E": -1.0}
+    thirds = long_short_weights(day, top_n=3)
+    assert thirds[thirds > 0].sum() == pytest.approx(1.0) and thirds[thirds < 0].sum() == pytest.approx(-1.0) and len(thirds) == 6
+    # the order of the rows does not matter, and a score that is not a number is no score
+    pd.testing.assert_series_equal(long_short_weights(day.sample(frac=1.0, random_state=1), quantile=0.3).sort_index(), weights.sort_index())
+    odd = day.copy()
+    odd["C"] = np.inf
+    assert "C" not in long_short_weights(odd, quantile=0.3).index
+    assert long_short_weights(pd.Series({"A": 1.0})).empty and long_short_weights(pd.Series({"A": 1.0, "B": np.nan})).empty
+    assert long_short_weights(pd.Series(dtype=float)).empty
+
+
+def test_signal_risk_is_the_models_decomposition_of_the_two_groups(panel, risk_model):
+    snap = signal_snapshot(panel["score"])
+    as_of = pd.Timestamp(snap.attrs["as_of"])
+    risk = signal_risk(risk_model, snap)
+    weights = long_short_weights(panel["score"].xs(as_of, level=0))
+    direct = risk_model.decompose(weights, as_of)
+
+    assert risk["date"] == snap.attrs["as_of"] and risk["n_long"] == 6 and risk["n_short"] == 6 and risk["uncovered"] == []
+    assert risk["volatility"] == pytest.approx(direct["total_vol"], abs=1e-6) and 0.05 < risk["volatility"] < 0.60
+    assert list(risk["sources"]) == ["market", "style", "specific"]
+    assert sum(risk["sources"].values()) == pytest.approx(1.0, abs=1e-5)
+    assert risk["sources"]["market"] == pytest.approx(0.0, abs=1e-6)             # one unit long, one unit short
+    assert risk["sources"]["specific"] == pytest.approx(direct["specific_share"], abs=1e-6)
+    assert risk["source_names"] == {"market": "Market", "style": "Styles", "specific": "Stock-specific"}
+    # the score is the "real" characteristic, so the portfolio is loaded on that style and on nothing else
+    lead = risk["factors"][0]
+    assert lead["factor"] == "real" and lead["group"] == "style" and lead["exposure"] > 1.5 and lead["share"] > 0.05
+    assert [item["factor"] for item in risk["factors"]] == list(direct["factor_contribution"].abs().sort_values(ascending=False).index)
+    assert lead["share"] == pytest.approx(direct["factor_contribution"]["real"], abs=1e-6)
+    assert json.loads(json.dumps(risk)) == risk                                    # plain numbers and text: it can be stored
+
+    assert len(signal_risk(risk_model, snap, top=1)["factors"]) == 1
+    renamed = signal_risk(risk_model, snap, source_names={"style": "Characteristics"})
+    assert renamed["source_names"]["style"] == "Characteristics" and renamed["source_names"]["market"] == "Market"
+
+    # an earlier day is decomposed with the forecast of that day, not today's
+    earlier = signal_snapshot(panel["score"], as_of=panel.index.get_level_values(0).unique()[-40])
+    then = signal_risk(risk_model, earlier)
+    assert then["date"] == earlier.attrs["as_of"] and then["volatility"] != pytest.approx(risk["volatility"], abs=1e-9)
+    cut = panel[panel.index.get_level_values(0) <= earlier.attrs["as_of"]]
+    refit = FactorRiskModel(style_factors=["real", "noise_00"], return_col="ret", min_assets=20).fit(cut)
+    assert signal_risk(refit, earlier)["volatility"] == pytest.approx(then["volatility"], rel=1e-6)   # nothing from later days
+
+    # no forecast yet on that date, an empty group, or an object that is not a risk model
+    first_days = signal_snapshot(panel["score"], as_of=panel.index.get_level_values(0).unique()[20])
+    assert signal_risk(risk_model, first_days) is None
+    one_sided = snap.copy()
+    one_sided.loc[one_sided["side"] == "short", "side"] = "neutral"
+    assert signal_risk(risk_model, one_sided) is None
+    with pytest.raises(ValueError, match="decompose"):
+        signal_risk(object(), snap)
+
+
+class _ClosedExchange:
+    """A risk model in which the stock "S00" has no forecast on the latest date, as when its exchange was closed."""
+
+    def __init__(self, model: FactorRiskModel, closed: str = "S00", days: int = 1):
+        self._model, self._closed = model, closed
+        self.dates_, self.factor_groups_ = model.dates_, model.factor_groups_
+        self._no_bar = set(model.dates_[-int(days):])
+
+    def decompose(self, weights: pd.Series, date):
+        day = self.dates_[self.dates_.searchsorted(pd.Timestamp(date), side="right") - 1]
+        if day not in self._no_bar or self._closed not in weights.index:
+            return self._model.decompose(weights, date)
+        out = self._model.decompose(weights.drop(self._closed), date)
+        return {**out, "uncovered": [self._closed]}
+
+
+def test_a_stock_without_a_bar_today_gets_the_forecast_of_its_latest_bar(panel, risk_model):
+    dates = panel.index.get_level_values(0).unique()
+    scores = panel["score"].copy()
+    scores.loc[(dates[-1], "S00")] = scores.xs(dates[-1], level=0).max() + 1.0      # "S00" leads the long group
+    snap = signal_snapshot(scores)
+    assert snap.loc["S00", "side"] == "long"
+    complete = signal_risk(risk_model, snap, as_of=dates[-2])
+
+    # the day before, every name of the two groups had a forecast: that one is used, whole
+    risk = signal_risk(_ClosedExchange(risk_model), snap)
+    assert risk["date"] == f"{dates[-2]:%Y-%m-%d}" and risk["uncovered"] == [] and risk == complete
+    # closed for longer than the model is allowed to look back: the stock is left out, and the report says so
+    for stale in (signal_risk(_ClosedExchange(risk_model, days=10), snap), signal_risk(_ClosedExchange(risk_model), snap, max_stale=0)):
+        assert stale["date"] == f"{dates[-1]:%Y-%m-%d}" and stale["uncovered"] == ["S00"]
+        assert stale["volatility"] != pytest.approx(complete["volatility"], rel=1e-3)
+
+    report = build_signal_report(panel[["real", "score"]].assign(score=scores), panel[f"fwd_ret_{HORIZON}"], score="score",
+                                 horizon=HORIZON, risk_model=_ClosedExchange(risk_model))
+    note = [item["text"] for item in report.news if item["kind"] == "risk"]
+    assert len(note) == 1 and f"The risk model's latest forecast for these stocks is from {dates[-2]:%Y-%m-%d}." in note[0]
+    left_out = build_signal_report(panel[["real", "score"]].assign(score=scores), panel[f"fwd_ret_{HORIZON}"], score="score",
+                                   horizon=HORIZON, risk_model=_ClosedExchange(risk_model, days=10))
+    assert "It has no forecast for S00, left out here." in [item["text"] for item in left_out.news if item["kind"] == "risk"][0]
+
+
+def test_the_report_says_how_risky_the_long_short_portfolio_is(panel, factor_cols, risk_model, tmp_path):
+    dates = panel.index.get_level_values(0).unique()
+    plain = _report(panel, factor_cols, dates[-2])
+    assert plain.risk is None and plain.summary["risk"] is None and not any(item["kind"] == "risk" for item in plain.news)
+    assert "Risk of the long-short portfolio" not in plain.to_markdown()
+
+    first = _report(panel, factor_cols, dates[-2], risk_model=risk_model)
+    risk = first.risk
+    assert risk == signal_risk(risk_model, first.snapshot) and first.summary["risk"] == risk
+    json.dumps(first.summary)
+    news = [item for item in first.news if item["kind"] == "risk"]
+    assert len(news) == 1 and news[0]["level"] == "info"
+    own = risk["sources"]["specific"]
+    assert news[0]["text"] == (
+        f"Predicted volatility of the long-short portfolio: {risk['volatility']:.1%} a year, {own:.0%} of the variance "
+        f"stock-specific and {1 - own:.0%} from the factors the stocks share; the largest is real ({risk['factors'][0]['share']:+.0%})."
+    )
+    assert first.has_news == any(item["level"] == "new" for item in first.news)       # a risk figure alone is not news
+    text = first.to_markdown()
+    assert "### Risk of the long-short portfolio" in text and f"Predicted volatility {risk['volatility']:.1%} a year" in text
+    assert "market 0%" in text and "Largest factors: real (exposure +" in text and "-0%" not in text
+
+    # the next day: no risk news while the forecast moves little
+    second = _report(panel, factor_cols, dates[-1], previous=first.summary, risk_model=risk_model)
+    assert [item["level"] for item in second.news if item["kind"] == "risk"] == ["info"]
+    # ... and news when it moved by more than a quarter since the previous run, in either direction
+    for stored, word in ((0.5 * second.risk["volatility"], "rose"), (2.0 * second.risk["volatility"], "fell")):
+        before = json.loads(json.dumps(first.summary))
+        before["risk"]["volatility"] = stored
+        moved = _report(panel, factor_cols, dates[-1], previous=before, risk_model=risk_model)
+        items = [item for item in moved.news if item["kind"] == "risk"]
+        assert [item["level"] for item in items] == ["new", "info"] and moved.has_news
+        assert items[0]["text"] == (
+            f"The predicted volatility of the long-short portfolio {word} from {stored:.1%} to {second.risk['volatility']:.1%} "
+            f"a year since the run for {first.as_of}."
+        )
+    steady = json.loads(json.dumps(first.summary))
+    steady["risk"]["volatility"] = 1.2 * second.risk["volatility"]                       # a sixth lower: within the band
+    assert [item["level"] for item in _report(panel, factor_cols, dates[-1], previous=steady, risk_model=risk_model).news
+            if item["kind"] == "risk"] == ["info"]
+    wide_band = _report(panel, factor_cols, dates[-1], previous=before, risk_model=risk_model, risk_change=1.5)
+    assert [item["level"] for item in wide_band.news if item["kind"] == "risk"] == ["info"]
+    # a previous run made without a risk model has nothing to compare with
+    assert [item["level"] for item in _report(panel, factor_cols, dates[-1], previous=plain.summary, risk_model=risk_model).news
+            if item["kind"] == "risk"] == ["info"]
+    # ... and neither has one that ranked the names on another score: it held another portfolio
+    other_score = {**before, "score": "noise_00"}
+    assert [item["level"] for item in _report(panel, factor_cols, dates[-1], previous=other_score, risk_model=risk_model).news
+            if item["kind"] == "risk"] == ["info"]
+
+    # before the model's first forecast the report says so and carries on
+    early = _report(panel, factor_cols, dates[40], risk_model=risk_model)
+    assert early.risk is None and early.summary["risk"] is None
+    assert [item["text"] for item in early.news if item["kind"] == "risk"] == [
+        f"The risk model has no forecast for the long-short portfolio on {dates[40]:%Y-%m-%d}."
+    ]
+
+    # on the page: a fifth key figure and a section with the sources and the largest factors
+    named = _report(panel, factor_cols, dates[-1], previous=first.summary, risk_model=risk_model,
+                    risk_source_names={"style": "Characteristics"}, notes=["Thirty simulated names."])
+    paths = write_signal_report(named, tmp_path / "with_risk", charts=False, labels={"real": "The real one"})
+    page = paths["html"].read_text(encoding="utf-8")
+    assert "Predicted risk" in page and f"{named.risk['volatility']:.1%}" in page and "a year, long-short portfolio" in page
+    assert page.index("<h3>Short group") < page.index("<h2>Risk of the long-short portfolio</h2>") < page.index("<h2>Data notes</h2>")
+    assert "6 names long, 6 short" in page and "Share of variance" in page and "Characteristics" in page and "The real one" in page
+    assert "Stock-specific" in page and "+0.0%" not in page and "-0.0%" not in page
+    assert json.loads(paths["json"].read_text(encoding="utf-8"))["risk"] == named.risk
+    assert "### Risk of the long-short portfolio" in paths["markdown"].read_text(encoding="utf-8")
+    without = write_signal_report(plain, tmp_path / "without_risk", charts=False)["html"].read_text(encoding="utf-8")
+    assert "Predicted risk" not in without and "Risk of the long-short portfolio" not in without
 
 
 # ------------------------------------------------------------------------------- state between runs

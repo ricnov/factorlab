@@ -158,7 +158,7 @@ def test_accounts_in_dollars_are_converted_and_nothing_else_is(example, fetched)
     raw, *_ = _fetch(example, market=unconverted_market)
     assert "accounts_converted" not in raw.attrs
     eurusd = fetched["yahoo"].download(["EURUSD=X"], start="2023-01-02")["Close"]["EURUSD=X"]
-    for column in ("pit_book_equity", "pit_earnings", "pit_revenue"):
+    for column in ("pit_book_equity", "pit_earnings", "pit_revenue", "pit_total_assets"):
         in_dollars, in_euro = raw.xs("TTE.PA", level=1)[column].dropna(), panel.xs("TTE.PA", level=1)[column].dropna()
         assert len(in_euro) > 300 and in_euro.index.equals(in_dollars.index)
         np.testing.assert_allclose((in_dollars / in_euro).to_numpy(), eurusd.reindex(in_euro.index).to_numpy(), rtol=1e-9)
@@ -169,8 +169,11 @@ def test_accounts_in_dollars_are_converted_and_nothing_else_is(example, fetched)
     # without an exchange rate the accounts are left unknown and the run says so
     with pytest.warns(RuntimeWarning, match=r"No exchange rate into EUR for the accounts of \['TTE.PA \(USD\)', 'ABI.BR \(USD\)'\]"):
         lost, *_ = _fetch(example, _yahoo(example, unavailable={"EURUSD=X"}))
-    assert lost.xs("TTE.PA", level=1)[["pit_book_equity", "pit_earnings", "pit_revenue"]].isna().all().all()
+    assert lost.xs("TTE.PA", level=1)[["pit_book_equity", "pit_earnings", "pit_revenue", "pit_total_assets"]].isna().all().all()
     assert lost.xs("TTE.PA", level=1)["mkt_cap"].notna().any() and lost.xs("SAP.DE", level=1)["pit_book_equity"].notna().any()
+    assert lost.xs("SAP.DE", level=1)["pit_total_assets"].notna().any()
+    # dividends are paid per share in the currency the share trades in: never converted either
+    pd.testing.assert_series_equal(raw.xs("TTE.PA", level=1)["dividends"], panel.xs("TTE.PA", level=1)["dividends"])
 
 
 def test_accounts_are_public_later_than_in_the_us(example, fetched):
@@ -375,8 +378,24 @@ def test_the_whole_eurozone_example_runs_offline(example, tmp_path, capsys):
     assert "TotalTCost(€)" in table.columns
     assert np.isfinite(table.loc[returns.columns, ["CAGR", "AnnVol", "Sharpe", "MaxDD"]].to_numpy()).all()
     charts = [Path(p) for p in out["stage10_charts"]]
-    assert len(charts) == 19 and all(p.is_file() and p.stat().st_size > 5_000 for p in charts)
-    assert "01_equity_curves_vs_benchmark.png" in {p.name for p in charts}
+    assert len(charts) == 20 and all(p.is_file() and p.stat().st_size > 5_000 for p in charts)
+    assert {"01_equity_curves_vs_benchmark.png", "20_factor_risk_sources.png"} <= {p.name for p in charts}
+
+    # Stage 7: sixteen stocks in seven countries carry the market, Germany against the rest, and three styles
+    risk = out["stage7_risk"]["factor_risk_model"]
+    info = risk["structure"]
+    assert info["n_names"] == 16 and info["max_free_factors"] == 5 and info["left_out"]["sectors"] == "no sector has 5 stocks"
+    assert info["groups"]["country"]["labels"] == ["Germany", "Other countries"]
+    assert info["groups"]["country"]["names"] == {"Other countries": 10, "Germany": 6}
+    assert info["groups"]["country"]["pooled"] == ["Belgium", "Finland", "France", "Italy", "Netherlands", "Spain"]
+    assert list(risk["model"].factors_) == ["market", "Germany", "Other countries", *info["styles"]] and len(info["styles"]) == 3
+    comparison = out["stage7_risk"]["covariance_comparison"]
+    assert comparison.index[-1] == "FactorRiskModel" and comparison.loc["FactorRiskModel", "MinEig"] > 0.0
+    split = risk["risk_decomposition"]
+    assert list(split.columns[:5]) == ["predicted_vol", "Market", "Countries", "Styles", "Stock-specific"]
+    assert np.allclose(split[["Market", "Countries", "Styles", "Stock-specific"]].astype(float).sum(axis=1), 1.0)
+    assert "Structural Factor Risk Model: 6 factors for 16 stocks (market, 2 countries, 3 styles)" in printed
+    assert "Countries: Germany (6), Other countries (10: Belgium, Finland, France, Italy, Netherlands, Spain)" in printed
 
     monitor = out["stage11_signal_monitor"]
     report = monitor["report"]
@@ -392,6 +411,10 @@ def test_the_whole_eurozone_example_runs_offline(example, tmp_path, capsys):
     assert "FactorLab daily signal report: Eurozone (simulated data)" in page and page.count("data:image/png;base64,") == 6
     text = re.sub(r"data:image/png;base64,[A-Za-z0-9+/=]+", "", page)
     assert "EURO STOXX 50" in text and "SPY" not in text and "S&amp;P" not in text
+    # the risk of the long-short portfolio, with the model's groups named as the example names them
+    assert report.risk["volatility"] == pytest.approx(split.loc["Long-short on composite_alpha", "predicted_vol"], abs=1e-6)
+    assert report.risk["source_names"] == {"market": "Market", "country": "Countries", "style": "Styles", "specific": "Stock-specific"}
+    assert "<h2>Risk of the long-short portfolio</h2>" in text and "Countries" in text and "Industries" not in text
 
 
 def test_the_daily_run_on_a_day_milan_is_closed(example, tmp_path):
@@ -427,6 +450,22 @@ def test_the_daily_run_on_a_day_milan_is_closed(example, tmp_path):
         "No bar on 2025-08-15 for 2 stocks (ENEL.MI, ISP.MI): Borsa Italiana did not trade. They keep the scores of their latest bar."
     ]
     assert not any(item["kind"] == "revision" for item in friday.news)
+    # One of the two is held short. A stock without a bar keeps its place in the risk model for three bars
+    # (`holiday_bars`), so the risk of the whole portfolio is today's forecast and nothing is left out or announced.
+    assert {"ENEL.MI", "ISP.MI"} & (set(friday.summary["long"]) | set(friday.summary["short"])) == {"ENEL.MI"}
+    assert thursday.risk["date"] == "2025-08-14" and thursday.risk["uncovered"] == []
+    assert friday.risk["date"] == "2025-08-15" and friday.risk["uncovered"] == [] and friday.risk["n_short"] == 3
+    risk_news = [item for item in friday.news if item["kind"] == "risk"]
+    assert [item["level"] for item in risk_news] == ["info"]                              # and it is not announced as a change
+    assert "latest forecast" not in risk_news[0]["text"] and "no forecast" not in risk_news[0]["text"]
+    assert friday.risk["volatility"] == pytest.approx(thursday.risk["volatility"], rel=0.10)
+    fitted = second["stage7_risk"]["factor_risk_model"]
+    assert fitted["model"].max_stale_bars == 3
+    assert fitted["structure"]["as_of"] == pd.Timestamp("2025-08-15") and fitted["structure"]["n_names"] == 16
+    assert fitted["structure"]["groups"]["country"]["names"] == {"Other countries": 10, "Germany": 6}
+    table = fitted["risk_decomposition"]
+    assert table.loc["Equal-weighted universe", "n_names"] == 16                         # the closed stocks stay in the universe
+    assert friday.risk["volatility"] == pytest.approx(float(table.loc["Long-short on composite_alpha", "predicted_vol"]))
 
     monday = run("2025-08-18")
     third = monday["stage11_signal_monitor"]["report"]
@@ -443,6 +482,8 @@ def test_the_daily_run_on_a_day_milan_is_closed(example, tmp_path):
     )["report"]
     assert replay.as_of == "2025-08-15" and replay.summary["long"] == friday.summary["long"]
     assert replay.summary["scores"] == pytest.approx(friday.summary["scores"], abs=1e-6)
+    assert third.risk["date"] == "2025-08-18" and [item["level"] for item in third.news if item["kind"] == "risk"] == ["info"]
+    assert replay.risk["date"] == "2025-08-15" and replay.risk["volatility"] == pytest.approx(friday.risk["volatility"], rel=1e-6)
 
 
 # ---------------------------------------------------------------- the Eurozone script
@@ -463,6 +504,14 @@ def test_the_eurozone_script_runs_the_index_members_into_their_own_report_folder
     assert out["data_notes"]["universe"] == "EURO STOXX 50 members on 2026-12-13 (fixed list)"
     report = out["stage11_signal_monitor"]["report"]
     assert len(report.snapshot) == 50
+    # fifty stocks carry sectors, countries and styles; the report names the model's groups as the example does
+    info = out["stage7_risk"]["factor_risk_model"]["structure"]
+    assert info["n_names"] == 50 and info["n_free_factors"] == info["max_free_factors"] == 16
+    assert {"Financials", "Other sectors"} <= set(info["groups"]["industry"]["labels"])
+    assert {"France", "Germany", "Other countries"} <= set(info["groups"]["country"]["labels"])
+    assert set(report.risk["sources"]) == {"market", "industry", "country", "style", "specific"}
+    assert report.risk["source_names"]["industry"] == "Sectors" and report.risk["n_long"] == 10 and report.risk["n_short"] == 10
+    assert sum(report.risk["sources"].values()) == pytest.approx(1.0, abs=1e-5) and abs(report.risk["sources"]["market"]) < 1e-6
     warned = [item["text"] for item in report.news if item["level"] == "warning"]
     assert warned[1].startswith("Survivor-only universe: the stocks are the EURO STOXX 50 members on 2026-12-13")
     assert "Companies that left the index before that date are missing" in warned[1]

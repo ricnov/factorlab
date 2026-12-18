@@ -167,6 +167,16 @@ def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
     assert (panel["mkt_cap"].dropna() > 0.0).all()
     assert (panel["pit_book_equity"].dropna() > 0.0).all()
     assert (panel["pit_revenue"].dropna() > 0.0).all()
+    # Cash dividends on their ex-dates and total assets, which the risk model's styles are built from
+    assert panel["dividends"].notna().all() and (panel["dividends"] >= 0.0).all()
+    payments = (panel["dividends"] > 0.0).groupby(level="ticker").sum()
+    assert (payments >= 8).sum() >= 6                                    # most of the ten pay every quarter
+    assert (panel["pit_total_assets"].dropna() > 0.0).all()
+    latest_day = panel.xs(panel.index.get_level_values(0).max(), level=0)
+    assert latest_day["pit_total_assets"].notna().sum() >= 8
+    both = latest_day[["pit_total_assets", "pit_book_equity"]].dropna()
+    assert (both["pit_total_assets"] > both["pit_book_equity"]).all()
+    assert 3e12 < latest_day.loc["JPM", "pit_total_assets"] < 7e12 and 2e11 < latest_day.loc["AAPL", "pit_total_assets"] < 6e11
 
     assert list(factor_bench.columns) == ["MKT_RF", "SMB", "HML", "MOM", "BAB", "QUAL", "TERM"]
     assert factor_bench.dropna().shape[0] > 400
@@ -274,6 +284,25 @@ def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
     assert np.allclose(lt_dep.to_numpy(), lt_dep.to_numpy().T, atol=1e-12)
     assert float(np.min(np.linalg.eigvalsh(lt_dep.to_numpy()))) >= -1e-10
 
+    # The structural factor risk model, sized to ten stocks: the market and the styles they can carry
+    risk = stage7["factor_risk_model"]
+    assert "skipped" not in risk, risk.get("skipped")
+    risk_info = risk["structure"]
+    assert 6 <= risk_info["n_names"] <= 10 and 2 <= risk_info["n_free_factors"] <= risk_info["max_free_factors"] <= 3
+    assert list(risk["model"].factors_) == ["market", *risk_info["styles"]] and risk_info["styles"]
+    assert set(risk_info["styles"]) <= set(mod.RISK_STYLE_PRIORITY) and "reversal" not in risk_info["styles"]
+    risk_split = risk["risk_decomposition"]
+    risk_shares = [c for c in risk_split.columns if c in mod.RISK_GROUP_LABELS.values()]
+    assert np.allclose(risk_split[risk_shares].astype(float).sum(axis=1).to_numpy(), 1.0, atol=1e-8)
+    assert risk_split["predicted_vol"].astype(float).between(0.03, 1.0).all()
+    assert risk_split.loc["Equal-weighted universe", "Market"] > 0.3
+    assert abs(risk_split.loc["Long-short on composite_alpha", "Market"]) < 1e-8
+    if risk["covariance_row"] is not None:
+        assert "FactorRiskModel" in cov_cmp.index
+    risk_card = risk["scorecard"]
+    assert risk_card is not None and "FactorRiskModel" in risk_card.index.get_level_values(0)
+    assert risk_card.loc["FactorRiskModel", "bias"].dropna().between(0.3, 3.0).all()
+
     sjm_reg = stage7["sjm_online_regimes"]
     assert not sjm_reg.empty
     assert set(sjm_reg.columns) == {"regime_state", "bull_prob", "regime_exposure"}
@@ -344,7 +373,7 @@ def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
     # Stage 10: Headless Publication-Quality PNG Charts
     # ------------------------------------------------------------------
     charts = out["stage10_charts"]
-    assert len(charts) == 19
+    assert len(charts) == 20 and os.path.basename(charts[-1]) == "20_factor_risk_sources.png"
     for chart_path in charts:
         assert os.path.isfile(chart_path)
         assert os.path.getsize(chart_path) > 4096
@@ -378,5 +407,10 @@ def test_equities_etf_end_to_end_yfinance_showcase(tmp_path: Path) -> None:
         assert (report_dir / name).is_file()
     page = (report_dir / "latest.html").read_text(encoding="utf-8")
     assert "What is new" in page and page.count("data:image/png;base64,") >= 5
+    # The predicted risk of the two groups held long and short, from the factor risk model of Stage 7
+    assert report.risk is not None and 0.03 < report.risk["volatility"] < 1.5
+    assert abs(sum(report.risk["sources"].values()) - 1.0) < 1e-4 and report.risk["source_names"]["specific"] == "Stock-specific"
+    assert any(item["kind"] == "risk" for item in report.news) and "Risk of the long-short portfolio" in page
     state = mod.load_signal_state(report_dir / "signal_state.json")
     assert [run["as_of"] for run in state["runs"]] == [report.as_of]
+    assert state["runs"][-1]["risk"]["volatility"] == report.risk["volatility"]      # stored for the next run's comparison

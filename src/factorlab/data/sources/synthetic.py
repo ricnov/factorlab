@@ -20,8 +20,8 @@ The model (daily, business days):
     ``momentum_half_life`` days), so past winners keep winning for a while;
 
 * open/high/low/volume consistent with the close, quarterly dividends,
-  an occasional stock split, and quarterly fundamentals (book equity, net
-  income, revenue, shares) tied to the fundamental value.
+  an occasional stock split, and quarterly fundamentals (book equity, total
+  assets, net income, revenue, shares) tied to the fundamental value.
 
 Every series is generated from a fixed start date with its own random stream,
 so the history of a ticker does not change when the end date moves forward or
@@ -36,7 +36,7 @@ from __future__ import annotations
 import datetime as _dt
 import zlib
 from dataclasses import dataclass, field
-from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -181,8 +181,8 @@ class SyntheticMarket:
         Dividends and Stock Splits. As on Yahoo, Close is restated for later splits.
     fundamentals : dict of pd.DataFrame
         Per stock, one row per fiscal quarter end with ``shares``, ``book_equity``,
-        ``net_income`` and ``revenue`` (quarterly flows), plus ``filed``, the date the
-        quarter became public.
+        ``total_assets``, ``net_income`` and ``revenue`` (quarterly flows), plus ``filed``,
+        the date the quarter became public.
     sectors : dict
         Ticker -> sector.
     truth : pd.DataFrame
@@ -544,7 +544,7 @@ def _is_not_a_stock(symbol: str) -> bool:
 class _SyntheticTicker:
     """The statement and earnings tables of ``yfinance.Ticker`` that the library reads."""
 
-    _BALANCE = {"Ordinary Shares Number": "shares", "Stockholders Equity": "book_equity"}
+    _BALANCE = {"Ordinary Shares Number": "shares", "Stockholders Equity": "book_equity", "Total Assets": "total_assets"}
     _BALANCE_RICH = {
         "Ordinary Shares Number": "shares",
         "Stockholders Equity": "book_equity",
@@ -693,8 +693,9 @@ class SyntheticYahoo:
     rich_statements : bool
         When ``True``, balance-sheet and income-statement tables include the full set of
         working-capital, debt, R&D, SG&A, and depreciation lines alongside cash-flow and
-        earnings-date tables. Defaults to ``False`` to preserve the minimal 2-row schema
-        pinned by existing unit tests.
+        earnings-date tables. Defaults to ``False``: the balance sheet then has three rows
+        (shares, stockholders' equity, total assets) and the income statement two, the
+        minimal schema pinned by existing unit tests.
     **simulation
         Passed to :func:`simulate_equity_market` (``sectors``, ``delist``, ...).
     """

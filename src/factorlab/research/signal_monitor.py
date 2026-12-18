@@ -16,6 +16,10 @@ The monitor answers three questions for a run made every day:
    names that entered or left a group, a regime change, stale data, and history that was
    revised after the fact.
 
+With a factor risk model (``risk_model=``) the report also says how risky the long-short
+portfolio of today's two groups is predicted to be and where that risk comes from
+(:func:`signal_risk`).
+
 >>> state = load_signal_state("reports/signal_state.json")
 >>> report = build_signal_report(panel[factor_cols], panel["fwd_ret_21"], score="composite_alpha",
 ...                              horizon=21, previous=previous_summary(state, as_of=None))
@@ -44,14 +48,21 @@ __all__ = [
     "describe_regime",
     "factor_evidence",
     "load_signal_state",
+    "long_short_weights",
     "previous_summary",
     "signal_changes",
+    "signal_risk",
     "signal_snapshot",
     "update_signal_state",
     "write_signal_report",
 ]
 
 _STATE_VERSION = 1
+
+#: Names shown for the sources of predicted risk (the groups of a factor risk model).
+_RISK_SOURCES: Dict[str, str] = {
+    "market": "Market", "industry": "Industries", "country": "Countries", "style": "Styles", "specific": "Stock-specific",
+}
 
 
 # --------------------------------------------------------------------------- factor evidence
@@ -255,6 +266,25 @@ def _sides(scores: pd.Series, quantile: float, top_n: Optional[int]) -> pd.Serie
     return side
 
 
+def long_short_weights(scores: pd.Series, quantile: float = 0.2, top_n: Optional[int] = None) -> pd.Series:
+    """
+    The long-short portfolio of one date's scores: the long group of :func:`signal_snapshot` equally
+    weighted and summing to one, the short group to minus one.
+
+    ``scores`` is indexed by asset. Returns the non-zero weights; empty when fewer than two assets
+    have a score.
+    """
+    clean = pd.to_numeric(scores, errors="coerce").replace([np.inf, -np.inf], np.nan)
+    side = _sides(clean, quantile, top_n)
+    longs, shorts = side.index[side == "long"], side.index[side == "short"]
+    if len(longs) == 0 or len(shorts) == 0:
+        return pd.Series(dtype=float)
+    weights = pd.Series(0.0, index=side.index)
+    weights.loc[longs] = 1.0 / len(longs)
+    weights.loc[shorts] = -1.0 / len(shorts)
+    return weights[weights != 0.0]
+
+
 def _wide_scores(scores: pd.Series) -> pd.DataFrame:
     if not isinstance(scores, pd.Series) or not isinstance(scores.index, pd.MultiIndex):
         raise ValueError("scores must be a Series indexed by (date, asset).")
@@ -367,6 +397,110 @@ def signal_changes(snapshot: pd.DataFrame, lookback: int = 1) -> Dict[str, List[
     return result
 
 
+def _share(value: float, digits: int = 0, signed: bool = False) -> str:
+    """A share as a percentage, without the minus sign of a rounded zero."""
+    rounded = round(float(value), int(digits) + 2) + 0.0
+    sign = "+" if signed and rounded != 0.0 else ""
+    return f"{rounded:{sign}.{int(digits)}%}"
+
+
+def _plain(name: Any, capital: bool = False) -> str:
+    """A column name as words: ``residual_volatility`` reads "residual volatility"."""
+    text = str(name).replace("_", " ")
+    return text[:1].upper() + text[1:] if capital else text
+
+
+def signal_risk(
+    risk_model: Any,
+    snapshot: pd.DataFrame,
+    as_of: Optional[Union[str, pd.Timestamp]] = None,
+    top: int = 5,
+    source_names: Optional[Mapping[str, str]] = None,
+    max_stale: int = 5,
+) -> Optional[Dict[str, Any]]:
+    """
+    Predicted risk of the long-short portfolio of a snapshot's two groups, and where it comes from.
+
+    Parameters
+    ----------
+    risk_model : object
+        A fitted factor risk model: anything with ``decompose(weights, date)`` that returns what
+        :meth:`factorlab.risk.FactorRiskModel.decompose` returns (``total_vol``,
+        ``group_contribution``, ``factor_contribution``, ``exposures``, ``uncovered``, ``date``).
+    snapshot : pd.DataFrame
+        Output of :func:`signal_snapshot`. Each group is equally weighted; the long group sums to
+        one and the short group to minus one.
+    as_of : date, optional
+        Date of the forecast. Default: the snapshot's own date.
+    top : int
+        Number of factors listed, by the size of their share of the predicted variance.
+    source_names : mapping, optional
+        Names shown for the groups of factors, for example ``{"industry": "Sectors"}`` when the
+        model's industries are sectors. Default: Market, Industries, Countries, Styles,
+        Stock-specific.
+    max_stale : int
+        A stock whose exchange was closed on ``as_of`` has no forecast on that date. The forecast
+        is then taken from the latest of the ``max_stale`` model dates before it on which every
+        name of the two groups has one (the model must list its dates in ``dates_``). When there
+        is none, the names without a forecast are left out and listed in ``uncovered``.
+
+    Returns
+    -------
+    dict or None
+        ``None`` when a group is empty or the model has no forecast for these names on that date.
+        Otherwise plain numbers and text only, so that the run summary can store it: ``date``
+        (the model date the forecast is from), ``volatility`` (annualized), ``sources`` (share of
+        the predicted variance per group of factors and for ``specific``; the shares sum to one
+        and a negative one offsets other risk), ``source_names`` (the name shown for each
+        source), ``factors`` (``factor``, ``group``, ``exposure`` and ``share`` of the ``top``
+        factors), ``n_long``, ``n_short`` and ``uncovered`` (names of the two groups the model
+        has no forecast for; they are left out).
+    """
+    if not hasattr(risk_model, "decompose"):
+        raise ValueError("risk_model needs a decompose(weights, date) method, like factorlab.risk.FactorRiskModel.")
+    longs, shorts = snapshot.index[snapshot["side"] == "long"], snapshot.index[snapshot["side"] == "short"]
+    if len(longs) == 0 or len(shorts) == 0:
+        return None
+    weights = pd.concat([pd.Series(1.0 / len(longs), index=longs), pd.Series(-1.0 / len(shorts), index=shorts)])
+    when = pd.Timestamp(as_of if as_of is not None else snapshot.attrs["as_of"])
+    days: List[Any] = [when]
+    if getattr(risk_model, "dates_", None) is not None and int(max_stale) > 0:
+        known = pd.DatetimeIndex(risk_model.dates_)
+        days += list(known[known < when][::-1][: int(max_stale)])
+    split = None
+    for day in days:
+        try:
+            attempt = risk_model.decompose(weights, day)
+        except (ValueError, KeyError):
+            continue                                        # no forecast on that date, or none of the names covered
+        if split is None:
+            split = attempt                                 # the latest forecast there is
+        if not attempt.get("uncovered"):
+            split = attempt                                 # the latest one that covers every name
+            break
+    if split is None:
+        return None
+    shares = split["group_contribution"]
+    by_factor = split["factor_contribution"]
+    group_of = {name: group for group, names in getattr(risk_model, "factor_groups_", {}).items() for name in names}
+    largest = by_factor.abs().sort_values(ascending=False).index[: int(top)]
+    named = {**_RISK_SOURCES, **{str(key): str(value) for key, value in (source_names or {}).items()}}
+    return {
+        "date": pd.Timestamp(split["date"]).strftime("%Y-%m-%d"),
+        "volatility": round(float(split["total_vol"]), 6),
+        "sources": {str(name): round(float(value), 6) + 0.0 for name, value in shares.items()},
+        "source_names": {str(name): named.get(str(name), _plain(name)) for name in shares.index},
+        "factors": [
+            {"factor": str(name), "group": str(group_of.get(name, "")), "exposure": round(float(split["exposures"][name]), 6) + 0.0,
+             "share": round(float(by_factor[name]), 6) + 0.0}
+            for name in largest
+        ],
+        "n_long": int(len(longs)),
+        "n_short": int(len(shorts)),
+        "uncovered": [str(name) for name in split.get("uncovered", [])],
+    }
+
+
 def describe_regime(
     regime: pd.Series,
     as_of: Optional[Union[str, pd.Timestamp]] = None,
@@ -429,7 +563,7 @@ class SignalReport:
         Calendar date of the run.
     news : list of dict
         What is new, most important first. Each item has ``kind`` (data, factor, names, regime,
-        revision), ``level`` (new, watch, warning, info) and ``text``.
+        risk, revision), ``level`` (new, watch, warning, info) and ``text``.
     evidence : pd.DataFrame
         Output of :func:`factor_evidence`.
     snapshot : pd.DataFrame
@@ -442,6 +576,8 @@ class SignalReport:
         Output of :func:`describe_regime`.
     summary : dict
         JSON-serialisable digest, stored between runs (see :func:`update_signal_state`).
+    risk : dict or None
+        Output of :func:`signal_risk` for today's two groups, when a risk model was given.
     """
 
     as_of: str
@@ -457,6 +593,7 @@ class SignalReport:
     notes: List[str]
     previous_as_of: Optional[str]
     summary: Dict[str, Any] = field(default_factory=dict)
+    risk: Optional[Dict[str, Any]] = None
 
     @property
     def has_news(self) -> bool:
@@ -483,6 +620,16 @@ class SignalReport:
         for side, title in (("long", "Long group (highest scores)"), ("short", "Short group (lowest scores)")):
             group = self.snapshot[self.snapshot["side"] == side]
             lines += ["", f"### {title}", "", ", ".join(f"{name} ({score:+.2f})" for name, score in group["score"].items()) or "None."]
+        if self.risk:
+            shown = self.risk.get("source_names", {})
+            sources = ", ".join(f"{shown.get(name, _plain(name)).lower()} {_share(share)}" for name, share in self.risk["sources"].items())
+            lines += ["", "### Risk of the long-short portfolio", "",
+                      f"Predicted volatility {self.risk['volatility']:.1%} a year (risk model as of {self.risk['date']}). "
+                      f"Shares of the predicted variance: {sources}."]
+            if self.risk["factors"]:
+                lines.append("Largest factors: " + ", ".join(
+                    f"{_plain(item['factor'])} (exposure {item['exposure']:+.2f}, {_share(item['share'], signed=True)})"
+                    for item in self.risk["factors"]) + ".")
         if self.regime:
             lines += ["", f"Regime: {self.regime['state']} since {self.regime['since']} ({self.regime['days']} days)."]
         if self.notes:
@@ -531,6 +678,9 @@ def build_signal_report(
     revision_tolerance: float = 0.10,
     notes: Iterable[str] = (),
     alerts: Iterable[str] = (),
+    risk_model: Any = None,
+    risk_change: float = 0.25,
+    risk_source_names: Optional[Mapping[str, str]] = None,
 ) -> SignalReport:
     """
     Builds the daily report: factor evidence, today's signal, and what is new.
@@ -566,6 +716,14 @@ def build_signal_report(
     alerts : iterable of str
         Remarks that must not be missed (simulated data, a survivor-only universe). They lead
         the "what is new" list as warnings on every run.
+    risk_model : object, optional
+        A fitted factor risk model (see :func:`signal_risk`). The report then gives the predicted
+        volatility of the long-short portfolio of today's two groups and its sources.
+    risk_change : float
+        A predicted volatility that moved by more than this share since the previous run is
+        reported as new (0.25: a quarter up, or a fifth down).
+    risk_source_names : mapping, optional
+        Names shown for the groups of factors of the risk model (see :func:`signal_risk`).
 
     Returns
     -------
@@ -691,6 +849,30 @@ def build_signal_report(
         else:
             add("regime", "info", f"Market regime: {regime_info['state']} since {regime_info['since']} ({regime_info['days']} days).")
 
+    # Risk of the long-short portfolio of today's two groups
+    risk = signal_risk(risk_model, snapshot, as_of=as_of_text, source_names=risk_source_names) if risk_model is not None else None
+    if risk is not None:
+        own = float(risk["sources"].get("specific", 0.0))
+        text = (f"Predicted volatility of the long-short portfolio: {risk['volatility']:.1%} a year, {_share(own)} of the variance "
+                f"stock-specific and {_share(1.0 - own)} from the factors the stocks share")
+        if risk["factors"] and abs(risk["factors"][0]["share"]) >= 0.005:        # a factor that rounds to 0% is not worth naming
+            lead = risk["factors"][0]
+            text += f"; the largest is {_plain(lead['factor'])} ({_share(lead['share'], signed=True)})"
+        text += "." + (f" The risk model's latest forecast for these stocks is from {risk['date']}." if risk["date"] != as_of_text else "")
+        if risk["uncovered"]:
+            text += f" It has no forecast for {_names(risk['uncovered'])}, left out here."
+        # a previous run that ranked the names on another score held another portfolio: nothing to compare with
+        same_score = (previous or {}).get("score") in (None, score_name)
+        before = ((previous or {}).get("risk") or {}) if same_score else {}
+        earlier = before.get("volatility")
+        if earlier and np.isfinite(earlier) and earlier > 0.0 and abs(np.log(risk["volatility"] / earlier)) > np.log1p(float(risk_change)):
+            moved = "rose" if risk["volatility"] > earlier else "fell"
+            add("risk", "new", f"The predicted volatility of the long-short portfolio {moved} from {earlier:.1%} to "
+                               f"{risk['volatility']:.1%} a year since the run for {previous_as_of}.")
+        add("risk", "info", text)
+    elif risk_model is not None:
+        add("risk", "info", f"The risk model has no forecast for the long-short portfolio on {as_of_text}.")
+
     # Revisions: was the history the previous run saw changed afterwards?
     if previous is not None and previous.get("scores") and previous.get("score") in (None, score_name):
         wide = _wide_scores(score_series)
@@ -737,6 +919,7 @@ def build_signal_report(
         "short": short_now,
         "scores": {str(name): number(value) for name, value in snapshot["score"].items()},
         "regime": regime_info,
+        "risk": risk,
         "news": news,
         "notes": [str(note) for note in notes],
     }
@@ -754,6 +937,7 @@ def build_signal_report(
         notes=summary["notes"],
         previous_as_of=previous_as_of,
         summary=summary,
+        risk=risk,
     )
 
 
@@ -905,6 +1089,7 @@ def write_signal_report(
             ("Names ranked", f"{snapshot.attrs['n_names']}", f"{snapshot.attrs['group_size']} long, {snapshot.attrs['group_size']} short"),
             ("Market regime", report.regime["state"] if report.regime else "not tracked", f"since {report.regime['since']}" if report.regime else None),
         ]
+        + ([("Predicted risk", f"{report.risk['volatility']:.1%}", "a year, long-short portfolio")] if report.risk else [])
     )
     page.heading("What is new")
     page.status_list([(item["level"], item["text"]) for item in report.news] or [("info", "Nothing changed.")])
@@ -968,6 +1153,37 @@ def write_signal_report(
                 break
     page.table(snapshot[["score", "rank", "side", *change_cols, *component_cols]], formats=formats, rename=rename, index_label="Name",
                collapsed=f"Show all {len(snapshot)} names")
+
+    if report.risk:
+        risk = report.risk
+        named = {**_RISK_SOURCES, **risk.get("source_names", {})}
+        page.heading("Risk of the long-short portfolio")
+        page.paragraph(
+            f"The long group and the short group above, each equally weighted ({risk['n_long']} names long, {risk['n_short']} short). "
+            f"The factor risk model predicts a volatility of {risk['volatility']:.1%} a year for this portfolio and splits it into the "
+            f"part that comes from the factors the stocks share and the part that is specific to each stock. Shares are of the "
+            f"predicted variance and sum to 100%; a negative share means the exposure offsets other risk."
+            + (f" The forecast is from {risk['date']}." if risk["date"] != report.as_of else "")
+        )
+        sources = pd.DataFrame({"share": pd.Series(risk["sources"], dtype=float)})
+        sources.index = [named.get(name, _plain(name, capital=True)) for name in sources.index]
+
+        def signed_share(value: float) -> str:
+            return _share(value, digits=1, signed=True)
+
+        page.table(sources, formats={"share": signed_share}, rename={"share": "Share of variance"}, index_label="Source")
+        if risk["factors"]:
+            largest = pd.DataFrame(risk["factors"]).set_index("factor")
+            largest["group"] = [named.get(group, _plain(group, capital=True)) for group in largest["group"]]
+            largest.index = [shown.get(name, _plain(name, capital=True)) for name in largest.index]
+            page.table(
+                largest[["group", "exposure", "share"]], formats={"exposure": "{:+.2f}", "share": signed_share},
+                rename={"group": "Group", "exposure": "Exposure", "share": "Share of variance"}, index_label="Factor",
+                caption="The factors that add most to the predicted risk or offset most of it. The exposure to a style is in "
+                        "standard deviations of that style across stocks; to a sector or a country it is the net weight held in it.",
+            )
+        if risk["uncovered"]:
+            page.paragraph(f"No forecast for {_names(risk['uncovered'])}: left out of this portfolio.", muted=True)
 
     score_ic = report.ic[report.score_name].dropna() if report.score_name in report.ic.columns else pd.Series(dtype=float)
     if charts and len(score_ic) >= 30:

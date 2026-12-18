@@ -771,6 +771,7 @@ Located in `factorlab.research.signal_monitor` (guide: `docs/daily_signal_report
 - `signal_snapshot` / `signal_changes`: ranking on the latest date, long and short groups, and the moves in score and rank over 1, 5 and 21 trading days.
 - `build_signal_report`: compares today with the stored summary of the previous run and lists what is new: factors that started or stopped passing, names that entered or left a group, a regime change, stale data, and history that was revised after the fact. Every verdict carries the number of consecutive runs it has held, because a daily check is a sequence of tests.
 - `write_signal_report`: writes `latest.html` (self-contained), `whats_new.md`, `latest.json` and the state file `signal_state.json` that the next run compares itself with.
+- `build_signal_report(risk_model=...)`: with a fitted `FactorRiskModel` the report also gives the predicted volatility of the long-short portfolio of today's two groups, each equally weighted (`long_short_weights`), and where it comes from: market, sectors, countries, styles and stock-specific risk as shares of the predicted variance, and the factors that add most or offset most (`signal_risk`). A move of more than a quarter since the previous run (`risk_change`) is listed as new. When the model has no forecast for a held stock on the day, the report uses the latest of the five dates before on which every stock has one, and says so.
 
 ```python
 from factorlab.research import build_signal_report, load_signal_state, previous_summary, write_signal_report
@@ -931,7 +932,7 @@ FactorLab includes two full-featured, production-tested CLI research & backtesti
 
 `examples/equities_etf_end_to_end_yfinance.py` exercises **every subsystem of FactorLab across 11 sequential stages** using real non-crypto market data downloaded live via `yfinance` (or a simulated market with `--offline`):
 
-- **Universe:** 20 multi-sector S&P 500 US Large-Cap Equities (`AAPL, MSFT, NVDA, JPM, GS, BAC, UNH, JNJ, LLY, AMZN, HD, PG, KO, CAT, HON, XOM, CVX, GOOGL, META, NEE`), 7 traded US Style/Macro ETFs (`SPY, IWM, VLUE, MTUM, QUAL, USMV, TLT` constructing `MKT_RF, SMB, HML, MOM, BAB, QUAL, TERM`), 13-week US Treasury Bill yields (`^IRX`), corporate cash dividends, and `+60`-calendar-day SEC-filing-lagged point-in-time `mkt_cap`, `pit_book_equity`, `pit_earnings`, and `pit_revenue`.
+- **Universe:** 20 multi-sector S&P 500 US Large-Cap Equities (`AAPL, MSFT, NVDA, JPM, GS, BAC, UNH, JNJ, LLY, AMZN, HD, PG, KO, CAT, HON, XOM, CVX, GOOGL, META, NEE`), 7 traded US Style/Macro ETFs (`SPY, IWM, VLUE, MTUM, QUAL, USMV, TLT` constructing `MKT_RF, SMB, HML, MOM, BAB, QUAL, TERM`), 13-week US Treasury Bill yields (`^IRX`), corporate cash dividends, and `+60`-calendar-day SEC-filing-lagged point-in-time `mkt_cap`, `pit_book_equity`, `pit_earnings`, `pit_revenue` and `pit_total_assets`.
 - **11 Stages Covered:**
   1. Live `yfinance` ingestion & `+60d` SEC point-in-time panel construction (with optional `.csv.gz` `--cache-dir`).
   2. `Pipeline` feature engineering, `LiquidityFilter`, `Weights(lags=1)`, and bit-identical `RollingTransform(R2PCA)` train $\to$ OOS verification.
@@ -939,14 +940,14 @@ FactorLab includes two full-featured, production-tested CLI research & backtesti
   4. Multi-horizon targets, `TripleBarrierLabels`, Newey-West Bartlett HAC IC tear-sheets (`h=21`), 5-quintile & Fama-French `2x3` (`Size x Momentum`) conditional double sorts, and dollar-neutral `FMP` replication.
   5. Cross-sectional/time-series signals, horizon-purged `OptimalICFactorCombiner`, and Antonacci `DualSignal` blending.
   6. `PurgedKFold`, `CombinatorialPurgedCV`, **Kelly-Pruitt-Su (2019)** `IPCA`, **Kelly-Malamud-Zhou (2024)** `RandomFourierFeaturesRidge`, LARS `FeatureSelection`, ETF `granger_causality`, `PPCA`, walk-forward `Regression`, `SPCA` live tail forecasting, `Forecast`, `Classification`, and `strategy_param_grid_search`.
-  7. **12** covariance estimators (`Sample`, `EWMA`, `SemiCov`, `LedoitWolf`, `OAS`, `NonlinearLW2020`, `MarchenkoPastur`, `MP_Detoned`, `QIS/LIS/GIS LW2022`, `Gerber_GS2`) benchmarked on OOS GMV volatility + `tail_dependence_matrix`, causal rolling `turbulence_index`, and online `StatisticalJumpModel` SPY regimes.
+  7. **12** covariance estimators (`Sample`, `EWMA`, `SemiCov`, `LedoitWolf`, `OAS`, `NonlinearLW2020`, `MarchenkoPastur`, `MP_Detoned`, `QIS/LIS/GIS LW2022`, `Gerber_GS2`) benchmarked on OOS GMV volatility + `tail_dependence_matrix`, causal rolling `turbulence_index`, online `StatisticalJumpModel` SPY regimes, and a structural `FactorRiskModel` (market, sectors, countries and the style factors the universe can carry) with its scorecard and the predicted risk of the signal's long-short portfolio by factor.
   8. **15** `BacktestEngine` runs (`EqualWeighted`, `InverseVol`, `SignalWeighted`, `MinVol(QIS)`, `MinVol(Gerber)`, `RiskParity(ERC)`, `MaxDiversification`, `HRP`, `HERC(CVaR)`, `NCO(Denoised)`, `CVaR(Mean-95%)`, `CDaR(Mean-95%)`, `BlackLitterman(IC)`, `MVO(LongOnly-IC)`, `MVO(MktNeutral-LS)`) with `month_end` `Rebalancer` and `CompositeCostModel` (commission + dynamic `EDGE` spread + square-root impact + equity `short_borrow`).
   9. Full `Metrics` tear-sheet vs. `SPY` & `^IRX` (`PSR`, `DSR`, `MinTRL`, `CSCV PBO`, and **Romano-Wolf** stepdown FWER / **Harvey-Liu-Zhu** BHY FDR table), 5-factor `Performance.risk_return_attribution`, and `FactorModel.fama_macbeth_regression`.
-  10. 19 PNG charts saved to `--output-dir`: wealth curves, monthly returns, IC bars, correlations, drawdowns, rolling Sharpe, return distribution, a one-page tear sheet, IC through time and by horizon, quintile returns, factor evidence, signal heatmap, weights history, risk contributions, clustered correlations and the market regime.
-  11. The signal report (`--report-dir`): evidence for every factor with a multiple-testing correction, today's ranking, and what changed since the previous run (section 5.14).
+  10. 20 PNG charts saved to `--output-dir`: wealth curves, monthly returns, IC bars, correlations, drawdowns, rolling Sharpe, return distribution, a one-page tear sheet, IC through time and by horizon, quintile returns, factor evidence, signal heatmap, weights history, risk contributions, clustered correlations, the market regime and the predicted risk of the long-short portfolio by factor.
+  11. The signal report (`--report-dir`): evidence for every factor with a multiple-testing correction, today's ranking, the predicted risk of the long-short portfolio and its sources, and what changed since the previous run (section 5.14).
 
 ```bash
-# Full run through today: 11 stages, 19 charts and the signal report
+# Full run through today: 11 stages, 20 charts and the signal report
 python3 examples/equities_etf_end_to_end_yfinance.py \
     --start 2022-06-01 \
     --eval-start 2024-01-02 \
@@ -962,6 +963,34 @@ python3 examples/equities_etf_end_to_end_yfinance.py --daily --offline
 ```
 
 The data runs through today by default (`--end` sets another exclusive end date), and the cache refreshes once a day. The ticker list is a fixed set of survivors, which the run measures and states. `.github/workflows/daily-signals.yml` runs the daily mode on weekdays after each market's close and attaches the report to the run; `docs/daily_signal_report.md` explains how to read the report and how to schedule it.
+
+**The factor risk model of Stage 7.** `run_factor_risk_model_stage` fits the `FactorRiskModel` of sections 5.7 and 7.5 on the example's own panel and reads the risk of the universe and of the signal's long-short portfolio off it. A factor return is estimated from one day's cross-section of stocks, so the universe decides how many factors the model gets, and the run prints what it chose and why:
+
+- **Budget.** One free regression parameter per three stocks (`names_per_factor`). The market comes first, then the sectors and the countries that have five stocks (`min_group_names`), the others pooled as "Other sectors" and "Other countries" by `fold_thin_groups`; what is left goes to the styles in the order of `RISK_STYLE_PRIORITY`. A day's regression needs 2.5 stocks per parameter.
+- **Styles.** A style is a candidate when it is known for four stocks in five and when its values a month apart correlate at least 0.80 across stocks (`style_stability`; the Barra USE4 notes call a factor below 0.80 too unstable to use). That rule leaves out the 21-day reversal, whose exposures turn over within the month.
+- **What the two universes carry.** The 20 US stocks carry the market and five styles (beta, momentum, size, leverage, residual volatility); no sector has five stocks. The 50 EURO STOXX 50 members carry the market, three sectors and four countries of their own next to one pooled label each, and the styles that fit in the rest of the 16 free parameters (eight on the simulated market).
+- **Output.** The factors with their predicted and realised volatility; the predicted risk of the equal-weighted universe, the cap-weighted universe and the long-short portfolio, split into market, sectors, countries, styles and stock-specific risk; the model's row in the covariance comparison; and, in the full run, the bias statistics of its one-day forecasts next to 252-day Ledoit-Wolf and sample covariances. Chart 20 and the signal report show the long-short portfolio's risk factor by factor.
+- **Several exchanges.** In the Eurozone run a stock whose exchange is closed keeps its place in the model for three bars (`holiday_bars`, the model's `max_stale_bars`), so the forecast covers every stock on such a day.
+- **Thin data.** Yahoo's four years of statements, a company without accounts, no capitalizations at all or a short history give a smaller model and a line that says why; fewer than six stocks give no model and a reason.
+
+Measured with the stage's own code on real prices: the S&P 500 panel of section 7.5 cut down to the example's 20 stocks, and to the 50 largest index members of 1 June 2022 with the 12 Fama-French sectors (17 factors: market, six sectors, ten styles). The ranked signal is 12-1 momentum. The panel starts in June 2022 for the runs scored from 2024 and in January 2016 for those scored from 2018:
+
+| One-day forecasts | 20 stocks, 2024 to Dec 2026 | 20 stocks, 2018 to Dec 2026 | 50 stocks, 2024 to Dec 2026 | 50 stocks, 2018 to Dec 2026 |
+| :--- | ---: | ---: | ---: | ---: |
+| Scored days | 740 | 2,249 | 740 | 2,249 |
+| Bias statistic over six test portfolios: factor risk model | 0.929 to 0.993 | 0.940 to 1.002 | 0.913 to 1.067 | 0.942 to 1.057 |
+| Ledoit-Wolf, 252 days | 1.051 to 1.163 | 1.038 to 1.270 | 1.075 to 1.297 | 1.040 to 1.401 |
+| Sample covariance, 252 days | 1.068 to 1.198 | 1.062 to 1.302 | 1.084 to 1.387 | 1.059 to 1.500 |
+| Mean QLIKE: factor risk model | 1.644 | 1.632 | 1.549 | 1.626 |
+| Ledoit-Wolf, 252 days | 1.706 | 1.832 | 1.710 | 1.865 |
+| Sample covariance, 252 days | 1.702 | 1.826 | 1.700 | 1.860 |
+| Realised volatility of the minimum-variance portfolio rebuilt each day: factor risk model | 11.38% | 15.13% | 10.85% | 13.75% |
+| Ledoit-Wolf, 252 days | 10.58% | 15.03% | 10.50% | 14.03% |
+| Sample covariance, 252 days | 10.76% | 15.24% | 10.98% | 14.69% |
+
+- **Calibration.** The factor model is within 9% of calibrated on every test portfolio in the four runs and errs on the cautious side on long-only and minimum-variance portfolios (0.91 to 0.99). The rolling covariances under-predict on every portfolio, by 4% to 50%, most on the minimum-variance portfolio built on them. The mean QLIKE is lower for the factor model in every run.
+- **What it does not give with so few stocks.** The minimum-variance portfolio of the Ledoit-Wolf covariance realised a lower volatility than the factor model's in three of the four runs (10.58% against 11.38% with 20 stocks since 2024). With 252 days for 20 or 50 stocks a rolling covariance has enough observations for that job; the factor model's lead there needs hundreds of stocks (12.2% against 12.9% on the S&P 500, section 7.5). In this example it earns its place through calibrated forecasts and through the split of a portfolio's risk into factors.
+- **Limits of this check.** The 20 stocks are survivors chosen today, and the 50 were chosen on 1 June 2022, which looks ahead for the window that starts in 2016. The prices and filings are those of the S&P 500 panel, not the example's own Yahoo download; the Eurozone run was checked on the simulated market only.
 
 **Eurozone.** `--market eurozone`, or the entry script `examples/equities_etf_end_to_end_eurozone.py`, runs the same eleven stages on the 50 EURO STOXX 50 members in euro (guide: `docs/eurozone_example.md`):
 
@@ -1194,6 +1223,7 @@ factorlab/
 │   ├── test_style_characteristics_wide.py    # The seven further styles (non-linear size and beta to profitability), the two exposure helpers
 │   ├── test_factor_risk_diagnostics.py       # Stability, variance inflation and coverage of the style exposures
 │   ├── test_risk_model_periods.py            # Scorecard by period
+│   ├── test_factor_risk_stage_example.py     # The risk model stage of the equities example: factor budget, styles left out, thin data, a closed exchange
 │   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
 │   ├── test_eurozone_example_offline.py      # The Eurozone run offline: calendar, ECB rate and fallbacks, currencies, taxes, daily run over a Milan holiday
 │   ├── test_eurozone_end_to_end_live.py      # Live Eurozone daily run (Yahoo and the ECB), skipped when a host is unreachable

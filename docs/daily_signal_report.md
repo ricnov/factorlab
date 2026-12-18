@@ -42,7 +42,7 @@ calendars, negative rates, half-yearly accounts, accounts in dollars, purchase t
 | `latest.html` | The report: one self-contained page (charts embedded), safe to email or archive |
 | `signals_<date>.html` | The same page, kept per signal date |
 | `whats_new.md` | The "what is new" section as text, for a terminal, an email or a chat message |
-| `latest.json` | The run's numbers (evidence table, ranking, changes) for other programs |
+| `latest.json` | The run's numbers (evidence table, ranking, changes, predicted risk) for other programs |
 | `signal_state.json` | One summary per signal date. This file is what lets tomorrow's run say what changed. Keep it |
 
 ## How to read the page
@@ -52,9 +52,9 @@ calendars, negative rates, half-yearly accounts, accounts in dollars, purchase t
 | Label | Meaning |
 |---|---|
 | WARNING | The data needs attention before the numbers do: simulated data, a survivor-only universe, prices that did not refresh, history that was revised |
-| NEW | Something changed since the previous run: a factor started or stopped passing, a stock entered or left the long or short group, the market regime changed |
+| NEW | Something changed since the previous run: a factor started or stopped passing, a stock entered or left the long or short group, the market regime changed, the predicted risk of the long-short portfolio moved by more than a quarter |
 | WATCH | A factor passes on its whole history but its recent information coefficient has the opposite sign |
-| NOTE | Context: first run, groups unchanged, current regime |
+| NOTE | Context: first run, groups unchanged, current regime, predicted risk of the long-short portfolio |
 
 **Evidence for each factor** tests every factor, the six style sleeves and the three combined
 signals against the returns that followed.
@@ -75,6 +75,31 @@ signals against the returns that followed.
 with each stock's score, its rank, the places it moved up or down over 1, 5 and 21 trading days,
 and the style sleeves behind the score. A heatmap puts each stock's score next to its sleeves, and
 a second chart shows the stocks whose score moved most since the previous day.
+
+**Risk of the long-short portfolio** takes the long group and the short group of today's signal,
+each equally weighted, and gives the volatility that the factor risk model of Stage 7 predicts for
+that portfolio: a forecast for the next day, stated per year.
+
+- The first table splits the predicted variance into its sources: market, sectors, countries,
+  styles and stock-specific risk. The shares sum to 100%, and a negative share means that the
+  exposure offsets other risk.
+- The second table lists the factors that add most or offset most, with the portfolio's exposure
+  to each: for a style in standard deviations of that style across stocks, for a sector or a
+  country the net weight held in it.
+- The two sides are equal in size, so the market factor contributes nothing. What is left is the
+  point of the section: the smaller the stock-specific share, the more the position is a bet on
+  a few common factors (momentum, beta, one sector) and the less it is spread over stocks.
+- A NEW line appears when the predicted volatility rose or fell by more than a quarter since the
+  previous run.
+- When an exchange is closed (Milan on 15 August), its stocks keep their place in the model with
+  their latest exposures, so the figure still covers the whole portfolio. If the model has no
+  forecast for a held stock on the day, the report uses the latest of the five dates before on
+  which every stock has one, and says which.
+
+The model is sized to the universe: twenty stocks carry the market and five styles, fifty stocks
+in several countries about four sectors, five countries and eight styles (README, section 7.1).
+When no model can be fitted (fewer than six stocks, too short a history) or the stage fails on a
+daily run, the report is written without this section and the data notes say why.
 
 **How the signal has predicted** plots the score's own IC day by day, with its rolling mean and
 its cumulative sum. A cumulative line that keeps rising is a signal that keeps working; a flat
@@ -109,6 +134,10 @@ visible.
   time.
 - **Yahoo fundamentals cover about four years and carry a fixed 60-day lag.** Set
   `SEC_USER_AGENT="Your Name you@example.com"` to use SEC EDGAR filings keyed on their filing date.
+- **The predicted risk is a forecast for a normal day.** On US prices the model's one-day
+  forecasts for portfolios of 20 and 50 stocks were within 9% of calibrated over three and over
+  nine years (README, section 7.1), but no forecast of this kind holds through a crash (section 7.5),
+  and a volatility says nothing about the size of the worst days.
 - **The Eurozone universe is today's EURO STOXX 50**, applied to the whole history: the same
   survivor bias, stated on every run. Its fundamentals are Yahoo statements only, taken as public
   120 days after a fiscal year and 90 days after an interim period. A stock whose exchange is
@@ -176,6 +205,7 @@ report = build_signal_report(
     horizon=21,
     components=["momentum", "value"], # shown next to each asset's score
     previous=previous_summary(state, as_of=None),
+    risk_model=model,                 # optional: a fitted factorlab.risk.FactorRiskModel on the same assets
 )
 print(report.to_markdown())
 if report.has_news:
@@ -184,8 +214,10 @@ write_signal_report(report, "reports")
 ```
 
 The pieces are available on their own: `factor_evidence` (IC, HAC t-statistic, q-value),
-`signal_snapshot` and `signal_changes` (ranking and group changes), `benjamini_yekutieli`,
-`describe_regime`, and `factorlab.visualization.HtmlReport` for self-contained pages.
+`signal_snapshot` and `signal_changes` (ranking and group changes), `long_short_weights` and
+`signal_risk` (the long-short portfolio of a snapshot and its predicted risk by source),
+`benjamini_yekutieli`, `describe_regime`, and `factorlab.visualization.HtmlReport` for
+self-contained pages.
 
 ## Charts
 
@@ -209,7 +241,8 @@ The pieces are available on their own: `factor_evidence` (IC, HAC t-statistic, q
 | `plot_regime_timeline` | A price with stress periods shaded, and the indicator behind the flag |
 | `plot_strategy_tearsheet` | One page: headline numbers, growth against a benchmark, drawdown, rolling Sharpe, monthly returns |
 
-The full example run writes 19 PNG files to `--output-dir`.
+The full example run writes 20 PNG files to `--output-dir`; the last one is the predicted risk of the
+long-short portfolio by factor.
 
 ## Full daily alpha forecasting and portfolio construction (`examples/daily_alpha_forecast_and_portfolio.py`)
 
