@@ -46,10 +46,22 @@ question: is the model calibrated on real stocks, with factors that only approxi
    GARCH forecast is made for the 21 days (`horizon=21`). `--skip-use4` leaves the three tests of the
    factor model out.
 
-Run:  python examples/factor_risk_model_real_prices.py              (everything; about 25 minutes the first time)
+5. Parameter sets (`--parameters`). The parameter values of the USE4 notes against the library's defaults:
+   Newey-West lags on factor volatilities, factor correlations and specific volatilities, the longer half-lives
+   of USE4S and USE4L, and the GARCH forecast of the market factor (`PARAMETER_SETS`). First the serial
+   correlation of the factor and specific returns, as the multiple that five Newey-West lags would put on a
+   variance (`serial_multiples`), because serial correlation is what the lags are there to pick up. Then every
+   set is scored on the same dates and portfolios as the defaults, for one day and for 21 days from every date
+   (`parameter_sets`). `compare_risk_models(baseline=...)` tests the difference in QLIKE date by date, with a
+   variance that allows for the overlap of the 21-day forecasts, and compares the realised variance of each
+   model's own minimum-variance portfolio. Calm and stress dates are scored apart (`calm_and_stress`).
+
+Run:  python examples/factor_risk_model_real_prices.py              (sections 1 to 4; about 25 minutes the first time)
       python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
       python examples/factor_risk_model_real_prices.py --industries ff49 --styles wide
                                                                     (finer industries, fifteen styles)
+      python examples/factor_risk_model_real_prices.py --parameters --skip-backtest --skip-use4
+                                                                    (section 5; about 15 minutes more than section 2)
       python examples/factor_risk_model_real_prices.py --help
 
 Keys and network. Yahoo, Wikipedia and data.sec.gov need no account. `TIINGO_API_KEY` (free) adds the
@@ -279,6 +291,96 @@ default model and of the model with the GARCH forecast in section 2 of that run:
        historical, 252 days           0.972           0.792       0.726   0.269           0.314             0.399            0.522
        historical, 504 days           1.063           0.836       0.709   0.283           0.317             0.351            0.522
 
+Section 5 (`--parameters`), run of 18 December 2026 on the same panel:
+
+    5. Parameter sets against the library defaults, on the same dates and portfolios. A cell is the QLIKE of the set
+       less the QLIKE of the defaults, with the t-statistic of that difference in brackets (Diebold and Mariano 1995,
+       Newey-West variance): negative is better, and beyond about 2 the difference is unlikely to be chance. Calm:
+       forecasts whose whole horizon lies outside the stress periods; stress: forecasts made inside them.
+
+       Serial correlation of the returns that are scored, as the multiple 5 Newey-West lags would put on a variance
+       (1: none; the standard error for one factor is 0.05):
+       market 0.91, 12 industry factors 1.02 on average (0.92 to 1.14), 8 style factors 1.02 on average (0.92 to 1.18),
+       specific returns of all stocks together 0.990. Furthest from 1: book_to_price 1.18, reversal 1.15, BusEq 1.14, Enrgy 1.12
+
+       Forecasts for 1 day, made every day: all 2,752, calm 2,660, stress 92
+
+       QLIKE difference to the defaults (t-statistic)
+                                   index                                           long-short
+                                   all             calm            stress          all             calm            stress
+       library defaults            QLIKE 1.807     QLIKE 1.742     QLIKE 3.689     QLIKE 1.421     QLIKE 1.407     QLIKE 1.805
+       GARCH market                -0.182 (-4.4)   -0.132 (-4.3)   -1.625 (-2.6)   -0.004 (-1.9)   -0.001 (-1.6)   -0.088 (-2.2)
+       correlation half-life 504   +0.000 (+1.3)   +0.000 (+2.7)   -0.003 (-2.2)   +0.000 (+2.1)   +0.000 (+2.4)   -0.000 (-0.2)
+       lags 5 and 2, factors       -0.046 (-4.6)   -0.044 (-5.5)   -0.110 (-0.6)   +0.000 (+0.4)   +0.001 (+2.8)   -0.027 (-1.1)
+       GARCH market, lags 5 and 2  -0.166 (-3.7)   -0.117 (-3.3)   -1.581 (-2.5)   -0.004 (-1.2)   +0.000 (+0.7)   -0.119 (-2.0)
+       lags 5, specific            +0.000 (+1.1)   +0.000 (+2.1)   -0.001 (-1.0)   +0.000 (+0.7)   +0.001 (+1.6)   -0.010 (-1.9)
+       USE4S                       -0.008 (-0.5)   -0.023 (-3.5)   +0.441 (+1.1)   +0.014 (+3.9)   +0.010 (+5.1)   +0.120 (+2.0)
+       USE4L                       +0.176 (+2.1)   +0.057 (+3.7)   +3.618 (+2.1)   +0.053 (+2.6)   +0.025 (+4.8)   +0.861 (+2.2)
+
+       The same for the portfolios optimized on random alphas, and the realised variance of each model's own
+       minimum-variance portfolio against the defaults' (negative: a better precision matrix)
+                                   optimized                                       minimum-variance
+                                   all             calm            stress          all             calm            stress
+       library defaults            QLIKE 1.422     QLIKE 1.409     QLIKE 1.785     vol 12.18%      vol 10.33%      vol 36.76%
+       GARCH market                -0.000 (-0.8)   -0.000 (-0.7)   -0.001 (-0.8)   -3.2% (-0.9)    -0.6% (-0.3)    -9.2% (-0.9)
+       correlation half-life 504   -0.000 (-0.2)   -0.000 (-0.3)   +0.001 (+0.2)   -0.8% (-0.5)    +0.6% (+1.1)    -4.1% (-0.8)
+       lags 5 and 2, factors       +0.002 (+1.8)   +0.002 (+1.5)   +0.013 (+2.0)   +4.4% (+1.2)    +0.4% (+0.2)    +13.5% (+0.9)
+       GARCH market, lags 5 and 2  +0.002 (+1.4)   +0.001 (+1.1)   +0.009 (+1.6)   +2.2% (+0.7)    +3.5% (+1.3)    -1.0% (-0.1)
+       lags 5, specific            +0.005 (+1.8)   +0.004 (+1.6)   +0.028 (+1.7)   -0.2% (-0.3)    +0.6% (+2.6)    -2.0% (-0.9)
+       USE4S                       +0.018 (+2.6)   +0.010 (+3.2)   +0.239 (+1.9)   +2.9% (+0.7)    +0.5% (+0.3)    +8.6% (+0.6)
+       USE4L                       +0.047 (+1.9)   +0.015 (+2.6)   +0.986 (+2.1)   +5.1% (+1.0)    +0.8% (+0.4)    +14.7% (+0.9)
+
+       Bias statistic
+                                   index                   long-short              optimized               minimum-variance
+                                   all     calm    stress  all     calm    stress  all     calm    stress  all     calm    stress
+       library defaults            0.96    0.91    1.88    1.06    1.05    1.24    1.02    1.01    1.23    0.97    0.92    1.92
+       GARCH market                1.03    1.01    1.38    1.06    1.05    1.19    1.02    1.01    1.23    1.01    0.98    1.59
+       correlation half-life 504   0.96    0.91    1.88    1.06    1.05    1.24    1.02    1.01    1.23    0.97    0.92    1.88
+       lags 5 and 2, factors       1.00    0.96    1.92    1.06    1.05    1.22    1.02    1.01    1.23    0.97    0.92    1.91
+       GARCH market, lags 5 and 2  1.10    1.08    1.49    1.06    1.06    1.17    1.02    1.01    1.23    1.05    1.02    1.61
+       lags 5, specific            0.96    0.91    1.88    1.07    1.06    1.24    1.05    1.04    1.26    0.97    0.92    1.91
+       USE4S                       1.01    0.95    2.10    1.07    1.05    1.33    1.05    1.03    1.38    0.99    0.93    2.06
+       USE4L                       1.04    0.91    2.89    1.09    1.06    1.72    1.05    1.02    1.74    1.00    0.87    2.87
+
+       Forecasts for 21 days, made every day: all 2,732, calm 2,600, stress 92
+
+       QLIKE difference to the defaults (t-statistic)
+                                   index                                           long-short
+                                   all             calm            stress          all             calm            stress
+       library defaults            QLIKE 1.398     QLIKE 1.163     QLIKE 3.742     QLIKE 1.416     QLIKE 1.368     QLIKE 2.006
+       GARCH market                -0.108 (-2.8)   -0.107 (-2.9)   -0.554 (-3.1)   -0.002 (-2.2)   -0.001 (-1.8)   -0.035 (-2.2)
+       correlation half-life 504   +0.000 (+1.1)   +0.001 (+3.3)   -0.002 (-0.9)   +0.000 (+0.9)   +0.000 (+1.1)   -0.000 (-0.3)
+       lags 5 and 2, factors       -0.017 (-0.6)   -0.041 (-2.8)   +0.039 (+0.2)   +0.002 (+1.3)   +0.002 (+1.6)   +0.017 (+0.8)
+       GARCH market, lags 5 and 2  -0.095 (-1.8)   -0.124 (-3.3)   -0.347 (-1.4)   -0.000 (-0.3)   +0.001 (+0.7)   -0.023 (-0.7)
+       lags 5, specific            +0.000 (+1.5)   +0.000 (+1.4)   +0.000 (+1.5)   +0.000 (+0.5)   +0.000 (+0.4)   -0.003 (-0.8)
+       USE4S                       +0.024 (+0.5)   -0.020 (-1.4)   +0.279 (+0.7)   +0.003 (+0.5)   -0.002 (-0.7)   +0.072 (+0.9)
+       USE4L                       +0.032 (+1.0)   +0.022 (+0.8)   +0.396 (+1.2)   -0.005 (-0.5)   -0.010 (-1.4)   +0.096 (+0.5)
+
+       The same for the portfolios optimized on random alphas, and the realised variance of each model's own
+       minimum-variance portfolio against the defaults' (negative: a better precision matrix)
+                                   optimized                                       minimum-variance
+                                   all             calm            stress          all             calm            stress
+       library defaults            QLIKE 1.398     QLIKE 1.364     QLIKE 1.808     vol 13.49%      vol 10.76%      vol 39.57%
+       GARCH market                +0.001 (+1.9)   +0.000 (+1.8)   +0.003 (+1.5)   -2.6% (-1.0)    -4.1% (-1.2)    -0.3% (-0.0)
+       correlation half-life 504   -0.000 (-0.2)   +0.000 (+0.0)   -0.002 (-0.5)   -2.3% (-1.2)    -0.4% (-0.2)    -4.3% (-2.2)
+       lags 5 and 2, factors       -0.001 (-1.1)   -0.002 (-1.3)   -0.003 (-0.8)   -5.8% (-1.3)    -2.9% (-0.7)    -11.7% (-1.3)
+       GARCH market, lags 5 and 2  -0.001 (-1.2)   -0.002 (-1.4)   -0.005 (-1.0)   -8.6% (-1.5)    -4.2% (-0.7)    -18.8% (-1.8)
+       lags 5, specific            +0.003 (+0.7)   +0.002 (+0.5)   +0.005 (+0.2)   +0.5% (+0.5)    +1.0% (+1.5)    +0.7% (+0.3)
+       USE4S                       -0.002 (-0.3)   -0.007 (-1.8)   +0.046 (+0.5)   -7.4% (-1.3)    -3.1% (-0.8)    -13.8% (-1.3)
+       USE4L                       -0.020 (-2.3)   -0.020 (-2.4)   +0.008 (+0.1)   -11.9% (-1.6)   -4.6% (-1.1)    -23.7% (-1.8)
+
+       Bias statistic
+                                   index                   long-short              optimized               minimum-variance
+                                   all     calm    stress  all     calm    stress  all     calm    stress  all     calm    stress
+       library defaults            0.98    0.80    1.96    1.05    1.03    1.08    1.03    1.01    0.99    1.20    0.94    2.94
+       GARCH market                1.01    0.84    1.88    1.06    1.03    1.06    1.03    1.01    0.99    1.21    0.94    2.93
+       correlation half-life 504   0.98    0.80    1.96    1.05    1.03    1.08    1.03    1.01    0.99    1.18    0.94    2.83
+       lags 5 and 2, factors       1.03    0.85    2.03    1.06    1.03    1.07    1.03    1.01    1.00    1.16    0.93    2.66
+       GARCH market, lags 5 and 2  1.07    0.90    1.98    1.06    1.03    1.06    1.03    1.01    1.00    1.17    0.94    2.67
+       lags 5, specific            0.98    0.80    1.96    1.06    1.04    1.08    1.05    1.03    1.02    1.20    0.94    2.92
+       USE4S                       1.04    0.85    2.12    1.06    1.03    1.14    1.04    1.02    1.08    1.17    0.94    2.76
+       USE4L                       0.98    0.78    2.26    1.05    1.02    1.31    1.02    1.00    1.19    1.09    0.87    2.89
+
 What it shows, in short (the full reading is in README section 7.5):
 
 - The factor model is calibrated in calm markets on every test; the minimum-variance portfolio comes out
@@ -307,6 +409,14 @@ What it shows, in short (the full reading is in README section 7.5):
   With `--horizon 21` (131 monthly forecasts) the index reads 0.95 instead of 0.91 with a QLIKE of 1.08
   instead of 1.16, and the minimum-variance portfolio shows no difference. The option is off by default in
   the library (README sections 5.7 and 7.5).
+- Section 5. The returns of these stocks have little serial correlation, and of the parameter values of the
+  USE4 notes none is a clear gain over the library's defaults. Lags on the factors improve the index at one
+  day (QLIKE -0.046, t -4.6), a quarter of what the GARCH forecast of the market factor does (-0.182, t -4.4),
+  and add nothing to it; the half-lives of USE4S and USE4L are worse at one day for long-short and optimized
+  portfolios. Over 21 days, scored from every date, the GARCH forecast keeps its gain for the index (-0.108,
+  t -2.8) and nothing else is distinguishable from the defaults: the minimum-variance portfolios of the lagged
+  and slower models realise 6% to 12% less variance (t -1.3 to -1.6), the direction to expect for a monthly
+  horizon and not an amount eleven years can confirm.
 - Specific risk is 6% too low on average and a fifth too high on an ordinary day (robust statistic 0.78): the
   few days with company news make up the difference.
 - The model's betas are right where the variance is (weighted slope 1.00) and too close together in a typical
@@ -331,9 +441,9 @@ import pandas as pd
 from factorlab.backtesting import BacktestEngine
 from factorlab.backtesting.cpcv import PrecomputedPipeline
 from factorlab.portfolio.optimization import ConstrainedMeanVarianceOptimizer
-from factorlab.risk import (FactorRiskModel, RollingCovariance, calibrated_bias, evaluate_factor_forecasts,
-                            evaluate_predicted_beta, evaluate_risk_model, evaluate_specific_risk, fold_thin_groups,
-                            simulate_factor_panel)
+from factorlab.risk import (FactorRiskModel, RollingCovariance, calibrated_bias, compare_risk_models,
+                            evaluate_factor_forecasts, evaluate_predicted_beta, evaluate_risk_model,
+                            evaluate_specific_risk, fold_thin_groups, simulate_factor_panel)
 from factorlab.risk.characteristics import CORE_STYLES, STYLE_CHARACTERISTICS, style_characteristics
 from factorlab.strategy.strategy import Strategy
 
@@ -352,6 +462,26 @@ ROLLING_TESTS = {"cap_weight": "index", "random_long_short": "long-short", "eige
 N_OPTIMIZED = 100                          # portfolios optimized on random alphas
 BETA_HORIZON = 63                          # bars over which a realised beta is measured
 SHORT_HISTORY = (0, 60, 252, np.inf)       # specific risk by number of returns a stock has had
+# Section 5: parameter sets, each a set of changes to the library's defaults. USE4S and USE4L are the values of the
+# USE4 notes (tables 4.1 and 5.1): factor volatility half-life 84 or 252 days with 5 Newey-West lags, correlation
+# half-life 504 with 2 lags, volatility regime adjustment half-life 42 or 168, specific volatility half-life 84 or
+# 252 with 5 lags whose autocorrelations are measured over a half-life of 252.
+DEFAULTS = "library defaults"
+PARAMETER_SETS: Dict[str, Dict[str, Any]] = {
+    "GARCH market": {"market_vol": "garch"},
+    "correlation half-life 504": {"corr_half_life": 504.0},
+    "lags 5 and 2, factors": {"nw_lags": 5, "corr_nw_lags": 2, "specific_nw_lags": 0},
+    "GARCH market, lags 5 and 2": {"market_vol": "garch", "nw_lags": 5, "corr_nw_lags": 2, "specific_nw_lags": 0},
+    "lags 5, specific": {"specific_nw_lags": 5, "specific_nw_half_life": 252.0},
+    "USE4S": {"vol_half_life": 84.0, "nw_lags": 5, "corr_half_life": 504.0, "corr_nw_lags": 2, "regime_half_life": 42.0,
+              "specific_half_life": 84.0, "specific_nw_lags": 5, "specific_nw_half_life": 252.0},
+    "USE4L": {"vol_half_life": 252.0, "nw_lags": 5, "corr_half_life": 504.0, "corr_nw_lags": 2, "regime_half_life": 168.0,
+              "specific_half_life": 252.0, "specific_nw_lags": 5, "specific_nw_half_life": 252.0},
+}
+PARAMETER_HORIZONS = (1, 21)               # one day, and the one month USE4 is built for
+SERIAL_LAGS = 5                            # lags over which section 5 measures serial correlation (USE4's for volatilities)
+PARAMETER_TESTS = {"cap_weight": "index", "random_long_short": "long-short", "optimized": "optimized"}
+STRESS = ("Covid crash", "Tariff shock")   # the periods of PERIODS that count as stress in section 5
 # Periods of the scorecard, by forecast date (both ends included). The two stress windows are short on purpose.
 PERIODS = {
     "2016-Feb 2020": ("2015-12-31", "2020-02-19"),
@@ -1070,6 +1200,149 @@ def use4_tests(panel: pd.DataFrame, styles: Sequence[str], window: int = WINDOW,
 
 
 # ====================================================================================================================
+# 5. Parameter sets
+# ====================================================================================================================
+def calm_and_stress(periods: Mapping[str, Any], stress: Sequence[str], dates: pd.DatetimeIndex,
+                    horizon: int = 1) -> Dict[str, List[Tuple[pd.Timestamp, pd.Timestamp]]]:
+    """
+    Two groups of forecast dates for a test over `horizon` bars. `stress`: the forecasts made inside the periods
+    named so. `calm`: the forecasts whose whole horizon lies outside them, so the `horizon - 1` dates before a
+    stress period belong to neither: their returns run into it, and a forecast is not wrong for missing a crash
+    that had not begun.
+    """
+    inside = np.zeros(len(dates), dtype=bool)
+    spans: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+    for name in stress:
+        value = periods[name]
+        for first, last in (value if isinstance(value, list) else [value]):
+            a = 0 if first is None else int(dates.searchsorted(pd.Timestamp(first), side="left"))
+            b = len(dates) if last is None else int(dates.searchsorted(pd.Timestamp(last), side="right"))
+            if b > a:
+                inside[a:b] = True
+                spans.append((dates[a], dates[b - 1]))
+    near = inside.copy()
+    for k in range(1, horizon):                                 # forecast dates whose horizon reaches into a stress period
+        near[:-k] |= inside[k:]
+    calm: List[Tuple[pd.Timestamp, pd.Timestamp]] = []
+    edges = np.flatnonzero(np.diff(np.concatenate([[True], near, [True]]).astype(int)))
+    for a, b in zip(edges[::2], edges[1::2]):
+        calm.append((dates[a], dates[b - 1]))
+    return {"calm": calm, "stress": spans}
+
+
+def serial_multiples(returns: pd.DataFrame, lags: int = SERIAL_LAGS, half_life: float = 84.0, pooled: bool = False) -> pd.DataFrame:
+    """
+    What `lags` Newey-West lags would add to a variance, measured over the whole sample:
+    `1 + 2 * sum((1 - l / (lags + 1)) * rho_l)`, with `rho_l` the autocorrelation at lag `l`. 1 means no serial
+    correlation; above 1 the returns trend, and the risk of holding for several days is higher than the risk of
+    one day suggests; below 1 they revert. Each return is first divided by the volatility of the days before it
+    (exponentially weighted, `half_life`), so that a crash does not decide the answer.
+
+    One row per column of `returns`, or one row for all columns together with `pooled` (the specific returns of
+    many stocks). `standard_error` is that of the multiple when the returns are independent: a multiple within
+    two of them of 1 is no evidence of serial correlation.
+    """
+    scale = np.sqrt(returns.pow(2).ewm(halflife=half_life, min_periods=20).mean().shift(1))
+    z = (returns / scale).replace([np.inf, -np.inf], np.nan).to_numpy(dtype=float)
+    z = z - np.nanmean(z, axis=0)
+    weights = np.array([1.0 - l / (lags + 1.0) for l in range(1, lags + 1)])
+    axis = None if pooled else 0
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)            # columns without returns
+        variance = np.nanmean(z ** 2, axis=axis)
+        rho = np.stack([np.nanmean(z[l:] * z[:-l], axis=axis) / variance for l in range(1, lags + 1)])
+    n_obs = np.isfinite(z).sum(axis=axis)
+    return pd.DataFrame({"multiple": 1.0 + 2.0 * (weights @ rho), "rho_1": rho[0], "n_obs": n_obs,
+                         "standard_error": 2.0 * np.sqrt((weights ** 2).sum() / np.maximum(n_obs, 1))},
+                        index=["all"] if pooled else returns.columns)
+
+
+def _score_set(name: str) -> Tuple[str, Dict[int, Tuple[pd.DataFrame, Dict[str, Any]]], Optional[pd.DataFrame]]:
+    s = _SHARED
+    spec = dict(s["sets"][name])
+    scored: Dict[int, Tuple[pd.DataFrame, Dict[str, Any]]] = {}
+    model, serial = None, None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for horizon in s["horizons"]:
+            if spec.get("market_vol") is not None:
+                spec["horizon"] = horizon                       # a GARCH forecast is made for the horizon it is scored on
+                model = None
+            if model is None:
+                model = FactorRiskModel(**{**s["settings"], **spec}).fit(s["panel"])
+            table = evaluate_risk_model(model, s["wide"]["returns"], start=s["first"], end=s["last"][horizon], step=1,
+                                        horizon=horizon, universe=s["wide"]["eligible"], caps=s["wide"]["caps"],
+                                        n_random=s["n_random"], n_optimized=s["n_optimized"], eigenfactors=False,
+                                        periods=s["periods"][horizon], by_date=True)
+            attrs = dict(table.attrs)
+            table.attrs = {}
+            scored[horizon] = (table, attrs)
+        if name == DEFAULTS:
+            # is there serial correlation for the lags to pick up? Measured on the returns that are scored
+            factors = serial_multiples(model.factor_returns_.loc[s["first"]:])
+            factors["group"] = [group for factor in factors.index for group, members in model.factor_groups_.items()
+                                if factor in members]
+            specific = serial_multiples(model.specific_returns_.loc[s["first"]:], pooled=True).rename(index={"all": "specific returns"})
+            serial = pd.concat([factors, specific.assign(group="specific")])
+    return name, scored, serial
+
+
+def parameter_sets(panel: pd.DataFrame, styles: Sequence[str], periods: Mapping[str, Any], stress: Sequence[str] = STRESS,
+                   sets: Mapping[str, Mapping[str, Any]] = PARAMETER_SETS, horizons: Sequence[int] = PARAMETER_HORIZONS,
+                   window: int = WINDOW, first: Any = None, n_random: int = 100, n_optimized: int = N_OPTIMIZED,
+                   processes: int = 1) -> pd.DataFrame:
+    """
+    Test changes of the model's parameters against the library's defaults, date by date.
+
+    Each entry of `sets` is a set of arguments of `FactorRiskModel` that replace the defaults. Every model is
+    scored on the same dates and the same portfolios at each of `horizons`, from every date (a horizon of 21 bars
+    gives 21 times the forecasts of a test that starts once a month, and they overlap), and compared with the
+    defaults by `compare_risk_models(baseline=...)`: `qlike_diff` is the model's QLIKE less the defaults' and
+    `qlike_t` the t-statistic of that difference, which allows for the overlap. A model with `market_vol` is
+    fitted once per horizon, with the GARCH forecast made for it.
+
+    Returns a frame indexed by `(horizon, model, period, test)`. The periods are `"all"`, `"calm"` and `"stress"`
+    (`calm_and_stress`; `stress` names the periods of `periods` that count as stress). `.attrs["precision"]`,
+    indexed by `(horizon, model, period)`, compares the realised variance of each model's own minimum-variance
+    portfolio with the defaults' (`min_variance_var_ratio`, `min_variance_var_t`), `.attrs["n_dates"]` has the
+    forecast dates per horizon and period, and `.attrs["serial"]` the serial correlation of the default model's
+    factor and specific returns (`serial_multiples`), which is what Newey-West lags are there to pick up.
+    """
+    if DEFAULTS in sets:
+        raise ValueError(f"{DEFAULTS!r} is the name of the baseline: call the set something else.")
+    wide = wide_inputs(panel, window)
+    dates = wide["returns"].index
+    first = pd.Timestamp(first) if first is not None else dates[window]
+    groups = {int(h): calm_and_stress(periods, [name for name in stress if name in periods], dates, int(h)) for h in horizons}
+    _SHARED.update(panel=panel, wide=wide, sets={DEFAULTS: {}, **{name: dict(spec) for name, spec in sets.items()}},
+                   settings=factor_settings(panel, styles), horizons=[int(h) for h in horizons], first=first,
+                   last={int(h): dates[-1 - int(h)] for h in horizons}, n_random=n_random, n_optimized=n_optimized,
+                   periods=groups)
+    try:
+        finished = _run(_score_set, list(_SHARED["sets"]), processes)
+    finally:
+        _SHARED.clear()
+    done = {name: scored for name, scored, _ in finished}
+    serial = next(table for name, _, table in finished if name == DEFAULTS)
+    tables, precision, n_dates = {}, {}, {}
+    for horizon, group in groups.items():
+        cards = {}
+        for name, scored in done.items():
+            table, attrs = scored[horizon]
+            table.attrs = attrs
+            cards[name] = table
+        compared = compare_risk_models(cards, baseline=DEFAULTS, periods=group)
+        precision[horizon] = compared.attrs["precision"]
+        compared.attrs = {}                                     # tables that carry a table cannot be concatenated
+        tables[horizon] = compared
+        n_dates[horizon] = {period: int(values["n_dates"]) for period, values in cards[DEFAULTS].attrs["periods"].items()}
+    out = pd.concat(tables, names=["horizon"])
+    out.attrs = {"precision": pd.concat(precision, names=["horizon"]), "n_dates": n_dates, "baseline": DEFAULTS,
+                 "serial": serial}
+    return out
+
+
+# ====================================================================================================================
 # Printing and the command line
 # ====================================================================================================================
 def print_survivorship(report: Dict[str, Any], info: Mapping[str, Any]) -> None:
@@ -1201,6 +1474,67 @@ def print_use4_tests(card: pd.DataFrame, tests: Mapping[str, Any], periods: Sequ
                                     "realised_spread": "realised spread"}), "{:.3f}")
 
 
+def print_parameter_sets(result: pd.DataFrame) -> None:
+    precision, baseline = result.attrs["precision"], result.attrs["baseline"]
+    say(f"\n5. Parameter sets against the {baseline}, on the same dates and portfolios. A cell is the QLIKE of the set")
+    say("   less the QLIKE of the defaults, with the t-statistic of that difference in brackets (Diebold and Mariano 1995,")
+    say("   Newey-West variance): negative is better, and beyond about 2 the difference is unlikely to be chance. Calm:")
+    say("   forecasts whose whole horizon lies outside the stress periods; stress: forecasts made inside them.")
+    labels = {**PARAMETER_TESTS, "min_variance": "minimum-variance"}
+    serial = result.attrs["serial"]
+    factors = serial[serial["group"] != "specific"]
+    say(f"\n   Serial correlation of the returns that are scored, as the multiple {SERIAL_LAGS} Newey-West lags would put on a variance")
+    say(f"   (1: none; the standard error for one factor is {factors['standard_error'].median():.2f}):")
+    parts = []
+    for group, rows in factors.groupby("group", sort=False):
+        values = rows["multiple"]
+        parts.append(f"{group} {values.iloc[0]:.2f}" if len(values) == 1 else
+                     f"{len(values)} {group} factors {values.mean():.2f} on average ({values.min():.2f} to {values.max():.2f})")
+    say("   " + ", ".join(parts) + ",")
+    furthest = (factors["multiple"] - 1.0).abs().sort_values(ascending=False).index[:4]
+    say(f"   specific returns of all stocks together {serial.loc['specific returns', 'multiple']:.3f}. Furthest from 1: "
+        + ", ".join(f"{name} {factors.loc[name, 'multiple']:.2f}" for name in furthest))
+
+    def block(title: str, models: Sequence[str], tests: Sequence[str], periods: Sequence[str], cell: Any, width: int) -> None:
+        say(f"\n   {title}")
+        say(("   " + " " * 28 + "".join(f"{labels[test]:<{width * len(periods)}s}" for test in tests)).rstrip())
+        say(("   " + " " * 28 + "".join(f"{period:<{width}s}" for _ in tests for period in periods)).rstrip())
+        for model in models:
+            cells = "".join(f"{cell(model, test, period):<{width}s}" for test in tests for period in periods)
+            say(("   " + f"{model:<28s}" + cells).rstrip())
+
+    for horizon in result.index.get_level_values("horizon").unique():
+        part, prec = result.xs(horizon, level="horizon"), precision.xs(horizon, level="horizon")
+        counts = result.attrs["n_dates"][horizon]
+        periods = [period for period in ("all", "calm", "stress") if period in counts]
+        models = list(part.index.get_level_values("model").unique())
+
+        def difference(model: str, test: str, period: str) -> str:
+            if test == "min_variance":
+                row = prec.loc[(model, period)]
+                if model == baseline:
+                    return f"vol {row['min_variance_realized_vol']:.2%}"
+                mean, t = 100.0 * (row["min_variance_var_ratio"] - 1.0), row["min_variance_var_t"]
+                return f"{mean:+.1f}% ({t:+.1f})" if np.isfinite(t) else (f"{mean:+.1f}%" if np.isfinite(mean) else "")
+            if (model, period, test) not in part.index:
+                return ""
+            row = part.loc[(model, period, test)]
+            if model == baseline:
+                return f"QLIKE {row['qlike']:.3f}"
+            return f"{row['qlike_diff']:+.3f} ({row['qlike_t']:+.1f})" if np.isfinite(row["qlike_t"]) else ""
+
+        def bias(model: str, test: str, period: str) -> str:
+            return f"{part.loc[(model, period, test), 'bias']:.2f}" if (model, period, test) in part.index else ""
+
+        say(f"\n   Forecasts for {horizon} day{'s' if horizon > 1 else ''}, made every day: "
+            + ", ".join(f"{period} {counts[period]:,}" for period in periods))
+        block("QLIKE difference to the defaults (t-statistic)", models, ["cap_weight", "random_long_short"], periods, difference, 16)
+        block("The same for the portfolios optimized on random alphas, and the realised variance of each model's own\n"
+              "   minimum-variance portfolio against the defaults' (negative: a better precision matrix)",
+              models, ["optimized", "min_variance"], periods, difference, 16)
+        block("Bias statistic", models, [*PARAMETER_TESTS, "min_variance"], periods, bias, 8)
+
+
 def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--offline", action="store_true", help="run on a simulated market (no network, about a minute)")
@@ -1215,6 +1549,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser.add_argument("--skip-backtest", action="store_true")
     parser.add_argument("--skip-use4", action="store_true",
                         help="skip section 4: the factor, specific-risk and beta tests of the USE4 notes")
+    parser.add_argument("--parameters", action="store_true",
+                        help="run section 5: the parameter values of the USE4 notes and a GARCH market factor against the "
+                             "library's defaults, for one day and one month (about 15 minutes more on real prices)")
     parser.add_argument("--save", default=None, metavar="FILE",
                         help="pickle the scorecard, the survivorship report and the daily backtest frames to FILE")
     parser.add_argument("--backtest-half-lives", type=float, nargs="*", default=None,
@@ -1285,6 +1622,11 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     if not args.skip_use4:
         out["use4_tests"] = use4_tests(panel, styles, window=window, first=first, horizon=args.horizon)
         print_use4_tests(card, out["use4_tests"], list(periods))
+    if args.parameters:
+        stress = [name for name in periods if name in STRESS or name == "shock"]
+        out["parameter_sets"] = parameter_sets(panel, styles, periods, stress, window=window, first=first,
+                                               processes=args.processes)
+        print_parameter_sets(out["parameter_sets"])
     if args.save:
         with open(args.save, "wb") as handle:
             pickle.dump({key: value for key, value in out.items() if key not in ("panel", "info")}, handle)
