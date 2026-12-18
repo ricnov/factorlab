@@ -17,7 +17,8 @@ The two are what a forecast over a horizon needs.
 used at a date are estimated on the returns up to an earlier date, and the
 variance recursion never reads a later return.
 :class:`~factorlab.risk.factor_model.FactorRiskModel` uses it for the market
-factor (``market_vol="garch"``).
+factor (``market_vol="garch"``, its default for a model with a market
+factor).
 
 References
 ----------

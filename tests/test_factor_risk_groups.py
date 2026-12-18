@@ -492,8 +492,13 @@ def test_a_factor_that_was_away_for_long_is_phased_in_again():
     assert variance[days[150 + 70]] == 0.0 and variance[days[299]] == 0.0
     corr_gone = model.factor_covariance(days[250]).loc["IND03"]
     assert (corr_gone == 0.0).all()
-    # the day the stocks carry the label again, before its first new return: the typical variance of the other industries
-    np.testing.assert_allclose(variance[days[300]], peers.loc[days[300]].median(), rtol=1e-10)
+    # The day the stocks carry the label again, before its first new return: the typical variance of the other
+    # industries. Exactly so before the covariance is scaled to the market factor's own forecast, which then moves
+    # the other industries by what they share with the market factor, and this one, which shares nothing yet, not.
+    unscaled = FactorRiskModel(**kw, market_vol=None).fit(relabelled).factor_covariance(days[300])
+    np.testing.assert_allclose(unscaled.loc["IND03", "IND03"], np.median(np.diag(unscaled)[1:4]), rtol=1e-10)
+    assert variance[days[300]] == unscaled.loc["IND03", "IND03"]
+    np.testing.assert_allclose(variance[days[300]], peers.loc[days[300]].median(), rtol=0.02)
     assert (model.factor_covariance(days[300]).loc["IND03"].drop("IND03") == 0.0).all()
     # then its own estimate takes over, and the forecasts of the stocks stay sensible throughout
     assert variance[days[419]] > 0.0

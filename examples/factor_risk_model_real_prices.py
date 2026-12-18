@@ -20,13 +20,13 @@ question: is the model calibrated on real stocks, with factors that only approxi
 
 2. Scorecard. One-day-ahead covariance forecasts from the last trading day of 2015 onwards, scored with
    `evaluate_risk_model(periods=...)`: the `FactorRiskModel` with three half-lives of its volatility regime
-   adjustment, the default model with a GARCH forecast of the market factor's volatility
-   (`market_vol="garch"`, the row `factor model, GARCH market`), and the sample, Ledoit-Wolf and QIS
-   covariances of a rolling 504-day window. A bias
-   statistic of 1 means predicted and realised risk agree; above 1 the risk was under-predicted. The
-   statistic is shown by period, because a figure pooled over a crash and the calm after it averages two
-   opposite errors. The same pass scores 100 portfolios optimized on random alphas and the bias statistics
-   of rolling windows of a year of forecasts, which section 4 prints.
+   adjustment, the default model without the GARCH forecast of the market factor's volatility
+   (`market_vol=None`, the default until December 2026: the row `factor model, own market variance`), and
+   the sample, Ledoit-Wolf and QIS covariances of a rolling 504-day window. A bias statistic of 1 means
+   predicted and realised risk agree; above 1 the risk was under-predicted. The statistic is shown by
+   period, because a figure pooled over a crash and the calm after it averages two opposite errors. The
+   same pass scores 100 portfolios optimized on random alphas and the bias statistics of rolling windows of
+   a year of forecasts, which section 4 prints.
 
 3. Backtest. A plain composite signal (momentum, earnings yield, low residual volatility) is traded
    weekly against the capitalization-weighted index by `ConstrainedMeanVarianceOptimizer` with a 3%
@@ -41,20 +41,21 @@ question: is the model calibrated on real stocks, with factors that only approxi
    (`evaluate_factor_forecasts`), specific risk by decile of predicted specific volatility and for stocks
    with a short history (`evaluate_specific_risk`), and predicted against realised betas, next to the
    historical betas of one and two years (`evaluate_predicted_beta`). The market factor and the betas are
-   also scored for the model with the GARCH forecast, whose latest estimates are printed. With
+   also scored for the model without the GARCH forecast, and the forecast's latest estimates are printed. With
    `--horizon 21` the forecasts are monthly, a window holds 12 of them, the setting of the notes, and the
    GARCH forecast is made for the 21 days (`horizon=21`). `--skip-use4` leaves the three tests of the
    factor model out.
 
 5. Parameter sets (`--parameters`). The parameter values of the USE4 notes against the library's defaults:
    Newey-West lags on factor volatilities, factor correlations and specific volatilities, the longer half-lives
-   of USE4S and USE4L, and the GARCH forecast of the market factor (`PARAMETER_SETS`). First the serial
-   correlation of the factor and specific returns, as the multiple that five Newey-West lags would put on a
-   variance (`serial_multiples`), because serial correlation is what the lags are there to pick up. Then every
-   set is scored on the same dates and portfolios as the defaults, for one day and for 21 days from every date
-   (`parameter_sets`). `compare_risk_models(baseline=...)` tests the difference in QLIKE date by date, with a
-   variance that allows for the overlap of the 21-day forecasts, and compares the realised variance of each
-   model's own minimum-variance portfolio. Calm and stress dates are scored apart (`calm_and_stress`).
+   of USE4S and USE4L, and the model without the GARCH forecast of the market factor (`PARAMETER_SETS`). First
+   the serial correlation of the factor and specific returns, as the multiple that five Newey-West lags would
+   put on a variance (`serial_multiples`), because serial correlation is what the lags are there to pick up.
+   Then every set is scored on the same dates and portfolios as the defaults, for one day and for 21 days from
+   every date (`parameter_sets`). `compare_risk_models(baseline=...)` tests the difference in QLIKE date by
+   date, with a variance that allows for the overlap of the 21-day forecasts, and compares the realised
+   variance of each model's own minimum-variance portfolio. Calm and stress dates are scored apart
+   (`calm_and_stress`).
 
 6. Short histories (`--short-histories`). What the model says about a stock it has hardly seen. Since 2016 only
    33 stocks have been in the index with less than a year of prices behind them, most of them spin-offs: too few
@@ -68,7 +69,7 @@ question: is the model calibrated on real stocks, with factors that only approxi
    (`missing_exposures="fit"`). The 33 stocks that really were young are scored next to them, on the complete
    panel.
 
-Run:  python examples/factor_risk_model_real_prices.py              (sections 1 to 4; about 25 minutes the first time)
+Run:  python examples/factor_risk_model_real_prices.py              (sections 1 to 4; about 30 minutes the first time)
       python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
       python examples/factor_risk_model_real_prices.py --industries ff49 --styles wide
                                                                     (finer industries, fifteen styles)
@@ -87,8 +88,11 @@ themselves: set `SEC_USER_AGENT` to your own name and e-mail address. Everything
 under `FACTORLAB_CACHE_DIR` (default `~/.cache/factorlab`, about 3 GB, most of it SEC filings data), and
 the assembled panel next to it. Vendor data stays there: do not commit it.
 
-Result of the run of 13 December 2026 (prices to 11 December 2026; about 8 minutes once the panel is cached).
-Every departed ticker has been through the company-name check at Tiingo; none was left unfetched.
+Result of the run of 18 December 2026, the day the market factor's GARCH forecast became the library default
+(prices to 11 December 2026; about 15 minutes on four cores once the panel is cached, and about as long again
+for section 5). The rows `factor model, own market variance` are the model without that forecast
+(`market_vol=None`), the default until then. Section 1 is the panel as it was assembled on 13 December 2026:
+every departed ticker has been through the company-name check at Tiingo; none was left unfetched.
 
     1. Survivorship since 04 January 2016
        724 companies were in the index, 221 have left it. 24 of those have no price at all and 35 lack some of their member
@@ -108,184 +112,154 @@ Every departed ticker has been through the company-name check at Tiingo; none wa
        2023-Mar 2025 562, Tariff shock 42, Jun 2025 on 385
 
        Bias statistic, random long-short portfolios
-                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d      1.06           1.08         1.55           0.93    1.04           1.06          1.01         1.04
-       factor model, regime 21d      1.05           1.08         1.37           0.96    1.03           1.05          1.00         1.05
-       factor model, regime 10d      1.06           1.08         1.21           0.98    1.03           1.05          1.01         1.05
-       sample covariance             1.07           1.04         2.36           0.91    1.00           1.01          1.16         1.13
-       Ledoit-Wolf                   1.06           1.03         2.30           0.89    0.99           1.00          1.15         1.12
-       QIS shrinkage                 1.06           1.03         2.34           0.90    0.99           1.00          1.15         1.12
+                                               all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d               1.06           1.08         1.48           0.94    1.04           1.06          0.99         1.06
+       factor model, regime 21d               1.06           1.08         1.33           0.97    1.03           1.06          0.98         1.06
+       factor model, regime 10d               1.06           1.09         1.20           0.99    1.03           1.06          0.99         1.07
+       factor model, own market variance      1.06           1.08         1.39           0.96    1.04           1.06          1.01         1.05
+       sample covariance                      1.07           1.04         2.36           0.91    1.00           1.01          1.16         1.13
+       Ledoit-Wolf                            1.06           1.03         2.30           0.89    0.99           1.00          1.15         1.12
+       QIS shrinkage                          1.06           1.03         2.34           0.90    0.99           1.00          1.15         1.12
 
        Bias statistic, capitalization-weighted index
-                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d      0.97           0.95         2.23           0.69    1.15           0.89          1.74         0.83
-       factor model, regime 21d      0.95           0.95         1.99           0.71    1.14           0.89          1.67         0.83
-       factor model, regime 10d      0.95           0.95         1.75           0.72    1.15           0.88          1.61         0.82
-       sample covariance             1.07           1.03         3.53           0.59    1.29           0.77          2.57         0.78
-       Ledoit-Wolf                   1.09           1.06         3.64           0.61    1.31           0.78          2.65         0.81
-       QIS shrinkage                 1.09           1.06         3.59           0.60    1.32           0.79          2.65         0.80
+                                               all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d               1.03           0.98         1.42           1.05    1.16           0.99          1.34         1.00
+       factor model, regime 21d               1.03           0.98         1.42           1.05    1.16           0.99          1.34         1.00
+       factor model, regime 10d               1.03           0.98         1.42           1.05    1.16           0.99          1.34         1.00
+       factor model, own market variance      0.96           0.95         2.04           0.71    1.14           0.89          1.68         0.83
+       sample covariance                      1.07           1.03         3.53           0.59    1.29           0.77          2.57         0.78
+       Ledoit-Wolf                            1.09           1.06         3.64           0.61    1.31           0.78          2.65         0.81
+       QIS shrinkage                          1.09           1.06         3.59           0.60    1.32           0.79          2.65         0.80
 
        Bias statistic, minimum-variance portfolio
-                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d      0.98           0.96         2.45           0.85    1.05           0.91          1.49         0.79
-       factor model, regime 21d      0.97           0.95         2.22           0.87    1.05           0.90          1.43         0.79
-       factor model, regime 10d      0.96           0.95         1.97           0.88    1.06           0.90          1.35         0.79
-       sample covariance           126.95          46.83       220.88          79.75   96.57         108.55        157.60       264.19
-       Ledoit-Wolf                   2.78           2.65         8.46           1.91    2.92           2.79          3.70         2.07
-       QIS shrinkage                 2.05           1.68         6.93           1.59    2.01           1.62          3.30         2.38
+                                               all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d               1.01           0.95         2.01           1.06    1.10           0.97          1.21         0.90
+       factor model, regime 21d               1.01           0.95         1.87           1.06    1.10           0.97          1.17         0.90
+       factor model, regime 10d               1.00           0.95         1.74           1.06    1.10           0.96          1.13         0.89
+       factor model, own market variance      0.97           0.96         2.26           0.88    1.05           0.90          1.44         0.79
+       sample covariance                    126.92          46.83       220.86          79.75   96.57         108.55        157.60       264.09
+       Ledoit-Wolf                            2.78           2.65         8.46           1.91    2.92           2.79          3.70         2.07
+       QIS shrinkage                          2.05           1.68         6.93           1.59    2.01           1.62          3.30         2.38
 
        QLIKE loss, random long-short portfolios (lower is better)
-                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d     1.433          1.414        2.311          1.435   1.383          1.403         1.546        1.434
-       factor model, regime 21d     1.420          1.407        1.993          1.414   1.373          1.400         1.544        1.433
-       factor model, regime 10d     1.404          1.396        1.739          1.387   1.361          1.393         1.544        1.429
-       sample covariance            1.501          1.440        4.585          1.489   1.381          1.409         1.617        1.474
-       Ledoit-Wolf                  1.496          1.439        4.353          1.497   1.381          1.409         1.614        1.469
-       QIS shrinkage                1.497          1.438        4.498          1.493   1.380          1.409         1.613        1.468
+                                               all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d              1.428          1.414        2.102          1.427   1.381          1.404         1.517        1.436
+       factor model, regime 21d              1.417          1.407        1.881          1.408   1.372          1.401         1.521        1.436
+       factor model, regime 10d              1.404          1.397        1.688          1.385   1.360          1.394         1.529        1.433
+       factor model, own market variance     1.421          1.408        2.024          1.412   1.374          1.401         1.543        1.434
+       sample covariance                     1.501          1.440        4.585          1.489   1.381          1.409         1.617        1.474
+       Ledoit-Wolf                           1.496          1.439        4.353          1.497   1.381          1.409         1.615        1.469
+       QIS shrinkage                         1.498          1.438        4.498          1.493   1.380          1.409         1.613        1.468
 
        QLIKE loss, capitalization-weighted index (lower is better)
-                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d     1.847          1.932        4.401          1.792   1.371          1.601         3.773        1.806
-       factor model, regime 21d     1.807          1.906        3.667          1.728   1.361          1.593         3.602        1.793
-       factor model, regime 10d     1.769          1.882        2.961          1.672   1.362          1.587         3.400        1.771
-       sample covariance            2.155          2.144       10.246          1.945   1.554          1.802         6.387        1.807
-       Ledoit-Wolf                  2.169          2.156       10.969          1.913   1.575          1.794         6.705        1.783
-       QIS shrinkage                2.164          2.152       10.627          1.930   1.580          1.789         6.722        1.789
+                                               all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d              1.626          1.751        1.561          1.443   1.434          1.569         2.663        1.592
+       factor model, regime 21d              1.626          1.751        1.560          1.443   1.434          1.569         2.664        1.591
+       factor model, regime 10d              1.626          1.751        1.559          1.444   1.434          1.569         2.666        1.589
+       factor model, own market variance     1.807          1.907        3.759          1.716   1.361          1.593         3.606        1.792
+       sample covariance                     2.155          2.144       10.246          1.945   1.554          1.802         6.387        1.807
+       Ledoit-Wolf                           2.169          2.156       10.969          1.913   1.575          1.794         6.705        1.784
+       QIS shrinkage                         2.164          2.152       10.627          1.930   1.580          1.789         6.722        1.789
 
        Whole test period: realised and predicted volatility of the minimum-variance portfolio, Mahalanobis
        distance (1 is ideal), and the share of calendar quarters with a bias statistic between 0.8 and 1.2 (Q).
-                                   min-var realised  min-var predicted  Mahalanobis  Q long-short  Q index  Q min-var
-       factor model, regime 42d               0.122              0.129        1.087         0.932    0.386      0.591
-       factor model, regime 21d               0.122              0.129        1.086         0.932    0.455      0.568
-       factor model, regime 10d               0.122              0.129        1.086         0.977    0.455      0.591
-       sample covariance                      0.744              0.010      146.141         0.818    0.227      0.000
-       Ledoit-Wolf                            0.129              0.049        2.770         0.818    0.227      0.000
-       QIS shrinkage                          0.121              0.061        1.367         0.818    0.227      0.068
+                                            min-var realised  min-var predicted  Mahalanobis  Q long-short  Q index  Q min-var
+       factor model, regime 42d                        0.120              0.111        1.093         0.932    0.818      0.818
+       factor model, regime 21d                        0.120              0.112        1.091         0.955    0.818      0.818
+       factor model, regime 10d                        0.119              0.114        1.092         0.977    0.795      0.818
+       factor model, own market variance               0.122              0.127        1.091         0.955    0.455      0.568
+       sample covariance                               0.744              0.010      146.124         0.818    0.227      0.000
+       Ledoit-Wolf                                     0.129              0.049        2.770         0.818    0.227      0.000
+       QIS shrinkage                                   0.121              0.061        1.367         0.818    0.227      0.068
 
-    3. Backtest: tracking-error limit 3%, industries within 3% and names within 1% of the benchmark, turnover cap 10% per
-    rebalance.
+    3. Backtest: tracking-error limit 3%, industries within 3% and names within 1% of the benchmark, turnover cap
+    10% per rebalance.
 
-       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.11
+       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.09, 84s
                              days  predicted TE  realised TE   bias
-       all                   2751         2.95%        2.96%   1.00
-       2016-Feb 2020         1039         2.85%        2.80%   0.98
-       Covid crash             50         3.24%        4.19%   1.24
-       May 2020-2021          422         3.02%        3.10%   1.03
-       2022                   251         2.99%        2.86%   0.96
-       2023-Mar 2025          562         2.98%        3.08%   1.03
-       Tariff shock            42         2.96%        3.08%   1.07
-       Jun 2025 on            385         3.00%        2.86%   0.96
-
-       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.06
-                             days  predicted TE  realised TE   bias
-       all                   2751         2.94%        2.97%   1.01
-       2016-Feb 2020         1039         2.83%        2.79%   0.99
-       Covid crash             50         3.25%        3.48%   1.05
-       May 2020-2021          422         3.02%        3.26%   1.08
+       all                   2751         2.95%        2.98%   1.01
+       2016-Feb 2020         1039         2.86%        2.83%   0.99
+       Covid crash             50         3.32%        4.03%   1.19
+       May 2020-2021          422         3.01%        3.18%   1.05
        2022                   251         2.99%        2.87%   0.96
-       2023-Mar 2025          562         2.98%        3.08%   1.03
-       Tariff shock            42         2.96%        3.12%   1.09
-       Jun 2025 on            385         3.00%        2.86%   0.96
+       2023-Mar 2025          562         2.98%        3.07%   1.03
+       Tariff shock            42         2.97%        3.24%   1.12
+       Jun 2025 on            385         3.00%        2.87%   0.96
 
-       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.04
+       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.05, 85s
                              days  predicted TE  realised TE   bias
-       all                   2751         2.93%        2.98%   1.01
-       2016-Feb 2020         1039         2.81%        2.78%   1.00
-       Covid crash             50         3.24%        3.12%   0.94
-       May 2020-2021          422         3.03%        3.30%   1.09
-       2022                   251         2.99%        2.90%   0.97
-       2023-Mar 2025          562         2.98%        3.10%   1.03
-       Tariff shock            42         2.94%        3.26%   1.16
-       Jun 2025 on            385         3.00%        2.89%   0.97
+       all                   2751         2.94%        3.00%   1.02
+       2016-Feb 2020         1039         2.84%        2.82%   1.00
+       Covid crash             50         3.29%        3.61%   1.06
+       May 2020-2021          422         3.02%        3.31%   1.10
+       2022                   251         2.99%        2.87%   0.96
+       2023-Mar 2025          562         2.98%        3.07%   1.02
+       Tariff shock            42         2.96%        3.25%   1.13
+       Jun 2025 on            385         3.00%        2.88%   0.96
 
-Section 4 and the model with the GARCH forecast were added on 18 December 2026 and run that day on the
-same panel, with the library of that day. Its risk model changed on 15 December: on it the bias statistics
-of section 2 above move by at most 0.01, and those of the Covid crash by 0.02 to 0.05. The rows of the
-default model and of the model with the GARCH forecast in section 2 of that run:
-
-       Bias statistic, random long-short portfolios
-                                        all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 21d        1.06           1.08         1.39           0.96    1.04           1.06          1.01         1.05
-       factor model, GARCH market      1.06           1.08         1.33           0.97    1.03           1.06          0.98         1.06
-
-       Bias statistic, capitalization-weighted index
-                                        all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 21d        0.96           0.95         2.04           0.71    1.14           0.89          1.68         0.83
-       factor model, GARCH market      1.03           0.98         1.42           1.05    1.16           0.99          1.34         1.00
-
-       Bias statistic, minimum-variance portfolio
-                                        all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 21d        0.97           0.96         2.26           0.88    1.05           0.90          1.44         0.79
-       factor model, GARCH market      1.01           0.95         1.87           1.06    1.10           0.97          1.17         0.90
-
-       QLIKE loss, random long-short portfolios (lower is better)
-                                        all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 21d       1.421          1.408        2.024          1.412   1.374          1.401         1.543        1.434
-       factor model, GARCH market     1.417          1.407        1.881          1.408   1.372          1.401         1.521        1.436
-
-       QLIKE loss, capitalization-weighted index (lower is better)
-                                        all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 21d       1.807          1.907        3.759          1.716   1.361          1.593         3.606        1.792
-       factor model, GARCH market     1.626          1.751        1.560          1.443   1.434          1.569         2.664        1.591
-
-       Whole test period: realised and predicted volatility of the minimum-variance portfolio, Mahalanobis
-       distance (1 is ideal), and the share of calendar quarters with a bias statistic between 0.8 and 1.2 (Q).
-                                     min-var realised  min-var predicted  Mahalanobis  Q long-short  Q index  Q min-var
-       factor model, regime 21d                 0.122              0.127        1.091         0.955    0.455      0.568
-       factor model, GARCH market               0.120              0.112        1.091         0.955    0.818      0.818
+       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.02, 89s
+                             days  predicted TE  realised TE   bias
+       all                   2751         2.94%        3.00%   1.02
+       2016-Feb 2020         1039         2.82%        2.82%   1.00
+       Covid crash             50         3.25%        3.14%   0.94
+       May 2020-2021          422         3.03%        3.34%   1.10
+       2022                   251         2.99%        2.91%   0.97
+       2023-Mar 2025          562         2.98%        3.09%   1.03
+       Tariff shock            42         2.94%        3.37%   1.20
+       Jun 2025 on            385         3.00%        2.90%   0.97
 
     4. Tests of the USE4 notes. Rolling bias statistics over 252 forecasts: with a perfect forecast of normal
        returns their mean absolute deviation from 1 (MRAD) is 0.036 and 90% of them lie between 0.93 and 1.07.
 
        MRAD by test portfolio
-                                      index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d       0.162       0.086      0.095      0.071    0.134
-       factor model, regime 21d       0.144       0.081      0.093      0.065    0.119
-       factor model, regime 10d       0.131       0.078      0.093      0.062    0.109
-       factor model, GARCH market     0.079       0.080      0.093      0.065    0.076
-       sample covariance              0.336       0.125        nan    100.117  100.267
-       Ledoit-Wolf                    0.347       0.122        nan      1.118    1.715
-       QIS shrinkage                  0.345       0.123        nan      0.511    0.960
+                                             index  long-short  eigen low  optimized  min-var
+       factor model, regime 42d              0.079       0.084      0.094      0.071    0.081
+       factor model, regime 21d              0.079       0.080      0.093      0.065    0.076
+       factor model, regime 10d              0.079       0.079      0.094      0.062    0.073
+       factor model, own market variance     0.144       0.081      0.093      0.065    0.119
+       sample covariance                     0.336       0.125        nan    100.117  100.267
+       Ledoit-Wolf                           0.347       0.122        nan      1.118    1.715
+       QIS shrinkage                         0.345       0.123        nan      0.511    0.960
 
        Lowest rolling bias statistic
-                                      index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d       0.569       0.872      0.986      0.857    0.704
-       factor model, regime 21d       0.608       0.911      0.998      0.894    0.702
-       factor model, regime 10d       0.637       0.943      1.000      0.926    0.706
-       factor model, GARCH market     0.740       0.919      0.998      0.894    0.794
-       sample covariance              0.447       0.763        nan     22.327   22.266
-       Ledoit-Wolf                    0.459       0.747        nan      1.289    1.479
-       QIS shrinkage                  0.453       0.755        nan      1.074    1.240
+                                             index  long-short  eigen low  optimized  min-var
+       factor model, regime 42d              0.740       0.881      0.992      0.858    0.801
+       factor model, regime 21d              0.740       0.919      0.998      0.894    0.794
+       factor model, regime 10d              0.740       0.952      0.999      0.926    0.790
+       factor model, own market variance     0.608       0.911      0.998      0.894    0.702
+       sample covariance                     0.447       0.763        nan     22.327   22.266
+       Ledoit-Wolf                           0.459       0.747        nan      1.289    1.479
+       QIS shrinkage                         0.453       0.755        nan      1.074    1.240
 
        Highest rolling bias statistic
-                                      index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d       1.310       1.214      1.222      1.186    1.396
-       factor model, regime 21d       1.267       1.182      1.197      1.153    1.325
-       factor model, regime 10d       1.236       1.150      1.193      1.117    1.246
-       factor model, GARCH market     1.191       1.169      1.197      1.153    1.296
-       sample covariance              1.750       1.424        nan    304.440  314.765
-       Ledoit-Wolf                    1.801       1.393        nan      2.605    4.476
-       QIS shrinkage                  1.780       1.409        nan      3.453    3.536
+                                             index  long-short  eigen low  optimized  min-var
+       factor model, regime 42d              1.190       1.191      1.214      1.186    1.328
+       factor model, regime 21d              1.191       1.169      1.197      1.153    1.296
+       factor model, regime 10d              1.192       1.145      1.194      1.117    1.260
+       factor model, own market variance     1.267       1.182      1.197      1.153    1.325
+       sample covariance                     1.750       1.424        nan    304.440  314.765
+       Ledoit-Wolf                           1.801       1.393        nan      2.605    4.476
+       QIS shrinkage                         1.780       1.409        nan      3.453    3.536
 
        Bias statistic, portfolios optimized on random alphas (minimum risk for a unit of alpha)
-                                        all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d        1.02           1.04         1.59           0.91    1.02           1.04          0.96         0.98
-       factor model, regime 21d        1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
-       factor model, regime 10d        1.02           1.04         1.24           0.95    1.01           1.04          0.96         0.99
-       factor model, GARCH market      1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
-       sample covariance             125.83          52.10       168.32          77.44  101.79         113.45        142.93       259.57
-       Ledoit-Wolf                     2.16           2.23         3.63           1.46    2.12           2.50          1.88         1.82
-       QIS shrinkage                   1.68           1.21         2.92           1.23    1.37           1.44          1.62         2.96
+                                               all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d               1.02           1.04         1.59           0.91    1.02           1.04          0.96         0.98
+       factor model, regime 21d               1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
+       factor model, regime 10d               1.02           1.04         1.24           0.95    1.01           1.04          0.96         0.99
+       factor model, own market variance      1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
+       sample covariance                    125.83          52.10       168.32          77.44  101.79         113.45        142.93       259.57
+       Ledoit-Wolf                            2.16           2.23         3.63           1.46    2.12           2.50          1.88         1.82
+       QIS shrinkage                          1.68           1.21         2.92           1.23    1.37           1.44          1.62         2.96
 
        Factors of the model at its default settings, each on its pure factor portfolio (2752 dates)
                           portfolios  mean bias  mean |bias - 1|    MRAD
-       market                      1      0.960            0.040   0.143
-       market, GARCH               1      1.032            0.032   0.079
+       market                      1      1.032            0.032   0.079
+       market, own var.            1      0.960            0.040   0.143
        industry                   12      1.026            0.026   0.053
-       style                       8      1.030            0.032   0.069
-       all factors                21      1.024            0.029   0.063
+       style                       8      1.033            0.037   0.068
+       all factors                21      1.029            0.031   0.060
        industry pairs             66      1.022            0.023   0.054
-       Furthest from 1: residual_volatility 1.07, Durbl 1.05, Telcm 1.05, liquidity 1.05, market 0.96
+       Furthest from 1: residual_volatility 1.07, beta 1.06, Telcm 1.05, Durbl 1.05, liquidity 1.05
        GARCH of the market factor, latest of 156 estimates: alpha 0.169, beta 0.795, persistence 0.965, long-run volatility 16.9% a year.
 
        Specific risk by decile of predicted specific volatility (1: the calmest stocks). The robust statistic
@@ -299,13 +273,13 @@ default model and of the model with the GARCH forecast in section 2 of that run:
        Predicted against realised betas to the capitalization-weighted universe, 43 windows of 63 bars. Slope of
        realised on predicted betas: 1 is right, above 1 the predicted betas are too close together. The weighted
        columns weight each window by the variance of the benchmark, as a covariance does.
-                                      slope  weighted slope  rank corr.   error  weighted error  predicted spread  realised spread
-       factor model                   1.217           0.998       0.708   0.283           0.294             0.309            0.522
-       factor model, GARCH market     1.230           1.006       0.709   0.282           0.293             0.305            0.522
-       historical, 252 days           0.972           0.792       0.726   0.269           0.314             0.399            0.522
-       historical, 504 days           1.063           0.836       0.709   0.283           0.317             0.351            0.522
+                                             slope  weighted slope  rank corr.   error  weighted error  predicted spread  realised spread
+       factor model                          1.230           1.006       0.709   0.282           0.293             0.305            0.522
+       factor model, own market variance     1.217           0.998       0.708   0.283           0.294             0.309            0.522
+       historical, 252 days                  0.972           0.792       0.726   0.269           0.314             0.399            0.522
+       historical, 504 days                  1.063           0.836       0.709   0.283           0.317             0.351            0.522
 
-Section 5 (`--parameters`), run of 18 December 2026 on the same panel:
+Section 5 (`--parameters`), same run:
 
     5. Parameter sets against the library defaults, on the same dates and portfolios. A cell is the QLIKE of the set
        less the QLIKE of the defaults, with the t-statistic of that difference in brackets (Diebold and Mariano 1995,
@@ -320,80 +294,80 @@ Section 5 (`--parameters`), run of 18 December 2026 on the same panel:
        Forecasts for 1 day, made every day: all 2,752, calm 2,660, stress 92
 
        QLIKE difference to the defaults (t-statistic)
-                                   index                                           long-short
-                                   all             calm            stress          all             calm            stress
-       library defaults            QLIKE 1.807     QLIKE 1.742     QLIKE 3.689     QLIKE 1.421     QLIKE 1.407     QLIKE 1.805
-       GARCH market                -0.182 (-4.4)   -0.132 (-4.3)   -1.625 (-2.6)   -0.004 (-1.9)   -0.001 (-1.6)   -0.088 (-2.2)
-       correlation half-life 504   +0.000 (+1.3)   +0.000 (+2.7)   -0.003 (-2.2)   +0.000 (+2.1)   +0.000 (+2.4)   -0.000 (-0.2)
-       lags 5 and 2, factors       -0.046 (-4.6)   -0.044 (-5.5)   -0.110 (-0.6)   +0.000 (+0.4)   +0.001 (+2.8)   -0.027 (-1.1)
-       GARCH market, lags 5 and 2  -0.166 (-3.7)   -0.117 (-3.3)   -1.581 (-2.5)   -0.004 (-1.2)   +0.000 (+0.7)   -0.119 (-2.0)
-       lags 5, specific            +0.000 (+1.1)   +0.000 (+2.1)   -0.001 (-1.0)   +0.000 (+0.7)   +0.001 (+1.6)   -0.010 (-1.9)
-       USE4S                       -0.008 (-0.5)   -0.023 (-3.5)   +0.441 (+1.1)   +0.014 (+3.9)   +0.010 (+5.1)   +0.120 (+2.0)
-       USE4L                       +0.176 (+2.1)   +0.057 (+3.7)   +3.618 (+2.1)   +0.053 (+2.6)   +0.025 (+4.8)   +0.861 (+2.2)
+                                          index                                           long-short
+                                          all             calm            stress          all             calm            stress
+       library defaults                   QLIKE 1.626     QLIKE 1.611     QLIKE 2.064     QLIKE 1.417     QLIKE 1.407     QLIKE 1.717
+       own market variance                +0.182 (+4.4)   +0.132 (+4.3)   +1.625 (+2.6)   +0.004 (+1.9)   +0.001 (+1.6)   +0.088 (+2.2)
+       correlation half-life 504          -0.000 (-2.8)   -0.000 (-2.4)   -0.001 (-2.0)   +0.000 (+1.3)   +0.000 (+1.5)   +0.001 (+0.4)
+       lags 5 and 2, factors              +0.016 (+2.0)   +0.015 (+1.8)   +0.044 (+0.5)   +0.000 (+0.1)   +0.001 (+2.6)   -0.031 (-1.3)
+       own market variance, lags 5 and 2  +0.136 (+3.5)   +0.088 (+3.4)   +1.515 (+2.4)   +0.004 (+3.4)   +0.002 (+3.1)   +0.061 (+2.5)
+       lags 5, specific                   -0.000 (-0.9)   -0.000 (-0.6)   -0.001 (-1.2)   +0.000 (+1.0)   +0.001 (+1.8)   -0.008 (-2.1)
+       USE4S                              +0.014 (+1.9)   +0.014 (+1.7)   +0.040 (+0.5)   +0.011 (+4.4)   +0.009 (+4.9)   +0.060 (+1.7)
+       USE4L                              +0.020 (+2.9)   +0.019 (+2.7)   +0.061 (+1.2)   +0.039 (+3.4)   +0.025 (+4.8)   +0.452 (+2.2)
 
        The same for the portfolios optimized on random alphas, and the realised variance of each model's own
        minimum-variance portfolio against the defaults' (negative: a better precision matrix)
-                                   optimized                                       minimum-variance
-                                   all             calm            stress          all             calm            stress
-       library defaults            QLIKE 1.422     QLIKE 1.409     QLIKE 1.785     vol 12.18%      vol 10.33%      vol 36.76%
-       GARCH market                -0.000 (-0.8)   -0.000 (-0.7)   -0.001 (-0.8)   -3.2% (-0.9)    -0.6% (-0.3)    -9.2% (-0.9)
-       correlation half-life 504   -0.000 (-0.2)   -0.000 (-0.3)   +0.001 (+0.2)   -0.8% (-0.5)    +0.6% (+1.1)    -4.1% (-0.8)
-       lags 5 and 2, factors       +0.002 (+1.8)   +0.002 (+1.5)   +0.013 (+2.0)   +4.4% (+1.2)    +0.4% (+0.2)    +13.5% (+0.9)
-       GARCH market, lags 5 and 2  +0.002 (+1.4)   +0.001 (+1.1)   +0.009 (+1.6)   +2.2% (+0.7)    +3.5% (+1.3)    -1.0% (-0.1)
-       lags 5, specific            +0.005 (+1.8)   +0.004 (+1.6)   +0.028 (+1.7)   -0.2% (-0.3)    +0.6% (+2.6)    -2.0% (-0.9)
-       USE4S                       +0.018 (+2.6)   +0.010 (+3.2)   +0.239 (+1.9)   +2.9% (+0.7)    +0.5% (+0.3)    +8.6% (+0.6)
-       USE4L                       +0.047 (+1.9)   +0.015 (+2.6)   +0.986 (+2.1)   +5.1% (+1.0)    +0.8% (+0.4)    +14.7% (+0.9)
+                                          optimized                                       minimum-variance
+                                          all             calm            stress          all             calm            stress
+       library defaults                   QLIKE 1.421     QLIKE 1.409     QLIKE 1.784     vol 11.98%      vol 10.30%      vol 35.03%
+       own market variance                +0.000 (+0.8)   +0.000 (+0.7)   +0.001 (+0.8)   +3.3% (+0.9)    +0.6% (+0.3)    +10.1% (+0.9)
+       correlation half-life 504          +0.001 (+0.8)   +0.001 (+0.7)   +0.002 (+0.6)   -1.3% (-0.6)    +1.0% (+2.1)    -7.1% (-0.9)
+       lags 5 and 2, factors              +0.002 (+1.7)   +0.002 (+1.4)   +0.010 (+1.8)   +5.6% (+1.8)    +4.2% (+2.5)    +9.0% (+0.6)
+       own market variance, lags 5 and 2  +0.002 (+2.1)   +0.002 (+1.7)   +0.014 (+2.2)   +7.9% (+1.2)    +1.0% (+0.5)    +24.9% (+1.0)
+       lags 5, specific                   +0.005 (+2.0)   +0.004 (+1.7)   +0.031 (+1.8)   -0.7% (-0.7)    +0.3% (+1.7)    -3.1% (-1.0)
+       USE4S                              +0.019 (+2.8)   +0.011 (+3.5)   +0.240 (+2.0)   +4.1% (+1.0)    +5.5% (+3.1)    +0.6% (+0.0)
+       USE4L                              +0.048 (+2.0)   +0.015 (+2.7)   +0.985 (+2.1)   +4.7% (+2.0)    +3.0% (+1.8)    +9.0% (+0.8)
 
        Bias statistic
-                                   index                   long-short              optimized               minimum-variance
-                                   all     calm    stress  all     calm    stress  all     calm    stress  all     calm    stress
-       library defaults            0.96    0.91    1.88    1.06    1.05    1.24    1.02    1.01    1.23    0.97    0.92    1.92
-       GARCH market                1.03    1.01    1.38    1.06    1.05    1.19    1.02    1.01    1.23    1.01    0.98    1.59
-       correlation half-life 504   0.96    0.91    1.88    1.06    1.05    1.24    1.02    1.01    1.23    0.97    0.92    1.88
-       lags 5 and 2, factors       1.00    0.96    1.92    1.06    1.05    1.22    1.02    1.01    1.23    0.97    0.92    1.91
-       GARCH market, lags 5 and 2  1.10    1.08    1.49    1.06    1.06    1.17    1.02    1.01    1.23    1.05    1.02    1.61
-       lags 5, specific            0.96    0.91    1.88    1.07    1.06    1.24    1.05    1.04    1.26    0.97    0.92    1.91
-       USE4S                       1.01    0.95    2.10    1.07    1.05    1.33    1.05    1.03    1.38    0.99    0.93    2.06
-       USE4L                       1.04    0.91    2.89    1.09    1.06    1.72    1.05    1.02    1.74    1.00    0.87    2.87
+                                          index                   long-short              optimized               minimum-variance
+                                          all     calm    stress  all     calm    stress  all     calm    stress  all     calm    stress
+       library defaults                   1.03    1.01    1.38    1.06    1.05    1.19    1.02    1.01    1.23    1.01    0.98    1.59
+       own market variance                0.96    0.91    1.88    1.06    1.05    1.24    1.02    1.01    1.23    0.97    0.92    1.92
+       correlation half-life 504          1.03    1.01    1.38    1.06    1.05    1.19    1.02    1.01    1.23    1.01    0.99    1.54
+       lags 5 and 2, factors              1.10    1.08    1.49    1.06    1.06    1.17    1.02    1.01    1.23    1.05    1.02    1.61
+       own market variance, lags 5 and 2  1.00    0.96    1.92    1.06    1.05    1.22    1.02    1.01    1.23    0.97    0.92    1.91
+       lags 5, specific                   1.03    1.01    1.38    1.07    1.06    1.19    1.05    1.04    1.26    1.01    0.98    1.58
+       USE4S                              1.10    1.08    1.49    1.06    1.06    1.26    1.05    1.03    1.38    1.06    1.03    1.66
+       USE4L                              1.11    1.09    1.48    1.08    1.06    1.54    1.05    1.02    1.74    1.06    1.01    2.09
 
        Forecasts for 21 days, made every day: all 2,732, calm 2,600, stress 92
 
        QLIKE difference to the defaults (t-statistic)
-                                   index                                           long-short
-                                   all             calm            stress          all             calm            stress
-       library defaults            QLIKE 1.398     QLIKE 1.163     QLIKE 3.742     QLIKE 1.416     QLIKE 1.368     QLIKE 2.006
-       GARCH market                -0.108 (-2.8)   -0.107 (-2.9)   -0.554 (-3.1)   -0.002 (-2.2)   -0.001 (-1.8)   -0.035 (-2.2)
-       correlation half-life 504   +0.000 (+1.1)   +0.001 (+3.3)   -0.002 (-0.9)   +0.000 (+0.9)   +0.000 (+1.1)   -0.000 (-0.3)
-       lags 5 and 2, factors       -0.017 (-0.6)   -0.041 (-2.8)   +0.039 (+0.2)   +0.002 (+1.3)   +0.002 (+1.6)   +0.017 (+0.8)
-       GARCH market, lags 5 and 2  -0.095 (-1.8)   -0.124 (-3.3)   -0.347 (-1.4)   -0.000 (-0.3)   +0.001 (+0.7)   -0.023 (-0.7)
-       lags 5, specific            +0.000 (+1.5)   +0.000 (+1.4)   +0.000 (+1.5)   +0.000 (+0.5)   +0.000 (+0.4)   -0.003 (-0.8)
-       USE4S                       +0.024 (+0.5)   -0.020 (-1.4)   +0.279 (+0.7)   +0.003 (+0.5)   -0.002 (-0.7)   +0.072 (+0.9)
-       USE4L                       +0.032 (+1.0)   +0.022 (+0.8)   +0.396 (+1.2)   -0.005 (-0.5)   -0.010 (-1.4)   +0.096 (+0.5)
+                                          index                                           long-short
+                                          all             calm            stress          all             calm            stress
+       library defaults                   QLIKE 1.290     QLIKE 1.056     QLIKE 3.188     QLIKE 1.414     QLIKE 1.367     QLIKE 1.971
+       own market variance                +0.108 (+2.8)   +0.107 (+2.9)   +0.554 (+3.1)   +0.002 (+2.2)   +0.001 (+1.8)   +0.035 (+2.2)
+       correlation half-life 504          +0.000 (+0.3)   +0.000 (+2.0)   -0.002 (-0.8)   +0.000 (+0.8)   +0.000 (+1.1)   -0.001 (-0.3)
+       lags 5 and 2, factors              +0.012 (+0.4)   -0.017 (-1.5)   +0.206 (+0.9)   +0.002 (+1.2)   +0.002 (+1.7)   +0.012 (+0.6)
+       own market variance, lags 5 and 2  +0.091 (+2.4)   +0.067 (+1.9)   +0.592 (+2.2)   +0.004 (+2.0)   +0.003 (+1.8)   +0.051 (+3.3)
+       lags 5, specific                   +0.000 (+1.7)   +0.000 (+1.5)   +0.000 (+2.6)   +0.000 (+0.5)   +0.000 (+0.5)   -0.003 (-0.8)
+       USE4S                              +0.012 (+0.4)   -0.017 (-1.6)   +0.204 (+0.8)   +0.002 (+0.4)   -0.003 (-0.8)   +0.054 (+0.8)
+       USE4L                              +0.010 (+0.4)   -0.016 (-1.6)   +0.207 (+0.9)   -0.007 (-0.8)   -0.010 (-1.4)   +0.026 (+0.2)
 
        The same for the portfolios optimized on random alphas, and the realised variance of each model's own
        minimum-variance portfolio against the defaults' (negative: a better precision matrix)
-                                   optimized                                       minimum-variance
-                                   all             calm            stress          all             calm            stress
-       library defaults            QLIKE 1.398     QLIKE 1.364     QLIKE 1.808     vol 13.49%      vol 10.76%      vol 39.57%
-       GARCH market                +0.001 (+1.9)   +0.000 (+1.8)   +0.003 (+1.5)   -2.6% (-1.0)    -4.1% (-1.2)    -0.3% (-0.0)
-       correlation half-life 504   -0.000 (-0.2)   +0.000 (+0.0)   -0.002 (-0.5)   -2.3% (-1.2)    -0.4% (-0.2)    -4.3% (-2.2)
-       lags 5 and 2, factors       -0.001 (-1.1)   -0.002 (-1.3)   -0.003 (-0.8)   -5.8% (-1.3)    -2.9% (-0.7)    -11.7% (-1.3)
-       GARCH market, lags 5 and 2  -0.001 (-1.2)   -0.002 (-1.4)   -0.005 (-1.0)   -8.6% (-1.5)    -4.2% (-0.7)    -18.8% (-1.8)
-       lags 5, specific            +0.003 (+0.7)   +0.002 (+0.5)   +0.005 (+0.2)   +0.5% (+0.5)    +1.0% (+1.5)    +0.7% (+0.3)
-       USE4S                       -0.002 (-0.3)   -0.007 (-1.8)   +0.046 (+0.5)   -7.4% (-1.3)    -3.1% (-0.8)    -13.8% (-1.3)
-       USE4L                       -0.020 (-2.3)   -0.020 (-2.4)   +0.008 (+0.1)   -11.9% (-1.6)   -4.6% (-1.1)    -23.7% (-1.8)
+                                          optimized                                       minimum-variance
+                                          all             calm            stress          all             calm            stress
+       library defaults                   QLIKE 1.398     QLIKE 1.364     QLIKE 1.811     vol 13.31%      vol 10.54%      vol 39.51%
+       own market variance                -0.001 (-1.9)   -0.000 (-1.8)   -0.003 (-1.5)   +2.6% (+1.0)    +4.3% (+1.2)    +0.3% (+0.0)
+       correlation half-life 504          -0.001 (-0.8)   -0.000 (-0.6)   -0.003 (-0.8)   -1.8% (-0.9)    +0.2% (+0.1)    -3.9% (-1.4)
+       lags 5 and 2, factors              -0.002 (-1.6)   -0.002 (-1.8)   -0.007 (-1.4)   -6.2% (-1.0)    -0.1% (-0.0)    -18.6% (-1.3)
+       own market variance, lags 5 and 2  -0.002 (-1.5)   -0.002 (-1.7)   -0.006 (-1.1)   -3.4% (-0.6)    +1.3% (+0.3)    -11.5% (-0.7)
+       lags 5, specific                   +0.002 (+0.6)   +0.002 (+0.4)   +0.003 (+0.1)   -0.4% (-0.4)    +0.7% (+1.3)    -1.8% (-0.7)
+       USE4S                              -0.002 (-0.3)   -0.007 (-1.8)   +0.042 (+0.4)   -6.8% (-1.0)    -0.1% (-0.0)    -17.0% (-1.1)
+       USE4L                              -0.020 (-2.4)   -0.020 (-2.5)   +0.005 (+0.0)   -7.5% (-1.0)    -2.2% (-0.6)    -14.9% (-0.8)
 
        Bias statistic
-                                   index                   long-short              optimized               minimum-variance
-                                   all     calm    stress  all     calm    stress  all     calm    stress  all     calm    stress
-       library defaults            0.98    0.80    1.96    1.05    1.03    1.08    1.03    1.01    0.99    1.20    0.94    2.94
-       GARCH market                1.01    0.84    1.88    1.06    1.03    1.06    1.03    1.01    0.99    1.21    0.94    2.93
-       correlation half-life 504   0.98    0.80    1.96    1.05    1.03    1.08    1.03    1.01    0.99    1.18    0.94    2.83
-       lags 5 and 2, factors       1.03    0.85    2.03    1.06    1.03    1.07    1.03    1.01    1.00    1.16    0.93    2.66
-       GARCH market, lags 5 and 2  1.07    0.90    1.98    1.06    1.03    1.06    1.03    1.01    1.00    1.17    0.94    2.67
-       lags 5, specific            0.98    0.80    1.96    1.06    1.04    1.08    1.05    1.03    1.02    1.20    0.94    2.92
-       USE4S                       1.04    0.85    2.12    1.06    1.03    1.14    1.04    1.02    1.08    1.17    0.94    2.76
-       USE4L                       0.98    0.78    2.26    1.05    1.02    1.31    1.02    1.00    1.19    1.09    0.87    2.89
+                                          index                   long-short              optimized               minimum-variance
+                                          all     calm    stress  all     calm    stress  all     calm    stress  all     calm    stress
+       library defaults                   1.01    0.84    1.88    1.06    1.03    1.06    1.03    1.01    0.99    1.21    0.94    2.93
+       own market variance                0.98    0.80    1.96    1.05    1.03    1.08    1.03    1.01    0.99    1.20    0.94    2.94
+       correlation half-life 504          1.01    0.84    1.87    1.06    1.03    1.06    1.03    1.01    0.99    1.19    0.94    2.82
+       lags 5 and 2, factors              1.07    0.90    1.98    1.06    1.03    1.06    1.03    1.01    1.00    1.17    0.94    2.67
+       own market variance, lags 5 and 2  1.03    0.85    2.03    1.06    1.03    1.07    1.03    1.01    1.00    1.16    0.93    2.66
+       lags 5, specific                   1.01    0.84    1.88    1.06    1.04    1.06    1.05    1.03    1.02    1.20    0.94    2.90
+       USE4S                              1.07    0.90    1.98    1.06    1.03    1.12    1.04    1.02    1.08    1.17    0.95    2.71
+       USE4L                              1.08    0.91    1.97    1.05    1.02    1.26    1.02    1.00    1.19    1.15    0.92    2.84
 
 Section 6 (`--short-histories`), run of 18 December 2026 on the same panel, with the structural specific risk that
 became the library's default with it:
@@ -460,38 +434,44 @@ What it shows, in short (the full reading is in README section 7.5):
 
 - The factor model is calibrated in calm markets on every test; the minimum-variance portfolio comes out
   at 0.95. The rolling covariances are not: with 490 stocks and 504 days they under-predict the risk of the
-  portfolio optimized on them by a factor 2 to 3, and the sample covariance is unusable.
-- The eigenfactor adjustment, on by default, moves only the minimum-variance rows of this run: 1.00 without
-  it in the calm years, 0.95 with it. With three years of history behind the first forecast there is little
-  bias left to remove; it earns its place while a model is young (README section 5.7).
-- No forecast is calibrated through a crash. The figure pooled over eleven years hides it: 0.97 for the index
-  is 2.23 in the Covid crash and 0.69 in the twenty months after it.
-- A shorter `regime_half_life` is better in every period on one-day forecasts. In the backtest 21 days brings
-  the Covid crash from 4.2% to 3.5% against the 3% limit and costs 0.2 points in the twenty months after it.
-  This run made 21 the library default; it was 42 before.
+  portfolio optimized on them by a factor 1.6 to 2.9, and the sample covariance is unusable.
+- No forecast is calibrated through a crash; the default model comes closest. In the Covid crash the index
+  reads 1.42, against 2.04 for the model with its own market variance and 3.6 for the rolling windows, and in
+  the twenty months after it 1.05, against 0.71 and 0.6. A figure pooled over eleven years can be the average
+  of such errors (0.96 for the model with its own market variance), so the scorecard is read by period.
+- The market factor's GARCH forecast, the default since this run. The yearly windows of the index run from
+  0.74 to 1.19 instead of 0.61 to 1.27 (MRAD 0.079 instead of 0.144), and its QLIKE is lower in six of the
+  seven periods (1.63 against 1.81 overall; 2022 is the exception). The minimum-variance portfolio reads
+  1.01 instead of 0.97 with an MRAD of 0.076 instead of 0.119, and realises 12.0% instead of 12.2%. Random
+  long-short portfolios change only in the Covid crash (1.33 instead of 1.39) and the style factor `beta`
+  reads 1.06 instead of 1.03; optimized portfolios, the other factors and predicted betas stay within 0.01.
+  With `--horizon 21` (131 monthly forecasts) the index reads 0.95 instead of 0.91 with a QLIKE of 1.08
+  instead of 1.16, and the minimum-variance portfolio shows no difference. Where the forecast is the slower
+  one, a jump in volatility after a history without volatility clustering, is measured in
+  `examples/factor_risk_model_calibration.py` (README sections 5.7 and 7.4).
+- `regime_half_life` moves the long-short and minimum-variance rows and no longer the index. 21 or 10 days
+  instead of 42 gives a lower or an equal QLIKE for long-short portfolios in every period but the tariff
+  shock, where the three are within 0.012. In the backtest 21 days brings the Covid crash from 4.0% to 3.6%
+  against the 3% limit and costs 0.1 points in the twenty months after it. 21 is the library default since
+  the run of 13 December 2026; it was 42 before.
+- The eigenfactor adjustment, on by default, moves only the minimum-variance rows. Measured on 13 and 14
+  December 2026 with the model's own market variance: 1.00 without it in the calm years, 0.95 with it. With
+  three years of history behind the first forecast there is little bias left to remove; it earns its place
+  while a model is young (README section 5.7).
 - 24 of the 221 companies that left the index since 2016 have no price at any free source: 20 takeovers or
   mergers and 4 dropped after their value collapsed (DO, ESV, FTR, MNK).
-- Section 4. The index reads 0.96 over eleven years, but its yearly windows run from 0.61 to 1.27, and so do
-  those of the market factor alone, while the industries and styles stay close to 1: the volatility of the
-  market factor needs a forecast of its own. Hedged and optimized portfolios are forecast about as well as
-  fat tails allow (MRAD 0.05 to 0.08 against 0.05 to 0.06 for a perfect forecast); on the QIS and Ledoit-Wolf
-  covariances the optimized portfolios read 1.7 and 2.2.
-- With a GARCH forecast of the market factor's volatility (`market_vol="garch"`) the yearly windows of the
-  index run from 0.74 to 1.19 (MRAD 0.079 instead of 0.144), the Covid crash reads 1.42 instead of 2.04 and
-  the twenty months after it 1.05 instead of 0.71; the QLIKE of the index is lower in six of the seven
-  periods (1.63 against 1.81 overall; 2022 is the exception) and that of the minimum-variance portfolio falls
-  from 1.54 to 1.44. Long-short and optimized portfolios, the other factors and the betas do not change.
-  With `--horizon 21` (131 monthly forecasts) the index reads 0.95 instead of 0.91 with a QLIKE of 1.08
-  instead of 1.16, and the minimum-variance portfolio shows no difference. The option is off by default in
-  the library (README sections 5.7 and 7.5).
-- Section 5. The returns of these stocks have little serial correlation, and of the parameter values of the
-  USE4 notes none is a clear gain over the library's defaults. Lags on the factors improve the index at one
-  day (QLIKE -0.046, t -4.6), a quarter of what the GARCH forecast of the market factor does (-0.182, t -4.4),
-  and add nothing to it; the half-lives of USE4S and USE4L are worse at one day for long-short and optimized
-  portfolios. Over 21 days, scored from every date, the GARCH forecast keeps its gain for the index (-0.108,
-  t -2.8) and nothing else is distinguishable from the defaults: the minimum-variance portfolios of the lagged
-  and slower models realise 6% to 12% less variance (t -1.3 to -1.6), the direction to expect for a monthly
-  horizon and not an amount eleven years can confirm.
+- Section 4. The industries and styles stay close to 1 in every yearly window (MRAD 0.053 and 0.068), and
+  with its own forecast so does the market factor (0.079; 0.143 without it). Hedged and optimized portfolios
+  are forecast about as well as fat tails allow (MRAD 0.065 to 0.080 against 0.05 to 0.06 for a perfect
+  forecast); on the QIS and Ledoit-Wolf covariances the optimized portfolios read 1.7 and 2.2.
+- Section 5. The returns of these stocks have little serial correlation, and none of the parameter values of
+  the USE4 notes is a gain over the library's defaults at one day. Taking the market factor's forecast away
+  costs the index 0.182 of QLIKE at one day (t 4.4) and 0.108 over 21 days, scored from every date (t 2.8).
+  Lags on the factors cost the index 0.016 beside that forecast (t 2.0), where without it they gained 0.046;
+  the half-lives of USE4S and USE4L are worse at one day for long-short and optimized portfolios. Over 21
+  days nothing else is distinguishable from the defaults: the minimum-variance portfolios of the lagged and
+  slower models realise 6% to 8% less variance (t -1.0), the direction to expect for a monthly horizon and
+  not an amount eleven years can confirm.
 - Section 6. A stock the model has hardly seen was given too little risk. With the typical variance of its size
   decile as the stand-in, the bias statistic of its specific risk is 1.23 in its first five returns and 1.13 in
   the next fifteen, and that of its total risk 1.11 and 1.05. Two causes of about the same size: the median of a
@@ -506,8 +486,8 @@ What it shows, in short (the full reading is in README section 7.5):
   those 33, spin-offs for the most part, are under-predicted by any of the three (2.2 to 2.8).
 - Specific risk is 6% too low on average and a fifth too high on an ordinary day (robust statistic 0.78): the
   few days with company news make up the difference.
-- The model's betas are right where the variance is (weighted slope 1.00) and too close together in a typical
-  quarter (slope 1.22), because the betas of stocks move closer together on the days the market moves most.
+- The model's betas are right where the variance is (weighted slope 1.01) and too close together in a typical
+  quarter (slope 1.23), because the betas of stocks move closer together on the days the market moves most.
   The historical betas of a year are the reverse (0.79 and 0.97), and the errors of the two are close.
 """
 
@@ -539,7 +519,9 @@ START = "2013-01-01"                       # first price: three years before the
 FIRST_FORECAST = "2015-12-31"              # the first return scored is the one of 4 January 2016
 WINDOW = 504                               # bars of the rolling covariances
 HALF_LIVES = (42.0, 21.0, 10.0)            # regime_half_life of the factor model; 21 is the library default
-GARCH_MARKET = "factor model, GARCH market"   # the default model with a GARCH forecast of the market factor's volatility
+# The default model without the GARCH forecast of the market factor's volatility (`market_vol=None`): the market
+# factor keeps the exponentially weighted variance of every other factor, as it did by default until December 2026
+OWN_MARKET = "factor model, own market variance"
 ROLLING = {"sample covariance": "covariance", "Ledoit-Wolf": "ledoit_wolf", "QIS shrinkage": "qis_covariance"}
 TESTS = {"random_long_short": "random long-short portfolios", "cap_weight": "capitalization-weighted index",
          "min_variance": "minimum-variance portfolio"}
@@ -555,10 +537,10 @@ SHORT_HISTORY = (0, 60, 252, np.inf)       # specific risk by number of returns 
 # 252 with 5 lags whose autocorrelations are measured over a half-life of 252.
 DEFAULTS = "library defaults"
 PARAMETER_SETS: Dict[str, Dict[str, Any]] = {
-    "GARCH market": {"market_vol": "garch"},
+    "own market variance": {"market_vol": None},
     "correlation half-life 504": {"corr_half_life": 504.0},
     "lags 5 and 2, factors": {"nw_lags": 5, "corr_nw_lags": 2, "specific_nw_lags": 0},
-    "GARCH market, lags 5 and 2": {"market_vol": "garch", "nw_lags": 5, "corr_nw_lags": 2, "specific_nw_lags": 0},
+    "own market variance, lags 5 and 2": {"market_vol": None, "nw_lags": 5, "corr_nw_lags": 2, "specific_nw_lags": 0},
     "lags 5, specific": {"specific_nw_lags": 5, "specific_nw_half_life": 252.0},
     "USE4S": {"vol_half_life": 84.0, "nw_lags": 5, "corr_half_life": 504.0, "corr_nw_lags": 2, "regime_half_life": 42.0,
               "specific_half_life": 84.0, "specific_nw_lags": 5, "specific_nw_half_life": 252.0},
@@ -1098,10 +1080,11 @@ def _run(function: Any, names: Sequence[str], processes: int) -> list:
 def scorecard(panel: pd.DataFrame, styles: Sequence[str], periods: Mapping[str, Any], window: int = WINDOW,
               first: Any = None, last: Any = None, half_lives: Sequence[float] = HALF_LIVES,
               rolling: Mapping[str, str] = ROLLING, horizon: int = 1, n_random: int = 100,
-              processes: int = 1, n_optimized: int = N_OPTIMIZED, market_vol: Optional[str] = "garch") -> pd.DataFrame:
+              processes: int = 1, n_optimized: int = N_OPTIMIZED, own_market: bool = True) -> pd.DataFrame:
     """
-    Score the factor model (one per `regime_half_life`, and one whose market factor has a volatility forecast
-    of its own, `market_vol`, made for the `horizon`) and the rolling covariances, by period.
+    Score the factor model (one per `regime_half_life`, each with the GARCH forecast of the market factor made
+    for the `horizon`; with `own_market` also the default model without that forecast, `OWN_MARKET`) and the
+    rolling covariances, by period.
 
     Returns a frame indexed by `(model, period, test)`; the period `"all"` is the whole test. Quarters are
     scored too (periods `"Q:2020Q1"`, ...). `.attrs["precision"]` has the Mahalanobis statistics and
@@ -1114,10 +1097,11 @@ def scorecard(panel: pd.DataFrame, styles: Sequence[str], periods: Mapping[str, 
     first = pd.Timestamp(first) if first is not None else dates[window]
     last = pd.Timestamp(last) if last is not None else dates[-1 - horizon]
     width = bias_window(len(range(int(dates.searchsorted(first)), int(dates.searchsorted(last)) + 1, horizon)), horizon)
-    specs: Dict[str, Tuple[str, Any]] = {f"factor model, regime {h:g}d": ("factor", {"regime_half_life": float(h)})
-                                         for h in half_lives}
-    if market_vol:
-        specs[GARCH_MARKET] = ("factor", {"market_vol": market_vol, "horizon": horizon})
+    specs: Dict[str, Tuple[str, Any]] = {
+        f"factor model, regime {h:g}d": ("factor", {"regime_half_life": float(h), "horizon": horizon}) for h in half_lives
+    }
+    if own_market:
+        specs[OWN_MARKET] = ("factor", {"market_vol": None})
     specs.update({name: ("rolling", estimator) for name, estimator in rolling.items()})
     _SHARED.update(panel=panel, wide=wide, specs=specs, settings=factor_settings(panel, styles), window=window,
                    first=first, last=last, horizon=horizon, n_random=n_random, bias_window=width,
@@ -1258,9 +1242,9 @@ def use4_tests(panel: pd.DataFrame, styles: Sequence[str], window: int = WINDOW,
     """
     The tests of the USE4 methodology notes that need the factor model itself, at its default settings:
 
-    - `factors`: `evaluate_factor_forecasts`, every factor on its pure factor portfolio and the industry pairs,
-      and `factors_garch`, the same for the model whose market factor has a GARCH forecast (`market_vol="garch"`,
-      made for the `horizon`);
+    - `factors`: `evaluate_factor_forecasts`, every factor on its pure factor portfolio and the industry pairs
+      (the market factor's GARCH forecast is made for the `horizon`), and `factors_own`, the same for the model
+      whose market factor keeps the model's own variance (`market_vol=None`);
     - `specific`: `evaluate_specific_risk` by decile of predicted specific volatility, and `short_history` by
       the number of returns a stock has had (`SHORT_HISTORY`);
     - `betas`: `evaluate_predicted_beta` to the capitalization-weighted universe over `beta_horizon` bars, for
@@ -1276,17 +1260,17 @@ def use4_tests(panel: pd.DataFrame, styles: Sequence[str], window: int = WINDOW,
     forecasts = range(int(dates.searchsorted(first)), int(dates.searchsorted(last)) + 1, horizon)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        model = FactorRiskModel(**factor_settings(panel, styles)).fit(panel)
-        with_garch = FactorRiskModel(**factor_settings(panel, styles), market_vol="garch", horizon=horizon).fit(panel)
+        model = FactorRiskModel(**factor_settings(panel, styles), horizon=horizon).fit(panel)
+        own = FactorRiskModel(**factor_settings(panel, styles), market_vol=None).fit(panel)
         scoring = dict(start=first, end=last, step=horizon, horizon=horizon, rolling=bias_window(len(forecasts), horizon))
         factors = evaluate_factor_forecasts(model, returns, **scoring)
-        factors_garch = evaluate_factor_forecasts(with_garch, returns, **scoring)
+        factors_own = evaluate_factor_forecasts(own, returns, **scoring)
         scored = dict(start=dates[forecasts[0] + 1], end=dates[min(forecasts[-1] + horizon, len(dates) - 1)],
                       universe=wide["usable"])
         specific = evaluate_specific_risk(model, rolling=bias_window(len(forecasts) * horizon), **scored)
         history = model.specific_returns_.notna().cumsum()
         short = evaluate_specific_risk(model, by=history, bins=SHORT_HISTORY, **scored)
-        rivals: Dict[str, Any] = {"factor model": model, GARCH_MARKET: with_garch}
+        rivals: Dict[str, Any] = {"factor model": model, OWN_MARKET: own}
         for span in sorted({min(window, ANN), window}):            # the betas of a plain covariance, one and two years
             rivals[f"historical, {span} days"] = RollingCovariance(returns, "covariance", window=span)
         try:
@@ -1294,8 +1278,8 @@ def use4_tests(panel: pd.DataFrame, styles: Sequence[str], window: int = WINDOW,
                                             end=last, horizon=beta_horizon)
         except ValueError:                          # a test period shorter than one window
             betas = None
-    return {"factors": factors, "factors_garch": factors_garch, "specific": specific, "short_history": short,
-            "betas": betas, "beta_horizon": beta_horizon, "garch_parameters": with_garch.market_vol_.parameters_}
+    return {"factors": factors, "factors_own": factors_own, "specific": specific, "short_history": short,
+            "betas": betas, "beta_horizon": beta_horizon, "garch_parameters": model.market_vol_.parameters_}
 
 
 # ====================================================================================================================
@@ -1364,7 +1348,7 @@ def _score_set(name: str) -> Tuple[str, Dict[int, Tuple[pd.DataFrame, Dict[str, 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for horizon in s["horizons"]:
-            if spec.get("market_vol") is not None:
+            if spec.get("market_vol", "auto") is not None:
                 spec["horizon"] = horizon                       # a GARCH forecast is made for the horizon it is scored on
                 model = None
             if model is None:
@@ -1397,8 +1381,9 @@ def parameter_sets(panel: pd.DataFrame, styles: Sequence[str], periods: Mapping[
     scored on the same dates and the same portfolios at each of `horizons`, from every date (a horizon of 21 bars
     gives 21 times the forecasts of a test that starts once a month, and they overlap), and compared with the
     defaults by `compare_risk_models(baseline=...)`: `qlike_diff` is the model's QLIKE less the defaults' and
-    `qlike_t` the t-statistic of that difference, which allows for the overlap. A model with `market_vol` is
-    fitted once per horizon, with the GARCH forecast made for it.
+    `qlike_t` the t-statistic of that difference, which allows for the overlap. A model with the GARCH forecast of
+    the market factor (every one that does not set `market_vol=None`) is fitted once per horizon, with the
+    forecast made for it.
 
     Returns a frame indexed by `(horizon, model, period, test)`. The periods are `"all"`, `"calm"` and `"stress"`
     (`calm_and_stress`; `stress` names the periods of `periods` that count as stress). `.attrs["precision"]`,
@@ -1823,9 +1808,9 @@ def print_use4_tests(card: pd.DataFrame, tests: Mapping[str, Any], periods: Sequ
     for name, row in factors.attrs["groups"].iterrows():
         say("   " + f"{name:<18s}{int(row['n_portfolios']):>11d}{row['bias']:>11.3f}{row['bias_abs_dev']:>17.3f}"
             f"{row['mrad']:>8.3f}")
-        if name == "market" and "factors_garch" in tests:
-            own = tests["factors_garch"].loc["market"]
-            say("   " + f"{'market, GARCH':<18s}{1:>11d}{own['bias']:>11.3f}{abs(own['bias'] - 1.0):>17.3f}{own['mrad']:>8.3f}")
+        if name == "market" and "factors_own" in tests:
+            own = tests["factors_own"].loc["market"]
+            say("   " + f"{'market, own var.':<18s}{1:>11d}{own['bias']:>11.3f}{abs(own['bias'] - 1.0):>17.3f}{own['mrad']:>8.3f}")
     furthest = (factors["bias"] - 1.0).abs().sort_values(ascending=False).index[:5]
     say("   Furthest from 1: " + ", ".join(f"{name} {factors.loc[name, 'bias']:.2f}" for name in furthest))
     garch = tests.get("garch_parameters")
@@ -1884,12 +1869,13 @@ def print_parameter_sets(result: pd.DataFrame) -> None:
         + ", ".join(f"{name} {factors.loc[name, 'multiple']:.2f}" for name in furthest))
 
     def block(title: str, models: Sequence[str], tests: Sequence[str], periods: Sequence[str], cell: Any, width: int) -> None:
+        names = max(28, max(len(model) for model in models) + 2)
         say(f"\n   {title}")
-        say(("   " + " " * 28 + "".join(f"{labels[test]:<{width * len(periods)}s}" for test in tests)).rstrip())
-        say(("   " + " " * 28 + "".join(f"{period:<{width}s}" for _ in tests for period in periods)).rstrip())
+        say(("   " + " " * names + "".join(f"{labels[test]:<{width * len(periods)}s}" for test in tests)).rstrip())
+        say(("   " + " " * names + "".join(f"{period:<{width}s}" for _ in tests for period in periods)).rstrip())
         for model in models:
             cells = "".join(f"{cell(model, test, period):<{width}s}" for test in tests for period in periods)
-            say(("   " + f"{model:<28s}" + cells).rstrip())
+            say(("   " + f"{model:<{names}s}" + cells).rstrip())
 
     for horizon in result.index.get_level_values("horizon").unique():
         part, prec = result.xs(horizon, level="horizon"), precision.xs(horizon, level="horizon")
@@ -2001,8 +1987,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser.add_argument("--skip-use4", action="store_true",
                         help="skip section 4: the factor, specific-risk and beta tests of the USE4 notes")
     parser.add_argument("--parameters", action="store_true",
-                        help="run section 5: the parameter values of the USE4 notes and a GARCH market factor against the "
-                             "library's defaults, for one day and one month (about 15 minutes more on real prices)")
+                        help="run section 5: the parameter values of the USE4 notes, and the market factor without its GARCH "
+                             "forecast, against the library's defaults, for one day and one month (about 15 minutes more "
+                             "on real prices)")
     parser.add_argument("--short-histories", action="store_true",
                         help="run section 6: the forecasts for stocks the model has hardly seen, with every stock listed "
                              "late four times (about 8 minutes more on real prices)")
