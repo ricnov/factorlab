@@ -171,6 +171,129 @@ def test_use4_tests_can_be_skipped(example):
     assert "optimized" in out["scorecard"].index.get_level_values("test")               # the scorecard still has them
 
 
+# -------------------------------------------------------------------------------------------- the parameter sets
+def models_of(panel, styles, example):
+    """Factor names of the default model on `panel`."""
+    from factorlab.risk import FactorRiskModel
+
+    return list(FactorRiskModel(**example.factor_settings(panel, styles)).fit(panel).factors_)
+
+
+def test_calm_and_stress_dates(example):
+    days = pd.bdate_range("2021-01-04", periods=30)
+    periods = {"before": (days[0], days[9]), "crash": (days[10], days[14]), "after": (days[15], None),
+               "second": [(days[22], days[23])]}
+    one = example.calm_and_stress(periods, ["crash"], days)
+    assert one == {"calm": [(days[0], days[9]), (days[15], days[29])], "stress": [(days[10], days[14])]}
+    # three bars ahead: the forecasts of the two days before the crash run into it and are neither calm nor stress
+    three = example.calm_and_stress(periods, ["crash"], days, horizon=3)
+    assert three == {"calm": [(days[0], days[7]), (days[15], days[29])], "stress": [(days[10], days[14])]}
+    two = example.calm_and_stress(periods, ["crash", "second"], days, horizon=2)
+    assert two["calm"] == [(days[0], days[8]), (days[15], days[20]), (days[24], days[29])]
+    assert two["stress"] == [(days[10], days[14]), (days[22], days[23])]
+    assert example.calm_and_stress(periods, [], days, horizon=5) == {"calm": [(days[0], days[29])], "stress": []}
+
+
+def test_serial_multiples_measure_what_newey_west_lags_would_add(example):
+    rng = np.random.default_rng(5)
+    n, a = 4000, 0.3
+    shocks = rng.standard_normal((n, 3))
+    trending = shocks.copy()
+    for t in range(1, n):
+        trending[t, 0] = a * trending[t - 1, 0] + np.sqrt(1.0 - a * a) * shocks[t, 0]
+    trending[:, 2] *= np.where(np.arange(n) > 2000, 5.0, 1.0)                 # a change of volatility is not serial correlation
+    table = example.serial_multiples(pd.DataFrame(trending, columns=["trend", "none", "shift"]))
+    expected = 1.0 + 2.0 * sum((1.0 - l / 6.0) * a ** l for l in range(1, 6))    # 1.65
+    assert table.loc["trend", "multiple"] == pytest.approx(expected, abs=0.15)
+    assert table.loc["trend", "rho_1"] == pytest.approx(a, abs=0.05)
+    assert table["standard_error"].to_numpy() == pytest.approx(2.0 * np.sqrt(55.0 / 36.0 / table["n_obs"].to_numpy()))
+    for name in ("none", "shift"):
+        assert abs(table.loc[name, "multiple"] - 1.0) < 3.0 * table.loc[name, "standard_error"]
+    # all columns together: the specific returns of many stocks
+    pooled = example.serial_multiples(pd.DataFrame(rng.standard_normal((500, 40))), pooled=True)
+    assert list(pooled.index) == ["all"] and pooled.loc["all", "n_obs"] > 19000
+    assert pooled.loc["all", "multiple"] == pytest.approx(1.0, abs=0.06)
+    one_lag = example.serial_multiples(pd.DataFrame(trending[:, :1], columns=["trend"]), lags=1)
+    assert one_lag.loc["trend", "multiple"] == pytest.approx(1.0 + a, abs=0.06)
+
+
+def test_parameter_sets_are_tested_against_the_defaults(example):
+    from factorlab.risk import FactorRiskModel, compare_risk_models
+
+    panel, styles, periods = example.simulated_panel(300, 30, 2, 120)
+    sets = {"GARCH market": {"market_vol": "garch"}, "lags": {"nw_lags": 2, "corr_nw_lags": 1, "specific_nw_lags": 0}}
+    result = example.parameter_sets(panel, styles, periods, ["shock"], sets=sets, horizons=(1, 5), window=120,
+                                    n_random=20, n_optimized=10)
+    assert result.index.names == ["horizon", "model", "period", "test"]
+    assert list(result.index.get_level_values("horizon").unique()) == [1, 5]
+    assert list(result.index.get_level_values("model").unique()) == [example.DEFAULTS, *sets]
+    assert set(result.index.get_level_values("period")) == {"all", "calm", "stress"}
+    assert {"cap_weight", "random_long_short", "optimized", "min_variance"} <= set(result.index.get_level_values("test"))
+    assert result.attrs["baseline"] == example.DEFAULTS
+    assert result.xs(example.DEFAULTS, level="model")[["qlike_diff", "qlike_t"]].isna().all().all()
+    others = result.drop(index=example.DEFAULTS, level="model")
+    assert others["qlike_diff"].notna().all()
+    # every date is calm or stress at one bar; at five the four dates before the shock are neither
+    counts = result.attrs["n_dates"]
+    assert counts[1]["all"] == TEST_DATES == counts[1]["calm"] + counts[1]["stress"]
+    assert counts[5]["all"] == TEST_DATES - 4 and counts[5]["calm"] + counts[5]["stress"] == counts[5]["all"] - 4
+    assert counts[5]["stress"] == counts[1]["stress"]
+    precision = result.attrs["precision"]
+    assert precision.index.names == ["horizon", "model", "period"]
+    assert precision.xs(example.DEFAULTS, level="model")["min_variance_var_ratio"].isna().all()
+    assert precision.drop(index=example.DEFAULTS, level="model")["min_variance_var_ratio"].notna().all()
+    # the serial correlation the lags would pick up, for every factor of the default model and for specific returns
+    serial = result.attrs["serial"]
+    assert list(serial.index[:-1]) == models_of(panel, styles, example) and serial.index[-1] == "specific returns"
+    assert set(serial["group"]) == {"market", "industry", "style", "specific"}
+    assert serial["multiple"].between(0.3, 1.7).all()
+
+    # the same as fitting the models and comparing them in one call; the GARCH forecast is made for the horizon
+    wide = example.wide_inputs(panel, 120)
+    dates = wide["returns"].index
+    settings = example.factor_settings(panel, styles)
+    models = {example.DEFAULTS: FactorRiskModel(**settings).fit(panel),
+              "GARCH market": FactorRiskModel(**settings, market_vol="garch", horizon=5).fit(panel),
+              "lags": FactorRiskModel(**settings, **sets["lags"]).fit(panel)}
+    direct = compare_risk_models(models, wide["returns"], baseline=example.DEFAULTS, start=dates[120], end=dates[-6], step=1,
+                                 horizon=5, universe=wide["eligible"], caps=wide["caps"], n_random=20, n_optimized=10,
+                                 eigenfactors=False, periods=example.calm_and_stress(periods, ["shock"], dates, 5))
+    pd.testing.assert_frame_equal(result.xs(5, level="horizon"), direct, check_exact=False, rtol=1e-9)
+    pd.testing.assert_frame_equal(precision.xs(5, level="horizon"), direct.attrs["precision"], check_exact=False, rtol=1e-9)
+    # lags change the forecasts of the model, a GARCH market factor the index and not the long-short portfolios
+    lagged = result.loc[(1, "lags", "all")]
+    assert lagged.loc["cap_weight", "qlike_diff"] != 0.0
+    garch = result.loc[(1, "GARCH market", "all")]
+    assert abs(garch.loc["random_long_short", "qlike_diff"]) < 0.2 * abs(garch.loc["cap_weight", "qlike_diff"])
+
+    with pytest.raises(ValueError, match="name of the baseline"):
+        example.parameter_sets(panel, styles, periods, ["shock"], sets={example.DEFAULTS: {}}, window=120)
+
+
+def test_parameter_sets_are_an_option_of_the_run(example, run):
+    assert "parameter_sets" not in run and "5. Parameter sets" not in run["printed"]
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        out = example.main(OFFLINE + ["--parameters", "--skip-backtest", "--skip-use4"])
+    text = printed.getvalue()
+    result = out["parameter_sets"]
+    assert list(result.index.get_level_values("model").unique()) == [example.DEFAULTS, *example.PARAMETER_SETS]
+    assert list(result.index.get_level_values("horizon").unique()) == list(example.PARAMETER_HORIZONS)
+    assert "5. Parameter sets against the library defaults" in text
+    assert "Serial correlation of the returns that are scored" in text and "specific returns of all stocks together" in text
+    assert "Forecasts for 1 day, made every day" in text and "Forecasts for 21 days, made every day" in text
+    for name in example.PARAMETER_SETS:
+        assert text.count(f"\n   {name} ") == 6                # three tables per horizon
+    assert all(len(line) == len(line.rstrip()) for line in text.splitlines())
+    # the sets of the USE4 notes are spelled as its tables give them
+    short, long = example.PARAMETER_SETS["USE4S"], example.PARAMETER_SETS["USE4L"]
+    assert (short["vol_half_life"], short["regime_half_life"], short["specific_half_life"]) == (84.0, 42.0, 84.0)
+    assert (long["vol_half_life"], long["regime_half_life"], long["specific_half_life"]) == (252.0, 168.0, 252.0)
+    for use4 in (short, long):
+        assert (use4["nw_lags"], use4["corr_nw_lags"], use4["specific_nw_lags"]) == (5, 2, 5)
+        assert (use4["corr_half_life"], use4["specific_nw_half_life"]) == (504.0, 252.0)
+
+
 # ------------------------------------------------------------------------ finer industries and the wider style set
 def test_finer_industries_run_offline_and_are_folded(example):
     printed = io.StringIO()

@@ -33,9 +33,15 @@ Estimation choices, with their sources:
   inverse of the model's own lagged specific variance (two-stage weighted least
   squares, Paleologo 2025, ch. 6).
 * The factor covariance is exponentially weighted with separate half-lives for
-  volatilities and correlations, optionally Newey-West adjusted, and corrected
-  for the sampling error of the estimated factor returns,
-  ``Var(f_hat) = F + E[P D P']`` (Paleologo 2025, sec. 6.3).
+  volatilities and correlations and corrected for the sampling error of the
+  estimated factor returns, ``Var(f_hat) = F + E[P D P']`` (Paleologo 2025,
+  sec. 6.3).
+* Serial correlation is optional (Newey & West 1987, as in USE4): lags of
+  their own for factor volatilities, factor correlations and specific
+  variances add what the autocovariances of the returns contribute to the
+  risk of a holding period of several bars. The lags enter the forecast only.
+  Regression weights, the sampling-error correction and the regime
+  adjustment stay those of one bar.
 * Specific variances are exponentially weighted, corrected for the degrees of
   freedom the regression uses, blended with a cross-sectional estimate for
   assets with a short history and shrunk towards the mean of their size group.
@@ -282,9 +288,23 @@ class FactorRiskModel:
         Half-lives, in bars, of the weights for factor volatilities and factor
         correlations.
     nw_lags : int
-        Newey-West lags for the factor covariance (0: none). Use about
-        ``h - 1`` when risk is predicted over ``h`` bars and factor returns are
-        autocorrelated; the result stays a per-bar covariance.
+        Newey-West lags for factor volatilities (0: none). With ``L`` lags a
+        factor's variance is the one of its returns over ``L + 1`` bars, per
+        bar, with the autocovariances weighted ``1 - l / (L + 1)``. They matter
+        when risk is predicted over several bars and factor returns are
+        serially correlated: trending returns add risk over the holding
+        period, reverting ones take some off. Each lag also adds estimation
+        noise to every forecast. USE4 uses 5 lags for a one-month horizon. On
+        S&P 500 stocks, 2016 to 2026, five lags here and two on correlations
+        improved the forecast of the index, whose market factor reverts from
+        day to day after a shock, and of nothing else; a GARCH forecast of
+        the market factor (``market_vol``) improved it four times as much,
+        and with it the lags added nothing. Over a month the
+        minimum-variance portfolio built from the model with lags realised 6%
+        less variance, which is within chance on eleven years
+        (``examples/factor_risk_model_real_prices.py --parameters``). Measure
+        the serial correlation of the factor returns before setting lags.
+        The result stays a covariance per bar.
     bias_correction : bool
         Subtract the sampling-error covariance of the estimated factor returns.
         The correction is bounded: no factor and no combination of factors
@@ -294,7 +314,16 @@ class FactorRiskModel:
     specific_half_life : float
         Half-life, in bars, for specific variances.
     specific_nw_lags : int, optional
-        Newey-West lags for specific variances. Default: ``nw_lags``.
+        Newey-West lags for specific variances. Default: ``nw_lags``. Serial
+        correlation enters as a multiple of each asset's variance of one bar
+        (its Newey-West variance over its variance without lags, not below
+        0.25), blended with the median multiple while the asset's history is
+        shorter than ``specific_min_obs``. The regressions are weighted by the
+        variances of one bar. The specific returns of S&P 500 stocks have no
+        serial correlation to speak of (five lags measure a multiple of
+        0.99), and lags on them raised the bias statistic of optimized
+        portfolios from 1.02 to 1.05: set ``specific_nw_lags=0`` next to
+        ``nw_lags`` unless the specific returns of the universe call for them.
     specific_min_obs : int
         Observations after which an asset's own specific variance is used
         alone. Before that it is blended with the cross-sectional median.
@@ -401,7 +430,25 @@ class FactorRiskModel:
         for the risk over the whole horizon. Only the market factor's own
         forecast depends on it (after a shock a GARCH forecast for the
         average day of next month is closer to the long-run level than the
-        forecast for tomorrow), so any value but 1 needs ``market_vol``.
+        forecast for tomorrow), so any value but 1 needs ``market_vol``. The
+        variances of the other factors are held: letting them return to a
+        long-run level over the horizon was tried on S&P 500 stocks, 2016 to
+        2026, and gave no clear gain. Serial correlation over the horizon is
+        a separate matter: see ``nw_lags``.
+    corr_nw_lags : int, optional
+        Newey-West lags for factor correlations. Default: ``nw_lags``. USE4
+        uses fewer lags for correlations (2) than for volatilities (5). A lag
+        adds the cross-autocovariances of every pair of factors, and with
+        them estimation noise in the correlations, which a portfolio built to
+        have little risk picks up. The eigenfactor adjustment simulates the
+        estimator with these lags.
+    specific_nw_half_life : float, optional
+        Half-life, in bars, of the weights that measure the serial
+        correlation of specific returns. Default: ``specific_half_life``. The
+        serial correlation of one stock over a few months is mostly noise, so
+        a longer half-life than the one of the variance gives the same
+        correction on average with less scatter from stock to stock (USE4
+        uses 252 against 84). Without ``specific_nw_lags`` it has no effect.
 
     Attributes
     ----------
@@ -422,6 +469,8 @@ class FactorRiskModel:
         t-statistics of the factor returns.
     regime_multiplier_ : pd.DataFrame
         Variance multipliers of the regime adjustment (``factor``, ``specific``).
+        They compare the returns of one bar with the variances predicted for
+        one bar, so Newey-West lags do not change them.
         With ``market_vol`` there is a column ``market``: the market factor's
         variance over the one it would have without any adjustment.
     market_vol_ : forecaster or None
@@ -473,6 +522,8 @@ class FactorRiskModel:
         max_stale_bars: int = 0,
         market_vol: Any = None,
         horizon: int = 1,
+        corr_nw_lags: Optional[int] = None,
+        specific_nw_half_life: Optional[float] = None,
     ):
         self.style_factors = [str(c) for c in style_factors]
         if len(set(self.style_factors)) != len(self.style_factors):
@@ -495,8 +546,11 @@ class FactorRiskModel:
                 raise ValueError(f"{name} must be > 0.")
         if regime_half_life is not None and not float(regime_half_life) > 0.0:
             raise ValueError("regime_half_life must be > 0 or None.")
-        if int(nw_lags) < 0 or (specific_nw_lags is not None and int(specific_nw_lags) < 0):
+        if int(nw_lags) < 0 or (specific_nw_lags is not None and int(specific_nw_lags) < 0) \
+                or (corr_nw_lags is not None and int(corr_nw_lags) < 0):
             raise ValueError("Newey-West lags must be >= 0.")
+        if specific_nw_half_life is not None and not float(specific_nw_half_life) > 0.0:
+            raise ValueError("specific_nw_half_life must be > 0 or None.")
         if not 0.0 <= float(shrinkage) <= 1.0:
             raise ValueError("shrinkage must be in [0, 1].")
         if float(specific_shrinkage) < 0.0:
@@ -540,10 +594,12 @@ class FactorRiskModel:
         self.vol_half_life = float(vol_half_life)
         self.corr_half_life = float(corr_half_life)
         self.nw_lags = int(nw_lags)
+        self.corr_nw_lags = self.nw_lags if corr_nw_lags is None else int(corr_nw_lags)
         self.bias_correction = bool(bias_correction)
         self.shrinkage = float(shrinkage)
         self.specific_half_life = float(specific_half_life)
         self.specific_nw_lags = self.nw_lags if specific_nw_lags is None else int(specific_nw_lags)
+        self.specific_nw_half_life = None if specific_nw_half_life is None else float(specific_nw_half_life)
         self.specific_min_obs = int(specific_min_obs)
         self.specific_shrinkage = float(specific_shrinkage)
         self.dof_adjust = bool(dof_adjust)
@@ -833,11 +889,21 @@ class FactorRiskModel:
         return B
 
     # ----------------------------------------------------------------------------------- specific risk
-    def _specific(self, d: _Data, E: np.ndarray, H: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    def _specific(self, d: _Data, E: np.ndarray, H: np.ndarray) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+        """
+        Specific variances of one bar (dates x assets), the variance multiplier of the regime adjustment and,
+        with Newey-West lags, what serial correlation adds: the variance per bar of a return over several
+        bars as a multiple of the variance of one bar (``None`` without lags).
+        """
         T, N = E.shape
         lam, L = _decay(self.specific_half_life), self.specific_nw_lags
+        # the serial correlation of an asset's specific returns can be measured over a longer history than its variance
+        own = self.specific_nw_half_life is None or self.specific_nw_half_life == self.specific_half_life
+        lam_n = lam if own else _decay(self.specific_nw_half_life)
         S0, W = np.zeros(N), np.zeros(N)
+        Sn = np.zeros(N)
         G, prev = np.zeros((L, N)), np.zeros((L, N))
+        serial = np.ones((T, N)) if L else None
         nobs = np.zeros(N, dtype=np.int32)
         raw = np.full((T, N), np.nan)
         count = np.zeros((T, N), dtype=np.int32)
@@ -859,17 +925,20 @@ class FactorRiskModel:
                 S0[m] = lam * S0[m] + ea ** 2
                 W[m] = lam * W[m] + 1.0
                 nobs[m] += 1
-                for l in range(L):
-                    G[l, m] = lam * G[l, m] + ea * prev[l, m]
                 if L:
+                    if not own:
+                        Sn[m] = lam_n * Sn[m] + ea ** 2
+                    for l in range(L):
+                        G[l, m] = lam_n * G[l, m] + ea * prev[l, m]
                     prev[1:, m] = prev[:-1, m]
                     prev[0, m] = ea
             has = W > 0.0
-            var = np.where(has, S0 / np.where(has, W, 1.0), np.nan)
-            if L:
-                nw = S0 + 2.0 * sum(kern[l] * G[l] for l in range(L))
-                var = np.where(has, np.maximum(nw / np.where(has, W, 1.0), 0.25 * var), np.nan)
-            raw[t] = var
+            raw[t] = np.where(has, S0 / np.where(has, W, 1.0), np.nan)
+            if serial is not None:
+                lag0 = S0 if own else Sn
+                some = has & (lag0 > 0.0)
+                nw = lag0 + 2.0 * sum(kern[l] * G[l] for l in range(L))
+                serial[t] = np.where(some, np.maximum(nw / np.where(some, lag0, 1.0), 0.25), 1.0)
             count[t] = nobs
 
         # Blend short histories with the typical variance of assets of the same size, then shrink each
@@ -923,6 +992,10 @@ class FactorRiskModel:
                     struct[grp == g] = float(np.median(vs[in_g]))
             gamma = np.clip(count[t, sel] / float(self.specific_min_obs), 0.0, 1.0)
             out = np.where(fs, gamma * np.where(fs, vs, 0.0) + (1.0 - gamma) * struct, struct)
+            if serial is not None:
+                # a short history says as little about serial correlation as about the variance
+                typical = float(np.median(serial[t, sel][base]))
+                serial[t, sel] = np.where(fs, gamma * serial[t, sel] + (1.0 - gamma) * typical, typical)
             est_mask = np.ones(len(sel), dtype=bool) if (all_in_u or in_u.sum() < 20) else in_u
             if q > 0.0 and est_mask.sum() >= 20:
                 sd = np.sqrt(out)
@@ -937,7 +1010,9 @@ class FactorRiskModel:
                 out = (shr * mean[grp] + (1.0 - shr) * sd) ** 2
             pre[t, sel] = out
 
-        # volatility regime adjustment: realised over predicted cross-sectional variance, exponentially weighted
+        # Volatility regime adjustment: realised over predicted cross-sectional variance, exponentially weighted.
+        # It compares the return of one bar with the variance predicted for one bar, before the serial-correlation
+        # multiple: measured against a variance that includes it, the adjustment would take the multiple back out.
         mult = np.ones(T)
         if self.regime_half_life is not None:
             lam_r = _decay(self.regime_half_life)
@@ -955,7 +1030,7 @@ class FactorRiskModel:
                     num = lam_r * num + b2
                     den = lam_r * den + 1.0
                 mult[t] = num / den
-        return pre * mult[:, None], mult
+        return pre * mult[:, None], mult, serial
 
     # --------------------------------------------------------------------------------- factor covariance
     def _eigen_bias(self, population: np.ndarray, n_obs: int, z: np.ndarray) -> np.ndarray:
@@ -963,7 +1038,7 @@ class FactorRiskModel:
         Simulated bias of the eigenvalues of a factor correlation matrix, by rank (ascending eigenvalues).
         """
         k = population.shape[0]
-        lc, L = _decay(self.corr_half_life), self.nw_lags
+        lc, L = _decay(self.corr_half_life), self.corr_nw_lags
         n = min(int(n_obs), z.shape[0])
         pc = lc ** np.arange(n, dtype=float)
         wc = pc / pc.sum()
@@ -1021,12 +1096,15 @@ class FactorRiskModel:
         market_var: Optional[np.ndarray] = None,
     ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray]]:
         T, K = F.shape
-        lv, lc, L = _decay(self.vol_half_life), _decay(self.corr_half_life), self.nw_lags
-        kern = [1.0 - (l + 1.0) / (L + 1.0) for l in range(L)]
+        lv, lc = _decay(self.vol_half_life), _decay(self.corr_half_life)
+        Lv, Lc = self.nw_lags, self.corr_nw_lags
+        L = max(Lv, Lc)
+        kern_v = [1.0 - (l + 1.0) / (Lv + 1.0) for l in range(Lv)]
+        kern_c = [1.0 - (l + 1.0) / (Lc + 1.0) for l in range(Lc)]
         Sv, Wv = np.zeros(K), np.zeros(K)
         Sc, Wc = np.zeros((K, K)), np.zeros((K, K))
-        Gv, WGv = np.zeros((L, K)), np.zeros((L, K))
-        Gc, WGc = np.zeros((L, K, K)), np.zeros((L, K, K))
+        Gv, WGv = np.zeros((Lv, K)), np.zeros((Lv, K))
+        Gc, WGc = np.zeros((Lc, K, K)), np.zeros((Lc, K, K))
         Qv, Qc = np.zeros(K), np.zeros((K, K))
         hist: List[Tuple[np.ndarray, np.ndarray]] = []
         out = np.full((T, K, K), np.nan)
@@ -1078,8 +1156,10 @@ class FactorRiskModel:
                 Sc, Wc = lc * Sc + np.outer(f0, f0), lc * Wc + np.outer(mf, mf)
                 cnt += mf
                 for l, (g0, mg) in enumerate(hist):
-                    Gv[l], WGv[l] = lv * Gv[l] + f0 * g0, lv * WGv[l] + mf * mg
-                    Gc[l], WGc[l] = lc * Gc[l] + np.outer(f0, g0), lc * WGc[l] + np.outer(mf, mg)
+                    if l < Lv:
+                        Gv[l], WGv[l] = lv * Gv[l] + f0 * g0, lv * WGv[l] + mf * mg
+                    if l < Lc:
+                        Gc[l], WGc[l] = lc * Gc[l] + np.outer(f0, g0), lc * WGc[l] + np.outer(mf, mg)
                 if ERR is not None:
                     err = ERR[t].astype(float)
                     Qv, Qc = lv * Qv + np.diag(err), lc * Qc + err
@@ -1091,10 +1171,11 @@ class FactorRiskModel:
                     lag0_var = ratio(Sv, Wv)
                     lag0_cov = ratio(Sc, Wc)
                     var_u, cov_u = lag0_var, lag0_cov.copy()
-                    for l in range(L):
-                        var_u = var_u + 2.0 * kern[l] * ratio(Gv[l], WGv[l])
+                    for l in range(Lv):
+                        var_u = var_u + 2.0 * kern_v[l] * ratio(Gv[l], WGv[l])
+                    for l in range(Lc):
                         lagged = ratio(Gc[l], WGc[l])
-                        cov_u = cov_u + kern[l] * (lagged + lagged.T)
+                        cov_u = cov_u + kern_c[l] * (lagged + lagged.T)
                     var_u = np.maximum(var_u, 0.25 * lag0_var)
                     cov_u[diag_idx, diag_idx] = np.maximum(np.diag(cov_u), 0.25 * np.maximum(np.diag(lag0_cov), 0.0))
                     age = np.minimum(cnt / self._min_history, 1.0)
@@ -1175,10 +1256,13 @@ class FactorRiskModel:
                     sd = np.sqrt(np.where(seen, var, 0.0))
                     last = np.outer(sd, sd) * corr
                     # The regime statistic compares estimated factor returns with the variance of estimated
-                    # factor returns, so it uses the forecast before the sampling-error correction. Young
-                    # factors stay out of it: a return divided by a variance from a handful of bars has no
-                    # finite mean, and one such ratio would rescale every factor for months.
-                    var_prev = np.where(seen & full, var_u, 0.0)
+                    # factor returns, so it uses the forecast before the sampling-error correction. It is the
+                    # return of one bar, so the variance is the one of one bar too, before the Newey-West
+                    # terms: against a variance that includes them the adjustment would take the average
+                    # serial correlation of the factors back out. Young factors stay out of it: a return
+                    # divided by a variance from a handful of bars has no finite mean, and one such ratio
+                    # would rescale every factor for months.
+                    var_prev = np.where(seen & full, lag0_var, 0.0)
                     if market_var is not None:
                         # serial correlation scales with the variance; the sampling error of the estimated return
                         # comes from specific risk and does not
@@ -1255,10 +1339,14 @@ class FactorRiskModel:
                 RuntimeWarning,
                 stacklevel=2,
             )
-        spec, spec_mult = self._specific(d, res["E"], res["H"])
+        # `spec` is the specific variance of one bar: the weights of the regressions and the sampling error
+        # of the factor returns of one bar come from it. Serial correlation is put on at the end.
+        spec, spec_mult, spec_serial = self._specific(d, res["E"], res["H"])
+        weight_var = None                                       # the variances the published regressions were weighted by
         if mode == "inv_specific_var" or self.bias_correction:
+            weight_var = spec
             res = self._regress(d, mode, spec, want_err=self.bias_correction)
-            spec, spec_mult = self._specific(d, res["E"], res["H"])
+            spec, spec_mult, spec_serial = self._specific(d, res["E"], res["H"])
         forecaster, market_var = None, None
         if self.market_vol is not None:
             # a copy, so that the caller's object is not fitted and the model can be fitted again
@@ -1272,10 +1360,11 @@ class FactorRiskModel:
                 market_var = np.asarray(forecast, dtype=float).ravel()
                 if len(market_var) != len(d.dates):
                     raise ValueError("market_vol: forecast() must return one variance per date of the returns it was fitted on.")
-        fcov, f_mult, eig, m_mult = self._factor_cov(res["F"], res["ERR"], names, self._exposed(d, mode, spec), market_var)
+        fcov, f_mult, eig, m_mult = self._factor_cov(res["F"], res["ERR"], names, self._exposed(d, mode, weight_var), market_var)
 
         self._d = d
-        self._spec = spec
+        self._weight_var = weight_var
+        self._spec = spec if spec_serial is None else spec * spec_serial
         self._fcov = fcov
         self._leverage = res["H"]
         self._mode = mode
@@ -1437,7 +1526,7 @@ class FactorRiskModel:
         """
         t = self._locate(date)
         d = self._d
-        w_all = self._weights(d, t, self._mode, self._spec)
+        w_all = self._weights(d, t, self._mode, self._weight_var)
         est = d.avail[t] & d.univ[t] & np.isfinite(w_all) & (w_all > 0.0)
         idx = np.flatnonzero(est)
         if len(idx) < self._min_assets:
@@ -1573,7 +1662,7 @@ class FactorRiskModel:
         centred = self.market_factor or bool(d.groups)   # the other factors then span a constant
 
         for row, s in enumerate(sample):
-            w_all = self._weights(d, s, self._mode, self._spec)
+            w_all = self._weights(d, s, self._mode, self._weight_var)
             est = d.avail[s] & d.univ[s] & np.isfinite(w_all) & (w_all > 0.0)
             idx = np.flatnonzero(est)
             if len(idx) < self._min_assets:

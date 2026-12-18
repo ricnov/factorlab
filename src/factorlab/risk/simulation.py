@@ -38,6 +38,17 @@ def _uneven_groups(n_assets: int, n_groups: int, skew: float, rng: np.random.Gen
     return rng.permutation(np.repeat(np.arange(n_groups), size))
 
 
+def _ar1(shocks: np.ndarray, a: float) -> np.ndarray:
+    """Shocks (dates x series) with first-order autocorrelation ``a`` and the variance they had; untouched when ``a`` is 0."""
+    if a == 0.0:
+        return shocks
+    out = shocks.copy()
+    gain = np.sqrt(1.0 - a * a)
+    for t in range(1, len(out)):
+        out[t] = a * out[t - 1] + gain * shocks[t]
+    return out
+
+
 def simulate_factor_panel(
     n_dates: int = 750,
     n_assets: int = 200,
@@ -61,6 +72,8 @@ def simulate_factor_panel(
     country_vol: float = 0.004,
     group_skew: float = 1.0,
     market_garch: Optional[Sequence[float]] = None,
+    factor_autocorr: float = 0.0,
+    specific_autocorr: float = 0.0,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Simulate daily returns of ``n_assets`` stocks driven by a market factor, industries and styles,
@@ -125,6 +138,16 @@ def simulate_factor_panel(
         and with it the part of the first style that is correlated with the
         market: the style keeps its sensitivity to the market factor, not its
         correlation with it. ``truth["market_variance"]`` has the path.
+    factor_autocorr, specific_autocorr : float
+        First-order autocorrelation of the factor returns and of the specific
+        returns (both follow an AR(1) process with the same variance of one
+        bar as without it). A return over ``h`` bars then has the variance
+        ``h * v * (1 + 2 * sum((1 - l / h) * a ** l for l in 1..h-1))`` with
+        ``v`` the variance of one bar and ``a`` the autocorrelation: more than
+        ``h * v`` when ``a`` is positive (returns that trend), less when it is
+        negative (returns that bounce, as with stale or noisy prices). It is
+        what the Newey-West lags of ``FactorRiskModel`` are for. Default 0:
+        returns are independent from one bar to the next.
 
     Returns
     -------
@@ -165,7 +188,8 @@ def simulate_factor_panel(
 
     ``market_garch`` draws no random numbers of its own, so the shocks are the
     same with and without it; the returns are not, and through the
-    capitalizations neither is anything that depends on them.
+    capitalizations neither is anything that depends on them. The same holds
+    for ``factor_autocorr`` and ``specific_autocorr``.
     """
     T, N, J, Ks = int(n_dates), int(n_assets), int(n_industries), int(n_styles)
     S, C = int(n_subindustries), int(n_countries)
@@ -183,6 +207,9 @@ def simulate_factor_panel(
         raise ValueError("ic must be in [0, 1).")
     if int(late_assets) + int(delisted_assets) > N // 2:
         raise ValueError("late_assets + delisted_assets must not exceed half of the assets.")
+    f_ar, s_ar = float(factor_autocorr), float(specific_autocorr)
+    if not (-1.0 < f_ar < 1.0 and -1.0 < s_ar < 1.0):
+        raise ValueError("factor_autocorr and specific_autocorr must be between -1 and 1.")
     garch: Optional[Tuple[float, float, float]] = None
     if market_garch is not None:
         values = [float(v) for v in market_garch]
@@ -227,7 +254,7 @@ def simulate_factor_panel(
     if regime is not None:
         r_start, r_len, r_mult = int(regime[0]), int(regime[1]), float(regime[2])
         scale[max(r_start, 0): max(r_start, 0) + max(r_len, 0)] = r_mult
-    shocks = rng.normal(size=(T, K0))
+    shocks = _ar1(rng.normal(size=(T, K0)), f_ar)
     chol = np.linalg.cholesky(factor_cov)
     f = (shocks @ chol.T) * scale[:, None]
     market_var = float(market_vol) ** 2 * scale ** 2
@@ -246,7 +273,7 @@ def simulate_factor_panel(
     if extra is not None:
         # the factors of the finer industries and of the countries are independent of the others
         extra_vols = np.r_[np.full(S, float(subindustry_vol)), np.full(C, float(country_vol))]
-        fx = extra.normal(size=(T, S + C)) * extra_vols[None, :] * scale[:, None]
+        fx = _ar1(extra.normal(size=(T, S + C)), f_ar) * extra_vols[None, :] * scale[:, None]
         f = np.concatenate([f[:, :X0], fx, f[:, X0:]], axis=1)
         base = np.r_[np.arange(X0), np.arange(X0 + S + C, K)]
         full_cov = np.zeros((K, K))
@@ -260,6 +287,7 @@ def simulate_factor_panel(
         z = rng.standard_t(float(t_dof), size=(T, N)) * np.sqrt((float(t_dof) - 2.0) / float(t_dof))
     else:
         z = rng.normal(size=(T, N))
+    z = _ar1(z, s_ar)
     eps = z * spec[None, :] * scale[:, None]
 
     phi = float(style_persistence)

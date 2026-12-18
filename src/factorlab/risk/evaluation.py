@@ -384,6 +384,7 @@ def evaluate_risk_model(
     eigenfactors: bool = True,
     rolling: Optional[int] = None,
     n_optimized: int = 0,
+    by_date: bool = False,
 ) -> pd.DataFrame:
     """
     Score the covariance forecasts of ``model`` out of sample.
@@ -404,7 +405,13 @@ def evaluate_risk_model(
     step, horizon : int
         Spacing of the forecast dates and length, in bars, of the period over
         which realised returns are summed. Keep ``step >= horizon`` so that the
-        observations do not overlap.
+        observations do not overlap: ``bias_band``, the rolling statistics and
+        :func:`calibrated_bias` assume independent observations. With
+        ``step < horizon`` the bias statistic and QLIKE still estimate the same
+        quantities, from every starting date instead of one in ``horizon``
+        (131 months of daily data hold 2,730 overlapping one-month forecasts,
+        and the answer of the 131 depends on the day the count starts); the
+        paired tests of :func:`compare_risk_models` allow for the overlap.
     universe : pd.DataFrame, optional
         Wide boolean mask (dates x assets) of the assets to test on.
     caps : pd.DataFrame, optional
@@ -426,7 +433,10 @@ def evaluate_risk_model(
         over-predicted in one and under-predicted in the other, so name the
         stressed windows. Choose them by the calendar, not by the size of the
         returns: selecting dates on realised volatility makes every forecast
-        look too low.
+        look too low. With ``horizon > 1`` a forecast made in the last
+        ``horizon`` bars of a period is scored on returns that fall partly
+        after it: end a calm period that many bars early if it must not take
+        in the start of the stress that follows.
     eigenfactors : bool
         Score eigenfactor portfolios when ``model`` is a factor model, that is
         when it has ``pure_factor_portfolios(date)`` and
@@ -449,6 +459,15 @@ def evaluate_risk_model(
         notes, section 4.2). Like the minimum-variance portfolio they are
         built from the forecast under test and exploit its errors, but there
         are many of them, so their bias statistics have a distribution.
+    by_date : bool
+        Also return the figures of every forecast date in ``.attrs["by_date"]``:
+        a DataFrame indexed by forecast date with columns ``(test,
+        statistic)``, the statistics being ``qlike`` (the loss of that date,
+        averaged over the portfolios of the test), ``squared_return`` and
+        ``predicted_variance`` (for the whole horizon). They are what a paired
+        test of two models needs (:func:`compare_risk_models` with
+        ``baseline``). Off by default, because a table whose ``attrs`` carry a
+        DataFrame cannot be concatenated with another.
 
     Returns
     -------
@@ -460,7 +479,8 @@ def evaluate_risk_model(
         (annualized) and ``n_obs``. ``.attrs`` holds ``n_dates``,
         ``mean_assets``, ``bias_band`` (95% band of a calibrated forecast),
         ``mahalanobis_mean`` (ideal 1), ``mahalanobis_var`` and
-        ``mahalanobis_var_ideal`` (``2 / n``).
+        ``mahalanobis_var_ideal`` (``2 / n``), and the ``step`` and
+        ``horizon`` it was scored with.
 
         With ``rolling`` three more columns: ``mrad``, the mean rolling
         absolute deviation (mean distance from 1 of the rolling bias
@@ -723,7 +743,22 @@ def evaluate_risk_model(
     if out is None:
         raise ValueError("No forecast date could be evaluated: check the dates, the universe and min_assets.")
     # the rolling statistics are attached last: a table that carries a DataFrame cannot be concatenated safely
-    extra: Dict[str, Any] = {}
+    extra: Dict[str, Any] = {"step": int(step), "horizon": int(horizon)}
+    if by_date:
+        daily: Dict[Tuple[str, str], pd.Series] = {}
+        for name in out.index:
+            pos, ret, var = series[name]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = ret ** 2 / var
+                loss = np.where(ratio > 0.0, ratio - np.log(ratio) - 1.0, np.nan)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)      # dates on which no portfolio of the family has a loss
+                daily[(name, "qlike")] = pd.Series(np.nanmean(loss, axis=1), index=dates[pos])
+                daily[(name, "squared_return")] = pd.Series(np.nanmean(ret ** 2, axis=1), index=dates[pos])
+                daily[(name, "predicted_variance")] = pd.Series(np.nanmean(var, axis=1), index=dates[pos])
+        frame = pd.DataFrame(daily).sort_index()
+        frame.columns.names = ["test", "statistic"]
+        extra["by_date"] = frame
     if width is not None:
         parts = {}
         for name in out.index:
@@ -732,7 +767,7 @@ def evaluate_risk_model(
             parts[name] = _rolling_table(rolls[name], ends)[["mean", "p05", "p95"]]
         history = pd.concat(parts, axis=1).sort_index()
         history.columns.names = ["test", "statistic"]
-        extra = {"rolling": history, "rolling_calibrated": calibrated_bias(width)}
+        extra.update({"rolling": history, "rolling_calibrated": calibrated_bias(width)})
     if windows is None:
         out.attrs.update(extra)
         return out
@@ -754,7 +789,33 @@ def evaluate_risk_model(
     return combined
 
 
-def compare_risk_models(models: Mapping[str, Any], returns: pd.DataFrame, **kwargs: Any) -> pd.DataFrame:
+def _loss_test(difference: Any, lags: int) -> Tuple[float, float]:
+    """
+    Mean of a series of loss differences and its t-statistic (Diebold & Mariano 1995), with the
+    Newey-West variance of the mean over ``lags`` lags. ``nan`` when it cannot be computed.
+    """
+    d = np.asarray(difference, dtype=float)
+    d = d[np.isfinite(d)]
+    n = len(d)
+    if n < 3:
+        return float("nan"), float("nan")
+    mean = float(d.mean())
+    e = d - mean
+    var = float(e @ e) / n
+    for k in range(1, min(int(lags), n - 1) + 1):
+        var += 2.0 * (1.0 - k / (lags + 1.0)) * float(e[k:] @ e[:-k]) / n
+    if not var > 0.0:
+        return mean, float("nan")
+    return mean, mean / float(np.sqrt(var / n))
+
+
+def compare_risk_models(
+    models: Mapping[str, Any],
+    returns: Optional[pd.DataFrame] = None,
+    baseline: Optional[str] = None,
+    test_lags: Optional[int] = None,
+    **kwargs: Any,
+) -> pd.DataFrame:
     """
     Run :func:`evaluate_risk_model` for several models on the same dates and test portfolios.
 
@@ -764,10 +825,51 @@ def compare_risk_models(models: Mapping[str, Any], returns: pd.DataFrame, **kwar
     rolling bias statistics of every model, with columns ``(model, test, statistic)``.
 
     With ``periods`` (see :func:`evaluate_risk_model`) the index is ``(model, period, test)`` and the
-    precision table has one row per ``(model, period)``.
+    precision table has one row per ``(model, period)``. With ``by_date=True``, ``.attrs["by_date"]``
+    holds the figures of every forecast date, with columns ``(model, test, statistic)``.
+
+    Parameters
+    ----------
+    models : mapping
+        Name to model. A value may also be the scorecard of a model that was scored already: the
+        table :func:`evaluate_risk_model` returned, with its ``attrs``. Scorecards let the models
+        be fitted and scored one at a time, or in separate processes, and be compared afterwards.
+        They must come from the same returns and the same settings as the ``kwargs`` given here
+        (dates, ``step``, ``horizon``, test portfolios, ``periods``), and from ``by_date=True``
+        when there is a ``baseline``.
+    returns : pd.DataFrame, optional
+        Wide realised returns (dates x assets). Not needed when every value of ``models`` is a
+        scorecard.
+    baseline : str, optional
+        Name of the model the others are tested against, date by date. Two scorecards can differ
+        by chance: a QLIKE of 1.42 against 1.43 says nothing until the difference is set against
+        its own variability. With ``baseline`` the table gains ``qlike_diff``, the mean over the
+        forecast dates of the model's QLIKE less the baseline's on the same portfolios (negative:
+        the model forecasts better), and ``qlike_t``, its t-statistic (Diebold & Mariano 1995).
+        Beyond about 2 in absolute value the difference is unlikely to be chance. The baseline's
+        own rows hold ``nan``. Losses of neighbouring dates are correlated, the more so when the
+        forecasts overlap (``step < horizon``), so the variance of the mean is a Newey-West one.
+
+        The random and the fixed portfolios are the same for every model, so their test is a
+        paired one. The minimum-variance, optimized and eigenfactor portfolios are each model's
+        own: their ``qlike_diff`` compares how well each model forecasts the portfolios it builds.
+        For the minimum-variance portfolio the question is rather which one had less risk: the
+        precision table gains ``min_variance_var_ratio``, the realised variance of the model's
+        portfolio over the baseline's (below 1: the model's precision matrix is better), and
+        ``min_variance_var_t``, the t-statistic of the difference of their squared returns.
+    test_lags : int, optional
+        Lags of the Newey-West variance. Default ``floor(4 (n / 100) ** (2 / 9))`` for ``n``
+        forecast dates (Newey & West 1994), plus twice the number of later forecasts each
+        forecast overlaps with.
+    **kwargs
+        Passed to :func:`evaluate_risk_model`.
     """
     if not models:
         raise ValueError("models is empty.")
+    if baseline is not None and baseline not in models:
+        raise ValueError(f"baseline {baseline!r} is not one of the models: {list(models)}.")
+    if test_lags is not None and int(test_lags) < 0:
+        raise ValueError("test_lags must be >= 0.")
 
     def precision(tab: pd.DataFrame, attrs: Mapping[str, Any]) -> Dict[str, float]:
         has = "min_variance" in tab.index
@@ -782,11 +884,34 @@ def compare_risk_models(models: Mapping[str, Any], returns: pd.DataFrame, **kwar
 
     by_period = kwargs.get("periods") is not None
     tables, prec, histories, calibrated = {}, {}, {}, None
+    daily: Dict[str, pd.DataFrame] = {}
+    spacing: set = set()                                       # (step, horizon) the models were scored with
+    keep_daily = bool(kwargs.get("by_date", False))
+    if baseline is not None:
+        kwargs = dict(kwargs, by_date=True)
     for name, model in models.items():
-        tab = evaluate_risk_model(model, returns, **kwargs)
+        if isinstance(model, pd.DataFrame):
+            tab = model.copy()
+            tab.attrs = dict(model.attrs)                      # the caller's scorecard keeps its attrs
+            scored = set(tab.attrs.get("periods", {})) - {"all"}
+            if "mahalanobis_mean" not in tab.attrs or "horizon" not in tab.attrs or ("period" in tab.index.names) != by_period \
+                    or not scored <= set(kwargs.get("periods") or {}):
+                raise ValueError(
+                    f"{name!r} is not a scorecard that fits: pass the table evaluate_risk_model returned, with its attrs, "
+                    "scored with the same periods as given here."
+                )
+            if baseline is not None and "by_date" not in tab.attrs:
+                raise ValueError(f"{name!r} was scored without by_date=True: the test against a baseline needs the figures by date.")
+        else:
+            if returns is None:
+                raise ValueError(f"returns is needed to score {name!r}.")
+            tab = evaluate_risk_model(model, returns, **kwargs)
         if "rolling" in tab.attrs:
             histories[name] = tab.attrs.pop("rolling")
             calibrated = tab.attrs.pop("rolling_calibrated")
+        if "by_date" in tab.attrs:
+            daily[name] = tab.attrs.pop("by_date")
+        spacing.add((int(tab.attrs["step"]), int(tab.attrs["horizon"])))
         tables[name] = tab
         if by_period:
             for period, attrs in tab.attrs["periods"].items():
@@ -797,10 +922,58 @@ def compare_risk_models(models: Mapping[str, Any], returns: pd.DataFrame, **kwar
     table = pd.DataFrame(prec).T
     if by_period:
         table.index.names = ["model", "period"]
+
+    if len(spacing) > 1:
+        raise ValueError(f"The models were scored with different step and horizon: {sorted(spacing)}.")
+    if baseline is not None:
+        step, horizon = next(iter(spacing))
+        overlap = -(-horizon // step) - 1                      # later forecasts whose returns overlap with a forecast's
+        ref = daily[baseline]
+        spans: Dict[str, Optional[List[Tuple[Any, Any]]]] = {"all": None}
+        spans.update(_period_windows(kwargs.get("periods")) or {})
+
+        def inside(index: pd.Index, windows: Optional[List[Tuple[Any, Any]]]) -> np.ndarray:
+            if windows is None:
+                return np.ones(len(index), dtype=bool)
+            keep = np.zeros(len(index), dtype=bool)
+            for first, last in windows:
+                keep |= np.asarray((index >= first if first is not None else True) & (index <= last if last is not None else True))
+            return keep
+
+        def tested(a: pd.Series, b: pd.Series, windows: Optional[List[Tuple[Any, Any]]]) -> Tuple[float, float, float]:
+            both = pd.concat([a, b], axis=1, keys=["a", "b"]).dropna()
+            both = both[inside(both.index, windows)]
+            n = len(both)
+            lags = int(test_lags) if test_lags is not None else int(np.floor(4.0 * (max(n, 1) / 100.0) ** (2.0 / 9.0))) + 2 * overlap
+            mean, t = _loss_test(both["a"].to_numpy() - both["b"].to_numpy(), lags)
+            level = float(both["b"].mean()) if n else float("nan")
+            return mean, t, level
+
+        out["qlike_diff"], out["qlike_t"] = np.nan, np.nan
+        table["min_variance_var_ratio"], table["min_variance_var_t"] = np.nan, np.nan
+        for name, frame in daily.items():
+            if name == baseline:
+                continue
+            for period, windows in spans.items():
+                for test in frame.columns.get_level_values("test").unique():
+                    key = (name, period, test) if by_period else (name, test)
+                    if (not by_period and period != "all") or key not in out.index or (test, "qlike") not in ref.columns:
+                        continue
+                    mean, t, _ = tested(frame[(test, "qlike")], ref[(test, "qlike")], windows)
+                    out.loc[key, ["qlike_diff", "qlike_t"]] = [mean, t]
+                row = (name, period) if by_period else name
+                if (by_period or period == "all") and row in table.index and ("min_variance", "squared_return") in frame.columns \
+                        and ("min_variance", "squared_return") in ref.columns:
+                    mean, t, level = tested(frame[("min_variance", "squared_return")], ref[("min_variance", "squared_return")], windows)
+                    table.loc[row, ["min_variance_var_ratio", "min_variance_var_t"]] = [1.0 + mean / level if level > 0.0 else np.nan, t]
+        out.attrs["baseline"] = baseline
+
     out.attrs["precision"] = table
     if histories:
         out.attrs["rolling"] = pd.concat(histories, axis=1, names=["model", "test", "statistic"]).sort_index()
         out.attrs["rolling_calibrated"] = calibrated
+    if keep_daily:
+        out.attrs["by_date"] = pd.concat(daily, axis=1, names=["model", "test", "statistic"]).sort_index()
     return out
 
 
