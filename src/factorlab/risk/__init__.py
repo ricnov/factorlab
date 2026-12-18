@@ -14,6 +14,13 @@ from factorlab.risk.evaluation import (
 )
 from factorlab.risk.groups import fold_thin_groups
 from factorlab.risk.simulation import simulate_factor_panel
+from factorlab.risk.volatility import (
+    GarchParameters,
+    GarchVolatility,
+    fit_garch,
+    garch_horizon_variance,
+    garch_variance,
+)
 
 __all__ = [
     "RiskMetrics",
@@ -30,4 +37,9 @@ __all__ = [
     "qlike",
     "fold_thin_groups",
     "simulate_factor_panel",
+    "GarchVolatility",
+    "GarchParameters",
+    "fit_garch",
+    "garch_variance",
+    "garch_horizon_variance",
 ]

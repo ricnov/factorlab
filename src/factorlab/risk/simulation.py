@@ -14,7 +14,7 @@ any covariance estimator or optimizer where the right answer is known.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -60,6 +60,7 @@ def simulate_factor_panel(
     n_countries: int = 0,
     country_vol: float = 0.004,
     group_skew: float = 1.0,
+    market_garch: Optional[Sequence[float]] = None,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Simulate daily returns of ``n_assets`` stocks driven by a market factor, industries and styles,
@@ -114,6 +115,16 @@ def simulate_factor_panel(
         gets a share of the stocks proportional to ``(k + 1) ** -group_skew``
         and at least two of them. 0 gives equal sizes; with 1, the tenth
         group has a tenth of the stocks of the first.
+    market_garch : (alpha, beta) or (alpha, beta, gamma), optional
+        Let the variance of the market factor follow a GARCH(1,1) process
+        around ``market_vol ** 2``: the variance of the next bar is
+        ``omega + (alpha + gamma * 1[f < 0]) * f ** 2 + beta * variance``,
+        with ``f`` the market factor's return and ``gamma`` 0 unless given.
+        The volatility of the market then moves apart from the volatility of
+        the other factors. The shock that moves the market factor is scaled,
+        and with it the part of the first style that is correlated with the
+        market: the style keeps its sensitivity to the market factor, not its
+        correlation with it. ``truth["market_variance"]`` has the path.
 
     Returns
     -------
@@ -127,7 +138,9 @@ def simulate_factor_panel(
         the factor returns are drawn from, before the constraints on the 0/1
         factors and the regime multiple), ``factor_returns``,
         ``specific_vol`` (per asset, calm regime), ``specific_returns``,
-        ``vol_scale`` (per date), ``exposures`` (array dates x assets x
+        ``vol_scale`` (per date), ``market_variance`` (per date: the variance
+        the market factor's return of that bar was drawn with, known the bar
+        before), ``exposures`` (array dates x assets x
         factors; row ``t`` drives the returns of ``t + 1``), ``industry``,
         ``subindustry``, ``country`` (label per asset, ``None`` when absent),
         ``subindustry_parent`` (industry of each finer industry) and ``ic``.
@@ -149,6 +162,10 @@ def simulate_factor_panel(
     returns, the specific returns and the characteristics are the same with
     and without them (the assignment of stocks to industries is not, once
     there are finer industries).
+
+    ``market_garch`` draws no random numbers of its own, so the shocks are the
+    same with and without it; the returns are not, and through the
+    capitalizations neither is anything that depends on them.
     """
     T, N, J, Ks = int(n_dates), int(n_assets), int(n_industries), int(n_styles)
     S, C = int(n_subindustries), int(n_countries)
@@ -166,6 +183,14 @@ def simulate_factor_panel(
         raise ValueError("ic must be in [0, 1).")
     if int(late_assets) + int(delisted_assets) > N // 2:
         raise ValueError("late_assets + delisted_assets must not exceed half of the assets.")
+    garch: Optional[Tuple[float, float, float]] = None
+    if market_garch is not None:
+        values = [float(v) for v in market_garch]
+        if len(values) not in (2, 3):
+            raise ValueError("market_garch must be (alpha, beta) or (alpha, beta, gamma).")
+        garch = (values[0], values[1], values[2] if len(values) == 3 else 0.0)
+        if min(garch) < 0.0 or garch[0] + 0.5 * garch[2] + garch[1] >= 1.0:
+            raise ValueError("market_garch needs alpha, beta, gamma >= 0 and alpha + gamma / 2 + beta < 1.")
     rng = np.random.default_rng(seed)
     dates = pd.bdate_range(start, periods=T, name="date")
     assets = [f"A{i:04d}" for i in range(N)]
@@ -202,7 +227,22 @@ def simulate_factor_panel(
     if regime is not None:
         r_start, r_len, r_mult = int(regime[0]), int(regime[1]), float(regime[2])
         scale[max(r_start, 0): max(r_start, 0) + max(r_len, 0)] = r_mult
-    f = (rng.normal(size=(T, K0)) @ np.linalg.cholesky(factor_cov).T) * scale[:, None]
+    shocks = rng.normal(size=(T, K0))
+    chol = np.linalg.cholesky(factor_cov)
+    f = (shocks @ chol.T) * scale[:, None]
+    market_var = float(market_vol) ** 2 * scale ** 2
+    if garch is not None:
+        g_alpha, g_beta, g_gamma = garch
+        level = float(market_vol) ** 2
+        omega = level * (1.0 - g_alpha - 0.5 * g_gamma - g_beta)
+        s = level
+        for t in range(T):
+            gain = np.sqrt(s / level)
+            # the first shock moves the market factor and the part of the other factors correlated with it
+            f[t] += (gain - 1.0) * scale[t] * shocks[t, 0] * chol[:, 0]
+            market_var[t] = s * scale[t] ** 2
+            move = gain * shocks[t, 0] * chol[0, 0]             # the market factor's return before the regime multiple
+            s = omega + (g_alpha + g_gamma * (move < 0.0)) * move ** 2 + g_beta * s
     if extra is not None:
         # the factors of the finer industries and of the countries are independent of the others
         extra_vols = np.r_[np.full(S, float(subindustry_vol)), np.full(C, float(country_vol))]
@@ -301,6 +341,7 @@ def simulate_factor_panel(
         "specific_vol": pd.Series(spec, index=assets, name="specific_vol"),
         "specific_returns": pd.DataFrame(eps, index=dates, columns=assets),
         "vol_scale": pd.Series(scale, index=dates, name="vol_scale"),
+        "market_variance": pd.Series(market_var, index=dates, name="market_variance"),
         "exposures": B,
         "industry": pd.Series(np.asarray(ind_names, dtype=object)[ind], index=assets, name="industry") if J else None,
         "subindustry": pd.Series(np.asarray(sub_names, dtype=object)[sub_of], index=assets, name="subindustry") if S else None,

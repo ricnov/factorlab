@@ -43,7 +43,7 @@ def run(example):
 # ------------------------------------------------------------------------------------------------ the offline run
 def test_scorecard_has_every_model_period_and_test(example, run):
     card = run["scorecard"]
-    models = [f"factor model, regime {h:g}d" for h in example.HALF_LIVES] + list(example.ROLLING)
+    models = [f"factor model, regime {h:g}d" for h in example.HALF_LIVES] + [example.GARCH_MARKET] + list(example.ROLLING)
     assert list(card.index.get_level_values("model").unique()) == models
     periods = set(card.index.get_level_values("period"))
     assert {"all", "calm", "shock", "after"} <= periods
@@ -125,11 +125,41 @@ def test_use4_tests_are_run_and_printed(example, run):
     short = tests["short_history"]
     assert short.loc["all", "n_obs"] == specific.loc["all", "n_obs"] == short.drop(index="all")["n_obs"].sum()
     betas = tests["betas"]
-    assert list(betas.index) == ["factor model", "historical, 120 days"] and (betas["n_dates"] == 2).all()
+    assert list(betas.index) == ["factor model", example.GARCH_MARKET, "historical, 120 days"] and (betas["n_dates"] == 2).all()
     assert betas.loc["historical, 120 days", "predicted_spread"] > 1.3 * betas.loc["factor model", "predicted_spread"]
     for text in ("4. Tests of the USE4 notes", "MRAD by test portfolio", "optimized on random alphas", "pure factor portfolio",
-                 "Specific risk by decile", "Predicted against realised betas"):
+                 "Specific risk by decile", "Predicted against realised betas", "market, GARCH", "GARCH of the market factor"):
         assert text in run["printed"]
+
+
+def test_market_factor_with_a_garch_forecast_is_scored_beside_the_default(example, run):
+    # The market factor has its own forecast from its 252nd return, so the last 47 of the 179 forecast dates.
+    card, tests = run["scorecard"], run["use4_tests"]
+    whole = card.xs("all", level="period")
+    default, own = whole.xs("factor model, regime 21d", level="model"), whole.xs(example.GARCH_MARKET, level="model")
+    assert np.isfinite(own["bias"].to_numpy(dtype=float)).all()
+    # the same model but for the market factor's variance: a market-neutral test does not see the difference
+    assert own.loc["random_long_short", "bias"] == pytest.approx(default.loc["random_long_short", "bias"], abs=0.01)
+    assert own.loc["cap_weight", "bias"] != default.loc["cap_weight", "bias"]
+    assert own.loc["cap_weight", "bias"] == pytest.approx(default.loc["cap_weight", "bias"], abs=0.15)
+    factors, with_garch = tests["factors"], tests["factors_garch"]
+    assert list(with_garch.index) == list(factors.index)
+    others = [name for name in factors.index if name != "market"]
+    assert with_garch.loc["market", "bias"] != factors.loc["market", "bias"]
+    assert np.allclose(with_garch.loc[others, "bias"], factors.loc[others, "bias"], atol=0.02)
+    estimates = tests["garch_parameters"]
+    assert len(estimates) == 3 and list(estimates["n_obs"]) == [252, 273, 294]
+    assert (estimates["persistence"] < 1.0).all() and (estimates["long_run_variance"] > 0.0).all()
+    # at a horizon the model is fitted for that horizon
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        out = example.main(OFFLINE + ["--horizon", "5", "--skip-backtest", "--skip-use4"])
+    monthly = out["scorecard"].xs("all", level="period")
+    assert np.isfinite(monthly.xs(example.GARCH_MARKET, level="model")["bias"].to_numpy(dtype=float)).all()
+    # and the scorecard can leave the model out
+    panel, styles, periods = example.simulated_panel(300, 30, 2, 120)
+    plain = example.scorecard(panel, styles, periods, window=120, half_lives=(21.0,), rolling={}, market_vol=None)
+    assert list(plain.index.get_level_values("model").unique()) == ["factor model, regime 21d"]
 
 
 def test_use4_tests_can_be_skipped(example):
