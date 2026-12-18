@@ -1260,6 +1260,36 @@ class FactorRiskModel:
         names, pos = self._select(t, assets, on_missing)
         return pd.Series(self._spec[t, pos], index=names, name="specific_variance")
 
+    def specific_variances(self) -> pd.DataFrame:
+        """Specific variance per bar predicted at the close of every date (dates x assets), NaN where an asset has no forecast."""
+        self._check()
+        return pd.DataFrame(np.where(self._d.avail, self._spec, np.nan), index=self.dates_, columns=self.assets_)
+
+    def standardized_specific_returns(self) -> pd.DataFrame:
+        """
+        Specific return of each bar over the specific volatility predicted for it (dates x assets).
+
+        Row ``t`` holds the specific return of bar ``t`` divided by the specific volatility predicted
+        at the close of ``t - 1``, the forecast in hand before the bar. A calibrated model gives
+        values of unit variance; :func:`~factorlab.risk.evaluation.evaluate_specific_risk` tests
+        that by group of stocks.
+
+        A residual of the day's regression is smaller than the specific return behind it, because
+        the regression has fitted part of it: by ``sqrt(1 - h)``, with ``h`` the leverage of the
+        asset in that regression. The residual is divided by that factor whatever ``dof_adjust``
+        says, so that the test is fair in a small universe and shows the forecasts of a model
+        fitted with ``dof_adjust=False`` as too low.
+        """
+        self._check()
+        resid = self.specific_returns_.to_numpy(dtype=float)
+        lev = np.minimum(self._leverage.astype(float), _MAX_LEVERAGE)
+        before = np.full(resid.shape, np.nan)
+        before[1:] = np.where(self._d.avail[:-1], self._spec[:-1], np.nan)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            z = resid / np.sqrt((1.0 - lev) * before)
+        z[~np.isfinite(z)] = np.nan
+        return pd.DataFrame(z, index=self.dates_, columns=self.assets_)
+
     def factor_structure(
         self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise"
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series]:

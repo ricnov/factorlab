@@ -378,6 +378,48 @@ table["bias"].unstack("period")      # index (model, test); the column "all" is 
 
 Period bounds are forecast dates, both included. On the S&P 500 the factor model's bias statistic for the cap-weighted index is 0.97 over 2016 to 2026, made of 2.2 in the Covid crash and 0.7 in the twenty months after it (section 7.5).
 
+#### Tests of the USE4 Notes (`rolling=`, `n_optimized=`, `evaluate_factor_forecasts`, `evaluate_specific_risk`, `evaluate_predicted_beta`)
+
+A bias statistic over a whole test averages the months in which risk was under-predicted with those in which it was over-predicted. The **USE4 Methodology Notes (Menchero, Orr & Wang 2011, appendix A)** therefore compute it on rolling 12-month windows and summarize the windows by their mean absolute deviation from 1, the **MRAD**: 0.17 for a perfect forecast of normal monthly returns, with nine windows in ten between about 0.65 and 1.34. `rolling=` adds this to the scorecard for a window of any length, and `calibrated_bias` gives the figures a perfect forecast would show, exactly for normal returns and by simulation for fat tails:
+
+```python
+from factorlab.risk import calibrated_bias, evaluate_risk_model
+
+card = evaluate_risk_model(model, returns, start="2015-12-31", caps=caps, rolling=252, n_optimized=100)
+card[["bias", "mrad", "rolling_bias_min", "rolling_bias_max"]]     # one row per test portfolio
+card.attrs["rolling"]                     # mean, 5th and 95th percentile of the rolling statistics, by date
+calibrated_bias(252)["mrad"]              # 0.036: a perfect forecast of normal returns, windows of 252 days
+calibrated_bias(12, kurtosis=4)["mrad"]   # 0.19: twelve monthly returns with fat tails (0.17 when normal)
+```
+
+With `periods`, a window counts in a period when all its forecasts fall inside it. `rolling_bias_statistics` does the same for any table of standardized returns. `n_optimized` adds the test portfolios of section 4.2 of the notes (row `optimized`): each has the least predicted risk for one unit of a random alpha. They are the portfolios an optimizer builds, so they test a covariance where its errors cost most, without the low-volatility tilt of the single minimum-variance portfolio.
+
+Three more functions score the parts of a factor model one by one, and the betas that any covariance implies:
+
+| Function | What it scores | How to read it |
+| :--- | :--- | :--- |
+| `evaluate_factor_forecasts(model, returns)` | Every factor on its pure factor portfolio (factor and specific risk together), and the long-short pairs of industry and of country factors, whose risk is mostly a correlation (notes, section 3.1) | A bias statistic far from 1 on one row names the factor whose volatility forecast is off. `.attrs["groups"]` averages by group |
+| `evaluate_specific_risk(model)` | Each specific return over the specific volatility predicted the day before, by decile of that prediction (notes, section 5), by any other sort (`by=caps`, `bins=`), equal- or capitalization-weighted | Falling from the first decile to the last: the shrinkage of specific volatilities is too weak; rising: too strong. `bias_robust` far below `bias`: the tails are fat |
+| `evaluate_predicted_beta(models, returns)` | The betas a covariance implies against the betas realised over the next `horizon` bars, for one model or several on the same stocks and dates (**Rosenberg & Guy 1976**; **Sheikh 1996**) | Slope of realised on predicted betas below 1: betas fitted to noise; above 1: too close together. `error` is the error beyond the sampling noise of a realised beta |
+
+```python
+from factorlab.risk import RollingCovariance, evaluate_factor_forecasts, evaluate_predicted_beta, evaluate_specific_risk
+
+factors = evaluate_factor_forecasts(model, returns, start="2015-12-31", rolling=252)
+factors.attrs["groups"]                   # market, industry, style, all factors, industry pairs
+specific = evaluate_specific_risk(model, start="2016-01-04", universe=members, rolling=252)
+young = evaluate_specific_risk(model, by=model.specific_returns_.notna().cumsum(), bins=[0, 60, 252, np.inf])
+betas = evaluate_predicted_beta(
+    {"factor model": model, "historical": RollingCovariance(returns, "covariance", window=252)},
+    returns, caps=caps, horizon=63,
+)
+betas[["slope", "slope_weighted", "error", "error_weighted"]]
+```
+
+`evaluate_specific_risk` reads `model.standardized_specific_returns()`: every specific return divided by the forecast of the day before and corrected for the part of the return that the day's regression fitted away (the stock's leverage), so that the test stays fair in a small universe; `model.specific_variances()` gives the forecasts themselves. `evaluate_predicted_beta` reports each figure twice. `slope` and `error` count every window the same; `slope_weighted` and `error_weighted` weight a window by the variance of the benchmark over it, which is the weight that window has in a covariance and in the loss of a hedge. The two differ when the betas of stocks move closer together on the days the market moves most, and on real prices they do (section 7.5).
+
+On simulated markets, where the truth is known, each test gives the known answer (`tests/test_risk_bias_tests.py`). `calibrated_bias` returns the figures quoted in the notes. Through a volatility shock a rolling sample covariance has rolling bias statistics below 0.75 and above 1.5, which its pooled figure averages away. Portfolios optimized on a 250-day sample covariance of 130 stocks come out above 1.4 while random long-short portfolios stay below 1.15. Without the sampling-error correction of the factor covariance the industry factors read 0.80 to 0.84, because the noise of estimated factor returns is counted twice. Specific risk without shrinkage falls across the deciles and with too much shrinkage rises, while the overall figure stays at 1.00. The true covariance predicts betas with an error of 0.03; betas measured on 63 days have an error of 0.30 and a slope of 0.14.
+
 #### Style Characteristics (`style_characteristics`, `exposure_diagnostics`)
 
 `factorlab.risk.characteristics.style_characteristics(panel)` computes the raw characteristics a fundamental risk model is given, from a `(date, ticker)` panel of the free data layer. Each value uses data up to its own date only; `FactorRiskModel` standardizes and lags them. The first thirteen styles are the twelve of the Barra US equity model (**Menchero, Orr & Wang 2011**) plus short-term reversal, as far as free data go: there is no analyst forecast. The last two, long-term reversal and profitability, are carried by later commercial models. Each definition was chosen on the S&P 500 panel of section 7.5.
@@ -1053,12 +1095,13 @@ In a calm market every forecast is calibrated on random portfolios, and only the
 
 ### 7.5 Factor Risk Model on Real S&P 500 Prices
 
-`examples/factor_risk_model_real_prices.py` asks what section 7.4 cannot: is the model calibrated on real stocks, where the factors only approximate what drives returns? It builds the point-in-time S&P 500 since 2013 from free sources (members from Wikipedia's change log, prices from Yahoo Finance and, for delisted stocks, Tiingo, share counts, book equity, earnings and SIC codes from the SEC), fits the `FactorRiskModel` on 12 industries and the eight core characteristics of `style_characteristics`, and scores one-day-ahead forecasts on 2,752 dates from January 2016 to December 2026 with `evaluate_risk_model(periods=...)`. It then trades a plain composite signal weekly against the capitalization-weighted index with `ConstrainedMeanVarianceOptimizer` under a 3% tracking-error limit.
+`examples/factor_risk_model_real_prices.py` asks what section 7.4 cannot: is the model calibrated on real stocks, where the factors only approximate what drives returns? It builds the point-in-time S&P 500 since 2013 from free sources (members from Wikipedia's change log, prices from Yahoo Finance and, for delisted stocks, Tiingo, share counts, book equity, earnings and SIC codes from the SEC), fits the `FactorRiskModel` on 12 industries and the eight core characteristics of `style_characteristics`, and scores one-day-ahead forecasts on 2,752 dates from January 2016 to December 2026 with `evaluate_risk_model(periods=...)`. It then trades a plain composite signal weekly against the capitalization-weighted index with `ConstrainedMeanVarianceOptimizer` under a 3% tracking-error limit. Its last section runs the tests of the USE4 notes on the same forecasts: rolling bias statistics, portfolios optimized on random alphas, every factor, specific risk by decile and predicted betas.
 
 ```bash
 python3 examples/factor_risk_model_real_prices.py              # about 25 minutes the first time, 8 with a warm cache
 python3 examples/factor_risk_model_real_prices.py --offline    # the same code on a simulated market, 1 minute
 python3 examples/factor_risk_model_real_prices.py --industries ff49 --styles wide   # finer industries, fifteen styles
+python3 examples/factor_risk_model_real_prices.py --horizon 21 --skip-backtest      # one-month forecasts, windows of 12 as in the USE4 notes
 ```
 
 `--industries ff17`, `ff30`, `ff38`, `ff48` or `ff49` replaces the 12 sectors by a finer Fama-French scheme and folds the industries with fewer than `--min-names` stocks (10) into the rest of their sector with `fold_thin_groups`; `--styles wide` gives the model all fifteen styles instead of the first eight (a panel cached before the seven new ones existed needs `--refresh` once). The backtest's industry limits stay on the 12 sectors. The tables below are the default run, 12 sectors and eight styles; what the two options change on the same panel is measured in section 5.7 (with both, an industry bet inside its sector moves from a bias of 1.35 to 1.03 and a tilt on leverage from 1.54 to 1.08).
@@ -1097,6 +1140,41 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 - **What the adjustment cannot do.** It is one multiple for all factors. Long-short portfolios, where the market cancels, come out at 1.21 to 1.55 in the crash; the index, which is almost only the market factor, at 1.75 to 2.23, and it stays over-predicted afterwards whatever the half-life. A separate adjustment for the market factor is the natural next step.
 - **Eigenfactor adjustment.** With three to fourteen years of history it moves only the minimum-variance rows. At the default half-life the figure is 1.01 without it and 0.97 with it over the whole test, 1.00 and 0.95 in the calm years, 2.30 and 2.22 in the Covid crash. The realised tracking error of the backtest is equal or up to 0.08 percentage points lower in every period and at every half-life. It earns its place while a model is young (section 5.7): in the first year of forecasts the same portfolio is under-predicted by about a fifth without it.
 - **Survivorship.** Since 2016, 99.0% of the member-days of the index have a price (96.2% in 2016, 99.4% and more from 2020). 24 of the 221 companies that left the index have none at any free source: 20 takeovers or mergers and 4 dropped after their value collapsed (DO, ESV, FTR, MNK); 35 more lack part of their member days. The run prints these figures each time.
+
+**The tests of the USE4 notes on the same panel** (section 4 of the example; run on 18 December 2026 with the library of that day, whose risk model changed on 15 December: on it the cells of the tables above move by at most 0.01, and the Covid crash column by 0.02 to 0.05). One-day forecasts of the default model on the same 2,752 dates, bias statistics on rolling windows of 252 forecasts. A perfect forecast would show a mean absolute deviation from 1 (MRAD) of 0.036 if returns were normal and of 0.05 to 0.06 with the kurtosis of daily returns (`calibrated_bias(252, kurtosis=5)` to `9`):
+
+| Test portfolio | Factor model: bias | MRAD | Lowest and highest window | Ledoit-Wolf, 504 days: bias | MRAD | Lowest and highest window |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Cap-weighted index | 0.96 | 0.144 | 0.61 to 1.27 | 1.09 | 0.347 | 0.46 to 1.80 |
+| Random long-short | 1.06 | 0.081 | 0.91 to 1.18 | 1.06 | 0.122 | 0.75 to 1.39 |
+| Eigenfactors, lowest third | 1.09 | 0.093 | 1.00 to 1.20 |  |  |  |
+| Optimized on random alphas | 1.02 | 0.065 | 0.89 to 1.15 | 2.16 | 1.118 | 1.29 to 2.61 |
+| Minimum variance | 0.97 | 0.119 | 0.70 to 1.33 | 2.78 | 1.715 | 1.48 to 4.48 |
+
+| Factors, each on its pure factor portfolio | Portfolios | Mean bias | MRAD | Lowest and highest window (group mean) |
+| :--- | ---: | ---: | ---: | ---: |
+| Market | 1 | 0.96 | 0.143 | 0.61 to 1.26 |
+| Industries | 12 | 1.03 | 0.053 | 0.95 to 1.08 |
+| Styles | 8 | 1.03 | 0.069 | 0.92 to 1.16 |
+| Pairs of industries | 66 | 1.02 | 0.054 | 0.94 to 1.09 |
+
+| Specific risk, decile of predicted specific volatility | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | All |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Bias | 0.99 | 1.06 | 1.06 | 1.08 | 1.05 | 1.07 | 1.06 | 1.07 | 1.07 | 1.11 | 1.06 |
+| Robust bias (median absolute standardized return) | 0.77 | 0.79 | 0.79 | 0.78 | 0.77 | 0.77 | 0.76 | 0.77 | 0.77 | 0.80 | 0.78 |
+
+| Betas to the cap-weighted universe, 43 windows of 63 days | Slope | Slope, weighted by market variance | Rank correlation | Error | Error, weighted | Spread of predicted betas |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Factor model | 1.22 | 1.00 | 0.71 | 0.28 | 0.29 | 0.31 |
+| Historical, 252 days | 0.97 | 0.79 | 0.73 | 0.27 | 0.31 | 0.40 |
+| Historical, 504 days | 1.06 | 0.84 | 0.71 | 0.28 | 0.32 | 0.35 |
+
+- **The pooled 0.96 of the index hides the market factor.** A quarter of the index's yearly windows lie in the band that holds nine in ten windows of a perfect forecast of normal returns (0.93 to 1.07), and under half in the wider band that fat tails give (0.88 to 1.13): the statistic runs from 0.61 in the year to April 2021 to 1.27 in the year to January 2019. The market factor on its own shows the same range, while the industries stay between 0.95 and 1.08 and the styles between 0.92 and 1.16 as groups. The volatility of the market factor needs a forecast of its own, and these windows are the test it has to pass.
+- **Hedged portfolios are forecast about as well as fat tails allow.** Long-short portfolios, pairs of industries and portfolios optimized on random alphas have an MRAD of 0.05 to 0.08, and the mean statistic of the optimized portfolios lies inside the first band in 93% of the windows and inside the wider one in 99%. On the Ledoit-Wolf covariance the optimized portfolios read 2.16: the optimizer finds the errors that random portfolios (1.06) do not show. The minimum-variance portfolio is fully invested, so it carries the error of the market factor as well (MRAD 0.119).
+- **A bias of 1 can hide a volatility that is never right.** `reversal` reads 0.99 over the eleven years with yearly windows from 0.52 to 1.44 (MRAD 0.110), the widest of any factor after the market. This suggests that its volatility moves faster than a half-life of 84 days follows, and it is consistent with the monthly reversal tilt that every variant of the model under-predicts (section 5.7).
+- **One month ahead** (`--horizon 21`: 131 forecasts that do not overlap, windows of 12 as in the notes, where a perfect forecast has an MRAD of 0.17, or 0.20 with fat tails): index 0.92 (MRAD 0.24), long-short 1.05 (0.20), optimized 1.03 (0.20), minimum variance 1.05 (0.21). The styles read 1.06 on average, with book-to-price at 1.14 and reversal and liquidity at 1.11: a one-day covariance scaled to a month misses the serial correlation of the slow styles. The lags the notes use for it are in the model (`nw_lags`) and untested on this panel.
+- **Specific risk is 6% too low on average and a fifth too high on an ordinary day.** The bias statistic is 1.06 (1.05 weighted by capitalization), close to that in deciles 2 to 9, 0.99 for the calmest tenth and 1.11 for the most volatile; by size it runs from 1.10 for the smallest tenth to about 1.05 for the largest three. The robust statistic reads 0.78 in every decile, and the kurtosis of the standardized specific returns is 38: the forecast is a variance, which the few days with company news dominate. For the 31 stocks scored with fewer than 60 returns behind them (spin-offs for the most part, 1,456 stock-days) the figure is 1.16, and 22 of the 31 are above 1. This index has too few young stocks to settle what the structural specific risk model of the notes is for.
+- **Predicted betas are right where the variance is, and too close together in a typical quarter.** In a typical window a stock the model puts at 1.3 realises about 1.36 (slope 1.22 on average, 1.26 in the 35 windows without one of the market's largest days), while the plain betas of the last 252 days are right (0.97). Weighted by the variance of the market in each window the order reverses: 1.00 for the model, 0.79 for the historical betas. The cause is in the returns. The betas of stocks move closer together on the days the market moves most: the beta factor's own sensitivity to the market factor is 0.36 on nine days in ten, 0.32 on the next 9% and 0.17 on the 28 days with the largest market moves, which carry 31% of the squared market returns of eleven years. A covariance weights days by their squared returns, so every estimate lands near 0.28 (the model's forecast averages 0.27), and switching off the eigenfactor adjustment, the sampling-error correction or the regime adjustment, or doubling the correlation half-life, moves the slope by less than 0.05. The two errors are close: 0.28 against 0.27 unweighted, 0.29 against 0.31 weighted. On this index the model's betas are no better than historical ones, unlike in **Sheikh (1996)**; a hedge sized on them is right for the days that drive its variance and slightly short of beta on the others.
 
 ### 7.6 Which Equity Factors Survive Costs and Multiple Testing
 
@@ -1223,6 +1301,7 @@ factorlab/
 │   ├── test_style_characteristics_wide.py    # The seven further styles (non-linear size and beta to profitability), the two exposure helpers
 │   ├── test_factor_risk_diagnostics.py       # Stability, variance inflation and coverage of the style exposures
 │   ├── test_risk_model_periods.py            # Scorecard by period
+│   ├── test_risk_bias_tests.py               # Tests of the USE4 notes on known answers: rolling bias and MRAD, optimized portfolios, every factor, specific risk by decile, predicted betas
 │   ├── test_factor_risk_stage_example.py     # The risk model stage of the equities example: factor budget, styles left out, thin data, a closed exchange
 │   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
 │   ├── test_eurozone_example_offline.py      # The Eurozone run offline: calendar, ECB rate and fallbacks, currencies, taxes, daily run over a Milan holiday
@@ -1329,6 +1408,8 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Rockafellar, R. T., & Uryasev, S. (2000).** *Optimization of Conditional Value-at-Risk (`CVaR`).* Journal of Risk, 2(3), 21–41.
 - **Roll, R. (1984).** *A Simple Implicit Measure of the Effective Bid-Ask Spread in an Efficient Market (`RollSpread`).* Journal of Finance, 39(4), 1127–1139.
 - **Romano, J. P., & Wolf, M. (2005, 2016).** *Exact and Approximate Stepdown Methods for Multiple Hypothesis Testing (`romano_wolf_stepdown`).* Journal of the American Statistical Association, 100(469), 94–108; Statistics & Probability Letters, 113, 38–40.
+- **Rosenberg, B., & Guy, J. (1976).** *Prediction of Beta from Investment Fundamentals (`evaluate_predicted_beta`).* Financial Analysts Journal, 32(3), 60–72 and 32(4), 62–70.
+- **Sheikh, A. (1996).** *BARRA's Risk Models (predicted against historical betas, `evaluate_predicted_beta`).* BARRA Research Insights.
 - **Shumway, T. (1997).** *The Delisting Bias in CRSP Data (`BacktestEngine(delisting_return=...)`).* Journal of Finance, 52(1), 327–340.
 - **Shu, Y., Yu, C., & Mulvey, J. M. (2024).** *Downside Risk Reduction Using Regime-Switching Signals: A Statistical Jump Model Approach (`StatisticalJumpModel`).* Journal of Asset Management, 25, 493–507.
 - **Spinu, F. (2013).** *An Algorithm for Computing Risk Parity Weights.* SSRN Working Paper 2297383.

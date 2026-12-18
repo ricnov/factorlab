@@ -23,13 +23,24 @@ question: is the model calibrated on real stocks, with factors that only approxi
    adjustment, and the sample, Ledoit-Wolf and QIS covariances of a rolling 504-day window. A bias
    statistic of 1 means predicted and realised risk agree; above 1 the risk was under-predicted. The
    statistic is shown by period, because a figure pooled over a crash and the calm after it averages two
-   opposite errors.
+   opposite errors. The same pass scores 100 portfolios optimized on random alphas and the bias statistics
+   of rolling windows of a year of forecasts, which section 4 prints.
 
 3. Backtest. A plain composite signal (momentum, earnings yield, low residual volatility) is traded
    weekly against the capitalization-weighted index by `ConstrainedMeanVarianceOptimizer` with a 3%
    tracking-error limit, industries within 3% and names within 1% of the benchmark and a 10% turnover cap.
    The signal is not the point (it earns nothing after 2016). The question is whether the realised
    tracking error matches the limit and the model's forecast for the weights that were held.
+
+4. Tests of the USE4 notes (Menchero, Orr and Wang 2011, appendix A). The rolling bias statistics of every
+   forecast and their mean absolute deviation from 1 (MRAD), next to the value a perfect forecast would
+   show (`calibrated_bias`), and the portfolios optimized on random alphas. Then, for the factor model at
+   its default settings: every factor on its pure factor portfolio and the pairs of industries
+   (`evaluate_factor_forecasts`), specific risk by decile of predicted specific volatility and for stocks
+   with a short history (`evaluate_specific_risk`), and predicted against realised betas, next to the
+   historical betas of one and two years (`evaluate_predicted_beta`). With `--horizon 21` the forecasts
+   are monthly and a window holds 12 of them, the setting of the notes. `--skip-use4` leaves the three
+   tests of the factor model out.
 
 Run:  python examples/factor_risk_model_real_prices.py              (everything; about 25 minutes the first time)
       python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
@@ -157,6 +168,74 @@ Every departed ticker has been through the company-name check at Tiingo; none wa
        Tariff shock            42         2.94%        3.26%   1.16
        Jun 2025 on            385         3.00%        2.89%   0.97
 
+Section 4 was added on 18 December 2026 and run that day on the same panel, with the library of that day. Its
+risk model changed on 15 December: on it the bias statistics of section 2 move by at most 0.01, and those
+of the Covid crash by 0.02 to 0.05.
+
+    4. Tests of the USE4 notes. Rolling bias statistics over 252 forecasts: with a perfect forecast of normal
+       returns their mean absolute deviation from 1 (MRAD) is 0.036 and 90% of them lie between 0.93 and 1.07.
+
+       MRAD by test portfolio
+                                    index  long-short  eigen low  optimized  min-var
+       factor model, regime 42d     0.162       0.086      0.095      0.071    0.134
+       factor model, regime 21d     0.144       0.081      0.093      0.065    0.119
+       factor model, regime 10d     0.131       0.078      0.093      0.062    0.109
+       sample covariance            0.336       0.125        nan    100.117  100.267
+       Ledoit-Wolf                  0.347       0.122        nan      1.118    1.715
+       QIS shrinkage                0.345       0.123        nan      0.511    0.960
+
+       Lowest rolling bias statistic
+                                    index  long-short  eigen low  optimized  min-var
+       factor model, regime 42d     0.569       0.872      0.986      0.857    0.704
+       factor model, regime 21d     0.608       0.911      0.998      0.894    0.702
+       factor model, regime 10d     0.637       0.943      1.000      0.926    0.706
+       sample covariance            0.447       0.763        nan     22.327   22.266
+       Ledoit-Wolf                  0.459       0.747        nan      1.289    1.479
+       QIS shrinkage                0.453       0.755        nan      1.074    1.240
+
+       Highest rolling bias statistic
+                                    index  long-short  eigen low  optimized  min-var
+       factor model, regime 42d     1.310       1.214      1.222      1.186    1.396
+       factor model, regime 21d     1.267       1.182      1.197      1.153    1.325
+       factor model, regime 10d     1.236       1.150      1.193      1.117    1.246
+       sample covariance            1.750       1.424        nan    304.440  314.765
+       Ledoit-Wolf                  1.801       1.393        nan      2.605    4.476
+       QIS shrinkage                1.780       1.409        nan      3.453    3.536
+
+       Bias statistic, portfolios optimized on random alphas (minimum risk for a unit of alpha)
+                                      all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
+       factor model, regime 42d      1.02           1.04         1.59           0.91    1.02           1.04          0.96         0.98
+       factor model, regime 21d      1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
+       factor model, regime 10d      1.02           1.04         1.24           0.95    1.01           1.04          0.96         0.99
+       sample covariance           125.83          52.10       168.32          77.44  101.79         113.45        142.93       259.57
+       Ledoit-Wolf                   2.16           2.23         3.63           1.46    2.12           2.50          1.88         1.82
+       QIS shrinkage                 1.68           1.21         2.92           1.23    1.37           1.44          1.62         2.96
+
+       Factors of the model at its default settings, each on its pure factor portfolio (2752 dates)
+                          portfolios  mean bias  mean |bias - 1|    MRAD
+       market                      1      0.960            0.040   0.143
+       industry                   12      1.026            0.026   0.053
+       style                       8      1.030            0.032   0.069
+       all factors                21      1.024            0.029   0.063
+       industry pairs             66      1.022            0.023   0.054
+       Furthest from 1: residual_volatility 1.07, Durbl 1.05, Telcm 1.05, liquidity 1.05, market 0.96
+
+       Specific risk by decile of predicted specific volatility (1: the calmest stocks). The robust statistic
+       uses the median absolute standardized return, which a few extreme returns do not move.
+                           1      2      3      4      5      6      7      8      9     10     all
+       bias             0.99   1.06   1.06   1.08   1.05   1.07   1.06   1.07   1.07   1.11    1.06
+       robust bias      0.77   0.79   0.79   0.78   0.77   0.77   0.76   0.77   0.77   0.80    0.78
+       Bias by number of returns a stock has had:
+       [0, 60) 1.16 (1,456 stock-days), [60, 252) 1.01 (5,111 stock-days), [252, inf) 1.06 (1,362,250 stock-days)
+
+       Predicted against realised betas to the capitalization-weighted universe, 43 windows of 63 bars. Slope of
+       realised on predicted betas: 1 is right, above 1 the predicted betas are too close together. The weighted
+       columns weight each window by the variance of the benchmark, as a covariance does.
+                                slope  weighted slope  rank corr.   error  weighted error  predicted spread  realised spread
+       factor model             1.217           0.998       0.708   0.283           0.294             0.309            0.522
+       historical, 252 days     0.972           0.792       0.726   0.269           0.314             0.399            0.522
+       historical, 504 days     1.063           0.836       0.709   0.283           0.317             0.351            0.522
+
 What it shows, in short (the full reading is in README section 7.5):
 
 - The factor model is calibrated in calm markets on every test; the minimum-variance portfolio comes out
@@ -172,6 +251,16 @@ What it shows, in short (the full reading is in README section 7.5):
   This run made 21 the library default; it was 42 before.
 - 24 of the 221 companies that left the index since 2016 have no price at any free source: 20 takeovers or
   mergers and 4 dropped after their value collapsed (DO, ESV, FTR, MNK).
+- Section 4. The index reads 0.96 over eleven years, but its yearly windows run from 0.61 to 1.27, and so do
+  those of the market factor alone, while the industries and styles stay close to 1: the volatility of the
+  market factor needs a forecast of its own. Hedged and optimized portfolios are forecast about as well as
+  fat tails allow (MRAD 0.05 to 0.08 against 0.05 to 0.06 for a perfect forecast); on the QIS and Ledoit-Wolf
+  covariances the optimized portfolios read 1.7 and 2.2.
+- Specific risk is 6% too low on average and a fifth too high on an ordinary day (robust statistic 0.78): the
+  few days with company news make up the difference.
+- The model's betas are right where the variance is (weighted slope 1.00) and too close together in a typical
+  quarter (slope 1.22), because the betas of stocks move closer together on the days the market moves most.
+  The historical betas of a year are the reverse (0.79 and 0.97), and the errors of the two are close.
 """
 
 from __future__ import annotations
@@ -191,7 +280,9 @@ import pandas as pd
 from factorlab.backtesting import BacktestEngine
 from factorlab.backtesting.cpcv import PrecomputedPipeline
 from factorlab.portfolio.optimization import ConstrainedMeanVarianceOptimizer
-from factorlab.risk import FactorRiskModel, RollingCovariance, evaluate_risk_model, fold_thin_groups, simulate_factor_panel
+from factorlab.risk import (FactorRiskModel, RollingCovariance, calibrated_bias, evaluate_factor_forecasts,
+                            evaluate_predicted_beta, evaluate_risk_model, evaluate_specific_risk, fold_thin_groups,
+                            simulate_factor_panel)
 from factorlab.risk.characteristics import CORE_STYLES, STYLE_CHARACTERISTICS, style_characteristics
 from factorlab.strategy.strategy import Strategy
 
@@ -203,6 +294,12 @@ HALF_LIVES = (42.0, 21.0, 10.0)            # regime_half_life of the factor mode
 ROLLING = {"sample covariance": "covariance", "Ledoit-Wolf": "ledoit_wolf", "QIS shrinkage": "qis_covariance"}
 TESTS = {"random_long_short": "random long-short portfolios", "cap_weight": "capitalization-weighted index",
          "min_variance": "minimum-variance portfolio"}
+# Section 4: test portfolios of the rolling bias statistics, and the settings of the other tests of the USE4 notes
+ROLLING_TESTS = {"cap_weight": "index", "random_long_short": "long-short", "eigenfactors_low": "eigen low",
+                 "optimized": "optimized", "min_variance": "min-var"}
+N_OPTIMIZED = 100                          # portfolios optimized on random alphas
+BETA_HORIZON = 63                          # bars over which a realised beta is measured
+SHORT_HISTORY = (0, 60, 252, np.inf)       # specific risk by number of returns a stock has had
 # Periods of the scorecard, by forecast date (both ends included). The two stress windows are short on purpose.
 PERIODS = {
     "2016-Feb 2020": ("2015-12-31", "2020-02-19"),
@@ -682,6 +779,13 @@ def quarters(first: Any, last: Any) -> Dict[str, Tuple[pd.Timestamp, pd.Timestam
     return {f"Q:{q}": (q.start_time, q.end_time.normalize()) for q in pd.period_range(first, last, freq="Q")}
 
 
+def bias_window(n_forecasts: int, horizon: int = 1) -> int:
+    """Forecasts per rolling bias statistic: a year of them (the 12 months of the USE4 notes when the horizon is
+    a month), fewer when the test is shorter than three years."""
+    year = max(12, int(round(ANN / horizon)))
+    return year if n_forecasts >= 3 * year else max(12, n_forecasts // 3)
+
+
 _SHARED: Dict[str, Any] = {}          # inputs of the worker processes (inherited on fork, never pickled)
 
 
@@ -696,7 +800,8 @@ def _score(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any]]:
             model = RollingCovariance(s["wide"]["returns"], spec, window=s["window"])
         table = evaluate_risk_model(model, s["wide"]["returns"], start=s["first"], end=s["last"], step=s["horizon"],
                                     horizon=s["horizon"], universe=s["wide"]["eligible"], caps=s["wide"]["caps"],
-                                    n_random=s["n_random"], periods=s["periods"])
+                                    n_random=s["n_random"], periods=s["periods"], rolling=s["bias_window"],
+                                    n_optimized=s["n_optimized"])
     extra = dict(table.attrs["periods"])
     table.attrs = {}
     return name, table, extra
@@ -712,23 +817,26 @@ def _run(function: Any, names: Sequence[str], processes: int) -> list:
 def scorecard(panel: pd.DataFrame, styles: Sequence[str], periods: Mapping[str, Any], window: int = WINDOW,
               first: Any = None, last: Any = None, half_lives: Sequence[float] = HALF_LIVES,
               rolling: Mapping[str, str] = ROLLING, horizon: int = 1, n_random: int = 100,
-              processes: int = 1) -> pd.DataFrame:
+              processes: int = 1, n_optimized: int = N_OPTIMIZED) -> pd.DataFrame:
     """
     Score the factor model (one per `regime_half_life`) and the rolling covariances, by period.
 
     Returns a frame indexed by `(model, period, test)`; the period `"all"` is the whole test. Quarters are
     scored too (periods `"Q:2020Q1"`, ...). `.attrs["precision"]` has the Mahalanobis statistics and
-    `.attrs["n_dates"]` the forecast dates per period.
+    `.attrs["n_dates"]` the forecast dates per period. The columns `mrad`, `rolling_bias_min` and
+    `rolling_bias_max` summarize the bias statistics of rolling windows of `.attrs["bias_window"]` forecasts
+    (`bias_window`), and the test `optimized` holds `n_optimized` portfolios optimized on random alphas.
     """
     wide = wide_inputs(panel, window)
     dates = wide["returns"].index
     first = pd.Timestamp(first) if first is not None else dates[window]
     last = pd.Timestamp(last) if last is not None else dates[-1 - horizon]
+    width = bias_window(len(range(int(dates.searchsorted(first)), int(dates.searchsorted(last)) + 1, horizon)), horizon)
     specs: Dict[str, Tuple[str, Any]] = {f"factor model, regime {h:g}d": ("factor", float(h)) for h in half_lives}
     specs.update({name: ("rolling", estimator) for name, estimator in rolling.items()})
     _SHARED.update(panel=panel, wide=wide, specs=specs, settings=factor_settings(panel, styles), window=window,
-                   first=first, last=last, horizon=horizon, n_random=n_random,
-                   periods={**dict(periods), **quarters(first, last)})
+                   first=first, last=last, horizon=horizon, n_random=n_random, bias_window=width,
+                   n_optimized=n_optimized, periods={**dict(periods), **quarters(first, last)})
     try:
         done = _run(_score, list(specs), processes)
     finally:
@@ -737,6 +845,7 @@ def scorecard(panel: pd.DataFrame, styles: Sequence[str], periods: Mapping[str, 
     card.attrs["precision"] = pd.DataFrame({(name, period): {"Mahalanobis mean": values["mahalanobis_mean"]}
                                             for name, _, extra in done for period, values in extra.items()}).T
     card.attrs["n_dates"] = {period: values["n_dates"] for period, values in done[0][2].items()}
+    card.attrs["bias_window"] = width
     return card
 
 
@@ -857,6 +966,49 @@ def _backtest(name: str) -> Tuple[str, Dict[str, Any]]:
 
 
 # ====================================================================================================================
+# 4. The tests of the USE4 notes
+# ====================================================================================================================
+def use4_tests(panel: pd.DataFrame, styles: Sequence[str], window: int = WINDOW, first: Any = None, last: Any = None,
+               horizon: int = 1, beta_horizon: int = BETA_HORIZON) -> Dict[str, Any]:
+    """
+    The tests of the USE4 methodology notes that need the factor model itself, at its default settings:
+
+    - `factors`: `evaluate_factor_forecasts`, every factor on its pure factor portfolio and the industry pairs;
+    - `specific`: `evaluate_specific_risk` by decile of predicted specific volatility, and `short_history` by
+      the number of returns a stock has had (`SHORT_HISTORY`);
+    - `betas`: `evaluate_predicted_beta` to the capitalization-weighted universe over `beta_horizon` bars,
+      against the historical betas of the rolling window.
+
+    The rolling bias statistics of the test portfolios come from the scorecard (`scorecard`), which scores
+    every model with them.
+    """
+    wide = wide_inputs(panel, window)
+    returns, dates = wide["returns"], wide["returns"].index
+    first = pd.Timestamp(first) if first is not None else dates[window]
+    last = pd.Timestamp(last) if last is not None else dates[-1 - horizon]
+    forecasts = range(int(dates.searchsorted(first)), int(dates.searchsorted(last)) + 1, horizon)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        model = FactorRiskModel(**factor_settings(panel, styles)).fit(panel)
+        factors = evaluate_factor_forecasts(model, returns, start=first, end=last, step=horizon, horizon=horizon,
+                                            rolling=bias_window(len(forecasts), horizon))
+        scored = dict(start=dates[forecasts[0] + 1], end=dates[min(forecasts[-1] + horizon, len(dates) - 1)],
+                      universe=wide["usable"])
+        specific = evaluate_specific_risk(model, rolling=bias_window(len(forecasts) * horizon), **scored)
+        history = model.specific_returns_.notna().cumsum()
+        short = evaluate_specific_risk(model, by=history, bins=SHORT_HISTORY, **scored)
+        rivals: Dict[str, Any] = {"factor model": model}
+        for span in sorted({min(window, ANN), window}):            # the betas of a plain covariance, one and two years
+            rivals[f"historical, {span} days"] = RollingCovariance(returns, "covariance", window=span)
+        try:
+            betas = evaluate_predicted_beta(rivals, returns, caps=wide["caps"], universe=wide["eligible"], start=first,
+                                            end=last, horizon=beta_horizon)
+        except ValueError:                          # a test period shorter than one window
+            betas = None
+    return {"factors": factors, "specific": specific, "short_history": short, "betas": betas, "beta_horizon": beta_horizon}
+
+
+# ====================================================================================================================
 # Printing and the command line
 # ====================================================================================================================
 def print_survivorship(report: Dict[str, Any], info: Mapping[str, Any]) -> None:
@@ -927,6 +1079,58 @@ def print_backtests(runs: Mapping[str, Dict[str, Any]], periods: Mapping[str, An
                 f"{row['bias']:>7.2f}")
 
 
+def print_use4_tests(card: pd.DataFrame, tests: Mapping[str, Any], periods: Sequence[str]) -> None:
+    width = card.attrs["bias_window"]
+    normal = calibrated_bias(width)
+    models = card.index.get_level_values("model").unique()
+    say(f"\n4. Tests of the USE4 notes. Rolling bias statistics over {width} forecasts: with a perfect forecast of normal")
+    say(f"   returns their mean absolute deviation from 1 (MRAD) is {normal['mrad']:.3f} and 90% of them lie between "
+        f"{normal['p05']:.2f} and {normal['p95']:.2f}.")
+    whole = card.xs("all", level="period")
+    for column, title in (("mrad", "MRAD by test portfolio"), ("rolling_bias_min", "Lowest rolling bias statistic"),
+                          ("rolling_bias_max", "Highest rolling bias statistic")):
+        grid = whole[column].unstack("test").reindex(index=models, columns=list(ROLLING_TESTS)).rename(columns=ROLLING_TESTS)
+        print_grid(title, grid, "{:.3f}")
+    print_grid("Bias statistic, portfolios optimized on random alphas (minimum risk for a unit of alpha)",
+               by_period(card, "optimized", "bias", periods))
+
+    factors = tests["factors"]
+    say("\n   Factors of the model at its default settings, each on its pure factor portfolio "
+        f"({factors.attrs['n_dates']} dates)")
+    say("   " + f"{'':<18s}{'portfolios':>11s}{'mean bias':>11s}{'mean |bias - 1|':>17s}{'MRAD':>8s}")
+    for name, row in factors.attrs["groups"].iterrows():
+        say("   " + f"{name:<18s}{int(row['n_portfolios']):>11d}{row['bias']:>11.3f}{row['bias_abs_dev']:>17.3f}"
+            f"{row['mrad']:>8.3f}")
+    furthest = (factors["bias"] - 1.0).abs().sort_values(ascending=False).index[:5]
+    say("   Furthest from 1: " + ", ".join(f"{name} {factors.loc[name, 'bias']:.2f}" for name in furthest))
+
+    specific, short = tests["specific"], tests["short_history"]
+    deciles = specific.drop(index="all")
+    say("\n   Specific risk by decile of predicted specific volatility (1: the calmest stocks). The robust statistic")
+    say("   uses the median absolute standardized return, which a few extreme returns do not move.")
+    say("   " + f"{'':<14s}" + "".join(f"{str(g):>7s}" for g in deciles.index) + f"{'all':>8s}")
+    for column, label in (("bias", "bias"), ("bias_robust", "robust bias")):
+        cells = "".join(f"{v:>7.2f}" for v in deciles[column])
+        say("   " + f"{label:<14s}" + cells + f"{specific.loc['all', column]:>8.2f}")
+    say("   Bias by number of returns a stock has had:")
+    say("   " + ", ".join(f"{label} {row['bias']:.2f} ({int(row['n_obs']):,} stock-days)"
+                          for label, row in short.drop(index="all").iterrows() if row["n_obs"] > 0))
+
+    betas = tests["betas"]
+    if betas is None:
+        say(f"\n   Predicted betas: the test period is shorter than one window of {tests['beta_horizon']} bars.")
+        return
+    grid = betas[["slope", "slope_weighted", "rank_correlation", "error", "error_weighted", "predicted_spread",
+                  "realised_spread"]]
+    print_grid("Predicted against realised betas to the capitalization-weighted universe, "
+               f"{int(betas['n_dates'].iloc[0])} windows of {tests['beta_horizon']} bars. Slope of\n"
+               "   realised on predicted betas: 1 is right, above 1 the predicted betas are too close together. The weighted\n"
+               "   columns weight each window by the variance of the benchmark, as a covariance does.",
+               grid.rename(columns={"slope_weighted": "weighted slope", "rank_correlation": "rank corr.",
+                                    "error_weighted": "weighted error", "predicted_spread": "predicted spread",
+                                    "realised_spread": "realised spread"}), "{:.3f}")
+
+
 def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--offline", action="store_true", help="run on a simulated market (no network, about a minute)")
@@ -939,6 +1143,8 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser.add_argument("--tiingo-requests", type=int, default=None, help="cap on Tiingo requests in this run (0: cache only)")
     parser.add_argument("--refresh", action="store_true", help="rebuild the panel even if today's copy is cached")
     parser.add_argument("--skip-backtest", action="store_true")
+    parser.add_argument("--skip-use4", action="store_true",
+                        help="skip section 4: the factor, specific-risk and beta tests of the USE4 notes")
     parser.add_argument("--save", default=None, metavar="FILE",
                         help="pickle the scorecard, the survivorship report and the daily backtest frames to FILE")
     parser.add_argument("--backtest-half-lives", type=float, nargs="*", default=None,
@@ -1006,6 +1212,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         finally:
             _BACKTEST.clear()
         print_backtests(out["backtests"], periods)
+    if not args.skip_use4:
+        out["use4_tests"] = use4_tests(panel, styles, window=window, first=first, horizon=args.horizon)
+        print_use4_tests(card, out["use4_tests"], list(periods))
     if args.save:
         with open(args.save, "wb") as handle:
             pickle.dump({key: value for key, value in out.items() if key not in ("panel", "info")}, handle)
