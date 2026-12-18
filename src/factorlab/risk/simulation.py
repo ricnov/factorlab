@@ -74,6 +74,8 @@ def simulate_factor_panel(
     market_garch: Optional[Sequence[float]] = None,
     factor_autocorr: float = 0.0,
     specific_autocorr: float = 0.0,
+    style_structure: float = 0.0,
+    specific_vol_style: float = 0.0,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Simulate daily returns of ``n_assets`` stocks driven by a market factor, industries and styles,
@@ -148,6 +150,25 @@ def simulate_factor_panel(
         negative (returns that bounce, as with stale or noisy prices). It is
         what the Newey-West lags of ``FactorRiskModel`` are for. Default 0:
         returns are independent from one bar to the next.
+    style_structure : float
+        Share of the variance of every style characteristic, across stocks,
+        that comes from the stock's industry and its size: each industry
+        has its own typical value of each style, and each style rises or
+        falls with capitalization. A stock whose characteristic is missing
+        can then be given a better value than the average of all stocks
+        (``FactorRiskModel(missing_exposures="fit")``). Default 0: the
+        characteristics have nothing to do with industry or size.
+    specific_vol_style : float
+        How much the logarithm of a stock's specific volatility rises with
+        its exposure to the first style: 0.3 makes a stock one standard
+        deviation above the average 35% more volatile, as if the style were
+        a measure of residual volatility. The specific volatility of a stock
+        then moves with its exposure, and the variances of each date are
+        scaled so that their mean stays what it was
+        (``truth["specific_volatility"]`` has the path). It is what the
+        structural specific risk model of ``FactorRiskModel`` reads when a
+        stock has too short a history of its own. Default 0: a stock's
+        specific volatility depends on its size and on chance only.
 
     Returns
     -------
@@ -161,6 +182,8 @@ def simulate_factor_panel(
         the factor returns are drawn from, before the constraints on the 0/1
         factors and the regime multiple), ``factor_returns``,
         ``specific_vol`` (per asset, calm regime), ``specific_returns``,
+        ``specific_volatility`` (dates x assets: the volatility the specific
+        return of each bar was drawn with, known the bar before),
         ``vol_scale`` (per date), ``market_variance`` (per date: the variance
         the market factor's return of that bar was drawn with, known the bar
         before), ``exposures`` (array dates x assets x
@@ -189,7 +212,9 @@ def simulate_factor_panel(
     ``market_garch`` draws no random numbers of its own, so the shocks are the
     same with and without it; the returns are not, and through the
     capitalizations neither is anything that depends on them. The same holds
-    for ``factor_autocorr`` and ``specific_autocorr``.
+    for ``factor_autocorr``, ``specific_autocorr`` and ``specific_vol_style``.
+    ``style_structure`` draws from a stream of its own, which leaves the
+    shocks as they are and changes the characteristics.
     """
     T, N, J, Ks = int(n_dates), int(n_assets), int(n_industries), int(n_styles)
     S, C = int(n_subindustries), int(n_countries)
@@ -210,6 +235,11 @@ def simulate_factor_panel(
     f_ar, s_ar = float(factor_autocorr), float(specific_autocorr)
     if not (-1.0 < f_ar < 1.0 and -1.0 < s_ar < 1.0):
         raise ValueError("factor_autocorr and specific_autocorr must be between -1 and 1.")
+    structure, vol_slope = float(style_structure), float(specific_vol_style)
+    if not 0.0 <= structure < 1.0:
+        raise ValueError("style_structure must be in [0, 1).")
+    if vol_slope != 0.0 and Ks < 1:
+        raise ValueError("specific_vol_style needs n_styles >= 1.")
     garch: Optional[Tuple[float, float, float]] = None
     if market_garch is not None:
         values = [float(v) for v in market_garch]
@@ -296,11 +326,20 @@ def simulate_factor_panel(
     for t in range(T):
         x = phi * x + np.sqrt(max(1.0 - phi ** 2, 0.0)) * rng.normal(size=(N, Ks))
         raw[t] = x
+    if structure > 0.0 and Ks:
+        # a part of every characteristic that stays with the stock: the typical value of its industry and a tilt with size
+        own = np.random.default_rng([int(seed), 2])
+        size = np.log(cap0)
+        fixed = own.choice([-1.0, 1.0], size=Ks)[None, :] * ((size - size.mean()) / size.std())[:, None]
+        if J:
+            fixed = (fixed + own.normal(size=(J, Ks))[ind]) / np.sqrt(2.0)
+        raw = np.sqrt(1.0 - structure) * raw + np.sqrt(structure) * fixed[None, :, :]
 
     ret = np.full((T, N), np.nan)
     cap = np.zeros((T, N))
     cap[0] = cap0
     B = np.zeros((T, N, K))
+    spec_path = np.full((T, N), np.nan)
     for t in range(T):
         if t > 0:
             if J:
@@ -314,6 +353,12 @@ def simulate_factor_panel(
             if C:
                 share = cty_dummies.T @ cap[t - 1]
                 f[t, X0 + S:X0 + S + C] -= float(f[t, X0 + S:X0 + S + C] @ share) / float(share.sum())
+            spec_path[t] = spec * scale[t]
+            if vol_slope != 0.0:
+                tilt = np.exp(vol_slope * B[t - 1, :, K - Ks])
+                tilt /= np.sqrt(np.mean(tilt ** 2))             # the average variance of the cross-section is kept
+                eps[t] *= tilt
+                spec_path[t] *= tilt
             ret[t] = B[t - 1] @ f[t] + eps[t]
             cap[t] = cap[t - 1] * (1.0 + ret[t])
         B[t, :, 0] = 1.0
@@ -368,6 +413,7 @@ def simulate_factor_panel(
         "factor_returns": pd.DataFrame(f, index=dates, columns=names),
         "specific_vol": pd.Series(spec, index=assets, name="specific_vol"),
         "specific_returns": pd.DataFrame(eps, index=dates, columns=assets),
+        "specific_volatility": pd.DataFrame(spec_path, index=dates, columns=assets),
         "vol_scale": pd.Series(scale, index=dates, name="vol_scale"),
         "market_variance": pd.Series(market_var, index=dates, name="market_variance"),
         "exposures": B,
