@@ -1,6 +1,9 @@
 """
 Tests of the market factor's own volatility forecast (`FactorRiskModel(market_vol=..., horizon=...)`).
 
+The GARCH forecast is the model's default; `PLAIN` switches it off, which leaves the market factor with the
+exponentially weighted variance of every other factor, the model these tests compare with.
+
 They run on simulated markets (`factorlab.risk.simulate_factor_panel(market_garch=...)`) in which the variance of
 the market factor follows a GARCH process apart from the other factors, and its path is known: the forecasts
 can be compared with the variance each return was drawn with. Thresholds were chosen to hold for any random
@@ -24,6 +27,7 @@ from factorlab.risk import (
 SEED = 11
 STYLES = ["style0", "style1", "style2"]
 MODEL = dict(style_factors=STYLES, industry_col="industry", weight_col="mkt_cap")
+PLAIN = dict(market_vol=None)      # the market factor keeps the model's own variance
 GARCH = (0.12, 0.84)               # the market factor's variance: persistence 0.96, a half-life of 17 bars
 N_DATES, FIRST = 1300, 500         # forecasts are compared with the truth from bar FIRST
 
@@ -41,12 +45,13 @@ def market():
 
 @pytest.fixture(scope="module")
 def plain(market):
-    return _fit(market[0])
+    return _fit(market[0], **PLAIN)
 
 
 @pytest.fixture(scope="module")
 def garch(market):
-    return _fit(market[0], market_vol="garch")
+    """The model as it comes: the GARCH forecast is the default."""
+    return _fit(market[0])
 
 
 @pytest.fixture(scope="module")
@@ -57,7 +62,7 @@ def month(market):
 @pytest.fixture(scope="module")
 def uncorrected(market):
     """The model without the correction for the sampling error of the estimated factor returns."""
-    return _fit(market[0], bias_correction=False)
+    return _fit(market[0], bias_correction=False, **PLAIN)
 
 
 def _stack(model, dates):
@@ -321,7 +326,7 @@ def test_other_settings_and_longer_panels(market, garch):
 
     # Newey-West lags, no regime adjustment, no eigenfactor adjustment: the scaling is the same
     options = dict(nw_lags=2, regime_half_life=None, eigen_adjust=False)
-    a, b = _fit(panel, **options), _fit(panel, market_vol="gjr", **options)
+    a, b = _fit(panel, **PLAIN, **options), _fit(panel, market_vol="gjr", **options)
     dates = a.dates_[[700, 1000, 1299]]
     A, B = _stack(a, dates), _stack(b, dates)
     sens_a, resid_a = _split(A)
@@ -332,7 +337,7 @@ def test_other_settings_and_longer_panels(market, garch):
     # the serial-correlation adjustment the model makes for the market factor's variance carries over to the forecast
     # (without the sampling-error correction, which is a difference and not a ratio)
     raw = dict(regime_half_life=None, eigen_adjust=False, bias_correction=False)
-    serial = _stack(_fit(panel, nw_lags=2, **raw), dates)[:, 0, 0] / _stack(_fit(panel, **raw), dates)[:, 0, 0]
+    serial = _stack(_fit(panel, nw_lags=2, **PLAIN, **raw), dates)[:, 0, 0] / _stack(_fit(panel, **PLAIN, **raw), dates)[:, 0, 0]
     own = _stack(_fit(panel, market_vol="gjr", nw_lags=2, **raw), dates)[:, 0, 0] / _stack(_fit(panel, market_vol="gjr", **raw), dates)[:, 0, 0]
     assert np.allclose(own, serial, rtol=1e-8) and np.abs(serial - 1.0).max() > 0.01
 
@@ -347,7 +352,41 @@ def test_invalid_settings():
     with pytest.raises(ValueError, match="horizon"):
         FactorRiskModel(**MODEL, market_vol="garch", horizon=0)
     with pytest.raises(ValueError, match="horizon"):
-        FactorRiskModel(**MODEL, horizon=21)
-    model = FactorRiskModel(**MODEL, market_vol="garch", horizon=21)
-    assert model.market_vol == "garch" and model.horizon == 21
-    assert FactorRiskModel(**MODEL).market_vol is None and FactorRiskModel(**MODEL).horizon == 1
+        FactorRiskModel(**MODEL, **PLAIN, horizon=21)
+    with pytest.raises(ValueError, match="horizon"):
+        FactorRiskModel(**MODEL, market_factor=False, horizon=21)
+    model = FactorRiskModel(**MODEL, market_vol="gjr", horizon=21)
+    assert model.market_vol == "gjr" and model.horizon == 21
+
+
+def test_the_garch_forecast_is_the_default(market, plain, garch):
+    """
+    `market_vol="auto"`: a GARCH forecast for a model with a market factor, nothing for a model without one,
+    and the model's own variance for as long as the history is too short for a first estimate.
+    """
+    panel = market[0]
+    assert FactorRiskModel(**MODEL).market_vol == "garch" and FactorRiskModel(**MODEL).horizon == 1
+    assert FactorRiskModel(**MODEL, market_vol="auto").market_vol == "garch"
+    assert FactorRiskModel(**MODEL, horizon=21).market_vol == "garch"
+    assert FactorRiskModel(**MODEL, market_vol=None).market_vol is None
+    explicit = _fit(panel, market_vol="garch")
+    dates = garch.dates_[[300, 700, 1299]]
+    assert np.array_equal(_stack(garch, dates), _stack(explicit, dates))
+    assert garch.market_vol_.parameters_.equals(explicit.market_vol_.parameters_)
+
+    # no market factor: nothing to forecast, and no column for it among the multipliers
+    bare = FactorRiskModel(**MODEL, market_factor=False)
+    assert bare.market_vol is None
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        bare.fit(panel)
+    assert bare.market_vol_ is None and list(bare.regime_multiplier_.columns) == ["factor", "specific"]
+    assert "market" not in bare.factors_
+
+    # 200 days hold no GARCH estimate (the first needs 252 returns): the forecasts are those of the model's own variance
+    first = panel[panel.index.get_level_values("date") <= garch.dates_[199]]
+    young, own = _fit(first), _fit(first, **PLAIN)
+    assert young.market_vol == "garch" and len(young.market_vol_.parameters_) == 0
+    scored = young.dates_[young.dates_ >= young.first_date()]
+    assert len(scored) > 50 and np.array_equal(_stack(young, scored[::10]), _stack(own, scored[::10]))
+    assert np.array_equal(young.regime_multiplier_["market"].to_numpy(), young.regime_multiplier_["factor"].to_numpy())

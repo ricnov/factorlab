@@ -43,7 +43,7 @@ def run(example):
 # ------------------------------------------------------------------------------------------------ the offline run
 def test_scorecard_has_every_model_period_and_test(example, run):
     card = run["scorecard"]
-    models = [f"factor model, regime {h:g}d" for h in example.HALF_LIVES] + [example.GARCH_MARKET] + list(example.ROLLING)
+    models = [f"factor model, regime {h:g}d" for h in example.HALF_LIVES] + [example.OWN_MARKET] + list(example.ROLLING)
     assert list(card.index.get_level_values("model").unique()) == models
     periods = set(card.index.get_level_values("period"))
     assert {"all", "calm", "shock", "after"} <= periods
@@ -125,28 +125,29 @@ def test_use4_tests_are_run_and_printed(example, run):
     short = tests["short_history"]
     assert short.loc["all", "n_obs"] == specific.loc["all", "n_obs"] == short.drop(index="all")["n_obs"].sum()
     betas = tests["betas"]
-    assert list(betas.index) == ["factor model", example.GARCH_MARKET, "historical, 120 days"] and (betas["n_dates"] == 2).all()
+    assert list(betas.index) == ["factor model", example.OWN_MARKET, "historical, 120 days"] and (betas["n_dates"] == 2).all()
     assert betas.loc["historical, 120 days", "predicted_spread"] > 1.3 * betas.loc["factor model", "predicted_spread"]
     for text in ("4. Tests of the USE4 notes", "MRAD by test portfolio", "optimized on random alphas", "pure factor portfolio",
-                 "Specific risk by decile", "Predicted against realised betas", "market, GARCH", "GARCH of the market factor"):
+                 "Specific risk by decile", "Predicted against realised betas", "market, own var.", "GARCH of the market factor"):
         assert text in run["printed"]
 
 
-def test_market_factor_with_a_garch_forecast_is_scored_beside_the_default(example, run):
-    # The market factor has its own forecast from its 252nd return, so the last 47 of the 179 forecast dates.
+def test_default_model_is_scored_beside_the_one_without_the_market_forecast(example, run):
+    # The default model gives the market factor a GARCH forecast from its 252nd return, so on the last 47 of the
+    # 179 forecast dates. `OWN_MARKET` is the same model with the market factor's own variance throughout.
     card, tests = run["scorecard"], run["use4_tests"]
     whole = card.xs("all", level="period")
-    default, own = whole.xs("factor model, regime 21d", level="model"), whole.xs(example.GARCH_MARKET, level="model")
+    default, own = whole.xs("factor model, regime 21d", level="model"), whole.xs(example.OWN_MARKET, level="model")
     assert np.isfinite(own["bias"].to_numpy(dtype=float)).all()
     # the same model but for the market factor's variance: a market-neutral test does not see the difference
     assert own.loc["random_long_short", "bias"] == pytest.approx(default.loc["random_long_short", "bias"], abs=0.01)
     assert own.loc["cap_weight", "bias"] != default.loc["cap_weight", "bias"]
     assert own.loc["cap_weight", "bias"] == pytest.approx(default.loc["cap_weight", "bias"], abs=0.15)
-    factors, with_garch = tests["factors"], tests["factors_garch"]
-    assert list(with_garch.index) == list(factors.index)
+    factors, without = tests["factors"], tests["factors_own"]
+    assert list(without.index) == list(factors.index)
     others = [name for name in factors.index if name != "market"]
-    assert with_garch.loc["market", "bias"] != factors.loc["market", "bias"]
-    assert np.allclose(with_garch.loc[others, "bias"], factors.loc[others, "bias"], atol=0.02)
+    assert without.loc["market", "bias"] != factors.loc["market", "bias"]
+    assert np.allclose(without.loc[others, "bias"], factors.loc[others, "bias"], atol=0.02)
     estimates = tests["garch_parameters"]
     assert len(estimates) == 3 and list(estimates["n_obs"]) == [252, 273, 294]
     assert (estimates["persistence"] < 1.0).all() and (estimates["long_run_variance"] > 0.0).all()
@@ -155,10 +156,11 @@ def test_market_factor_with_a_garch_forecast_is_scored_beside_the_default(exampl
     with contextlib.redirect_stdout(printed):
         out = example.main(OFFLINE + ["--horizon", "5", "--skip-backtest", "--skip-use4"])
     monthly = out["scorecard"].xs("all", level="period")
-    assert np.isfinite(monthly.xs(example.GARCH_MARKET, level="model")["bias"].to_numpy(dtype=float)).all()
-    # and the scorecard can leave the model out
+    for name in ("factor model, regime 21d", example.OWN_MARKET):
+        assert np.isfinite(monthly.xs(name, level="model")["bias"].to_numpy(dtype=float)).all()
+    # and the scorecard can leave the comparison out
     panel, styles, periods = example.simulated_panel(300, 30, 2, 120)
-    plain = example.scorecard(panel, styles, periods, window=120, half_lives=(21.0,), rolling={}, market_vol=None)
+    plain = example.scorecard(panel, styles, periods, window=120, half_lives=(21.0,), rolling={}, own_market=False)
     assert list(plain.index.get_level_values("model").unique()) == ["factor model, regime 21d"]
 
 
@@ -221,7 +223,7 @@ def test_parameter_sets_are_tested_against_the_defaults(example):
     from factorlab.risk import FactorRiskModel, compare_risk_models
 
     panel, styles, periods = example.simulated_panel(300, 30, 2, 120)
-    sets = {"GARCH market": {"market_vol": "garch"}, "lags": {"nw_lags": 2, "corr_nw_lags": 1, "specific_nw_lags": 0}}
+    sets = {"own market variance": {"market_vol": None}, "lags": {"nw_lags": 2, "corr_nw_lags": 1, "specific_nw_lags": 0}}
     result = example.parameter_sets(panel, styles, periods, ["shock"], sets=sets, horizons=(1, 5), window=120,
                                     n_random=20, n_optimized=10)
     assert result.index.names == ["horizon", "model", "period", "test"]
@@ -248,23 +250,25 @@ def test_parameter_sets_are_tested_against_the_defaults(example):
     assert set(serial["group"]) == {"market", "industry", "style", "specific"}
     assert serial["multiple"].between(0.3, 1.7).all()
 
-    # the same as fitting the models and comparing them in one call; the GARCH forecast is made for the horizon
+    # the same as fitting the models and comparing them in one call; the GARCH forecast of the market factor, which
+    # every set has that does not switch it off, is made for the horizon
     wide = example.wide_inputs(panel, 120)
     dates = wide["returns"].index
     settings = example.factor_settings(panel, styles)
-    models = {example.DEFAULTS: FactorRiskModel(**settings).fit(panel),
-              "GARCH market": FactorRiskModel(**settings, market_vol="garch", horizon=5).fit(panel),
-              "lags": FactorRiskModel(**settings, **sets["lags"]).fit(panel)}
+    models = {example.DEFAULTS: FactorRiskModel(**settings, horizon=5).fit(panel),
+              "own market variance": FactorRiskModel(**settings, market_vol=None).fit(panel),
+              "lags": FactorRiskModel(**settings, horizon=5, **sets["lags"]).fit(panel)}
     direct = compare_risk_models(models, wide["returns"], baseline=example.DEFAULTS, start=dates[120], end=dates[-6], step=1,
                                  horizon=5, universe=wide["eligible"], caps=wide["caps"], n_random=20, n_optimized=10,
                                  eigenfactors=False, periods=example.calm_and_stress(periods, ["shock"], dates, 5))
     pd.testing.assert_frame_equal(result.xs(5, level="horizon"), direct, check_exact=False, rtol=1e-9)
     pd.testing.assert_frame_equal(precision.xs(5, level="horizon"), direct.attrs["precision"], check_exact=False, rtol=1e-9)
-    # lags change the forecasts of the model, a GARCH market factor the index and not the long-short portfolios
+    # lags change the forecasts of the model, the market factor's forecast the index and not the long-short portfolios
     lagged = result.loc[(1, "lags", "all")]
     assert lagged.loc["cap_weight", "qlike_diff"] != 0.0
-    garch = result.loc[(1, "GARCH market", "all")]
-    assert abs(garch.loc["random_long_short", "qlike_diff"]) < 0.2 * abs(garch.loc["cap_weight", "qlike_diff"])
+    own = result.loc[(1, "own market variance", "all")]
+    assert own.loc["cap_weight", "qlike_diff"] != 0.0
+    assert abs(own.loc["random_long_short", "qlike_diff"]) < 0.2 * abs(own.loc["cap_weight", "qlike_diff"])
 
     with pytest.raises(ValueError, match="name of the baseline"):
         example.parameter_sets(panel, styles, periods, ["shock"], sets={example.DEFAULTS: {}}, window=120)
