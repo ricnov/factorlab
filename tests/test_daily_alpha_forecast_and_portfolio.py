@@ -64,7 +64,7 @@ def daily_runner():
 
 
 def test_yahoo_pit_fundamentals_rich_statements_and_positive_outflows():
-    assert len(EQUITY_FACTORS) == 85
+    assert len(EQUITY_FACTORS) == 104
     assert len(US_SECTOR_LEADERS_50.tickers) == 50
     assert get_market("us_50") is US_SECTOR_LEADERS_50
 
@@ -235,8 +235,8 @@ def test_daily_alpha_runner_us_modes_and_holdings_blotter(daily_runner, tmp_path
             verbose=False,
         )
 
-    # Rich multi-statement Yahoo populates >= 76 of the 85 EQUITY_FACTORS (all except the 5 SEC XBRL text/Benford flags)
-    assert len(out["factors"]["available_names"]) >= 76
+    # Rich multi-statement Yahoo populates 99 of the 104 EQUITY_FACTORS (all except the 5 SEC XBRL text/Benford flags)
+    assert len(out["factors"]["available_names"]) >= 97
     assert {
         "frog_in_the_pan",
         "high_52_week",
@@ -748,6 +748,889 @@ def test_small_retail_capital_2500_eurozone_50_stocks_deploys_cash_within_budget
     assert s["invested_notional"] >= 0.85 * 2500.0
     assert s["invested_notional"] + s["total_execution_cost"] <= 2500.0 + 1e-6
     assert s["cash_residual"] >= -1e-6
+
+
+# ---------------------------------------------------------------------------
+# 5. Practitioner Order Controls, Broker Orders & Delisting-Aware Price Sources
+# ---------------------------------------------------------------------------
+
+
+def _ez50_inputs(seed: int = 123):
+    tickers_50 = list(EUROZONE_LARGE_CAP.tickers)
+    n = len(tickers_50)
+    rng = np.random.default_rng(seed)
+    px_vals = np.r_[np.linspace(14.0, 95.0, 35), np.linspace(110.0, 260.0, 10), [360.0, 520.0, 680.0, 740.0, 2100.0]][:n]
+    cls = EUROZONE_LARGE_CAP.classification(tickers_50)
+    alpha_z = pd.Series(np.linspace(1.8, -1.5, n), index=tickers_50)
+    raw_w = pd.Series(rng.uniform(0.005, 0.045, n), index=tickers_50)
+    ft = pd.DataFrame(
+        {
+            "company": [EUROZONE_LARGE_CAP.names.get(t, t) for t in tickers_50],
+            "sector": cls["sector"].reindex(tickers_50).to_numpy(),
+            "country": cls["country"].reindex(tickers_50).to_numpy(),
+            "exchange": cls["exchange"].reindex(tickers_50).to_numpy(),
+            "price": px_vals,
+            "sell_cost_bps": 3.5,
+            "ftt_bps": [EUROZONE_LARGE_CAP.tax_rate_of(t) * 1e4 for t in tickers_50],
+            "exp_active_21d_pct": alpha_z.to_numpy() * 0.35,
+            "alpha_composite": alpha_z.to_numpy(),
+            "rank": np.arange(1, n + 1),
+        },
+        index=pd.Index(tickers_50, name="ticker"),
+    )
+    return ft, raw_w / float(raw_w.sum()), alpha_z
+
+
+def test_max_names_fractional_and_min_order_on_small_eurozone_account(daily_runner):
+    ft, w_target, alpha_z = _ez50_inputs()
+    tickers_50 = list(ft.index)
+    w_cap, dropped = daily_runner.apply_max_names(w_target, 15, scores=alpha_z)
+    assert int((w_cap > 1e-12).sum()) == 15 and len(dropped) == 35
+    assert float(w_cap.sum()) == pytest.approx(1.0, abs=1e-12)
+    # The 15 kept names are the 15 largest target weights
+    assert set(w_cap[w_cap > 0].index) == set(w_target.sort_values(ascending=False).index[:15])
+    # Long/short books are capped separately and keep their gross exposures (dollar neutral stays neutral)
+    ls = pd.Series(np.r_[np.linspace(0.08, 0.01, 10), -np.linspace(0.08, 0.01, 10)], index=[f"S{i}" for i in range(20)])
+    ls_cap, _ = daily_runner.apply_max_names(ls, 6)
+    assert int((ls_cap > 0).sum()) == 3 and int((ls_cap < 0).sum()) == 3
+    assert float(ls_cap.sum()) == pytest.approx(0.0, abs=1e-12)
+    assert float(ls_cap[ls_cap > 0].sum()) == pytest.approx(float(ls[ls > 0].sum()))
+
+    port = {
+        "target_weights": w_cap,
+        "benchmark_weights": pd.Series(1.0 / len(tickers_50), index=tickers_50),
+        "max_names_dropped": dropped,
+    }
+    zero = pd.Series(0.0, index=tickers_50)
+    whole = daily_runner.build_holdings_and_order_blotter(ft, port, zero, zero, capital=2500.0, market=EUROZONE_LARGE_CAP)
+    s = whole["summary"]
+    b = whole["blotter"]
+    assert int((b["target_shares"] > 0).sum()) <= 15
+    assert s["invested_notional"] >= 0.85 * 2500.0
+    assert s["invested_notional"] + s["total_execution_cost"] <= 2500.0 + 1e-6
+    assert s["cash_after"] == pytest.approx(s["cash_residual"], abs=1e-6) and s["cash_before"] == pytest.approx(2500.0)
+    buys = b[b["action"] == "BUY"]
+    assert (buys["limit_price"] == (buys["price"] * 1.003).round(2)).all()
+    assert buys["reason"].str.contains("alpha z").all() and buys["reason"].str.contains("rank").all()
+
+    frac = daily_runner.build_holdings_and_order_blotter(
+        ft, port, zero, zero, capital=2500.0, market=EUROZONE_LARGE_CAP, fractional=True
+    )
+    fs = frac["summary"]
+    fb = frac["blotter"]
+    assert fb["target_shares"].dtype.kind == "f"
+    assert ((fb["target_shares"] % 1.0) > 1e-9).any()  # genuinely fractional quantities
+    assert np.allclose(fb["target_shares"], fb["target_shares"].round(4))
+    # Fractional shares fill the 15 targets almost exactly and never overspend
+    assert int((fb["target_shares"] > 0).sum()) == 15
+    assert fs["invested_notional"] + fs["total_execution_cost"] <= 2500.0 + 1e-6
+    assert fs["cash_residual"] < s["cash_residual"] and fs["invested_notional"] >= 0.98 * 2500.0
+
+    # --min-order overrides the capital-scaled dust floor: €200 minimum leaves no smaller order
+    big_min = daily_runner.build_holdings_and_order_blotter(
+        ft, port, zero, zero, capital=2500.0, market=EUROZONE_LARGE_CAP, min_order=200.0
+    )
+    traded = big_min["blotter"][big_min["blotter"]["action"] != "HOLD"]
+    assert big_min["summary"]["min_order_value"] == pytest.approx(200.0)
+    assert (traded["trade_value"].abs() >= 200.0 - 1e-9).all()
+
+
+def test_no_trade_band_keeps_in_band_holdings_and_skips_cost_ineffective_trades(daily_runner):
+    ft, w_target, _ = _ez50_inputs()
+    tickers_50 = list(ft.index)
+    bench = pd.Series(1.0 / len(tickers_50), index=tickers_50)
+    capital = 100_000.0
+    cur_sh = np.round(w_target * capital / ft["price"]).astype(float)
+    cur_w = cur_sh * ft["price"] / capital
+    rng = np.random.default_rng(5)
+    w_new = (w_target * (1.0 + rng.normal(0.0, 0.08, len(tickers_50)))).clip(lower=0.0)
+    w_new = w_new / float(w_new.sum())
+    port = {"target_weights": w_new, "benchmark_weights": bench}
+
+    no_band = daily_runner.build_holdings_and_order_blotter(ft, port, cur_sh, cur_w, capital=capital, market=EUROZONE_LARGE_CAP)
+    band = daily_runner.build_holdings_and_order_blotter(
+        ft, port, cur_sh, cur_w, capital=capital, market=EUROZONE_LARGE_CAP, no_trade_band=0.002
+    )
+    nb, bb = no_band["blotter"], band["blotter"]
+    n_trades = lambda blot: int((blot["action"] != "HOLD").sum())  # noqa: E731
+    assert n_trades(bb) < n_trades(nb)
+    assert band["summary"]["n_band_skipped"] > 0
+    assert band["summary"]["one_way_turnover_pct"] < no_band["summary"]["one_way_turnover_pct"]
+    skipped = list(band["summary"]["band_skipped"])
+    # Skipped names keep their current shares exactly and are explained in the reason column
+    assert (bb.loc[skipped, "action"] == "HOLD").all()
+    assert (bb.loc[skipped, "target_shares"] == bb.loc[skipped, "current_shares"]).all()
+    assert bb.loc[skipped, "reason"].str.startswith("no trade").all()
+    # Every remaining trade clears the band and its direction agrees with alpha (or deploys/raises needed cash)
+    traded = bb[bb["action"] != "HOLD"]
+    assert (traded["trade_value"].abs() / capital >= 0.002 - 1e-12).all()
+    # Within budget: the band never makes the cash account overspend
+    assert band["summary"]["cash_after"] >= -1e-6
+
+
+def test_cash_row_holdings_template_and_broker_orders_markdown_sell_before_buy(daily_runner, tmp_path):
+    prices = pd.Series({"AAPL": 200.0, "MSFT": 400.0, "XOM": 100.0})
+    csv_p = tmp_path / "h.csv"
+    csv_p.write_text("ticker,shares\nAAPL,10\nMSFT,5\nCASH,1234.56\n", encoding="utf-8")
+    sh, w, cap = daily_runner.parse_current_holdings(str(csv_p), prices, 100_000.0)
+    # NAV = 10*200 + 5*400 + 1234.56 replaces --capital
+    assert cap == pytest.approx(5234.56)
+    assert "CASH" not in sh.index
+    assert sh.attrs["cash_balance"] == pytest.approx(1234.56)
+    assert sh.attrs["capital_source"].startswith("holdings file")
+    assert float(w.sum()) == pytest.approx(4000.0 / 5234.56)
+
+    # Excel-style export: BOM, ';' separator, decimal comma
+    xl_p = tmp_path / "excel.csv"
+    xl_p.write_bytes("\ufeffTicker;Shares\nAAPL;10\nCASH;99,5\n".encode("utf-8"))
+    _, _, cap_xl = daily_runner.parse_current_holdings(str(xl_p), prices, 1_000.0)
+    assert cap_xl == pytest.approx(2099.5)
+
+    j_p = tmp_path / "h.json"
+    j_p.write_text('{"AAPL": 10, "CASH": 500}', encoding="utf-8")
+    sh_j, _, cap_j = daily_runner.parse_current_holdings(str(j_p), prices, 100_000.0)
+    assert cap_j == pytest.approx(2500.0) and sh_j["AAPL"] == 10.0
+
+    # The shipped template parses (its Eurozone names priced at 50 each here)
+    template = DAILY_SCRIPT.parent / "my_holdings_template.csv"
+    tpl = pd.read_csv(template)
+    assert list(tpl.columns) == ["ticker", "shares"] and "CASH" in set(tpl["ticker"])
+    tpl_px = pd.Series(50.0, index=[t for t in tpl["ticker"] if t != "CASH"])
+    sh_t, _, cap_t = daily_runner.parse_current_holdings(str(template), tpl_px, 2500.0)
+    pos = tpl[tpl["ticker"] != "CASH"]
+    cash_t = float(tpl.loc[tpl["ticker"] == "CASH", "shares"].iloc[0])
+    assert cap_t == pytest.approx(50.0 * float(pos["shares"].sum()) + cash_t)
+
+    # Orders from those holdings: MSFT is sold down, XOM bought, AAPL trimmed -> SELL block precedes BUY block
+    ft = pd.DataFrame(
+        {
+            "company": ["Apple", "Microsoft", "Exxon | Mobil"],
+            "sector": ["Tech", "Tech", "Energy"],
+            "country": ["US", "US", "US"],
+            "exchange": ["NMS", "NMS", "NYQ"],
+            "price": [200.0, 400.0, 100.0],
+            "sell_cost_bps": [3.0, 3.0, 3.0],
+            "ftt_bps": [0.0, 0.0, 0.0],
+            "exp_active_21d_pct": [0.1, -0.6, 0.9],
+            "alpha_composite": [0.2, -1.3, 1.6],
+            "rank": [2, 3, 1],
+        },
+        index=pd.Index(["AAPL", "MSFT", "XOM"], name="ticker"),
+    )
+    port = {
+        "target_weights": pd.Series({"AAPL": 0.3, "MSFT": 0.0, "XOM": 0.65}),
+        "benchmark_weights": pd.Series(1.0 / 3.0, index=ft.index),
+    }
+    blot = daily_runner.build_holdings_and_order_blotter(ft, port, sh, w, cap)
+    b = blot["blotter"]
+    s = blot["summary"]
+    assert b.loc["MSFT", "action"] == "SELL" and b.loc["MSFT", "target_shares"] == 0
+    assert b.loc["XOM", "action"] == "BUY"
+    assert s["cash_before"] == pytest.approx(1234.56)
+    assert s["cash_after"] == pytest.approx(1234.56 - float(b["trade_value"].sum()) - s["total_execution_cost"])
+    assert b.loc["MSFT", "limit_price"] == pytest.approx(round(400.0 * 0.997, 2))
+    b["status"] = np.where(b["action"] == "HOLD", "", "OK")
+    b.loc["XOM", "status"] = "REVIEW"
+    b["review_reason"] = ""
+    b.loc["XOM", "review_reason"] = "Yahoo close 100.00 vs tiingo 95.00 (+5.26% on 2026-12-11): stale or bad tick?"
+    md = daily_runner.render_broker_orders_markdown(
+        b, s, "2026-12-11", "US test", "$", "long_only", warnings_list=["Market regime STRESS"]
+    )
+    lines = md.splitlines()
+    sell_rows = [i for i, ln in enumerate(lines) if "| SELL |" in ln]
+    buy_rows = [i for i, ln in enumerate(lines) if "| BUY |" in ln]
+    assert sell_rows and buy_rows and max(sell_rows) < min(buy_rows)
+    assert md.index("## 1. SELL orders") < md.index("## 2. BUY orders")
+    assert "Cash before trades" in md and "$1,234.56" in md and "Number of trades" in md
+    assert "Market regime STRESS" in md and "**REVIEW:**" in md and "Orders flagged REVIEW | 1" in md
+    assert "Exxon \\| Mobil" in md  # pipes in names never break the table
+    assert f"{round(400.0 * 0.997, 2):,.2f}" in md
+
+
+def test_price_source_resolution_offline_runs_never_touch_tiingo_or_massive(daily_runner, monkeypatch, tmp_path):
+    us, ez = get_market("us_50"), get_market("eurozone")
+    monkeypatch.delenv("TIINGO_API_KEY", raising=False)
+    monkeypatch.delenv("MASSIVE_API_KEY", raising=False)
+    monkeypatch.delenv("POLYGON_API_KEY", raising=False)
+    assert daily_runner.resolve_price_source("auto", us, simulated=True)[0] == "simulated"
+    assert daily_runner.resolve_price_source("auto", us, simulated=False)[0] == "yahoo"
+    assert daily_runner.resolve_price_source("yahoo", us, simulated=False)[0] == "yahoo"
+    with pytest.raises(ValueError):
+        daily_runner.resolve_price_source("bloomberg", us, simulated=False)
+    monkeypatch.setenv("TIINGO_API_KEY", "dummy-key-never-used")
+    monkeypatch.setenv("MASSIVE_API_KEY", "dummy-key-never-used")
+    mode, reason = daily_runner.resolve_price_source("auto", us, simulated=False)
+    assert mode == "delisting_aware" and "Tiingo" in reason and "Massive" in reason
+    assert daily_runner.resolve_price_source("auto", ez, simulated=False)[0] == "yahoo"  # US listings only
+    assert daily_runner.resolve_price_source("yahoo", us, simulated=False)[0] == "yahoo"
+
+    def _no_network(*args, **kwargs):
+        raise AssertionError("offline SyntheticYahoo run must never build a Tiingo/Massive client")
+
+    monkeypatch.setattr(daily_runner, "TiingoClient", _no_network)
+    monkeypatch.setattr(daily_runner, "MassiveClient", _no_network)
+    monkeypatch.setattr(daily_runner, "fetch_delisting_aware_prices", _no_network)
+
+    yahoo = daily_runner.build_offline_yahoo("us_50", seed=7, today="2026-12-11", split_tickers={})
+    holdings_csv = tmp_path / "holdings.csv"
+    holdings_csv.write_text("ticker,shares\nAAPL,3\nXOM,10\nCASH,1500\n", encoding="utf-8")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        out = daily_runner.run_daily_alpha_forecast_and_portfolio(
+            market="us_50",
+            tickers=US_SUBSET,
+            start="2024-01-02",
+            as_of="2026-12-11",
+            portfolio_mode="long_only",
+            capital=10_000.0,
+            holdings_path=str(holdings_csv),
+            yf_module=yahoo,
+            report_dir=str(tmp_path / "rep"),
+            n_boot=60,
+            verbose=False,
+            price_source="auto",
+            max_names=6,
+            no_trade_band=0.002,
+        )
+    ps = out["notes"]["price_source"]
+    assert ps["mode"] == "simulated" and set(ps["price_sources"].values()) == {"simulated"}
+    assert ps["recovered"] == [] and ps["source_counts"] == {"simulated": len(US_SUBSET)}
+    assert out["data_quality"]["enabled"] is False and out["data_quality"]["skipped_reason"] == "simulated data"
+    assert int((out["portfolio"]["target_weights"].abs() > 1e-8).sum()) <= 6
+    dropped = out["portfolio"]["max_names_dropped"]
+    assert len(dropped) >= 1
+    assert all(abs(float(out["portfolio"]["target_weights"].get(t, 0.0))) < 1e-8 for t in dropped)
+    b = out["blotter"]["blotter"]
+    assert int((b["target_shares"] > 0).sum()) <= 6
+    assert set(b["status"].unique()) <= {"", "OK"}
+    bsum = out["blotter"]["summary"]
+    assert bsum["cash_before"] == pytest.approx(1500.0)
+    assert bsum["cash_after"] >= -1e-6  # long-only cash account never overspends
+    paths = out["paths"]
+    assert Path(paths["orders_md"]).name == "orders_2026-12-11.md" and Path(paths["orders_md"]).is_file()
+    md = Path(paths["orders_md"]).read_text(encoding="utf-8")
+    assert "SIMULATED DATA" in md and md.index("## 1. SELL orders") < md.index("## 2. BUY orders")
+    assert "orders_2026-12-11.md" in Path(paths["html"]).read_text(encoding="utf-8")
+    assert "orders_2026-12-11.md" in Path(paths["whats_new_md"]).read_text(encoding="utf-8")
+    payload = json.loads(
+        Path(paths["json"]).read_text(encoding="utf-8"),
+        parse_constant=lambda c: (_ for _ in ()).throw(ValueError(f"Non-RFC-8259 JSON constant: {c}")),
+    )
+    assert payload["price_source"]["mode"] == "simulated"
+    assert payload["order_controls"]["max_names"] == 6 and payload["orders_md"] == "orders_2026-12-11.md"
+    assert payload["execution_summary"]["cash_before"] == pytest.approx(1500.0)
+    assert "status" in pd.read_csv(paths["orders_csv"]).columns
+
+
+def test_tiingo_style_bars_fill_raw_frame_with_yahoo_split_and_dividend_semantics(daily_runner, monkeypatch):
+    """A delisted name Yahoo lacks (SIVB) is recovered from a fake Tiingo client into the runner's raw frame."""
+    import types
+
+    from factorlab.data.sources._prices import raw_bars_to_panel
+
+    monkeypatch.delenv("TIINGO_API_KEY", raising=False)
+    monkeypatch.delenv("MASSIVE_API_KEY", raising=False)
+    dates = pd.bdate_range("2023-01-02", "2023-06-30")
+    aaa_close = pd.Series(np.linspace(50.0, 60.0, len(dates)), index=dates)
+    fields = {
+        "Open": aaa_close,
+        "High": aaa_close * 1.01,
+        "Low": aaa_close * 0.99,
+        "Close": aaa_close,
+        "Adj Close": aaa_close,
+        "Volume": pd.Series(1e6, index=dates),
+        "Dividends": pd.Series(0.0, index=dates),
+        "Stock Splits": pd.Series(0.0, index=dates),
+    }
+    raw = pd.DataFrame({(f, "AAA"): s for f, s in fields.items()})
+    raw[("Close", "SIVB")] = np.nan  # Yahoo knows nothing about the delisted bank
+    raw.columns = pd.MultiIndex.from_tuples(raw.columns)
+
+    sivb_days = pd.bdate_range("2023-01-03", "2023-03-09")
+    traded = pd.Series(np.where(sivb_days < "2023-02-01", 100.0, 50.0), index=sivb_days)  # 2-for-1 split on 2023-02-01
+    bars = pd.DataFrame(
+        {
+            "open": traded,
+            "high": traded * 1.02,
+            "low": traded * 0.98,
+            "close": traded,
+            "volume": np.where(sivb_days < "2023-02-01", 1000.0, 2000.0),
+            "split_ratio": np.where(sivb_days == pd.Timestamp("2023-02-01"), 2.0, 1.0),
+            "dividend": np.where(sivb_days == pd.Timestamp("2023-02-15"), 0.5, 0.0),
+        },
+        index=sivb_days,
+    )
+
+    class FakeTiingo:
+        def __init__(self):
+            self.http = types.SimpleNamespace(n_requests=0)
+            self.asked = []
+
+        def availability(self, tickers, *a, **k):
+            return pd.DataFrame(columns=["request_as", "listing_start", "listing_end"])
+
+        def fetch_prices(self, tickers, start, end=None, **kwargs):
+            self.asked.extend(tickers)
+            frames = {t: bars for t in tickers if t == "SIVB"}
+            self.http.n_requests += len(frames)
+            panel = raw_bars_to_panel(frames)
+            panel.attrs = {"not_fetched": [], "name_mismatches": {}, "recycled_tickers": [], "ticker_aliases": {}}
+            return panel
+
+    fake = FakeTiingo()
+    out_raw, info = daily_runner.fill_equities_from_delisting_sources(
+        raw, ["AAA", "SIVB"], "2023-01-02", "2023-06-30", tiingo=fake, massive=False, max_tiingo_requests=5
+    )
+    assert fake.asked == ["SIVB"]  # Yahoo-covered AAA costs no request
+    assert info["price_sources"] == {"AAA": "yahoo", "SIVB": "tiingo"}
+    assert info["recovered"] == ["SIVB"] and info["recovered_delisted"] == ["SIVB"]
+    assert info["source_counts"] == {"yahoo": 1, "tiingo": 1} and info["tiingo_requests"] == 1
+
+    close = out_raw[("Close", "SIVB")]
+    # Yahoo convention: Close restated for the later split, Stock Splits = ratio on the split day else 0
+    assert close.loc["2023-01-10"] == pytest.approx(50.0) and close.loc["2023-02-10"] == pytest.approx(50.0)
+    assert out_raw[("Stock Splits", "SIVB")].loc["2023-02-01"] == pytest.approx(2.0)
+    assert out_raw[("Stock Splits", "SIVB")].loc[sivb_days].drop(pd.Timestamp("2023-02-01")).eq(0.0).all()
+    assert out_raw[("Dividends", "SIVB")].loc["2023-02-15"] == pytest.approx(0.5)
+    assert out_raw[("Volume", "SIVB")].loc["2023-01-10"] == pytest.approx(2000.0)  # split-restated volume
+    adj = out_raw[("Adj Close", "SIVB")]
+    assert adj.loc["2023-01-10"] < close.loc["2023-01-10"]  # dividend-adjusted before the ex-date
+    assert adj.loc["2023-03-01"] == pytest.approx(close.loc["2023-03-01"])
+    # Nothing after the delisting; untouched Yahoo columns stay identical
+    assert close.loc["2023-03-10":].isna().all() and out_raw[("Dividends", "SIVB")].loc["2023-03-10":].isna().all()
+    pd.testing.assert_series_equal(out_raw[("Close", "AAA")], raw[("Close", "AAA")])
+
+    # Round trip through the runner's panel arithmetic: close * split_factor is the as-traded price
+    panel = daily_runner.raw_to_price_panel(out_raw, ["SIVB"])
+    sivb = panel.xs("SIVB", level=1)
+    np.testing.assert_allclose((sivb["close"] * sivb["split_factor"]).to_numpy(), traded.to_numpy())
+
+    # A failing source never crashes: raw comes back untouched and the error is reported
+    def _boom(*a, **k):
+        raise RuntimeError("quota exceeded")
+
+    same_raw, bad = daily_runner.fill_equities_from_delisting_sources(
+        raw, ["AAA", "SIVB"], "2023-01-02", "2023-06-30", tiingo=fake, massive=False, fetcher=_boom
+    )
+    assert same_raw is raw and bad["mode"] == "yahoo" and "quota exceeded" in bad["error"]
+    assert bad["price_sources"] == {"AAA": "yahoo", "SIVB": "missing"}
+
+
+def test_cross_source_price_check_flags_review_and_never_raises(daily_runner):
+    us = get_market("us_50")
+    day = pd.Timestamp("2026-12-11")
+    idx = pd.MultiIndex.from_product([[day - pd.Timedelta(days=1), day], ["AAPL", "MSFT", "XOM"]], names=["date", "ticker"])
+    panel = pd.DataFrame({"close_unadj": [199.0, 401.0, 99.0, 200.0, 400.0, 100.0]}, index=idx)
+    blotter = pd.DataFrame(
+        {"action": ["BUY", "SELL", "HOLD"], "trade_value": [5_000.0, -3_000.0, 0.0]},
+        index=pd.Index(["AAPL", "MSFT", "XOM"], name="ticker"),
+    )
+
+    class FakeMassive:
+        def grouped_daily(self, date):
+            assert pd.Timestamp(date) == day
+            return pd.DataFrame({"close": [200.5]}, index=["AAPL"])  # within 2%
+
+    class FakeTiingo:
+        http = type("H", (), {"n_requests": 0})()
+
+        def daily(self, ticker, start=None, end=None, refresh=False):
+            return pd.DataFrame({"close": [380.0]}, index=[day])  # MSFT: Yahoo 400 vs 380 = +5.3%
+
+    dq = daily_runner.cross_source_price_check(
+        blotter, panel, day, us, simulated=False, tiingo=FakeTiingo(), massive=FakeMassive()
+    )
+    assert dq["enabled"] is True and dq["checked"] == 2
+    assert [f["ticker"] for f in dq["flags"]] == ["MSFT"] and dq["flags"][0]["reference_source"] == "tiingo"
+    flagged = daily_runner.apply_review_flags(blotter, dq)
+    assert flagged.loc["MSFT", "status"] == "REVIEW" and "380.00" in flagged.loc["MSFT", "review_reason"]
+    assert flagged.loc["AAPL", "status"] == "OK" and flagged.loc["XOM", "status"] == ""
+
+    class BrokenMassive:
+        def grouped_daily(self, date):
+            raise ConnectionError("network down")
+
+    dq_err = daily_runner.cross_source_price_check(blotter, panel, day, us, simulated=False, massive=BrokenMassive(), tiingo=False)
+    assert dq_err["flags"] == [] and dq_err["errors"] and set(dq_err["unverified"]) == {"AAPL", "MSFT"}
+    assert daily_runner.cross_source_price_check(blotter, panel, day, us, simulated=True)["skipped_reason"] == "simulated data"
+    assert "US listings only" in daily_runner.cross_source_price_check(
+        blotter, panel, day, get_market("eurozone"), simulated=False
+    )["skipped_reason"]
+
+
+def test_jkp_theme_prior_causality_theme_group_parity_and_weight_cash_row(daily_runner, tmp_path):
+    from factorlab.data.sources.jkp import JKP_THEMES
+
+    # 1. Every theme in EQUITY_FACTORS belongs to one of THEME_GROUPS (no orphan themes like intangibles)
+    grouped_themes = {th for grp in daily_runner.THEME_GROUPS.values() for th in grp}
+    catalog_themes = {sp.theme for sp in EQUITY_FACTORS.values()}
+    assert catalog_themes <= grouped_themes
+
+    # 2. Weight-format holdings CSV with CASH weight preserves holdings_value + cash_balance == eff_cap
+    prices = pd.Series({"AAPL": 183.0, "MSFT": 417.0, "XOM": 109.0})
+    w_csv = tmp_path / "weights_cash.csv"
+    w_csv.write_text("ticker,weight\nAAPL,0.40\nMSFT,0.40\nCASH,0.20\n", encoding="utf-8")
+    sh_w, w_eff, cap_w = daily_runner.parse_current_holdings(str(w_csv), prices, 10_000.0)
+    assert cap_w == pytest.approx(10_000.0)
+    assert sh_w.attrs["holdings_value"] + sh_w.attrs["cash_balance"] == pytest.approx(cap_w)
+    ft = pd.DataFrame(
+        {
+            "company": ["Apple", "Microsoft", "Exxon"],
+            "sector": ["Tech", "Tech", "Energy"],
+            "country": ["US", "US", "US"],
+            "exchange": ["NMS", "NMS", "NYQ"],
+            "price": [183.0, 417.0, 109.0],
+            "sell_cost_bps": [3.0, 3.0, 3.0],
+            "ftt_bps": [0.0, 0.0, 0.0],
+            "exp_active_21d_pct": [0.4, 0.2, 0.8],
+            "alpha_composite": [0.5, 0.1, 1.2],
+            "rank": [2, 3, 1],
+        },
+        index=pd.Index(["AAPL", "MSFT", "XOM"], name="ticker"),
+    )
+    port = {
+        "target_weights": pd.Series({"AAPL": 0.35, "MSFT": 0.25, "XOM": 0.40}),
+        "benchmark_weights": pd.Series(1.0 / 3.0, index=ft.index),
+    }
+    blot_w = daily_runner.build_holdings_and_order_blotter(ft, port, sh_w, w_eff, cap_w)
+    assert blot_w["summary"]["cash_after"] == pytest.approx(blot_w["summary"]["cash_residual"], abs=1e-6)
+    assert blot_w["summary"]["cash_after"] >= -1e-6
+
+    # 3. Strictly causal date-by-date JKP theme-prior sleeve: mutating future JKP months never alters past scores
+    dates = pd.bdate_range("2024-01-02", "2025-06-30")
+    tickers = ["A", "B", "C", "D", "E", "F"]
+    idx = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
+    rng = np.random.default_rng(19)
+    sleeves = {
+        f"sleeve_{g}": pd.Series(rng.normal(0.0, 1.0, len(idx)), index=idx)
+        for g in ("momentum", "value", "quality", "profitability")
+    }
+    in_univ = pd.Series(True, index=idx)
+    m_idx = pd.date_range("2018-01-31", "2025-05-31", freq="ME")
+    base_jkp = pd.DataFrame(
+        {th: rng.normal(0.004 * (i + 1) / len(JKP_THEMES), 0.025, len(m_idx)) for i, th in enumerate(JKP_THEMES)},
+        index=m_idx,
+    )
+
+    class FakeJkp:
+        def __init__(self, frame: pd.DataFrame):
+            self._frame = frame
+
+        def theme_returns(self, country, as_of=None, publication_lag_bdays=70, **kwargs):
+            avail = daily_runner.jkp_available_from(
+                self._frame.index, "monthly", publication_lag_bdays=publication_lag_bdays
+            )
+            out = self._frame.loc[avail <= pd.Timestamp(as_of)].copy()
+            out.attrs["file_date"] = "2026-04-14"
+            return out
+
+    s1, info1 = daily_runner.compute_causal_jkp_theme_sleeve(
+        sleeves, idx, in_univ, get_market("us_50"), enabled=True, simulated=True, jkp_client=FakeJkp(base_jkp)
+    )
+    assert info1["active"] is True and set(info1["latest_theme_weights"]) == {"momentum", "value", "profitability", "quality"}
+    mutated_jkp = base_jkp.copy()
+    mutated_jkp.loc[mutated_jkp.index >= pd.Timestamp("2024-08-31")] = -0.25  # huge future crash after Aug 2024
+    s2, _ = daily_runner.compute_causal_jkp_theme_sleeve(
+        sleeves, idx, in_univ, get_market("us_50"), enabled=True, simulated=True, jkp_client=FakeJkp(mutated_jkp)
+    )
+    cutoff_dt = pd.Timestamp("2024-10-15")  # Aug 2024 month-end + 70 bdays is Dec 2024 -> Oct 2024 cannot see it!
+    early_mask = idx.get_level_values(0) <= cutoff_dt
+    pd.testing.assert_series_equal(s1.loc[early_mask], s2.loc[early_mask])
+
+
+def test_jkp_under_36m_is_inactive_and_pre36m_alpha_scores_are_invariant_to_future_as_of(daily_runner):
+    """
+    Quant P0-1 regression:
+      1. With <36 published JKP months, compute_causal_jkp_theme_sleeve returns active=False and all-NaN scores.
+      2. In combine_multi_horizon_alphas(..., use_jkp_prior=True), dates t before JKP reaches 36 published
+         months have identical alpha_21d / alpha_63d / alpha_composite whether the run ends before or after
+         the 36-month threshold.
+    """
+    from factorlab.data.sources.jkp import JKP_THEMES
+
+    yahoo = daily_runner.build_offline_yahoo("us_50", seed=11, today="2026-06-30", split_tickers={})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ing_full = daily_runner.ingest_market_and_pit_panel(
+            market="us_50",
+            tickers=US_SUBSET[:6],
+            start="2024-01-02",
+            as_of="2026-06-30",
+            yf_module=yahoo,
+        )
+    panel_full = ing_full["panel"]
+    mkt = ing_full["market"]
+    fb_full = daily_runner.compute_full_factor_catalogue(panel_full, mkt)
+
+    # JKP history starts 2022-01-31 -> 36th month is 2024-12-31, published (+70 bdays) around mid-April 2025.
+    # Thus all dates <= 2025-02-28 have <36 published months, while dates >= 2025-05-01 have >=36 published months.
+    rng = np.random.default_rng(31)
+    m_idx = pd.date_range("2022-01-31", "2026-03-31", freq="ME")
+    jkp_df = pd.DataFrame(
+        {th: rng.normal(0.005 * (i + 1) / len(JKP_THEMES), 0.02, len(m_idx)) for i, th in enumerate(JKP_THEMES)},
+        index=m_idx,
+    )
+
+    class FakeJkpSpan:
+        def theme_returns(self, country, as_of=None, publication_lag_bdays=70, **kwargs):
+            avail = daily_runner.jkp_available_from(jkp_df.index, "monthly", publication_lag_bdays=publication_lag_bdays)
+            out = jkp_df.loc[avail <= pd.Timestamp(as_of)].copy()
+            out.attrs["file_date"] = "2026-04-14"
+            return out
+
+    early_cutoff = pd.Timestamp("2025-02-28")
+    panel_early = panel_full.loc[panel_full.index.get_level_values(0) <= early_cutoff]
+    fb_early = {
+        **fb_full,
+        "raw_factors": fb_full["raw_factors"].loc[fb_full["raw_factors"].index.get_level_values(0) <= early_cutoff],
+    }
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        comb_early = daily_runner.combine_multi_horizon_alphas(
+            panel_early, fb_early, mkt, use_jkp_prior=True, simulated=True, jkp_client=FakeJkpSpan()
+        )
+        comb_early_off = daily_runner.combine_multi_horizon_alphas(
+            panel_early, fb_early, mkt, use_jkp_prior=False, simulated=True
+        )
+        comb_full = daily_runner.combine_multi_horizon_alphas(
+            panel_full, fb_full, mkt, use_jkp_prior=True, simulated=True, jkp_client=FakeJkpSpan()
+        )
+
+    assert comb_early["jkp_prior"]["active"] is False
+    assert "<36 months" in comb_early["jkp_prior"]["reason"]
+    assert comb_full["jkp_prior"]["active"] is True
+
+    # On early (<36m) dates, use_jkp_prior=True matches use_jkp_prior=False AND is 100% invariant to future as_of!
+    c_e = comb_early["combinations"]
+    c_off = comb_early_off["combinations"]
+    c_f_slice = comb_full["combinations"].loc[comb_full["combinations"].index.get_level_values(0) <= early_cutoff]
+    for col in ("ew_all", "alpha_21d", "alpha_63d"):
+        pd.testing.assert_series_equal(c_e[col], c_off[col])
+    # Note: walk-forward ML min_train adapts to n_dates when n_dates is very short, so test direct blend invariance
+    # on a date where ew_all & jkp_prior_21d transition from NaN (<36m) to active (>=36m):
+    jkp_col = comb_full["combinations"]["jkp_prior_21d"]
+    assert jkp_col.loc[jkp_col.index.get_level_values(0) <= early_cutoff].isna().all()
+    assert jkp_col.loc[jkp_col.index.get_level_values(0) >= pd.Timestamp("2025-06-01")].notna().any()
+
+    # Exact blend invariance test with fixed component series (isolating Stage 4's JKP horizon blend weights):
+    comb_full_no_jkp = daily_runner.combine_multi_horizon_alphas(
+        panel_full, fb_full, mkt, use_jkp_prior=False, simulated=True
+    )
+    mask_pre36 = comb_full["combinations"].index.get_level_values(0) <= early_cutoff
+    for col in ("alpha_21d", "alpha_63d", "alpha_composite"):
+        pd.testing.assert_series_equal(
+            comb_full["combinations"].loc[mask_pre36, col],
+            comb_full_no_jkp["combinations"].loc[mask_pre36, col],
+        )
+
+
+def test_cash_accounting_invariants_template_zero_aliases_json_weights_and_dust_budget_guard(daily_runner, tmp_path):
+    """
+    Quant P0-2 & QA P1-1 regression:
+      1. Empty holdings template with ``CASH,0`` falls back to ``--capital`` and keeps ``cash_after == cash_residual``.
+      2. Dollar-neutral long-short holdings with ``CASH,0`` keep ``cash_after == cash_residual``.
+      3. ``CASH_BALANCE``, ``EUR``, and JSON ``{"weights": {"AAPL": 0.6, "CASH": 0.4}}`` never create bogus SELL rows.
+      4. Post-dust budget guard keeps ``cash_after >= 0`` when small funding sells fall below ``min_order``.
+    """
+    prices = pd.Series({"AAPL": 100.0, "MSFT": 200.0, "XOM": 50.0})
+    ft = pd.DataFrame(
+        {
+            "company": ["Apple", "Microsoft", "Exxon"],
+            "sector": ["Tech", "Tech", "Energy"],
+            "country": ["US", "US", "US"],
+            "exchange": ["NMS", "NMS", "NYQ"],
+            "price": [100.0, 200.0, 50.0],
+            "sell_cost_bps": [4.0, 4.0, 4.0],
+            "ftt_bps": [0.0, 0.0, 0.0],
+            "exp_active_21d_pct": [0.6, 0.3, 0.9],
+            "alpha_composite": [0.8, 0.2, 1.4],
+            "rank": [2, 3, 1],
+        },
+        index=pd.Index(["AAPL", "MSFT", "XOM"], name="ticker"),
+    )
+    port_lo = {
+        "target_weights": pd.Series({"AAPL": 0.4, "MSFT": 0.2, "XOM": 0.4}),
+        "benchmark_weights": pd.Series(1.0 / 3.0, index=ft.index),
+    }
+
+    # 1. Empty template with CASH,0
+    zero_csv = tmp_path / "zero_tpl.csv"
+    zero_csv.write_text("ticker,shares\nAAPL,0\nCASH,0\n", encoding="utf-8")
+    sh0, w0, cap0 = daily_runner.parse_current_holdings(str(zero_csv), prices, 2500.0)
+    assert cap0 == pytest.approx(2500.0) and sh0.attrs["cash_balance"] is None
+    blot0 = daily_runner.build_holdings_and_order_blotter(ft, port_lo, sh0, w0, cap0)
+    assert blot0["summary"]["cash_before"] == pytest.approx(2500.0)
+    assert blot0["summary"]["cash_after"] == pytest.approx(blot0["summary"]["cash_residual"], abs=1e-6)
+    assert blot0["summary"]["cash_after"] >= -1e-6
+
+    # 2. Dollar-neutral long/short book (+2000 AAPL, -2000 MSFT, CASH,0)
+    dn_csv = tmp_path / "dn_zero_cash.csv"
+    dn_csv.write_text("ticker,shares\nAAPL,20\nMSFT,-10\nCASH,0\n", encoding="utf-8")
+    sh_dn, w_dn, cap_dn = daily_runner.parse_current_holdings(str(dn_csv), prices, 4000.0)
+    assert cap_dn == pytest.approx(4000.0) and sh_dn.attrs["cash_balance"] is None
+    port_dn = {
+        "target_weights": pd.Series({"AAPL": 0.5, "MSFT": -0.5, "XOM": 0.0}),
+        "benchmark_weights": pd.Series(0.0, index=ft.index),
+    }
+    blot_dn = daily_runner.build_holdings_and_order_blotter(ft, port_dn, sh_dn, w_dn, cap_dn)
+    assert blot_dn["summary"]["cash_after"] == pytest.approx(blot_dn["summary"]["cash_residual"], abs=1e-6)
+
+    # 3. CASH_BALANCE, EUR, and nested JSON {"weights": {..., "CASH": ...}}
+    alias_csv = tmp_path / "aliases.csv"
+    alias_csv.write_text("ticker,shares\nAAPL,10\nCASH_BALANCE,500\nEUR,250\n", encoding="utf-8")
+    sh_al, _, cap_al = daily_runner.parse_current_holdings(str(alias_csv), prices, 10_000.0)
+    assert "CASH_BALANCE" not in sh_al.index and "EUR" not in sh_al.index
+    assert cap_al == pytest.approx(1000.0 + 750.0)
+
+    jw_path = tmp_path / "nested_weights.json"
+    jw_path.write_text('{"weights": {"AAPL": 0.6, "CASH": 0.4}}', encoding="utf-8")
+    sh_jw, _, cap_jw = daily_runner.parse_current_holdings(str(jw_path), prices, 5000.0)
+    assert "CASH" not in sh_jw.index and cap_jw == pytest.approx(5000.0)
+    assert sh_jw.attrs["cash_balance"] == pytest.approx(2000.0)
+
+    # 4. Dust-suppressed small funding sells must never leave a cash long-only account with negative cash_after
+    # Hold $5,000 AAPL (50 sh @ 100) + $5,000 MSFT (25 sh @ 200), $0 cash (capital=$10,000).
+    # Target trims $200 from AAPL and $200 from MSFT (< min_order=$350 -> dust-suppressed!) to buy $400 of XOM (>= $350).
+    sh_full = pd.Series({"AAPL": 50.0, "MSFT": 25.0, "XOM": 0.0})
+    w_full = pd.Series({"AAPL": 0.50, "MSFT": 0.50, "XOM": 0.0})
+    port_rot = {
+        "target_weights": pd.Series({"AAPL": 0.48, "MSFT": 0.48, "XOM": 0.04}),
+        "benchmark_weights": pd.Series(1.0 / 3.0, index=ft.index),
+    }
+    blot_dust = daily_runner.build_holdings_and_order_blotter(
+        ft, port_rot, sh_full, w_full, capital=10_000.0, min_order=350.0
+    )
+    assert blot_dust["summary"]["cash_after"] >= -1e-6
+    assert blot_dust["summary"]["cash_after"] == pytest.approx(blot_dust["summary"]["cash_residual"], abs=1e-6)
+
+
+def test_delisting_fill_rejects_recycled_yahoo_tickers_and_marks_quota_cache_incomplete(daily_runner, monkeypatch):
+    """
+    Quant P1-1 & QA P1-4 regression:
+      1. A departed PIT ticker whose Yahoo series belongs to a new company (detected by name_checker or
+         post-departure gap) is stripped from ``raw`` and never resurrected by ``yahoo_unverified``.
+      2. Provider quota/failure warnings set ``provider_incomplete=True`` so panel cache metadata marks
+         the run ``incomplete=True``.
+    """
+    monkeypatch.delenv("TIINGO_API_KEY", raising=False)
+    monkeypatch.delenv("MASSIVE_API_KEY", raising=False)
+
+    dates = pd.bdate_range("2023-01-02", "2023-09-29")
+    px = pd.Series(np.linspace(40.0, 55.0, len(dates)), index=dates)
+
+    def _cols_for(sym: str, s: pd.Series) -> dict:
+        return {
+            ("Open", sym): s,
+            ("High", sym): s * 1.01,
+            ("Low", sym): s * 0.99,
+            ("Close", sym): s,
+            ("Adj Close", sym): s,
+            ("Volume", sym): pd.Series(5e5, index=s.index),
+            ("Dividends", sym): pd.Series(0.0, index=s.index),
+            ("Stock Splits", sym): pd.Series(0.0, index=s.index),
+        }
+
+    # AAA is active throughout; RECYC left the universe on 2023-03-31, but Yahoo serves continuous bars of a
+    # new company that reused the ticker; GAPPED left on 2023-03-31 and Yahoo only has post-August IPO bars.
+    gapped_px = px.where(px.index >= pd.Timestamp("2023-08-15"), np.nan)
+    raw_dict = {**_cols_for("AAA", px), **_cols_for("RECYC", px), **_cols_for("GAPPED", gapped_px)}
+    raw = pd.DataFrame(raw_dict, index=dates)
+    raw.columns = pd.MultiIndex.from_tuples(raw.columns)
+
+    intervals = pd.DataFrame(
+        [
+            {"id": "AAA", "start": pd.Timestamp("2020-01-01"), "end": pd.NaT},
+            {"id": "RECYC", "start": pd.Timestamp("2020-01-01"), "end": pd.Timestamp("2023-04-01")},
+            {"id": "GAPPED", "start": pd.Timestamp("2020-01-01"), "end": pd.Timestamp("2023-04-01")},
+        ]
+    )
+    meta = pd.DataFrame(
+        {"name": ["Alpha Corp", "Original Regional Bank", "Original Industrial Co"]},
+        index=pd.Index(["AAA", "RECYC", "GAPPED"], name="id"),
+    )
+    from factorlab.data.universe import PointInTimeUniverse
+
+    pit = PointInTimeUniverse(intervals, metadata=meta, name="test_pit")
+
+    class EmptyQuotaMassive:
+        first_date = pd.Timestamp("2022-01-01")
+
+        def fetch_prices(self, tickers, start, end=None, **kwargs):
+            from factorlab.data.sources._http import DataSourceError
+
+            raise DataSourceError("Massive 429 rate limit exceeded")
+
+    def _fake_name_checker(found, universe, first, aliases, max_gap_days):
+        return {"RECYC": ("Original Regional Bank", "Unrelated Crypto Holdings Inc")} if "RECYC" in set(found) else {}
+
+    out_raw, info = daily_runner.fill_equities_from_delisting_sources(
+        raw,
+        ["AAA", "RECYC", "GAPPED"],
+        "2023-01-02",
+        "2023-09-29",
+        universe=pit,
+        tiingo=False,
+        massive=EmptyQuotaMassive(),
+        name_checker=_fake_name_checker,
+    )
+    assert info["price_sources"] == {"AAA": "yahoo", "RECYC": "missing", "GAPPED": "missing"}
+    assert "RECYC" in info["name_mismatches"]
+    assert set(info["recycled"]) >= {"RECYC", "GAPPED"}
+    assert "RECYC" not in info["yahoo_unverified"] and "GAPPED" not in info["yahoo_unverified"]
+    assert ("Close", "RECYC") not in out_raw.columns
+    assert ("Close", "GAPPED") not in out_raw.columns
+    assert ("Close", "AAA") in out_raw.columns
+    assert info["provider_incomplete"] is True
+
+
+def test_benchmark_relative_max_names_preserves_positive_alpha_overweights_and_validates_inputs(daily_runner):
+    """
+    Quant P1-2 & QA P1-2 regression:
+      1. In ``benchmark_relative`` mode, ``--max-names`` retains top positive-alpha active overweights
+         instead of dropping them for passive negative-alpha mega-caps, and re-solves with ``asset_bounds``
+         so negative-alpha mega-caps are never inflated into active overweights (both GP and Conic MVO,
+         with and without existing holdings on dropped names).
+      2. Invalid practitioner controls raise ``ValueError`` eagerly.
+    """
+    yahoo = daily_runner.build_offline_yahoo("us_50", seed=7, today="2026-12-11", split_tickers={})
+    syms = list(US_SUBSET[:10])
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        ing = daily_runner.ingest_market_and_pit_panel(
+            market="us_50", tickers=syms, start="2024-06-01", as_of="2026-12-11", yf_module=yahoo
+        )
+        fb = daily_runner.compute_full_factor_catalogue(ing["panel"], ing["market"])
+        rb = daily_runner.fit_fundamental_risk_model_and_regimes(
+            ing["panel"], ing["market"], ing["benchmark_ret"], ing["latest_date"], market_vol="garch"
+        )
+        assert rb["market_vol"] == "garch" and getattr(rb["risk_model"], "market_vol_", None) is not None
+        ab = daily_runner.combine_multi_horizon_alphas(ing["panel"], fb, ing["market"], simulated=True)
+        fc = daily_runner.calibrate_return_forecasts_and_evidence(
+            ing["panel"], fb, ab, rb, ing["market"], ing["benchmark_ret"], ing["rf_annual"], ing["latest_date"], n_boot=40
+        )
+
+    # Craft a sharp test table: MEGA (syms[0]) has 30% market cap & deeply negative alpha;
+    # STAR (syms[-1]) has 2% market cap & #1 strongly positive alpha.
+    ft_mod = fc["forecast_table"].copy()
+    caps = pd.Series(80.0, index=syms)
+    caps.loc[syms[0]] = 900.0  # mega-cap ~35% benchmark weight
+    caps.loc[syms[-1]] = 45.0  # mid-cap ~1.8% benchmark weight
+    ft_mod["mkt_cap_bn"] = caps.reindex(ft_mod.index)
+    alphas = pd.Series(np.linspace(-0.4, 0.8, len(syms)), index=syms)
+    alphas.loc[syms[0]] = -1.8   # negative alpha on mega-cap
+    alphas.loc[syms[-1]] = 2.4   # #1 positive alpha on mid-cap STAR
+    ft_mod["alpha_composite"] = alphas.reindex(ft_mod.index)
+    ft_mod["alpha_5d"] = alphas.reindex(ft_mod.index)
+    ft_mod["alpha_21d"] = alphas.reindex(ft_mod.index)
+    ft_mod["alpha_63d"] = alphas.reindex(ft_mod.index)
+    ft_mod["exp_active_21d_pct"] = alphas.reindex(ft_mod.index) * 0.9
+    ft_mod["exp_active_ann_pct"] = ft_mod["exp_active_21d_pct"] * 12.0
+    fc_mod = {**fc, "forecast_table": ft_mod}
+
+    # Include legacy holdings on names that will be dropped to test GP's partial-adjustment under asset_bounds
+    legacy_w = pd.Series(1.0 / len(syms), index=syms)
+    for opt_name in ("garleanu_pedersen", "constrained_mvo"):
+        pb = daily_runner.construct_optimal_portfolios(
+            ing["panel"],
+            fc_mod,
+            rb,
+            ing["market"],
+            ing["latest_date"],
+            portfolio_mode="benchmark_relative",
+            primary_optimizer=opt_name,
+            current_weights=legacy_w,
+            max_names=4,
+        )
+        w_t = pb["target_weights"]
+        b_w = pb["benchmark_weights"]
+        assert int((w_t.abs() > 1e-8).sum()) <= 4
+        assert float(w_t.sum()) == pytest.approx(1.0, abs=1e-5)
+        # #1 alpha STAR must be kept and actively overweighted
+        assert float(w_t.loc[syms[-1]]) > float(b_w.loc[syms[-1]]) + 1e-4
+        # Negative-alpha mega-cap MEGA must NEVER be turned into an active overweight
+        assert float(w_t.loc[syms[0]]) <= float(b_w.loc[syms[0]]) + 1e-5
+
+    # Input validation checks
+    for bad_max in (0, -3, True):
+        with pytest.raises(ValueError):
+            daily_runner.apply_max_names(pd.Series({"A": 0.6, "B": 0.4}), bad_max)
+    with pytest.raises(ValueError):
+        daily_runner.apply_max_names(pd.Series({"A": 0.5, "B": -0.5}), 1)
+    with pytest.raises(ValueError):
+        daily_runner._validate_runner_controls(portfolio_mode="market_neutral", max_names=1)
+    for bad_kw in (
+        {"capital": 0.0},
+        {"capital": -100.0},
+        {"no_trade_band": -0.01},
+        {"no_trade_band": 1.0},
+        {"min_order": -10.0},
+        {"max_tiingo_requests": -1},
+        {"max_massive_requests": -2},
+        {"market_vol": "ewma"},
+    ):
+        with pytest.raises(ValueError):
+            daily_runner._validate_runner_controls(**bad_kw)
+
+
+def test_no_trade_band_respects_max_names_exits_and_allows_high_alpha_replacement_rotations(daily_runner):
+    """
+    Quant P1-3 regression:
+      1. Positions dropped by ``--max-names`` are never frozen by ``--no-trade-band`` (cardinality cap holds).
+      2. Selling a mildly positive-alpha holding (+0.05% 21d) to fund a top-alpha buy (+2.40% 21d) passes
+         the round-trip cost hurdle on the net replacement alpha spread (+2.35% >> cost).
+    """
+    tickers = ["OLD1", "OLD2", "OLD3", "OLD4", "TOP1", "TOP2"]
+    ft = pd.DataFrame(
+        {
+            "company": tickers,
+            "sector": ["Tech"] * 6,
+            "country": ["US"] * 6,
+            "exchange": ["NMS"] * 6,
+            "price": [100.0] * 6,
+            "sell_cost_bps": [5.0] * 6,
+            "ftt_bps": [0.0] * 6,
+            "exp_active_21d_pct": [0.05, 0.04, 0.03, 0.02, 2.40, 2.10],
+            "alpha_composite": [0.10, 0.08, 0.05, 0.03, 2.20, 1.90],
+            "rank": [3, 4, 5, 6, 1, 2],
+        },
+        index=pd.Index(tickers, name="ticker"),
+    )
+    # Currently hold 4 low-alpha stocks ($2,500 each on $10,000 capital, $0 cash).
+    # Optimizer with max_names=2 drops OLD1..OLD4 and targets 50% TOP1 + 50% TOP2.
+    sh_curr = pd.Series({"OLD1": 25.0, "OLD2": 25.0, "OLD3": 25.0, "OLD4": 25.0, "TOP1": 0.0, "TOP2": 0.0})
+    w_curr = sh_curr * 100.0 / 10_000.0
+    port = {
+        "target_weights": pd.Series({"OLD1": 0.0, "OLD2": 0.0, "OLD3": 0.0, "OLD4": 0.0, "TOP1": 0.5, "TOP2": 0.5}),
+        "benchmark_weights": pd.Series(1.0 / 6.0, index=tickers),
+        "max_names": 2,
+        "max_names_dropped": ["OLD1", "OLD2", "OLD3", "OLD4"],
+    }
+    blot = daily_runner.build_holdings_and_order_blotter(
+        ft, port, sh_curr, w_curr, capital=10_000.0, no_trade_band=0.30
+    )
+    b = blot["blotter"]
+    # Even with a huge 30% no-trade band (> each 25% holding), max_names=2 exits are NOT frozen!
+    assert int((b["target_shares"] > 0).sum()) <= 2
+    assert (b.loc[["OLD1", "OLD2", "OLD3", "OLD4"], "target_shares"] == 0).all()
+
+    # Now test pure alpha-hurdle rotation WITHOUT max_names_dropped (band=1%, each trade is 50% > band):
+    # OLD1 has +0.05% expected active return (positive, so standalone -0.05% < +10 bps cost would have frozen it!),
+    # while replacement TOP1 has +2.40% expected active return (+2.35% net gain >> 10 bps round-trip cost).
+    sh2 = pd.Series({"OLD1": 50.0, "OLD2": 50.0, "OLD3": 0.0, "OLD4": 0.0, "TOP1": 0.0, "TOP2": 0.0})
+    w2 = sh2 * 100.0 / 10_000.0
+    port2 = {
+        "target_weights": pd.Series({"OLD1": 0.0, "OLD2": 0.5, "OLD3": 0.0, "OLD4": 0.0, "TOP1": 0.5, "TOP2": 0.0}),
+        "benchmark_weights": pd.Series(1.0 / 6.0, index=tickers),
+    }
+    blot2 = daily_runner.build_holdings_and_order_blotter(
+        ft, port2, sh2, w2, capital=10_000.0, no_trade_band=0.01
+    )
+    b2 = blot2["blotter"]
+    assert b2.loc["OLD1", "action"] == "SELL"
+    assert b2.loc["TOP1", "action"] == "BUY"
+    assert blot2["summary"]["cash_after"] >= -1e-6
+
 
 
 

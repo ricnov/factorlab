@@ -22,7 +22,7 @@ from factorlab.factors.library.equity import EQUITY_FACTORS, SEC_PANEL_COLUMNS, 
 from factorlab.research.factor_zoo import VERDICTS
 
 EXAMPLE_FILE = Path(__file__).resolve().parents[1] / "examples" / "equity_factor_zoo_real_prices.py"
-OFFLINE = ["--offline", "--n-dates", "760", "--n-assets", "60", "--seed", "2", "--n-boot", "5000"]
+OFFLINE = ["--offline", "--n-dates", "760", "--n-assets", "60", "--seed", "2", "--n-boot", "6500"]
 
 
 @pytest.fixture(scope="module")
@@ -50,14 +50,14 @@ def test_every_candidate_is_traded_logged_and_judged(example, run):
     table = run["table"]
     names = list(EQUITY_FACTORS) + list(example.COMBINATIONS)
     n_expected = len(names)
-    assert set(table.index) == set(names) and len(table) == n_expected and n_expected == 91
+    assert set(table.index) == set(names) and len(table) == n_expected and n_expected == 110
     assert set(table["verdict"]) <= set(VERDICTS)
     assert (table.loc[list(example.COMBINATIONS), "origin"] == "new").all()
     assert (table.loc[list(example.COMBINATIONS), "holding_bars"] == example.COMBINATION_HOLDING).all()
     assert table.loc["short_term_reversal", "holding_bars"] == 5 and table.loc["size", "sign"] == -1
     assert table.loc["principal_industry_momentum", "weighting"] == "rank"
     settings = run["settings"]
-    assert settings["n_trials_registry"] == n_expected and settings["n_boot"] == 5000 and settings["q_floor"] < 0.10
+    assert settings["n_trials_registry"] == n_expected and settings["n_boot"] == 6500 and settings["q_floor"] < 0.10
     assert len(run["result"].registry) == n_expected
     assert table[["ann_gross", "ann_net", "net_sharpe", "ann_turnover", "q_bhy", "p_romano_wolf"]].notna().all().all()
     assert (table["ann_net"] < table["ann_gross"]).all()                 # everything pays to trade

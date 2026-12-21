@@ -1,8 +1,8 @@
 """
 Which equity factors survive costs and multiple testing? Real S&P 500 prices, point-in-time membership.
 
-The equity factor catalogue of factorlab (`factorlab.factors.library.equity`) has 59 factors: 8 textbook
-styles, 42 published anomalies and 9 new ones built on free SEC data. This example puts all of them, and six
+The equity factor catalogue of factorlab (`factorlab.factors.library.equity`) has 104 factors: 8 textbook
+styles, 70 published anomalies and 26 new ones (including SEC filing signals). This example puts all of them, and six
 ways of combining them, through the same test and prints which ones hold:
 
     1. Panel. The S&P 500 as it was on each day since 2013, departed companies included (the panel of
@@ -20,11 +20,11 @@ ways of combining them, through the same test and prints which ones hold:
 
 The six combinations are the "can many weak factors make one strong one" candidates:
 
-    combo_equal_weight            average rank of the 42 published factors, nothing estimated
+    combo_equal_weight            average rank of the 70 published factors, nothing estimated
     combo_post2005_survivors      average rank of the eight factors Chen and Welch (2026) found alive after 2005
     combo_factor_momentum         each factor signed by its own return over the past year
-    combo_ridge                   ridge regression on all 59, refitted every month on the past only
-    combo_boosted_trees           gradient-boosted trees on all 59, refitted every year on the past only
+    combo_ridge                   ridge regression on all 104, refitted every month on the past only
+    combo_boosted_trees           gradient-boosted trees on all 104, refitted every year on the past only
     principal_industry_momentum   principal portfolios (Kelly, Malamud and Pedersen 2023) of industry momentum
 
 Run:
@@ -71,11 +71,11 @@ PUBLISHED = [name for name, spec in EQUITY_FACTORS.items() if spec.origin == "pu
 SURVIVORS = ["cash_operating_profitability", "operating_profitability", "gross_profitability", "net_external_financing",
              "net_stock_issuance", "rd_to_market", "operating_leverage", "seasonality"]
 COMBINATIONS = {
-    "combo_equal_weight": "average rank of the 42 published factors, each in its published direction",
+    "combo_equal_weight": f"average rank of the {len(PUBLISHED)} published factors, each in its published direction",
     "combo_post2005_survivors": "average rank of the eight factors Chen and Welch (2026) found alive after 2005",
-    "combo_factor_momentum": "all 59 factors, each signed by its own long-short return over the past year",
-    "combo_ridge": "ridge regression of the 21-day return rank on all 59 factors, refitted monthly on the past",
-    "combo_boosted_trees": "gradient-boosted trees on all 59 factors, refitted yearly on the past",
+    "combo_factor_momentum": f"all {len(EQUITY_FACTORS)} factors, each signed by its own long-short return over the past year",
+    "combo_ridge": f"ridge regression of the 21-day return rank on all {len(EQUITY_FACTORS)} factors, refitted monthly on the past",
+    "combo_boosted_trees": f"gradient-boosted trees on all {len(EQUITY_FACTORS)} factors, refitted yearly on the past",
     "principal_industry_momentum": "principal portfolios of one-month industry momentum (12 industries)",
 }
 COMBINATION_HOLDING = 21              # bars; also the horizon the fitted combinations predict

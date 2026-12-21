@@ -26,6 +26,10 @@ __all__ = [
     "cash_conversion_momentum", "margin_turnover_acceleration", "stakeholder_payout_yield",
     "sales_growth", "capex_growth", "ohlson_o_score",
     "rd_cash_self_funding", "operating_cash_roic_momentum", "balance_sheet_runway_delta",
+    # wave 3
+    "beneish_m_score", "cash_flow_volatility", "asset_turnover_change", "tangibility",
+    "organizational_capital", "dividend_yield", "cash_to_assets",
+    "cash_backed_value", "earnings_stability_ratio",
 ]
 
 YEAR = 252
@@ -588,3 +592,195 @@ def balance_sheet_runway_delta(v: PanelView) -> np.ndarray:
     z_runway = cs_zscore(raw_runway, v.member)
     return np.where(np.isfinite(z_runway), z_runway, raw_runway)
 
+
+# --------------------------------------------------------------------------------------------- wave 3: published
+def _index(now: np.ndarray, before: np.ndarray, lo: float = 0.25, hi: float = 4.0) -> np.ndarray:
+    """``now / before`` clipped to ``[lo, hi]``; 1 (no change) where either is missing or the denominator is not positive."""
+    x = ratio(now, before)
+    return np.where(np.isfinite(x), np.clip(x, lo, hi), 1.0)
+
+
+def _snapshot_moments(x: np.ndarray, n: int, step: int, min_n: int):
+    """
+    Mean, sample standard deviation and count of ``x`` at lags ``0, step, ..., (n - 1) * step`` (NaN below
+    ``min_n`` known snapshots or where today's value is missing).
+    """
+    snaps = np.stack([lagged(x, k * step) for k in range(n)])
+    finite = np.isfinite(snaps)
+    count = finite.sum(axis=0).astype(float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(finite, snaps, 0.0).sum(axis=0) / count
+        var = np.where(finite, (snaps - mean) ** 2, 0.0).sum(axis=0) / (count - 1.0)
+    ok = (count >= max(min_n, 2)) & finite[0]
+    return np.where(ok, mean, np.nan), np.where(ok, np.sqrt(np.clip(var, 0.0, None)), np.nan), count
+
+
+def beneish_m_score(v: PanelView) -> np.ndarray:
+    """
+    Beneish (1999, *FAJ*) eight-variable earnings-manipulation M-score ``-4.84 + 0.920 DSRI + 0.528 GMI +
+    0.404 AQI + 0.892 SGI + 0.115 DEPI - 0.172 SGAI + 4.679 TATA - 0.327 LVGI``, from the year-over-year
+    indices of receivables to sales, gross margin, asset quality ``1 - (CA + PPE) / TA``, sales, depreciation
+    rate, SG&A to sales and leverage, and total accruals ``(NI - OCF) / TA``. Beneish, Lee and Nichols (2013,
+    *FAJ*) show that a high score predicts low returns. An index whose inputs are not reported is set to 1
+    (no change); indices are clipped to ``[0.25, 4]``. Financial companies are left out.
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    sales = np.where(v.wide("revenue") > 0.0, v.wide("revenue"), np.nan)
+
+    def yoy(x: np.ndarray) -> np.ndarray:
+        return _index(x, lagged(x, YEAR))
+
+    def yoy_inverse(x: np.ndarray) -> np.ndarray:
+        return _index(lagged(x, YEAR), x)
+
+    ppe = v.optional("ppe_net")
+    ca = v.optional("current_assets")
+    dsri = yoy(ratio(v.optional("receivables"), sales))
+    gmi = yoy_inverse(ratio(_gross_profit(v), sales))
+    soft = np.where(np.isfinite(ca), 1.0 - ratio(ca + _zero(ppe), ta), np.nan)
+    aqi = yoy(np.where(soft > 0.0, soft, np.nan))
+    sgi = np.clip(ratio(sales, lagged(sales, YEAR)), 0.25, 4.0)
+    dep = v.optional("depreciation")
+    depi = yoy_inverse(np.where(np.isfinite(ppe), ratio(dep, dep + ppe), np.nan))
+    sgai = yoy(ratio(v.optional("sga_expense"), sales))
+    cl, ltd = v.optional("current_liabilities"), v.optional("long_term_debt")
+    debt_like = np.where(_any_known(cl, ltd), _zero(cl) + _zero(ltd), np.nan)
+    lvgi = yoy(ratio(debt_like, ta))
+    tata = np.clip(ratio(v.wide("net_income") - v.wide("operating_cash_flow"), ta), -1.0, 1.0)
+    score = (-4.84 + 0.920 * dsri + 0.528 * gmi + 0.404 * aqi + 0.892 * sgi + 0.115 * depi - 0.172 * sgai
+             + 4.679 * tata - 0.327 * lvgi)
+    return np.where(v.financial, np.nan, score)
+
+
+def cash_flow_volatility(v: PanelView, quarters: int = 16, min_quarters: int = 8, step: int = 63) -> np.ndarray:
+    """
+    Cash-flow volatility (Huang 2009, *Journal of Empirical Finance*, ``CFSALES``): the standard deviation of
+    operating cash flow over sales across the last ``quarters`` quarterly snapshots (63 bars apart) of the
+    point-in-time trailing-year figures, with at least ``min_quarters`` of them. Firms with volatile cash
+    flows earn lower returns. Because each snapshot is a trailing-twelve-month ratio, consecutive snapshots
+    overlap and the level is smoother than the paper's single-quarter ratios; the ranking is what matters.
+    Missing where sales are not positive.
+    """
+    sales = v.wide("revenue")
+    cf_to_sales = ratio(v.wide("operating_cash_flow"), np.where(sales > 0.0, sales, np.nan))
+    _, std, _ = _snapshot_moments(np.clip(cf_to_sales, -5.0, 5.0), quarters, step, min_quarters)
+    return std
+
+
+def asset_turnover_change(v: PanelView, cap: float = 20.0) -> np.ndarray:
+    """
+    One-year change in asset turnover ``Sales / NOA`` (Soliman 2008, *TAR*, the DuPont decomposition):
+    investors underreact to improvements in the efficiency with which net operating assets (debt plus book
+    equity minus cash) generate sales. Turnover is missing where NOA is not positive and capped at ``cap``.
+    Financial companies are left out.
+    """
+    debt = _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt"))
+    noa = debt + v.wide("book_equity") - _zero(v.optional("cash"))
+    turnover = np.where(v.financial, np.nan, np.clip(ratio(v.wide("revenue"), noa), 0.0, cap))
+    return turnover - lagged(turnover, YEAR)
+
+
+def tangibility(v: PanelView) -> np.ndarray:
+    """
+    Asset tangibility ``(cash + 0.715 receivables + 0.547 inventory + 0.535 PPE) / total assets``, the expected
+    liquidation value of Berger, Ofek and Swary (1996) used by Hahn and Lee (2009, *JF*): firms with more
+    tangible, collateralizable assets earn higher returns in the data (Chen and Zimmermann's ``tang``).
+    Net PPE falls back to total assets minus current assets, goodwill and intangibles; missing receivables or
+    inventory count as zero. Financial companies are left out.
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    ppe = v.optional("ppe_net")
+    ca = v.optional("current_assets")
+    proxy = np.where(np.isfinite(ca), np.maximum(ta - ca - _zero(v.optional("goodwill")) - _zero(v.optional("intangibles")), 0.0), 0.0)
+    ppe = np.where(np.isfinite(ppe), ppe, proxy)
+    value = (v.wide("cash") + 0.715 * _zero(v.optional("receivables")) + 0.547 * _zero(v.optional("inventory"))
+             + 0.535 * ppe)
+    return np.where(v.financial, np.nan, np.clip(ratio(value, ta), 0.0, 1.5))
+
+
+def _capitalized(flow: np.ndarray, delta: float, growth: float, years: int) -> np.ndarray:
+    """
+    Perpetual-inventory stock ``K_t = sum_k (1 - delta)^k F_{t - k years}`` over the consecutive annual lags
+    that are known (at most ``years``), plus the initial stock ``F_oldest / (growth + delta)`` of
+    Eisfeldt and Papanikolaou (2013) depreciated to today. Missing where today's flow is missing.
+    """
+    alive = np.isfinite(flow)
+    stock = np.where(alive, flow, np.nan)
+    oldest = stock.copy()
+    depth = np.where(alive, 1.0, np.nan)
+    for k in range(1, years):
+        past = lagged(flow, k * YEAR)
+        alive = alive & np.isfinite(past)
+        stock = np.where(alive, stock + (1.0 - delta) ** k * past, stock)
+        oldest = np.where(alive, past, oldest)
+        depth = np.where(alive, k + 1.0, depth)
+    return stock + (1.0 - delta) ** depth * oldest / (growth + delta)
+
+
+def organizational_capital(v: PanelView, delta: float = 0.15, growth: float = 0.10, years: int = 5) -> np.ndarray:
+    """
+    Organization capital over total assets (Eisfeldt and Papanikolaou 2013, *JF*): the stock of past selling,
+    general and administrative spending, depreciated at ``delta`` a year and started at
+    ``SGA / (growth + delta)``. Firms rich in organization capital (key talent embodied in the firm) earn
+    higher returns. Built from at most ``years`` annual lags of the point-in-time trailing-year SG&A; no
+    deflation by prices. Financial companies are left out.
+    """
+    sga = v.wide("sga_expense")
+    stock = _capitalized(np.where(sga >= 0.0, sga, np.nan), delta, growth, years)
+    return np.where(v.financial, np.nan, ratio(stock, v.wide("total_assets")))
+
+
+def dividend_yield(v: PanelView, min_coverage: float = 0.90) -> np.ndarray:
+    """
+    Trailing one-year cash dividends per share over the split-basis share price (Litzenberger and Ramaswamy
+    1979, *JFE*; Naranjo, Nimalendran and Ryngaert 1998, *JF*): high-yield stocks earn more. Read from the
+    daily ``dividends`` corporate-action column (no statement publication lag); non-payers are zero.
+    """
+    raw = np.where(v.present, np.maximum(_zero(v.wide("dividends")), 0.0), np.nan)
+    if v.has("close_unadj", "split_factor"):
+        price = ratio(v.wide("close_unadj"), v.wide("split_factor"))
+    elif v.has("close_unadj") and not v.has("splits"):
+        price = v.wide("close_unadj")
+    else:
+        price = v.price
+    total, count = window_sum(raw, YEAR)
+    return np.where(count >= min_coverage * YEAR, ratio(total, price), np.nan)
+
+
+def cash_to_assets(v: PanelView) -> np.ndarray:
+    """
+    Cash holdings over total assets (Palazzo 2012, *JFE* "Cash holdings, risk, and expected returns"): firms
+    hoard cash as a hedge when their cash flows covary with aggregate risk, so cash-rich firms earn higher
+    returns. Financial companies are left out (cash is their inventory).
+    """
+    return np.where(v.financial, np.nan, np.clip(ratio(v.wide("cash"), v.wide("total_assets")), 0.0, 1.0))
+
+
+# --------------------------------------------------------------------------------------------- wave 3: new in factorlab
+def cash_backed_value(v: PanelView, penalty: float = 0.5) -> np.ndarray:
+    """
+    NEW (factorlab). Earnings-quality-weighted value: the cross-sectional z-score of the *cash-backed*
+    earnings yield ``min(NI, OCF) / ME`` minus ``penalty`` times the z-score of absolute accruals
+    ``|NI - OCF| / TA``. Hypothesis: a cheap price on earnings that are not backed by cash (or a large gap
+    between the two in either direction) is a value trap; ranking value on the smaller of the two profit
+    measures, and charging for the gap, keeps the part of the value premium that survives earnings-quality
+    screens (Sloan 1996; Piotroski 2000).
+    """
+    ni, ocf = v.wide("net_income"), v.wide("operating_cash_flow")
+    cheap = cs_zscore(ratio(np.minimum(ni, ocf), v.cap), v.member)
+    gap = cs_zscore(ratio(np.abs(ni - ocf), v.wide("total_assets")), v.member)
+    return np.where(np.isfinite(ni) & np.isfinite(ocf), cheap - penalty * _zero(gap), np.nan)
+
+
+def earnings_stability_ratio(v: PanelView, quarters: int = 12, min_quarters: int = 6, step: int = 63,
+                             floor: float = 0.005) -> np.ndarray:
+    """
+    NEW (factorlab). The "Sharpe ratio" of profitability: mean over standard deviation of return on assets
+    ``NI / TA`` across the last ``quarters`` quarterly snapshots (standard deviation floored at ``floor``,
+    result clipped to ``[-20, 20]``). Hypothesis: investors price the level of profitability but underweight
+    its persistence; durable, steadily high profitability (a moat) is mispriced relative to the same average
+    with large swings, which mean-revert (Huang 2009; Fama and French 2006).
+    """
+    mean, std, _ = _snapshot_moments(ratio(v.wide("net_income"), v.wide("total_assets")), quarters, step, min_quarters)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.clip(mean / np.maximum(std, floor), -20.0, 20.0)

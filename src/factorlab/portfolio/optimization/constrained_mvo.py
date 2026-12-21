@@ -157,6 +157,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         buy_cost: Any = None,
         sell_cost: Any = None,
         holding_period: int = 1,
+        asset_bounds: Optional[Mapping[Any, Bounds]] = None,
         **kwargs: Any,
     ):
         if not _HAS_CVXPY:  # pragma: no cover
@@ -219,6 +220,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         self.buy_cost = buy_cost
         self.sell_cost = sell_cost
         self.holding_period = int(holding_period)
+        self.asset_bounds = {str(k): _as_bounds(v, f"asset_bounds[{k!r}]") for k, v in (asset_bounds or {}).items()}
         self.diagnostics_: Dict[str, Any] = {}
         self._date_cache: Dict[str, Tuple[Any, pd.Index]] = {}
 
@@ -231,6 +233,40 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             setattr(clone, key, value if key in (*_SHARED_INPUTS, "buy_cost", "sell_cost") else copy.deepcopy(value, memo))
         clone._date_cache = {}
         return clone
+
+    def _asset_bound_vectors(
+        self,
+        assets: Sequence[Any],
+        lb: Optional[float] = None,
+        ub: Optional[float] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        n = len(assets)
+        if lb is None or ub is None:
+            lb_eff, ub_eff = self._effective_bounds(n)
+            lb = lb_eff if lb is None else lb
+            ub = ub_eff if ub is None else ub
+        lb_vec = np.full(n, float(lb), dtype=float)
+        ub_vec = np.full(n, float(ub), dtype=float)
+        if getattr(self, "asset_bounds", None):
+            for idx_a, a_name in enumerate(assets):
+                b_spec = self.asset_bounds.get(str(a_name))
+                if b_spec is not None:
+                    if np.isfinite(b_spec[0]):
+                        lb_vec[idx_a] = float(b_spec[0])
+                    if np.isfinite(b_spec[1]):
+                        ub_vec[idx_a] = float(b_spec[1])
+        return lb_vec, ub_vec
+
+    def _enforce_box_bounds_if_needed(self, weights: pd.Series, target_budget: float) -> pd.Series:
+        if not getattr(self, "asset_bounds", None):
+            return super()._enforce_box_bounds_if_needed(weights, target_budget)
+        if self.vol_target is not None or getattr(self, "dollar_neutral", False) or len(weights) == 0:
+            return weights
+        lev = float(self.leverage)
+        lb_vec, ub_vec = self._asset_bound_vectors(list(weights.index))
+        lb_s, ub_s = lb_vec * lev, ub_vec * lev
+        w_np = np.clip(weights.to_numpy(dtype=float), lb_s, ub_s)
+        return pd.Series(w_np, index=weights.index, dtype=float)
 
     # ------------------------------------------------------------------------------- as-of lookups
     def _dates_of(self, obj: Any, what: str) -> pd.Index:
@@ -458,7 +494,13 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                     member = (labels == g).to_numpy(dtype=float)
                     soft.append((f"group:{g}", self._two_sided(member, w, ref, bounds[0], bounds[1]), max(self.budget, 1e-6) * 0.05))
 
-        hard = [w >= lb, w <= ub]
+        if getattr(self, "asset_bounds", None):
+            lb_vec, ub_vec = self._asset_bound_vectors(assets, lb=lb, ub=ub)
+            hard = [w >= lb_vec, w <= ub_vec]
+        else:
+            lb_vec = np.full(n, float(lb), dtype=float)
+            ub_vec = np.full(n, float(ub), dtype=float)
+            hard = [w >= lb, w <= ub]
         if self.dollar_neutral:
             hard += [cp.sum(w) == 0.0, cp.norm1(w) <= self.budget]
         elif self.fully_invested:
@@ -506,7 +548,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                     RuntimeWarning,
                 )
 
-        weights = np.clip(np.asarray(value, dtype=float), lb, ub)
+        weights = np.clip(np.asarray(value, dtype=float), lb_vec, ub_vec)
         weights[np.abs(weights) < 1e-10] = 0.0
         active = weights - bench
         if multi_labels is not None:

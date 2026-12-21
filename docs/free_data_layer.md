@@ -194,4 +194,44 @@ For the euro area the pieces are:
 - **Licences.** Tiingo's free data is for internal use and Massive's free plan for personal, non-professional use. Keep what you download in the local cache; do not commit it to a public repository.
 - **Cache.** Downloads are cached in `~/.cache/factorlab` (override with `FACTORLAB_CACHE_DIR` or `cache_dir=`). Finished quarters of the filing index, the price history of a delisted stock and finished days of Massive's market file are kept permanently; company data is refreshed daily.
 - **Reproducibility.** Yahoo re-adjusts history after each split and dividend, and the French library is revised. Save the panel with your results when they must be reproducible.
-- **Tests.** `pytest tests/data` runs 138 offline tests on fixtures written in each service's real layout, plus 9 live checks against the services themselves that are skipped when a host is unreachable. The Tiingo and Massive checks are skipped unless their API keys are set.
+- **Tests.** `pytest tests/data` runs 158 offline tests on fixtures written in each service's real layout, plus 9 live checks against the services themselves that are skipped when a host is unreachable. The Tiingo and Massive checks are skipped unless their API keys are set.
+
+## JKP Global Factor Data
+
+`JkpClient` reads the factor returns of Jensen, Kelly and Pedersen (2023, *Journal of Finance*, "Is There a Replication Crisis in Finance?") from https://jkpfactors.com/data: long-short returns of 153 characteristics and of the 13 themes they cluster into (accruals, debt_issuance, investment, low_leverage, low_risk, momentum, profit_growth, profitability, quality, seasonality, size, short_term_reversal, value), plus the market, for 95 countries (93 in the paper) and five regions (world, world_ex_us, developed, emerging, frontier). Monthly and daily, with capped value (`vw_cap`, JKP's default), value (`vw`) or equal (`ew`) weights. Every euro-area market the Eurozone example uses (FRA, DEU, NLD, ITA, ESP, BEL, FIN, IRL, PRT, AUT) has its own files from the late 1980s; the US goes back to 1926.
+
+- **Access and licence.** No account and no key. The data is licensed CC BY-NC 4.0: cite the paper, non-commercial use only, and do not redistribute the files in a public repository.
+- **Files.** `https://data.jkpfactors.com/public/[{location}]_[{name}]_[{frequency}]_[{weighting}].zip` (brackets percent-encoded; a `.parquet` twin exists). `name` is a factor (`be_me`), a theme, `mkt`, `all_themes` or `all_factors`; the site's manifest is `public/availability.json` (`JkpClient().available_locations()`, `available_names(loc)`). Each zip holds one long CSV (`location,name,freq,weighting,...,date,ret`). The theme file of a country is under 0.2 MB zipped; the US `all_factors` file is 2.7 MB monthly and about 50 MB daily (a daily `all_themes` file is 1.7 MB for France, 4.4 MB for the US). A combination that is not published raises `DataNotFoundError` (a `DataSourceError`).
+- **Units.** `ret` is a decimal USD return of a zero-cost portfolio, signed JKP's way (long the side the literature found to earn more, so `low_risk` is long low beta), hence already an excess return. `mkt` is the market return over the US T-bill. Euro-based users get USD returns: a long-short return is close to currency-neutral, the market series is not.
+- **Latency and point in time.** A month's return exists only after the month ends, and the files are rebuilt a few times a year: the vintage online in December 2026 ends in December 2025 and was built in April 2026 (`attrs["file_date"]`). Every reader takes `as_of=` and drops the rows not available by then, available meaning month end plus `publication_lag_bdays` business days (default 1, the mechanical minimum; `jkp_available_from` computes the stamps). To mimic the real release schedule in a backtest use a lag of about 70 business days, and keep in mind that each download is a revised vintage, not the data as first published. The latest months are usually missing: check `attrs["last_date"]`.
+
+```python
+from factorlab.data.sources import (
+    FACTORLAB_THEME_TO_JKP, JkpClient, jkp_factor_momentum_prior, jkp_long_run_premia,
+)
+
+jkp = JkpClient()
+themes = jkp.theme_returns("fra", as_of="2026-12-15")          # 480 x 13, 1986-01 .. 2025-12
+value_factors = jkp.factor_returns("usa", factors=["be_me", "ni_me"], start="2000-01-01")
+daily_mom = jkp.factor_returns("deu", factors="momentum", frequency="daily")
+
+# Ehsani and Linnainmaa (2022): +1 / -1 by the sign of each theme's trailing 12-month return,
+# using only months fully published by as_of ("vol_scaled" gives mean / std instead).
+prior = jkp_factor_momentum_prior(themes, as_of="2026-12-15", lookback_months=12, min_months=6)
+
+# Long-run annualised mean and Sharpe per theme, shrunk toward the cross-theme average with
+# empirical-Bayes weights (or a fixed weight: shrink=0.5).
+premia = jkp_long_run_premia(themes, as_of="2026-12-15")
+
+# Country -> region, as in JKP's hierarchy: shrink each French theme toward the developed-market
+# estimate of the same theme (the 13-theme cross-section of one country is a noisy prior).
+developed = jkp_long_run_premia(jkp.theme_returns("developed", as_of="2026-12-15"), as_of="2026-12-15")
+premia_fra = jkp_long_run_premia(themes, as_of="2026-12-15", target=developed)
+
+# FactorLab theme -> JKP theme (None: no counterpart), e.g. to tilt a FactorLab factor by the prior.
+FACTORLAB_THEME_TO_JKP["risk"]   # "low_risk"
+```
+
+`FACTORLAB_THEME_TO_JKP` follows JKP's own cluster membership: `issuance` maps to `value` (JKP put net share issuance and payout yields there; their `debt_issuance` theme is debt growth), `earnings` to `profit_growth` (standardised earnings and revenue surprises), `intangibles` (`organizational_capital`) to `quality`, and `volume`, `peers` and `filings` have no counterpart (JKP split turnover into `low_risk` and Amihud illiquidity into `size`). JKP themes are long the anomaly side, as FactorLab factors are once multiplied by their `sign` (`market_beta` has `sign=-1`, i.e. long low beta like `low_risk`), so a theme prior applies to signed FactorLab factors without a flip.
+
+In the December 2026 vintage (monthly, `vw_cap`, `as_of="2026-12-15"`) the US file is 1200 months x 13 themes (1926-01 to 2025-12) and the French one 480 x 13 (1986-01 to 2025-12). The French single-country Sharpe ratios are noisy enough that the empirical-Bayes weights are close to 1 (almost full shrinkage to the prior), while the US weights are about 0.16: use `target=` for euro-area countries.

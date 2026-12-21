@@ -25,15 +25,16 @@ End-to-End Daily Workflow
      35-field multi-statement ``fetch_yahoo_pit_fundamentals`` extractor with
      EU/US publication lags, quarterly & semi-annual IFRS TTM aggregation,
      positive cash-outflow normalization, and IAS 21 FX translation into EUR.
-2. **Full 85-Factor Equity Catalogue & Multi-Exchange Holiday Carry**:
-   - Computes every available factor in ``EQUITY_FACTORS`` (up to all 85 factors
-     with SEC EDGAR; ~80 factors on Yahoo multi-statement panels including 8
-     textbook styles, 57 published SOTA factors, and 20 novel FactorLab
+2. **Full 104-Factor Equity Catalogue & Multi-Exchange Holiday Carry**:
+   - Computes every available factor in ``EQUITY_FACTORS`` (up to all 104 factors
+     with SEC EDGAR; ~99 factors on Yahoo multi-statement panels including 8
+     textbook styles, 70 published SOTA factors, and 26 novel FactorLab
      hypotheses spanning DuPont acceleration, cash-conversion & Cash-ROIC
      momentum, self-funded R&D, balance-sheet runway, stakeholder payout,
-     intraday range efficiency, downside liquidity resilience, volatility-
-     compressed breakouts, smart-money accumulation, and cross-industry
-     network lead-lag).
+     confirmed fundamental-price momentum, crowding-adjusted momentum,
+     drawdown recovery, cash-backed value, earnings stability, intraday range
+     efficiency, downside liquidity resilience, volatility-compressed breakouts,
+     smart-money accumulation, and cross-industry network lead-lag).
    - Carries scores up to 3 trading days across single-exchange Eurozone
      holidays without inventing returns on closed days.
 3. **Fundamental Multi-Factor Risk Model & Market Regime Detection**:
@@ -50,8 +51,10 @@ End-to-End Daily Workflow
      ``IPCA`` (Kelly, Pruitt & Su 2019 *JFE* instrumented latent beta/alpha
      panel model, ``horizon=23`` purged), ``RandomFourierFeaturesRidge``
      (Kelly, Malamud & Zhou 2024 *JF* "Virtue of Complexity" nonlinear random
-     Fourier Ridge, ``horizon=23`` purged), and Kelly-Malamud-Pedersen (2023)
-     ``principal_portfolios(..., singular_value_weighted=True)``.
+     Fourier Ridge, ``horizon=23`` purged), Kelly-Malamud-Pedersen (2023)
+     ``principal_portfolios(..., singular_value_weighted=True)``, and optional
+     point-in-time Jensen-Kelly-Pedersen (2023) global theme priors
+     (``--jkp-prior``).
 5. **Calibrated ``%`` Expected Return Forecasts & Multiple-Testing Evidence**:
    - Converts standardized multi-horizon alpha scores into calibrated ``5d``,
      ``21d``, ``63d``, and annualized expected active returns (``%``) via the
@@ -75,9 +78,11 @@ End-to-End Daily Workflow
      variance shares) cross-checked against Ledoit-Wolf (2022) nonlinear
      ``qis_covariance``.
 7. **Holdings-to-Order Execution Blotter & Optional Walk-Forward Backtest / CPCV (``--backtest``, ``--cpcv``)**:
-   - Reads optional ``--holdings`` (CSV or JSON of current shares or weights)
-     and ``--capital``, generating a whole-share ``BUY`` / ``SELL`` order list
-     with itemized commission, half-spread, and FTT purchase tax estimates.
+   - Reads optional ``--holdings`` (CSV or JSON of current shares or weights,
+     including optional ``CASH`` balance rows) and ``--capital``, generating a
+     whole-share (or ``--fractional``) ``BUY`` / ``SELL`` order list and
+     broker-ready ``orders_<as_of>.md`` action sheet with ``--max-names`` and
+     ``--no-trade-band`` controls.
    - With ``--backtest`` (and optional ``--cpcv``), runs ``BacktestEngine``
      comparing ``GarleanuPedersenOptimizer`` vs ``ConstrainedMeanVarianceOptimizer``
      net of ``CompositeCostModel`` (commission + ``EDGE`` spread +
@@ -86,8 +91,8 @@ End-to-End Daily Workflow
      Ledoit-Wolf HAC Sharpe difference test, and CPCV path Sharpe distribution.
 8. **Self-Contained Daily HTML Dashboard, CSVs & Run-Over-Run State Tracking**:
    - Writes ``latest.html``, ``forecast_<as_of>.html``, ``latest_forecasts.csv``,
-     ``latest_orders.csv``, ``whats_new.md``, ``latest.json``, and
-     ``signal_state.json``.
+     ``latest_orders.csv``, ``orders_<as_of>.md``, ``whats_new.md``,
+     ``latest.json``, and ``signal_state.json``.
 
 Usage Examples
 --------------
@@ -136,17 +141,31 @@ from factorlab.data import (
 from factorlab.data.sources import (
     DEFAULT_CONCEPTS,
     EXTENDED_CONCEPTS,
+    FACTORLAB_THEME_TO_JKP,
+    MASSIVE_API_KEY_ENV,
+    PRICE_COLUMNS,
     SEC_USER_AGENT_ENV,
+    TIINGO_API_KEY_ENV,
     EcbClient,
     EdgarClient,
+    JkpClient,
+    MassiveClient,
     SyntheticYahoo,
+    TiingoClient,
     add_split_factor,
     eurozone_exchange_holidays,
+    fetch_delisting_aware_prices,
     fetch_sp500_universe,
     fetch_yahoo_pit_fundamentals,
+    jkp_available_from,
+    jkp_factor_momentum_prior,
+    jkp_long_run_premia,
     market_cap,
     sic_to_industry,
+    yfinance_to_panel,
 )
+from factorlab.data.sources._prices import keep_needed_security, need_windows
+from factorlab.data.sources.delisted import _wrong_company_at_yahoo
 from factorlab.data.universe import PointInTimeUniverse, audit_survivorship
 from factorlab.factors.library.equity import (
     EQUITY_FACTORS,
@@ -207,6 +226,35 @@ TEXTBOOK_CONTROLS = (
     "book_to_price",
     "earnings_yield",
 )
+PRICE_SOURCE_CHOICES = ("auto", "yahoo", "delisting_aware")
+# yfinance ``download(..., auto_adjust=False, actions=True)`` field -> PRICE_COLUMNS name. Both conventions agree:
+# OHLC/volume/dividends restated for splits (not dividends), ``Adj Close`` split- and dividend-adjusted, and
+# ``Stock Splits`` holding the ratio on the split day (0.0 otherwise).
+RAW_FIELD_TO_PANEL = {
+    "Open": "open",
+    "High": "high",
+    "Low": "low",
+    "Close": "close",
+    "Adj Close": "adj_close",
+    "Volume": "volume",
+    "Dividends": "dividends",
+    "Stock Splits": "splits",
+}
+CASH_TICKERS = (
+    "CASH",
+    "$CASH",
+    "CASH_BALANCE",
+    "CASH_EUR",
+    "CASH_USD",
+    "CASH.EUR",
+    "CASH.USD",
+    "EUR_CASH",
+    "USD_CASH",
+    "CASH_BALANCE_EUR",
+    "CASH_BALANCE_USD",
+    "EUR",
+)
+DEFAULT_LIMIT_BUFFER_BPS = 30.0   # suggested limit: last close +0.3% for buys / -0.3% for sells
 
 
 # ---------------------------------------------------------------------------
@@ -373,6 +421,487 @@ def _retry_missing_downloads(
     return raw, _missing(raw)
 
 
+# ---------------------------------------------------------------------------
+# Helpers: Delisting-Aware US Price Fill (Tiingo / Massive) & Cross-Source Price Sanity Check
+# ---------------------------------------------------------------------------
+
+
+def _price_api_keys() -> Dict[str, bool]:
+    """Which rationed US price sources have an API key in the environment (values are never read out)."""
+    return {
+        "tiingo": bool(os.environ.get(TIINGO_API_KEY_ENV, "").strip()),
+        "massive": bool(os.environ.get(MASSIVE_API_KEY_ENV, "").strip() or os.environ.get("POLYGON_API_KEY", "").strip()),
+    }
+
+
+def resolve_price_source(price_source: str, market: EquityMarket, simulated: bool) -> Tuple[str, str]:
+    """
+    Decide the effective equity price source: ``"simulated"``, ``"yahoo"`` or ``"delisting_aware"``.
+
+    ``auto`` and ``delisting_aware`` use Tiingo/Massive only on live US runs with at least one API key;
+    otherwise the run falls back to Yahoo Finance and the returned reason says why.
+    """
+    if price_source not in PRICE_SOURCE_CHOICES:
+        raise ValueError(f"price_source must be one of {PRICE_SOURCE_CHOICES}.")
+    if simulated:
+        return "simulated", "SyntheticYahoo offline data (no network)"
+    if price_source == "yahoo":
+        return "yahoo", "Yahoo Finance only (--price-source yahoo)"
+    if not market.edgar:
+        return "yahoo", f"Tiingo/Massive cover US listings only; {market.name} prices come from Yahoo Finance"
+    keys = _price_api_keys()
+    if not (keys["tiingo"] or keys["massive"]):
+        return "yahoo", (
+            f"no {TIINGO_API_KEY_ENV} / {MASSIVE_API_KEY_ENV} set, so delisted or Yahoo-missing US names cannot be "
+            "recovered (Yahoo Finance only)"
+        )
+    used = " then ".join(name.capitalize() for name in ("tiingo", "massive") if keys[name])
+    return "delisting_aware", f"Yahoo Finance first; {used} fill US tickers Yahoo lacks or covers thinly"
+
+
+def raw_to_price_panel(raw: pd.DataFrame, tickers: Sequence[str]) -> pd.DataFrame:
+    """Reshape the runner's yfinance-style ``(field, ticker)`` frame into a ``(date, ticker)`` PRICE_COLUMNS panel."""
+    if raw is None or raw.empty or not isinstance(raw.columns, pd.MultiIndex):
+        return pd.DataFrame(columns=PRICE_COLUMNS, index=pd.MultiIndex.from_arrays([[], []], names=["date", "ticker"]))
+    sub = raw.loc[:, raw.columns.get_level_values(1).isin([str(t) for t in tickers])]
+    sub = sub.loc[:, sub.columns.get_level_values(0).isin(list(RAW_FIELD_TO_PANEL))]
+    if sub.empty:
+        return pd.DataFrame(columns=PRICE_COLUMNS, index=pd.MultiIndex.from_arrays([[], []], names=["date", "ticker"]))
+    panel = add_split_factor(yfinance_to_panel(sub))
+    return panel.reindex(columns=PRICE_COLUMNS)
+
+
+def price_panel_to_raw(panel: pd.DataFrame, tickers: Sequence[str], index: pd.Index) -> pd.DataFrame:
+    """
+    Inverse of :func:`raw_to_price_panel` for ``tickers``: a yfinance-style ``(field, ticker)`` frame on ``index``.
+
+    The library panels from Tiingo/Massive follow Yahoo's conventions exactly (``close`` restated for
+    splits only, ``adj_close`` total-return adjusted, split-restated ``volume``/``dividends``, ``splits``
+    ratio on the split day else 0), so the runner's ``adj_mult``, ``split_factor``, ``close_unadj`` and
+    dividend-yield arithmetic is unchanged for recovered names.
+    """
+    cols: Dict[Tuple[str, str], pd.Series] = {}
+    if panel is None or len(panel) == 0:
+        return pd.DataFrame(index=index)
+    present = set(panel.index.get_level_values(1).astype(str))
+    close_wide = panel["close"].unstack(level=1) if "close" in panel.columns else None
+    if close_wide is not None:
+        close_wide.index = pd.to_datetime(close_wide.index)
+    for field, col in RAW_FIELD_TO_PANEL.items():
+        if col not in panel.columns:
+            continue
+        wide = panel[col].unstack(level=1)
+        wide.index = pd.to_datetime(wide.index)
+        for t in tickers:
+            if str(t) in present and str(t) in wide.columns:
+                s = wide[str(t)].reindex(index).astype(float)
+                if col in ("dividends", "splits") and close_wide is not None and str(t) in close_wide.columns:
+                    traded = close_wide[str(t)].reindex(index).notna()
+                    s = s.fillna(0.0).where(traded, np.nan)
+                cols[(field, str(t))] = s
+    if not cols:
+        return pd.DataFrame(index=index)
+    out = pd.DataFrame(cols, index=index)
+    out.columns = pd.MultiIndex.from_tuples(out.columns)
+    return out
+
+
+class _CappedMassive:
+    """Massive client proxy that requests at most ``max_tickers`` symbols inside the plan's history (5 calls/min free)."""
+
+    def __init__(self, client: Any, max_tickers: int):
+        self._client = client
+        self.max_tickers = max(int(max_tickers), 0)
+        self.skipped: List[str] = []
+        self.http = getattr(client, "http", None)
+
+    @property
+    def first_date(self) -> Optional[pd.Timestamp]:
+        return getattr(self._client, "first_date", None)
+
+    def fetch_prices(self, tickers: Iterable[str], start: Any, end: Any = None, universe: Any = None, **kwargs: Any):
+        from factorlab.data.sources._prices import need_windows
+
+        syms = [str(t) for t in tickers]
+        floor = self.first_date
+        first, last = pd.Timestamp(start), pd.Timestamp(end) if end is not None else pd.Timestamp.today().normalize()
+        windows = need_windows(syms, first, last, universe)
+        inside = [s for s in syms if floor is None or windows[s][1] >= floor]
+        outside = [s for s in syms if s not in set(inside)]
+        take = inside[: self.max_tickers]
+        self.skipped = inside[self.max_tickers:]
+        if not take:
+            return pd.DataFrame(columns=PRICE_COLUMNS, index=pd.MultiIndex.from_arrays([[], []], names=["date", "ticker"]))
+        return self._client.fetch_prices(take + outside, start, end, universe=universe, **kwargs)
+
+
+def _jsonable(obj: Any, digits: int = 6) -> Any:
+    """Recursively convert numpy/pandas scalars & containers into strict RFC-8259 JSON-safe Python objects."""
+    if isinstance(obj, Mapping):
+        return {str(k): _jsonable(v, digits) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_jsonable(v, digits) for v in obj]
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        return round(float(obj), digits) if np.isfinite(obj) else None
+    if isinstance(obj, (pd.Timestamp,)):
+        return obj.strftime("%Y-%m-%d")
+    if obj is None or isinstance(obj, str):
+        return obj
+    return str(obj)
+
+
+def fill_equities_from_delisting_sources(
+    raw: pd.DataFrame,
+    equities: Sequence[str],
+    start: Any,
+    end: Any,
+    universe: Optional[PointInTimeUniverse] = None,
+    max_tiingo_requests: Optional[int] = 40,
+    max_massive_tickers: Optional[int] = 10,
+    tiingo: Any = None,
+    massive: Any = None,
+    fetcher: Any = None,
+    stale_days: int = 7,
+    max_gap_days: int = 45,
+    name_checker: Any = None,
+) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    Fill equities that Yahoo Finance lacks or covers thinly with Tiingo/Massive bars (US listings only).
+
+    Reuses :func:`factorlab.data.sources.fetch_delisting_aware_prices` with the already downloaded Yahoo
+    frame as its ``primary`` loader, so no Yahoo price request is repeated: departed tickers are first
+    gap-checked (:func:`keep_needed_security`) and name-checked (:func:`_wrong_company_at_yahoo`) against
+    ``universe.metadata['name']`` so recycled wrong-company Yahoo series are stripped before Tiingo/Massive
+    recovery and never resurrected in ``raw``.
+    """
+    if max_tiingo_requests is not None and (isinstance(max_tiingo_requests, bool) or int(max_tiingo_requests) < 0):
+        raise ValueError(f"max_tiingo_requests must be >= 0, got {max_tiingo_requests!r}.")
+    if max_massive_tickers is not None and (isinstance(max_massive_tickers, bool) or int(max_massive_tickers) < 0):
+        raise ValueError(f"max_massive_tickers must be >= 0, got {max_massive_tickers!r}.")
+
+    equities = [str(t) for t in equities]
+    fetch = fetcher or fetch_delisting_aware_prices
+    info: Dict[str, Any] = {
+        "mode": "delisting_aware",
+        "recovered": [],
+        "recovered_delisted": [],
+        "not_fetched": [],
+        "name_mismatches": {},
+        "warnings": [],
+    }
+    keys = _price_api_keys()
+    tiingo_c = tiingo if tiingo is not None else (TiingoClient() if keys["tiingo"] else False)
+    massive_c = massive if massive is not None else (MassiveClient() if keys["massive"] else False)
+    if massive_c and max_massive_tickers is not None:
+        massive_c = _CappedMassive(massive_c, max_massive_tickers)
+    tiingo_before = int(getattr(getattr(tiingo_c, "http", None), "n_requests", 0) or 0) if tiingo_c else 0
+
+    yahoo_panel = raw_to_price_panel(raw, equities)
+    first_ts = pd.Timestamp(start)
+    last_ts = pd.Timestamp(end) if end is not None else pd.Timestamp.today().normalize()
+    windows = need_windows(equities, first_ts, last_ts, universe)
+    yahoo_panel_clean, gap_dropped = keep_needed_security(yahoo_panel, windows, max_gap_days=int(max_gap_days))
+
+    yahoo_mismatches: Dict[str, Any] = {}
+    name_warnings: List[str] = []
+    if len(yahoo_panel_clean) > 0 and universe is not None:
+        check_fn = name_checker if name_checker is not None else _wrong_company_at_yahoo
+        yahoo_found = sorted(set(yahoo_panel_clean.index.get_level_values(1).astype(str)))
+        with warnings.catch_warnings(record=True) as w_names:
+            warnings.simplefilter("always")
+            yahoo_mismatches = dict(check_fn(yahoo_found, universe, first_ts, None, int(max_gap_days)) or {})
+        name_warnings = [str(w.message) for w in w_names if issubclass(w.category, UserWarning)]
+        if yahoo_mismatches:
+            yahoo_panel_clean = yahoo_panel_clean[
+                ~yahoo_panel_clean.index.get_level_values(1).isin(set(yahoo_mismatches))
+            ]
+
+    def _primary(syms: Sequence[str], first: Any, last: Any) -> pd.DataFrame:
+        if yahoo_panel_clean.empty:
+            return yahoo_panel_clean
+        d = yahoo_panel_clean.index.get_level_values(0)
+        return yahoo_panel_clean[(d >= pd.Timestamp(first)) & (d <= pd.Timestamp(last))]
+
+    caught: List[str] = []
+    try:
+        with warnings.catch_warnings(record=True) as w_list:
+            warnings.simplefilter("always")
+            filled = fetch(
+                equities,
+                start,
+                end,
+                universe=universe,
+                tiingo=tiingo_c,
+                massive=massive_c,
+                primary=_primary,
+                on_bias="ignore",
+                on_quota="warn",
+                max_tiingo_requests=max_tiingo_requests,
+                max_gap_days=int(max_gap_days),
+            )
+        caught = [*name_warnings, *[str(w.message) for w in w_list if issubclass(w.category, UserWarning)]]
+    except Exception as exc:  # network, quota, key or parsing failure: keep cleaned Yahoo data and say so
+        bad_yahoo = set(gap_dropped) | {str(k) for k in yahoo_mismatches}
+        if bad_yahoo:
+            drop_bad = [c for c in raw.columns if c[1] in bad_yahoo]
+            if drop_bad:
+                raw = raw.drop(columns=drop_bad)
+        yahoo_has = (
+            set(yahoo_panel_clean.index.get_level_values(1).astype(str)) if len(yahoo_panel_clean) else set()
+        ) - bad_yahoo
+        info.update(
+            {
+                "mode": "yahoo",
+                "error": f"{type(exc).__name__}: {exc}"[:400],
+                "price_sources": {t: ("yahoo" if t in yahoo_has else "missing") for t in equities},
+                "name_mismatches": {str(k): [str(x) for x in v] for k, v in yahoo_mismatches.items()},
+                "recycled": sorted(bad_yahoo),
+                "provider_incomplete": True,
+                "warnings": name_warnings[:8],
+            }
+        )
+        info["source_counts"] = pd.Series(info["price_sources"], dtype=object).value_counts().to_dict()
+        return raw, info
+
+    sources = {str(k): ("yahoo" if v == "primary" else str(v)) for k, v in dict(filled.attrs.get("price_sources", {})).items()}
+    recovered = [t for t in equities if sources.get(t) in ("tiingo", "massive")]
+    if recovered:
+        rec_check = price_panel_to_raw(filled, recovered, raw.index)
+        recovered = [t for t in recovered if ("Close", t) in rec_check.columns and rec_check[("Close", t)].notna().any()]
+
+    unrec_yahoo_mm = {str(k): [str(x) for x in v] for k, v in yahoo_mismatches.items() if str(k) not in set(recovered)}
+    filled_mm = {
+        str(k): [str(x) for x in v]
+        for k, v in dict(filled.attrs.get("name_mismatches", {})).items()
+        if str(k) not in set(recovered)
+    }
+    all_mismatches: Dict[str, List[str]] = {**unrec_yahoo_mm, **filled_mm}
+    recycled_list = sorted(
+        (set(map(str, filled.attrs.get("recycled_tickers", []))) | set(unrec_yahoo_mm) | set(gap_dropped))
+        - set(recovered)
+    )
+    rejected_tickers = (set(all_mismatches) | set(recycled_list)) - set(recovered)
+
+    # Identify any Yahoo ticker whose post-departure recycled stretch was trimmed by keep_needed_security
+    trimmed_yahoo: List[str] = []
+    if not yahoo_panel.empty and not filled.empty:
+        orig_counts = yahoo_panel["close"].dropna().groupby(level=1).size()
+        fill_counts = filled["close"].dropna().groupby(level=1).size()
+        trimmed_yahoo = [
+            t
+            for t in equities
+            if sources.get(t) == "yahoo"
+            and t not in set(recovered)
+            and t not in rejected_tickers
+            and 0 < int(fill_counts.get(t, 0)) < int(orig_counts.get(t, 0))
+        ]
+
+    writeback = list(dict.fromkeys([*recovered, *trimmed_yahoo]))
+    if writeback:
+        new_cols = price_panel_to_raw(filled, writeback, raw.index)
+        drop_cols = [c for c in raw.columns if c[1] in set(writeback)]
+        keep_new = new_cols.loc[:, new_cols.columns.get_level_values(1).isin(writeback)]
+        keep_new = keep_new.loc[:, keep_new.columns.get_level_values(0).isin(list(raw.columns.get_level_values(0).unique()))]
+        raw = pd.concat([raw.drop(columns=drop_cols), keep_new], axis=1).sort_index(axis=1)
+        raw.columns = pd.MultiIndex.from_tuples(list(raw.columns))
+
+    # Permanently drop unrecovered recycled / wrong-company Yahoo columns so they never enter the panel
+    if rejected_tickers:
+        drop_rej = [c for c in raw.columns if c[1] in rejected_tickers]
+        if drop_rej:
+            raw = raw.drop(columns=drop_rej)
+
+    cutoff = pd.Timestamp(end) - pd.Timedelta(days=int(stale_days))
+    recovered_delisted = [
+        t for t in recovered if ("Close", t) in raw.columns and raw[("Close", t)].last_valid_index() is not None
+        and raw[("Close", t)].last_valid_index() < cutoff
+    ]
+    price_sources = {t: sources.get(t, "missing") for t in equities}
+    for t in recovered:
+        price_sources[t] = sources[t]
+    for t in equities:
+        if (price_sources[t] in ("tiingo", "massive") and t not in recovered) or t in rejected_tickers:
+            price_sources[t] = "missing"
+    # Genuine thin-coverage Yahoo columns that were NOT rejected as recycled/wrong-company stay in the frame
+    yahoo_unverified = [
+        t
+        for t in equities
+        if price_sources[t] == "missing"
+        and t not in rejected_tickers
+        and ("Close", t) in raw.columns
+        and raw[("Close", t)].notna().any()
+    ]
+    for t in yahoo_unverified:
+        price_sources[t] = "yahoo"
+    counts = {k: int(v) for k, v in pd.Series(price_sources, dtype=object).value_counts().items()}
+    skipped_massive = list(getattr(massive_c, "skipped", []) or [])
+    not_fetched_all = sorted(set(map(str, filled.attrs.get("not_fetched", []))) | set(skipped_massive))
+    provider_failed = any(
+        ("could not be used" in w.lower() or "allowance" in w.lower() or "quota" in w.lower()) for w in caught
+    )
+    tiingo_after = int(getattr(getattr(tiingo_c, "http", None), "n_requests", 0) or 0) if tiingo_c else 0
+    info.update(
+        {
+            "price_sources": price_sources,
+            "source_counts": counts,
+            "recovered": recovered,
+            "recovered_delisted": recovered_delisted,
+            "recovered_from": {s: int(sum(1 for t in recovered if price_sources[t] == s)) for s in ("tiingo", "massive")},
+            "not_fetched": not_fetched_all,
+            "name_mismatches": all_mismatches,
+            "recycled": recycled_list,
+            "ticker_aliases": {str(k): str(v) for k, v in dict(filled.attrs.get("ticker_aliases", {})).items()},
+            "missing": [t for t in equities if price_sources[t] == "missing"],
+            "yahoo_unverified": yahoo_unverified,
+            "tiingo_requests": max(tiingo_after - tiingo_before, 0),
+            "massive_skipped_cap": skipped_massive,
+            "provider_incomplete": bool(not_fetched_all or provider_failed),
+            "warnings": caught[:8],
+        }
+    )
+    return raw, info
+
+
+def cross_source_price_check(
+    blotter: pd.DataFrame,
+    panel: pd.DataFrame,
+    latest_date: pd.Timestamp,
+    market: EquityMarket,
+    simulated: bool,
+    enabled: bool = True,
+    max_names: int = 15,
+    tolerance: float = 0.02,
+    tiingo: Any = None,
+    massive: Any = None,
+    max_tiingo_requests: int = 10,
+    max_lag_days: int = 5,
+) -> Dict[str, Any]:
+    """
+    Compare today's Yahoo close of the largest traded names against Tiingo/Massive (US only).
+
+    One Massive ``grouped_daily`` request prices every US stock on ``latest_date``; names it lacks are
+    looked up on Tiingo (at most ``max_tiingo_requests``). A relative gap above ``tolerance`` on the
+    compared date flags a stale or bad tick, returned in ``flags`` so the order is marked ``REVIEW``.
+    Never raises: problems end up in ``skipped_reason`` / ``errors``.
+    """
+    dq: Dict[str, Any] = {
+        "enabled": False,
+        "tolerance_pct": round(float(tolerance) * 100.0, 3),
+        "checked": 0,
+        "compared": [],
+        "flags": [],
+        "unverified": [],
+        "errors": [],
+        "skipped_reason": "",
+    }
+    try:
+        if not enabled:
+            dq["skipped_reason"] = "disabled (--no-price-check)"
+            return dq
+        if simulated:
+            dq["skipped_reason"] = "simulated data"
+            return dq
+        if not market.edgar:
+            dq["skipped_reason"] = f"Tiingo/Massive cover US listings only ({market.name} not checked)"
+            return dq
+        keys = _price_api_keys()
+        if tiingo is None and keys["tiingo"]:
+            tiingo = TiingoClient()
+        if massive is None and keys["massive"]:
+            massive = MassiveClient()
+        if not tiingo and not massive:
+            dq["skipped_reason"] = f"no {TIINGO_API_KEY_ENV} / {MASSIVE_API_KEY_ENV} set"
+            return dq
+        orders = blotter[blotter["action"].astype(str).isin(["BUY", "SELL"])].copy()
+        if orders.empty:
+            dq["skipped_reason"] = "no orders to check"
+            return dq
+        orders = orders.reindex(orders["trade_value"].abs().sort_values(ascending=False).index).head(int(max_names))
+        names = [str(t) for t in orders.index]
+        dq["enabled"] = True
+        traded_px = panel["close_unadj"] if "close_unadj" in panel.columns else panel["raw_close"]
+        wide = traded_px.loc[traded_px.index.get_level_values(0) <= latest_date].unstack(level=1)
+        refs: Dict[str, Tuple[pd.Timestamp, float, str]] = {}
+        if massive:
+            try:
+                grouped = massive.grouped_daily(latest_date)
+                for t in names:
+                    if t in grouped.index and np.isfinite(float(grouped.loc[t, "close"])) and float(grouped.loc[t, "close"]) > 0:
+                        refs[t] = (pd.Timestamp(latest_date), float(grouped.loc[t, "close"]), "massive")
+            except Exception as exc:
+                dq["errors"].append(f"massive: {type(exc).__name__}: {str(exc)[:160]}")
+        if tiingo:
+            spent = 0
+            for t in [n for n in names if n not in refs]:
+                if spent >= int(max_tiingo_requests):
+                    break
+                try:
+                    before = int(getattr(getattr(tiingo, "http", None), "n_requests", 0) or 0)
+                    bars = tiingo.daily(t, start=latest_date - pd.Timedelta(days=14), end=latest_date)
+                    if (bars is None or bars.empty or bars.index[-1] < latest_date) and spent + 1 < int(max_tiingo_requests):
+                        bars = tiingo.daily(t, start=latest_date - pd.Timedelta(days=14), end=latest_date, refresh=True)
+                    spent += max(int(getattr(getattr(tiingo, "http", None), "n_requests", 0) or 0) - before, 0)
+                    if (
+                        bars is not None
+                        and not bars.empty
+                        and np.isfinite(float(bars["close"].iloc[-1]))
+                        and float(bars["close"].iloc[-1]) > 0.0
+                    ):
+                        refs[t] = (pd.Timestamp(bars.index[-1]), float(bars["close"].iloc[-1]), "tiingo")
+                except Exception as exc:
+                    dq["errors"].append(f"tiingo {t}: {type(exc).__name__}: {str(exc)[:120]}")
+        for t in names:
+            if t not in refs:
+                dq["unverified"].append(t)
+                continue
+            day, ref_px, src = refs[t]
+            if day < latest_date - pd.Timedelta(days=int(max_lag_days)) or t not in wide.columns or day not in wide.index:
+                dq["unverified"].append(t)
+                continue
+            y_px = float(wide.at[day, t])
+            if not (np.isfinite(y_px) and y_px > 0.0):
+                dq["unverified"].append(t)
+                continue
+            diff = y_px / ref_px - 1.0
+            rec = {
+                "ticker": t,
+                "date": day.strftime("%Y-%m-%d"),
+                "yahoo_close": round(y_px, 4),
+                "reference_close": round(ref_px, 4),
+                "reference_source": src,
+                "diff_pct": round(diff * 100.0, 3),
+                "action": str(orders.loc[t, "action"]),
+            }
+            dq["compared"].append(rec)
+            if abs(diff) > float(tolerance):
+                dq["flags"].append(rec)
+        dq["checked"] = len(dq["compared"])
+    except Exception as exc:  # never let a sanity check break the daily run
+        dq["errors"].append(f"{type(exc).__name__}: {str(exc)[:200]}")
+        dq["skipped_reason"] = dq["skipped_reason"] or "price check failed (see errors)"
+    return dq
+
+
+def apply_review_flags(blotter: pd.DataFrame, data_quality: Mapping[str, Any]) -> pd.DataFrame:
+    """Add ``status`` (``OK`` / ``REVIEW``) and ``review_reason`` columns from cross-source price flags."""
+    out = blotter.copy()
+    out["status"] = np.where(out["action"].astype(str) == "HOLD", "", "OK")
+    out["review_reason"] = ""
+    for rec in data_quality.get("flags", []) or []:
+        t = str(rec.get("ticker"))
+        if t in out.index:
+            out.loc[t, "status"] = "REVIEW"
+            out.loc[t, "review_reason"] = (
+                f"Yahoo close {rec['yahoo_close']:,.2f} vs {rec['reference_source']} {rec['reference_close']:,.2f} "
+                f"({rec['diff_pct']:+.2f}% on {rec['date']}): stale or bad tick?"
+            )
+    return out
+
+
 def _cs_zscore_series(
     s: pd.Series,
     universe: Optional[pd.Series] = None,
@@ -491,6 +1020,12 @@ def ingest_market_and_pit_panel(
     cache_dir: Optional[str] = None,
     refresh: bool = False,
     on_bias: str = "warn",
+    price_source: str = "auto",
+    max_tiingo_requests: Optional[int] = 40,
+    max_massive_requests: Optional[int] = 10,
+    price_fetcher: Any = None,
+    tiingo_client: Any = None,
+    massive_client: Any = None,
 ) -> Dict[str, Any]:
     """
     Download prices, FX, risk-free rate, style funds, and enriched PIT fundamentals.
@@ -498,9 +1033,19 @@ def ingest_market_and_pit_panel(
     Returns a dictionary containing ``panel``, ``market``, ``universe``,
     ``style_benchmarks``, ``benchmark_ret``, ``rf_annual``, ``latest_date``, and
     ``notes``.
+
+    ``price_source`` (``auto`` / ``yahoo`` / ``delisting_aware``): on live US runs with
+    ``TIINGO_API_KEY`` or ``MASSIVE_API_KEY`` set, ``auto`` and ``delisting_aware`` fill equities
+    that Yahoo lacks or covers thinly (typically delisted ``--universe sp500_pit`` names) from
+    Tiingo then Massive (:func:`fill_equities_from_delisting_sources`); ``notes['price_source']``
+    records per-ticker sources. Offline ``SyntheticYahoo`` runs never touch the network.
     """
     if fundamentals not in ("auto", "edgar", "yfinance"):
         raise ValueError("fundamentals must be 'auto', 'edgar', or 'yfinance'.")
+    if max_tiingo_requests is not None and (isinstance(max_tiingo_requests, bool) or int(max_tiingo_requests) < 0):
+        raise ValueError(f"max_tiingo_requests must be >= 0, got {max_tiingo_requests!r}.")
+    if max_massive_requests is not None and (isinstance(max_massive_requests, bool) or int(max_massive_requests) < 0):
+        raise ValueError(f"max_massive_requests must be >= 0, got {max_massive_requests!r}.")
     if yf_module is None:
         import yfinance as _yf
 
@@ -545,7 +1090,20 @@ def ingest_market_and_pit_panel(
     fx_symbols_needed = bool(mkt.fx_tickers)
     dl_start = fx_start if fx_symbols_needed else warmup_start
 
-    cache_key = {
+    price_mode, price_reason = resolve_price_source(price_source, mkt, simulated)
+    if (
+        price_mode == "yahoo"
+        and price_source != "yahoo"
+        and mkt.edgar
+        and not simulated
+        and (tiingo_client is not None or massive_client is not None or price_fetcher is not None)
+    ):
+        price_mode, price_reason = "delisting_aware", "Yahoo Finance first; injected Tiingo/Massive clients fill gaps"
+    if price_source == "delisting_aware" and price_mode != "delisting_aware" and not simulated:
+        warnings.warn(f"--price-source delisting_aware requested but unavailable: {price_reason}.", RuntimeWarning, stacklevel=2)
+
+    keys = _price_api_keys()
+    cache_key: Dict[str, Any] = {
         "market": mkt.key,
         "universe_mode": universe_mode,
         "symbols": list(symbols),
@@ -553,14 +1111,26 @@ def ingest_market_and_pit_panel(
         "end": end_exclusive,
         "fundamentals": fundamentals_source,
         "source": f"simulated(seed={source.seed},rich={source.rich_statements})" if simulated else "yahoo_v2",
+        "price_source": price_mode,
     }
+    if price_mode == "delisting_aware":
+        cache_key["delisting_providers"] = {
+            "tiingo": bool(tiingo_client is not None or keys["tiingo"]),
+            "massive": bool(massive_client is not None or keys["massive"]),
+            "max_tiingo": None if max_tiingo_requests is None else int(max_tiingo_requests),
+            "max_massive": None if max_massive_requests is None else int(max_massive_requests),
+        }
     cache_p = Path(cache_dir) / f"daily_alpha_{mkt.key}_{universe_mode}_panel.pkl" if cache_dir else None
     meta_p = Path(cache_dir) / f"daily_alpha_{mkt.key}_{universe_mode}_meta.json" if cache_dir else None
     if cache_p and meta_p and not refresh and cache_p.exists() and meta_p.exists():
         try:
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
             created = pd.Timestamp(meta.get("created", "1900-01-01")).normalize()
-            if meta.get("request") == cache_key and (pd.Timestamp(end_exclusive) <= created or created == today):
+            if (
+                meta.get("request") == cache_key
+                and not meta.get("incomplete", False)
+                and (pd.Timestamp(end_exclusive) <= created or created == today)
+            ):
                 cached = pd.read_pickle(cache_p)
                 panel = cached["panel"]
                 panel.attrs["survivorship"] = audit_survivorship(
@@ -596,7 +1166,51 @@ def ingest_market_and_pit_panel(
     raw.index = pd.to_datetime(raw.index).tz_localize(None)
     raw = raw.sort_index()
 
-    raw, no_data = _retry_missing_downloads(raw, all_symbols, warmup_start, live_download_end, source)
+    raw, no_data = _retry_missing_downloads(
+        raw, all_symbols, dl_start if fx_symbols_needed else warmup_start, live_download_end, source
+    )
+
+    # Delisting-aware US fill: Tiingo then Massive for equities Yahoo lacks or covers thinly (PIT windows).
+    # Requested through the live download end (not as_of) so post-as_of splits are known and undone below.
+    yahoo_has = [
+        s for s in symbols if ("Close", s) in raw.columns and raw[("Close", s)].notna().any()
+    ]
+    price_info: Dict[str, Any] = {
+        "requested": price_source,
+        "mode": price_mode,
+        "reason": price_reason,
+        "price_sources": {s: ("simulated" if simulated else ("yahoo" if s in set(yahoo_has) else "missing")) for s in symbols},
+        "recovered": [],
+        "recovered_delisted": [],
+        "not_fetched": [],
+        "name_mismatches": {},
+        "warnings": [],
+    }
+    if price_mode == "delisting_aware":
+        fill_end = (pd.Timestamp(live_download_end) - pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+        raw, fill_info = fill_equities_from_delisting_sources(
+            raw,
+            symbols,
+            warmup_start,
+            fill_end,
+            universe=pit_universe,
+            max_tiingo_requests=max_tiingo_requests,
+            max_massive_tickers=max_massive_requests,
+            tiingo=tiingo_client,
+            massive=massive_client,
+            fetcher=price_fetcher,
+        )
+        price_info.update(fill_info)
+        price_info["mode"] = fill_info.get("mode", price_mode)
+        if fill_info.get("error"):
+            price_info["reason"] = f"Tiingo/Massive fill failed ({fill_info['error'][:160]}); Yahoo Finance only"
+        no_data = [s for s in no_data if s not in set(price_info.get("recovered", []))]
+        for s_miss in price_info.get("missing", []) or []:
+            if s_miss not in set(no_data):
+                no_data.append(str(s_miss))
+    price_info["source_counts"] = {
+        k: int(v) for k, v in pd.Series(price_info["price_sources"], dtype=object).value_counts().items()
+    }
     # If running a historical --as-of on live Yahoo, undo any post-as_of stock splits so Close/Volume
     # reflect the actual split basis that existed on `today` (`as_of`).
     if not simulated and "Stock Splits" in raw.columns.get_level_values(0):
@@ -892,6 +1506,7 @@ def ingest_market_and_pit_panel(
         "calendar": calendar_notes,
         "accounts_converted": accounts_converted,
         "survivorship": surv_report,
+        "price_source": _jsonable(price_info),
     }
     result = {
         "panel": panel,
@@ -915,15 +1530,31 @@ def ingest_market_and_pit_panel(
             "notes": dict(serializable_notes),
         }
         pd.to_pickle(to_cache, cache_p)
+        warn_texts = [str(w).lower() for w in (price_info.get("warnings") or [])]
+        provider_warn = bool(price_info.get("provider_incomplete")) or any(
+            ("could not be used" in w or "quota" in w or "allowance" in w or "rate limit" in w or "429" in w)
+            for w in warn_texts
+        )
         meta_p.write_text(
-            json.dumps({"request": cache_key, "created": today.strftime("%Y-%m-%d"), "notes": serializable_notes}, indent=2),
+            json.dumps(
+                _jsonable(
+                    {
+                        "request": cache_key,
+                        "created": today.strftime("%Y-%m-%d"),
+                        "incomplete": bool(price_info.get("not_fetched")) or bool(price_info.get("error")) or provider_warn,
+                        "notes": serializable_notes,
+                    }
+                ),
+                indent=2,
+                allow_nan=False,
+            ),
             encoding="utf-8",
         )
     return result
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Full 85-Factor Equity Catalogue & Closed-Exchange Holiday Carry
+# Stage 2: Full 104-Factor Equity Catalogue & Closed-Exchange Holiday Carry
 # ---------------------------------------------------------------------------
 
 
@@ -932,7 +1563,7 @@ def compute_full_factor_catalogue(
     market: EquityMarket,
 ) -> Dict[str, Any]:
     """
-    Compute all available equity factors from the 85-factor ``EQUITY_FACTORS`` catalogue.
+    Compute all available equity factors from the 104-factor ``EQUITY_FACTORS`` catalogue.
 
     Raw factor values are returned alongside their pre-committed ``signs`` and
     ``holding_bars`` so downstream combiners and ``evaluate_factor_zoo`` orient
@@ -991,10 +1622,14 @@ def fit_fundamental_risk_model_and_regimes(
     market: EquityMarket,
     benchmark_ret: pd.Series,
     latest_date: pd.Timestamp,
+    market_vol: str = "default",
 ) -> Dict[str, Any]:
     """
-    Fit Barra-style ``FactorRiskModel`` (with Eigenfactor & volatility regime) and online regime detectors.
+    Fit Barra-style ``FactorRiskModel`` (with Eigenfactor, USE4 structural specific risk & volatility regime)
+    and online regime detectors.
     """
+    if market_vol not in ("default", "garch", "gjr", "none"):
+        raise ValueError(f"market_vol must be 'default', 'garch', 'gjr', or 'none', got {market_vol!r}.")
     is_multi_exchange = market.calendar_min_share is not None
     n_tickers = int(panel.index.get_level_values(1).nunique())
 
@@ -1044,6 +1679,12 @@ def fit_fundamental_risk_model_and_regimes(
     else:
         weight_col = None
 
+    rm_extra: Dict[str, Any] = {}
+    if market_vol in ("garch", "gjr"):
+        rm_extra["market_vol"] = market_vol
+    elif market_vol == "none":
+        rm_extra["market_vol"] = None
+
     min_hist = min(126, max(40, int(panel.index.get_level_values(0).nunique() // 4)))
     risk_model = FactorRiskModel(
         style_factors=active_styles,
@@ -1059,6 +1700,7 @@ def fit_fundamental_risk_model_and_regimes(
         eigen_simulations=64,
         max_stale_bars=3 if is_multi_exchange else 0,
         ann_factor=ANN_FACTOR,
+        **rm_extra,
     ).fit(risk_panel)
 
     cov_latest = risk_model.covariance(latest_date, on_missing="drop")
@@ -1111,6 +1753,7 @@ def fit_fundamental_risk_model_and_regimes(
         "turbulence_percentile": turb_pct,
         "regime_scalar": regime_scalar,
         "regime_label": regime_label,
+        "market_vol": market_vol,
     }
 
 
@@ -1120,7 +1763,7 @@ def fit_fundamental_risk_model_and_regimes(
 
 
 def _weighted_cs_blend(
-    components: Sequence[Tuple[pd.Series, float]],
+    components: Sequence[Tuple[pd.Series, Union[float, pd.Series]]],
     index: pd.MultiIndex,
     universe: Optional[pd.Series],
     name: str,
@@ -1129,20 +1772,220 @@ def _weighted_cs_blend(
     num = pd.Series(0.0, index=index, dtype=float)
     den = pd.Series(0.0, index=index, dtype=float)
     for ser, w in components:
-        if ser is None or w == 0.0:
+        if ser is None:
             continue
+        if isinstance(w, pd.Series):
+            w_arr: Union[float, np.ndarray] = w.reindex(index).fillna(0.0).to_numpy(dtype=float)
+            if not np.any(w_arr != 0.0):
+                continue
+        else:
+            if float(w) == 0.0:
+                continue
+            w_arr = float(w)
         z = _cs_zscore_series(ser.reindex(index), universe=universe)
-        ok = z.notna()
-        num = num + np.where(ok, float(w) * z.fillna(0.0), 0.0)
-        den = den + np.where(ok, abs(float(w)), 0.0)
+        ok = z.notna().to_numpy(dtype=bool)
+        num = num + np.where(ok, w_arr * z.fillna(0.0).to_numpy(dtype=float), 0.0)
+        den = den + np.where(ok, np.abs(w_arr), 0.0)
     blended = (num / den.where(den > 0.0)).where(den > 0.0).rename(name)
     return _cs_zscore_series(blended, universe=universe).rename(name)
+
+
+THEME_GROUPS: Dict[str, Tuple[str, ...]] = {
+    "momentum": ("momentum",),
+    "value": ("value",),
+    "profitability": ("profitability",),
+    "quality": ("quality", "accruals", "intangibles"),
+    "investment": ("investment", "issuance"),
+    "risk": ("risk", "size"),
+    "volume": ("volume",),
+    "reversal": ("reversal",),
+    "events_peers": ("peers", "earnings", "seasonality", "filings"),
+}
+
+
+def compute_causal_jkp_theme_sleeve(
+    sleeve_dict: Mapping[str, pd.Series],
+    full_idx: pd.MultiIndex,
+    in_univ: pd.Series,
+    market: EquityMarket,
+    enabled: bool = False,
+    simulated: bool = False,
+    jkp_client: Any = None,
+    cache_dir: Optional[str] = None,
+    publication_lag_bdays: int = 70,
+    max_momentum_stale_months: int = 6,
+) -> Tuple[pd.Series, Dict[str, Any]]:
+    """
+    Strictly causal date-by-date Jensen-Kelly-Pedersen (2023) empirical-Bayes theme prior sleeve.
+
+    On each trading date ``t``, only JKP monthly theme returns whose conservative publication date
+    (``month_end + publication_lag_bdays``) satisfies ``avail <= t`` are visible. Long-run shrunk
+    theme Sharpe ratios (:func:`jkp_long_run_premia`) tilt theme weights structurally, while
+    12-month time-series factor momentum (:func:`jkp_factor_momentum_prior`) adds at most a ``±20%``
+    tilt and automatically switches off whenever the latest published JKP month is more than
+    ``max_momentum_stale_months`` behind ``t``. Never raises: any network/data error degrades
+    gracefully to ``active=False``.
+    """
+    empty = pd.Series(np.nan, index=full_idx, name="jkp_prior_21d", dtype=float)
+    location = "usa" if market.edgar else "developed"
+    info: Dict[str, Any] = {
+        "enabled": bool(enabled),
+        "active": False,
+        "location": location,
+        "publication_lag_bdays": int(publication_lag_bdays),
+        "reason": "",
+        "latest_theme_weights": {},
+    }
+    if not enabled:
+        info["reason"] = "disabled (pass --jkp-prior to enable)"
+        return empty, info
+    if simulated and jkp_client is None:
+        info["reason"] = "simulated offline data (no injected JkpClient)"
+        return empty, info
+    if len(sleeve_dict) < 2:
+        info["reason"] = "fewer than 2 active theme sleeves"
+        return empty, info
+
+    try:
+        u_dates = full_idx.get_level_values(0).unique().sort_values()
+        if len(u_dates) == 0:
+            info["reason"] = "empty trading calendar"
+            return empty, info
+        client = (
+            jkp_client
+            if jkp_client is not None
+            else JkpClient(cache_dir=Path(cache_dir) / "jkp" if cache_dir else None)
+        )
+        themes = client.theme_returns(
+            location,
+            as_of=u_dates[-1],
+            publication_lag_bdays=int(publication_lag_bdays),
+        )
+        if themes is None or themes.empty:
+            info["reason"] = f"no published JKP theme returns before {u_dates[-1].strftime('%Y-%m-%d')}"
+            return empty, info
+        themes = themes.sort_index()
+        avail_ts = jkp_available_from(themes.index, "monthly", publication_lag_bdays=int(publication_lag_bdays))
+
+        group_names = [g for g in THEME_GROUPS if f"sleeve_{g}" in sleeve_dict]
+        if len(group_names) < 2:
+            info["reason"] = "fewer than 2 matched theme sleeves"
+            return empty, info
+
+        # Map each trading date t -> (n_pub, mom_fresh) using only months with avail_ts <= t
+        n_pubs = avail_ts.searchsorted(u_dates, side="right")
+        weight_cache: Dict[Tuple[int, bool], np.ndarray] = {}
+        w_by_date = np.full((len(u_dates), len(group_names)), np.nan, dtype=float)
+        latest_meta: Dict[str, Any] = {}
+
+        for d_idx, (dt, n_p_raw) in enumerate(zip(u_dates, n_pubs)):
+            n_p = int(n_p_raw)
+            if n_p < 36:
+                continue
+            last_m = pd.Timestamp(themes.index[n_p - 1])
+            months_stale = (int(dt.year) - int(last_m.year)) * 12 + (int(dt.month) - int(last_m.month))
+            mom_fresh = bool(months_stale <= int(max_momentum_stale_months))
+            key = (n_p, mom_fresh)
+            if key not in weight_cache:
+                sub = themes.iloc[:n_p]
+                # All rows in `sub` are already published on dt; pass lag=0 on the pre-truncated slice
+                lr_df = jkp_long_run_premia(sub, as_of=last_m + pd.Timedelta(days=10), min_months=36, publication_lag_bdays=0)
+                lr_sr = lr_df["shrunk_sharpe"].clip(lower=0.0).fillna(0.0)
+                lr_mean = float(lr_sr[lr_sr > 0.0].mean()) if (lr_sr > 0.0).any() else 0.0
+                lr_norm = (lr_sr / lr_mean) if lr_mean > 1e-9 else pd.Series(1.0, index=lr_sr.index)
+                if mom_fresh:
+                    mom_s = (
+                        jkp_factor_momentum_prior(
+                            sub,
+                            as_of=last_m + pd.Timedelta(days=10),
+                            lookback_months=12,
+                            min_months=6,
+                            method="vol_scaled",
+                            publication_lag_bdays=0,
+                        )
+                        .clip(-1.0, 1.0)
+                        .fillna(0.0)
+                    )
+                else:
+                    mom_s = pd.Series(0.0, index=sub.columns, dtype=float)
+
+                w_vec = np.ones(len(group_names), dtype=float)
+                for g_i, g_name in enumerate(group_names):
+                    j_list = [
+                        FACTORLAB_THEME_TO_JKP[th]
+                        for th in THEME_GROUPS[g_name]
+                        if FACTORLAB_THEME_TO_JKP.get(th) in lr_norm.index
+                    ]
+                    if j_list:
+                        vals = [
+                            (0.65 + 0.35 * float(lr_norm.get(j, 1.0))) * (1.0 + 0.20 * float(mom_s.get(j, 0.0)))
+                            for j in j_list
+                        ]
+                        w_vec[g_i] = float(np.clip(np.mean(vals), 0.40, 1.80))
+                w_vec = w_vec / float(np.mean(w_vec))
+                weight_cache[key] = w_vec
+            w_by_date[d_idx] = weight_cache[key]
+            if d_idx == len(u_dates) - 1:
+                latest_meta = {
+                    "window_end": last_m.strftime("%Y-%m-%d"),
+                    "months_stale": int(months_stale),
+                    "momentum_active": mom_fresh,
+                    "n_published_months": n_p,
+                    "file_date": str(themes.attrs.get("file_date", "")),
+                }
+
+        # Vectorized daily cross-sectional theme blend across (T, N_tickers, G)
+        u_tickers = full_idx.get_level_values(1).unique().sort_values()
+        num_mat = np.zeros((len(u_dates), len(u_tickers)), dtype=float)
+        den_mat = np.zeros((len(u_dates), len(u_tickers)), dtype=float)
+        for g_i, g_name in enumerate(group_names):
+            z_g = _cs_zscore_series(sleeve_dict[f"sleeve_{g_name}"], universe=in_univ)
+            z_wide = z_g.unstack(level=1).reindex(index=u_dates, columns=u_tickers).to_numpy(dtype=float)
+            w_col = w_by_date[:, [g_i]]
+            ok_g = np.isfinite(z_wide) & np.isfinite(w_col)
+            num_mat += np.where(ok_g, np.where(ok_g, w_col, 0.0) * np.where(ok_g, z_wide, 0.0), 0.0)
+            den_mat += np.where(ok_g, np.abs(np.where(ok_g, w_col, 0.0)), 0.0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            raw_mat = np.where(den_mat > 0.0, num_mat / np.where(den_mat > 0.0, den_mat, 1.0), np.nan)
+        raw_ser = (
+            pd.DataFrame(raw_mat, index=u_dates, columns=u_tickers)
+            .stack(future_stack=True)
+            .reindex(full_idx)
+            .rename("jkp_prior_21d")
+        )
+        out_ser = _cs_zscore_series(raw_ser, universe=in_univ).where(in_univ).rename("jkp_prior_21d")
+        if int(out_ser.notna().sum()) == 0:
+            info["reason"] = "insufficient published JKP history (<36 months)"
+            return empty, info
+
+        last_valid_rows = np.flatnonzero(np.all(np.isfinite(w_by_date), axis=1))
+        last_w_idx = int(last_valid_rows[-1]) if len(last_valid_rows) else len(u_dates) - 1
+        info.update(
+            {
+                "active": True,
+                "reason": f"JKP {location} empirical-Bayes theme prior (CC BY-NC 4.0)",
+                "latest_theme_weights": {
+                    g_name: round(float(w_by_date[last_w_idx, g_i]), 4)
+                    for g_i, g_name in enumerate(group_names)
+                    if np.isfinite(w_by_date[last_w_idx, g_i])
+                },
+                **latest_meta,
+            }
+        )
+        return out_ser, info
+    except Exception as exc:
+        info["reason"] = f"JKP unavailable ({type(exc).__name__}: {str(exc)[:180]})"
+        return empty, info
 
 
 def combine_multi_horizon_alphas(
     panel: pd.DataFrame,
     factor_bundle: Dict[str, Any],
     market: EquityMarket,
+    use_jkp_prior: bool = False,
+    simulated: bool = False,
+    jkp_client: Any = None,
+    cache_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Build strictly causal out-of-sample multi-horizon alpha combinations at 5d, 21d, and 63d.
@@ -1321,19 +2164,8 @@ def combine_multi_horizon_alphas(
     # 5. Strictly Causal (horizon=23 purged: lag=1 + h=21 + embargo=1) Walk-Forward IPCA & Random Fourier Features Ridge
     #    - Kelly, Pruitt & Su (2019, JFE) Instrumented Principal Component Analysis (IPCA)
     #    - Kelly, Malamud & Zhou (2024, JF) "Virtue of Complexity" RandomFourierFeaturesRidge
-    theme_groups = {
-        "momentum": ("momentum",),
-        "value": ("value",),
-        "profitability": ("profitability",),
-        "quality": ("quality", "accruals"),
-        "investment": ("investment", "issuance"),
-        "risk": ("risk", "size"),
-        "volume": ("volume",),
-        "reversal": ("reversal",),
-        "events_peers": ("peers", "earnings", "seasonality", "filings"),
-    }
     sleeve_dict: Dict[str, pd.Series] = {}
-    for g_name, g_themes in theme_groups.items():
+    for g_name, g_themes in THEME_GROUPS.items():
         g_cols = [c for c in raw_factors.columns if c in EQUITY_FACTORS and EQUITY_FACTORS[c].theme in g_themes]
         if g_cols:
             sleeve_dict[f"sleeve_{g_name}"] = equal_weight_composite(
@@ -1343,6 +2175,17 @@ def combine_multi_horizon_alphas(
                 min_factors=1,
                 name=f"sleeve_{g_name}",
             )
+
+    jkp_prior_21d, jkp_info = compute_causal_jkp_theme_sleeve(
+        sleeve_dict=sleeve_dict,
+        full_idx=full_idx,
+        in_univ=in_univ,
+        market=market,
+        enabled=bool(use_jkp_prior),
+        simulated=bool(simulated),
+        jkp_client=jkp_client,
+        cache_dir=cache_dir,
+    )
 
     wf_ipca_21d = pd.Series(np.nan, index=full_idx, name="wf_ipca_21d", dtype=float)
     wf_rff_21d = pd.Series(np.nan, index=full_idx, name="wf_rff_21d", dtype=float)
@@ -1442,22 +2285,50 @@ def combine_multi_horizon_alphas(
         universe=in_univ,
         name="alpha_5d",
     )
+    # Strictly date-causal JKP weighting: on any row (t, i) where JKP has <36 published months as of t,
+    # jkp_z is NaN so ew_all/ew_slow retain their full 0.15/0.35 weights independently of future as_of.
+    jkp_z = (
+        _cs_zscore_series(jkp_prior_21d.reindex(full_idx), universe=in_univ)
+        if use_jkp_prior
+        else pd.Series(np.nan, index=full_idx, dtype=float)
+    )
+    has_jkp_row = jkp_z.notna()
+    w_ew_21d: Union[float, pd.Series] = (
+        pd.Series(np.where(has_jkp_row, 0.08, 0.15), index=full_idx, dtype=float) if use_jkp_prior else 0.15
+    )
+    w_jkp_21d: Union[float, pd.Series] = (
+        pd.Series(np.where(has_jkp_row, 0.07, 0.0), index=full_idx, dtype=float) if use_jkp_prior else 0.0
+    )
+    specs_21d: List[Tuple[pd.Series, Union[float, pd.Series]]] = [
+        (wf_ridge_21d, 0.25),
+        (wf_gbdt_21d, 0.15),
+        (wf_ipca_21d, 0.15),
+        (wf_rff_21d, 0.15),
+        (ew_all, w_ew_21d),
+        (fmom_all, 0.08),
+        (pp_cross_21d, 0.07),
+        (jkp_prior_21d, w_jkp_21d),
+    ]
     alpha_21d = _weighted_cs_blend(
-        [
-            (wf_ridge_21d, 0.25),
-            (wf_gbdt_21d, 0.15),
-            (wf_ipca_21d, 0.15),
-            (wf_rff_21d, 0.15),
-            (ew_all, 0.15),
-            (fmom_all, 0.08),
-            (pp_cross_21d, 0.07),
-        ],
+        specs_21d,
         index=full_idx,
         universe=in_univ,
         name="alpha_21d",
     )
+    w_ew_63d: Union[float, pd.Series] = (
+        pd.Series(np.where(has_jkp_row, 0.25, 0.35), index=full_idx, dtype=float) if use_jkp_prior else 0.35
+    )
+    w_jkp_63d: Union[float, pd.Series] = (
+        pd.Series(np.where(has_jkp_row, 0.10, 0.0), index=full_idx, dtype=float) if use_jkp_prior else 0.0
+    )
+    specs_63d: List[Tuple[pd.Series, Union[float, pd.Series]]] = [
+        (wf_ridge_63d, 0.55),
+        (ew_slow, w_ew_63d),
+        (fmom_all, 0.10),
+        (jkp_prior_21d, w_jkp_63d),
+    ]
     alpha_63d = _weighted_cs_blend(
-        [(wf_ridge_63d, 0.55), (ew_slow, 0.35), (fmom_all, 0.10)],
+        specs_63d,
         index=full_idx,
         universe=in_univ,
         name="alpha_63d",
@@ -1473,30 +2344,31 @@ def combine_multi_horizon_alphas(
         name="alpha_composite",
     )
 
-    combinations = pd.DataFrame(
-        {
-            "ew_all": ew_all,
-            "fmom_all": fmom_all,
-            "wf_ridge_5d": wf_ridge_5d,
-            "wf_ridge_21d": wf_ridge_21d,
-            "wf_ridge_63d": wf_ridge_63d,
-            "wf_gbdt_21d": wf_gbdt_21d,
-            "wf_ipca_21d": wf_ipca_21d,
-            "wf_rff_21d": wf_rff_21d,
-            "pp_cross_21d": pp_cross_21d,
-            "alpha_5d": alpha_5d,
-            "alpha_21d": alpha_21d,
-            "alpha_63d": alpha_63d,
-            "alpha_composite": alpha_composite,
-        },
-        index=full_idx,
-    )
+    comb_dict: Dict[str, pd.Series] = {
+        "ew_all": ew_all,
+        "fmom_all": fmom_all,
+        "wf_ridge_5d": wf_ridge_5d,
+        "wf_ridge_21d": wf_ridge_21d,
+        "wf_ridge_63d": wf_ridge_63d,
+        "wf_gbdt_21d": wf_gbdt_21d,
+        "wf_ipca_21d": wf_ipca_21d,
+        "wf_rff_21d": wf_rff_21d,
+        "pp_cross_21d": pp_cross_21d,
+        "alpha_5d": alpha_5d,
+        "alpha_21d": alpha_21d,
+        "alpha_63d": alpha_63d,
+        "alpha_composite": alpha_composite,
+    }
+    if bool(jkp_info.get("active")):
+        comb_dict["jkp_prior_21d"] = jkp_prior_21d
+    combinations = pd.DataFrame(comb_dict, index=full_idx)
     return {
         "combinations": combinations,
         "in_universe": in_univ,
         "ridge_weights_21d": ridge_weights_21d,
         "ml_frame": ml_df_out,
         "sleeve_cols": sleeve_cols_out,
+        "jkp_prior": jkp_info,
     }
 
 
@@ -1774,27 +2646,48 @@ def parse_current_holdings(
     Any non-zero holding outside the active universe ``prices.index`` is preserved in the
     returned Series (priced via ``fallback_prices`` or CSV ``price``) so its market value
     is included in ``effective_capital`` and Stage 7 generates explicit liquidation orders.
+
+    A ``CASH`` row (``CASH,1234.56`` in a shares CSV, ``"CASH": 1234.56`` / ``"cash": ...`` in JSON;
+    also ``CASH_EUR`` / ``CASH_USD``) is the broker cash balance: the account NAV then is
+    positions marked to market + cash, and that NAV replaces ``capital``. In a weights file the
+    CASH row is a cash weight. The returned shares carry ``attrs['cash_balance']``,
+    ``attrs['holdings_value']`` and ``attrs['capital_source']``. Excel exports with a UTF-8 BOM or
+    ``;`` separators and decimal commas are accepted.
     """
     tickers = pd.Index(prices.index.astype(str), name="ticker")
     zero_shares = pd.Series(0.0, index=tickers, dtype=float)
     zero_weights = pd.Series(0.0, index=tickers, dtype=float)
     if not holdings_path:
+        zero_shares.attrs.update({"cash_balance": None, "holdings_value": 0.0, "capital_source": "--capital"})
         return zero_shares, zero_weights, float(capital)
 
     path = Path(holdings_path)
     if not path.is_file():
         raise FileNotFoundError(f"Holdings file not found: {holdings_path}")
 
+    def _is_cash(key: Any) -> bool:
+        return str(key).strip().upper() in CASH_TICKERS
+
     csv_prices: Optional[pd.Series] = None
+    cash_balance: Optional[float] = None
     if path.suffix.lower() == ".json":
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, Mapping):
             raise ValueError("JSON holdings must be a {ticker: shares_or_weight} object.")
+        data = dict(data)
+        for c_key in [k for k in data if _is_cash(k)]:
+            cash_balance = (cash_balance or 0.0) + float(data.pop(c_key))
         if "weights" in data and isinstance(data["weights"], Mapping):
-            raw = pd.Series({str(k).strip().upper(): float(v) for k, v in data["weights"].items()}, dtype=float)
+            sub_cash = [float(v) for k, v in data["weights"].items() if _is_cash(k)]
+            if sub_cash:
+                cash_balance = (cash_balance or 0.0) + float(sum(sub_cash))
+            raw = pd.Series({str(k).strip().upper(): float(v) for k, v in data["weights"].items() if not _is_cash(k)}, dtype=float)
             df = pd.DataFrame({"weight": raw})
         elif "shares" in data and isinstance(data["shares"], Mapping):
-            raw = pd.Series({str(k).strip().upper(): float(v) for k, v in data["shares"].items()}, dtype=float)
+            sub_cash = [float(v) for k, v in data["shares"].items() if _is_cash(k)]
+            if sub_cash:
+                cash_balance = (cash_balance or 0.0) + float(sum(sub_cash))
+            raw = pd.Series({str(k).strip().upper(): float(v) for k, v in data["shares"].items() if not _is_cash(k)}, dtype=float)
             df = pd.DataFrame({"shares": raw})
         else:
             raw = pd.Series({str(k).strip().upper(): float(v) for k, v in data.items()}, dtype=float)
@@ -1807,11 +2700,37 @@ def parse_current_holdings(
                 and (has_float_literal or has_fraction)
             )
             df = pd.DataFrame({"weight" if is_weights else "shares": raw})
+            if is_weights and cash_balance is not None and cash_balance > 1.0:
+                cash_balance = cash_balance / float(capital) if capital > 0 else 0.0
     else:
-        tab = pd.read_csv(path)
+        # Excel in many European locales exports ';'-separated CSVs with decimal commas.
+        # Sniff the header line instead of waiting for the ',' parse to fail.
+        header_line = ""
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            if line.strip():
+                header_line = line
+                break
+        if ";" in header_line and "," not in header_line:
+            tab = pd.read_csv(path, encoding="utf-8-sig", sep=";", decimal=",")
+        else:
+            tab = pd.read_csv(path, encoding="utf-8-sig")
         cols_lower = {c.strip().lower(): c for c in tab.columns}
         t_col = cols_lower.get("ticker") or cols_lower.get("symbol") or tab.columns[0]
         tab["__ticker"] = tab[t_col].astype(str).str.strip().str.upper()
+        tab = tab[~tab["__ticker"].isin(["", "NAN"])]
+        cash_rows = tab[tab["__ticker"].isin(CASH_TICKERS)]
+        tab = tab[~tab["__ticker"].isin(CASH_TICKERS)]
+        if not cash_rows.empty:
+            c_col = next(
+                (
+                    cols_lower[k]
+                    for k in ("cash", "amount", "value", "market_value", "shares", "quantity", "weight", "weights")
+                    if k in cols_lower
+                ),
+                None,
+            )
+            if c_col is not None:
+                cash_balance = float(pd.to_numeric(cash_rows[c_col], errors="coerce").fillna(0.0).sum())
         tab = tab.groupby("__ticker", as_index=True).last()
         if "price" in cols_lower:
             csv_prices = pd.to_numeric(tab[cols_lower["price"]], errors="coerce")
@@ -1823,6 +2742,7 @@ def parse_current_holdings(
             df = pd.DataFrame({"weight": pd.to_numeric(tab[w_col], errors="coerce").fillna(0.0)})
         else:
             raise ValueError("Holdings CSV must contain a 'shares' (or 'quantity') or 'weight' column.")
+        df.index = df.index.astype(str)
 
     val_col = "shares" if "shares" in df.columns else "weight"
     extra_held = [t for t in df.index.astype(str) if t not in set(tickers) and abs(float(df.loc[t, val_col])) > 1e-12]
@@ -1847,14 +2767,51 @@ def parse_current_holdings(
         sh = df["shares"].reindex(all_idx).fillna(0.0).astype(float)
         mkt_val = (sh * px_all.where(px_all > 0.0)).fillna(0.0)
         gross_val = float(mkt_val.abs().sum())
-        eff_cap = max(float(capital), gross_val) if gross_val > 0.0 else float(capital)
+        net_val = float(mkt_val.sum())
+        use_file_nav = (
+            cash_balance is not None
+            and (net_val + float(cash_balance)) > 0.0
+            and (gross_val + abs(float(cash_balance))) > 0.0
+        )
+        if use_file_nav:
+            # The file describes the whole account: NAV = marked-to-market positions + broker cash balance
+            eff_cap = net_val + float(cash_balance)
+            eff_cash_attr: Optional[float] = float(cash_balance)
+            cap_src = "holdings file (positions + CASH row)"
+        else:
+            eff_cap = max(float(capital), gross_val) if gross_val > 0.0 else float(capital)
+            eff_cash_attr = None
+            cap_src = "--capital" if eff_cap == float(capital) else "holdings market value (exceeds --capital)"
         w = mkt_val / eff_cap if eff_cap > 0.0 else pd.Series(0.0, index=all_idx, dtype=float)
         sh.attrs["resolved_prices"] = px_all.to_dict()
+        sh.attrs["cash_balance"] = eff_cash_attr
+        sh.attrs["holdings_value"] = net_val
+        sh.attrs["capital_source"] = cap_src
         return sh, w, eff_cap
 
     w = df["weight"].reindex(all_idx).fillna(0.0).astype(float)
     sh = np.trunc((w * float(capital)) / px_all.where(px_all > 0.0)).fillna(0.0)
+    holdings_val = float((sh * px_all.where(px_all > 0.0)).fillna(0.0).sum())
+    if cash_balance is not None and float(capital) > 0.0:
+        if float(cash_balance) > 1.0:
+            cash_dollars = float(cash_balance)
+            eff_cap_w = holdings_val + cash_dollars
+            cap_src_w = "holdings file (weight positions + CASH amount)"
+        else:
+            tot_w = float(w.sum()) + float(cash_balance)
+            eff_cap_w = tot_w * float(capital) if tot_w > 0.0 else float(capital)
+            cash_dollars = eff_cap_w - holdings_val
+            cap_src_w = "holdings file (weights + CASH weight)" if abs(tot_w - 1.0) > 1e-4 else "--capital"
+        w_eff = ((sh * px_all.where(px_all > 0.0)).fillna(0.0) / eff_cap_w) if eff_cap_w > 0.0 else w
+        sh.attrs["resolved_prices"] = px_all.to_dict()
+        sh.attrs["cash_balance"] = cash_dollars
+        sh.attrs["holdings_value"] = holdings_val
+        sh.attrs["capital_source"] = cap_src_w
+        return sh, w_eff, eff_cap_w
     sh.attrs["resolved_prices"] = px_all.to_dict()
+    sh.attrs["cash_balance"] = None
+    sh.attrs["holdings_value"] = holdings_val
+    sh.attrs["capital_source"] = "--capital"
     return sh, w, float(capital)
 
 
@@ -1871,6 +2828,85 @@ def _euler_decompose_fallback(
     return pd.Series(rc, index=tickers, dtype=float)
 
 
+def apply_max_names(
+    weights: pd.Series,
+    max_names: Optional[int],
+    scores: Optional[pd.Series] = None,
+    benchmark: Optional[pd.Series] = None,
+) -> Tuple[pd.Series, List[str]]:
+    """
+    Keep only the ``max_names`` highest-priority positions and renormalise (cardinality cap for small accounts).
+
+    Long and short books are capped and rescaled separately (``ceil(N/2)`` longs and ``floor(N/2)``
+    shorts when both exist) so the long/short gross exposures and dollar neutrality are preserved.
+    When ``benchmark`` is provided (benchmark-relative mandates), positive-alpha active overweights
+    take priority over passive negative-alpha benchmark-anchoring underweights, and standalone
+    redistribution caps negative-alpha underweights at their benchmark weight.
+    """
+    w = weights.astype(float).copy()
+    if max_names is None:
+        return w, []
+    if isinstance(max_names, bool) or int(max_names) < 1:
+        raise ValueError(f"max_names must be an integer >= 1 when specified, got {max_names!r}.")
+    n_cap = int(max_names)
+    live = w[w.abs() > 1e-8]
+    longs, shorts = live[live > 0.0], live[live < 0.0]
+    if len(longs) and len(shorts) and n_cap < 2:
+        raise ValueError("max_names must be >= 2 for long-short / dollar-neutral portfolios.")
+    if len(live) <= n_cap:
+        return w, []
+    score_s = scores.reindex(w.index).fillna(0.0).astype(float) if scores is not None else pd.Series(0.0, index=w.index)
+    tie = score_s * 1e-9
+    if len(longs) and len(shorts):
+        n_long = min(len(longs), int(np.ceil(n_cap / 2.0)))
+        n_short = min(len(shorts), n_cap - n_long)
+        n_long = min(len(longs), n_cap - n_short)
+    else:
+        n_long, n_short = min(len(longs), n_cap), min(len(shorts), n_cap)
+    if benchmark is not None and len(longs):
+        bench_l = benchmark.reindex(longs.index).fillna(0.0).astype(float)
+        sc_l = score_s.reindex(longs.index)
+        act_l = longs - bench_l
+        is_pos_ow = (act_l > 1e-6) & (sc_l >= 0.0)
+        long_key = pd.Series(
+            np.where(is_pos_ow, 10.0 + act_l + 0.1 * longs, longs + 0.05 * sc_l),
+            index=longs.index,
+            dtype=float,
+        ) + tie.reindex(longs.index)
+        keep_long = list(long_key.sort_values(ascending=False).index[:n_long])
+    else:
+        keep_long = list((longs + tie.reindex(longs.index)).sort_values(ascending=False).index[:n_long])
+    keep_short = list((shorts.abs() - tie.reindex(shorts.index)).sort_values(ascending=False).index[:n_short])
+    keep = set(keep_long) | set(keep_short)
+    dropped = [t for t in live.index if t not in keep]
+    long_sum, short_sum = float(longs.sum()), float(shorts.sum())
+    w.loc[[t for t in w.index if t not in keep]] = 0.0
+    kept_long_sum = float(w[w > 0.0].sum())
+    kept_short_sum = float(w[w < 0.0].sum())
+    if kept_long_sum > 1e-12:
+        if benchmark is not None and scores is not None:
+            kept_idx = w[w > 0.0].index
+            bench_k = benchmark.reindex(kept_idx).fillna(0.0).astype(float)
+            sc_k = score_s.reindex(kept_idx)
+            cap_at_bench = (sc_k < 0.0) & (w.loc[kept_idx] <= bench_k + 1e-8)
+            free_idx = kept_idx[~cap_at_bench]
+            capped_idx = kept_idx[cap_at_bench]
+            if len(free_idx) > 0 and len(capped_idx) > 0:
+                rem = long_sum - float(w.loc[capped_idx].sum())
+                free_sum = float(w.loc[free_idx].sum())
+                if free_sum > 1e-12 and rem > 0.0:
+                    w.loc[free_idx] *= rem / free_sum
+                else:
+                    w[w > 0.0] *= long_sum / kept_long_sum
+            else:
+                w[w > 0.0] *= long_sum / kept_long_sum
+        else:
+            w[w > 0.0] *= long_sum / kept_long_sum
+    if kept_short_sum < -1e-12:
+        w[w < 0.0] *= short_sum / kept_short_sum
+    return w, dropped
+
+
 def construct_optimal_portfolios(
     panel: pd.DataFrame,
     forecast_bundle: Dict[str, Any],
@@ -1880,6 +2916,7 @@ def construct_optimal_portfolios(
     portfolio_mode: str = "benchmark_relative",
     primary_optimizer: str = "garleanu_pedersen",
     current_weights: Optional[pd.Series] = None,
+    max_names: Optional[int] = None,
 ) -> Dict[str, Any]:
     """
     Construct optimal portfolios using BOTH ``ConstrainedMeanVarianceOptimizer`` and ``GarleanuPedersenOptimizer``.
@@ -1894,6 +2931,11 @@ def construct_optimal_portfolios(
         raise ValueError("portfolio_mode must be 'long_only', 'benchmark_relative', or 'market_neutral'.")
     if primary_optimizer not in ("garleanu_pedersen", "constrained_mvo"):
         raise ValueError("primary_optimizer must be 'garleanu_pedersen' or 'constrained_mvo'.")
+    if max_names is not None:
+        if isinstance(max_names, bool) or int(max_names) < 1:
+            raise ValueError(f"max_names must be an integer >= 1 when specified, got {max_names!r}.")
+        if portfolio_mode == "market_neutral" and int(max_names) < 2:
+            raise ValueError("max_names must be >= 2 for market_neutral (dollar-neutral long/short) portfolios.")
 
     ftable: pd.DataFrame = forecast_bundle["forecast_table"]
     tickers = sorted(ftable.index.astype(str))
@@ -2049,6 +3091,77 @@ def construct_optimal_portfolios(
 
     w_target = w_gp if primary_optimizer == "garleanu_pedersen" else w_cmvo
     primary_diag = dict(gp_opt.diagnostics_ if primary_optimizer == "garleanu_pedersen" else cmvo.diagnostics_)
+    w_uncapped = w_target.copy()
+    alpha_scores = ftable["alpha_composite"].reindex(tickers) if "alpha_composite" in ftable else mu_1d_comp
+    w_cand, max_names_dropped = apply_max_names(
+        w_target,
+        max_names,
+        scores=alpha_scores,
+        benchmark=bench_w if portfolio_mode == "benchmark_relative" else None,
+    )
+    if max_names_dropped:
+        kept_set = set(w_cand[w_cand.abs() > 1e-8].index)
+        n_kept = max(1, len(kept_set))
+        mandate_kwargs_cap = dict(mandate_kwargs)
+        budget_val = float(mandate_kwargs_cap.get("budget", 1.0))
+        if portfolio_mode == "market_neutral":
+            n_side = max(1, n_kept // 2)
+            eff_ls = max(float(mandate_kwargs_cap["max_weight"]), min(0.50, 1.6 * (0.5 * budget_val) / float(n_side)))
+            mandate_kwargs_cap["max_weight"] = eff_ls
+            mandate_kwargs_cap["min_weight"] = -eff_ls
+        else:
+            eff_ub = max(float(mandate_kwargs_cap["max_weight"]), min(1.0, 1.6 * budget_val / float(n_kept)))
+            mandate_kwargs_cap["max_weight"] = eff_ub
+        cap_bounds: Dict[str, Tuple[Optional[float], Optional[float]]] = {
+            t: (0.0, 0.0) for t in tickers if t not in kept_set
+        }
+        if portfolio_mode == "benchmark_relative":
+            ub_def = float(mandate_kwargs_cap["max_weight"])
+            neg_under = [
+                t
+                for t in kept_set
+                if (float(mu_1d_comp.loc[t]) < 0.0 or float(alpha_scores.loc[t]) < 0.0)
+                and float(w_uncapped.loc[t]) <= float(bench_w.loc[t]) + 1e-6
+            ]
+            cap_sum = sum(float(bench_w.loc[t]) if t in set(neg_under) else ub_def for t in kept_set)
+            if neg_under and cap_sum >= 1.02 * budget_val:
+                for t in neg_under:
+                    cap_bounds[t] = (0.0, float(bench_w.loc[t]))
+        try:
+            if primary_optimizer == "garleanu_pedersen":
+                gp_cap = GarleanuPedersenOptimizer(
+                    tcost_aversion=6.0,
+                    alpha_decay=0.12,
+                    discount_factor=0.99,
+                    sleeve_decays=HORIZON_DECAYS,
+                    asset_bounds=cap_bounds,
+                    **common_kwargs,
+                    **mandate_kwargs_cap,
+                )
+                gp_cap.fit(ret_wide)
+                w_target = gp_cap.transform(signals=gp_signals, current_weights=prev_w).reindex(tickers).fillna(0.0)
+                w_gp = w_target
+                w_aim = (
+                    gp_cap.aim_weights_.reindex(tickers).fillna(0.0)
+                    if gp_cap.aim_weights_ is not None
+                    else w_gp.copy()
+                )
+                primary_diag = dict(gp_cap.diagnostics_)
+            else:
+                cmvo_cap = ConstrainedMeanVarianceOptimizer(
+                    turnover_penalty=0.0005,
+                    asset_bounds=cap_bounds,
+                    **common_kwargs,
+                    **mandate_kwargs_cap,
+                )
+                cmvo_cap.fit(ret_wide)
+                w_target = cmvo_cap.transform(signals=mu_1d_comp, current_weights=prev_w).reindex(tickers).fillna(0.0)
+                w_cmvo = w_target
+                primary_diag = dict(cmvo_cap.diagnostics_)
+        except Exception:
+            w_target = w_cand
+    else:
+        w_target = w_cand
 
     # Exact ex-ante risk & expected return metrics under FactorRiskModel covariance
     cov_mat = risk_bundle["cov_latest"].reindex(index=tickers, columns=tickers).fillna(0.0).to_numpy(dtype=float)
@@ -2154,6 +3267,10 @@ def construct_optimal_portfolios(
         "risk_attribution": risk_attribution,
         "exp_portfolio_active_21d_pct": exp_port_active_21d_pct,
         "exp_portfolio_active_ann_pct": exp_port_active_ann_pct,
+        "max_names": int(max_names) if max_names else None,
+        "max_names_dropped": list(max_names_dropped),
+        "uncapped_target_weights": w_uncapped.rename("uncapped_target_weight"),
+        "n_target_names": int((w_target.abs() > 1e-8).sum()),
     }
 
 
@@ -2171,6 +3288,10 @@ def build_holdings_and_order_blotter(
     min_trade_fraction: float = 0.0015,
     extra_prices: Optional[pd.Series] = None,
     market: Optional[EquityMarket] = None,
+    no_trade_band: float = 0.0,
+    fractional: bool = False,
+    min_order: Optional[float] = None,
+    limit_buffer_bps: float = DEFAULT_LIMIT_BUFFER_BPS,
 ) -> Dict[str, Any]:
     """
     Convert target portfolio weights and current holdings into a whole-share order blotter
@@ -2178,6 +3299,21 @@ def build_holdings_and_order_blotter(
 
     Includes explicit liquidation (``SELL`` / short-cover ``BUY``) orders for any non-zero
     existing holdings that have exited the active investable universe.
+
+    Practitioner controls (all off by default):
+
+    * ``no_trade_band`` (fraction of NAV, e.g. ``0.005``): a trade is skipped and the current
+      position kept when ``|Δw| < no_trade_band`` or when its expected 21-day alpha gain
+      (``|Δvalue| × exp_active_21d`` in the trade's direction) does not cover the round-trip
+      cost (commission + half-spread both ways + purchase FTT). Liquidations of names that left
+      the universe and buys that deploy idle cash in a long-only cash account (idle cash costs
+      the equity premium against the benchmark) are exempt from the alpha hurdle but not the band.
+    * ``fractional``: share quantities to 4 decimals (brokers with fractional shares) instead of
+      whole shares; the cash budget is then met by scaling buys down pro rata.
+    * ``min_order``: minimum order value in account currency (overrides the capital-scaled dust floor).
+
+    Every order also gets a suggested ``limit_price`` (last close ``± limit_buffer_bps``; buys above,
+    sells below), the forecast ``rank`` and a plain-language ``reason``.
     """
     active_tickers = list(forecast_table.index.astype(str))
     exited_tickers = [
@@ -2213,49 +3349,135 @@ def build_holdings_and_order_blotter(
         forecast_table["ftt_bps"].reindex(tickers).notna(), default_ftt
     ).clip(lower=0.0)
 
+    if not np.isfinite(float(capital)) or float(capital) < 0.0:
+        raise ValueError(f"capital must be finite and >= 0, got {capital!r}.")
+    ntb_val = float(no_trade_band or 0.0)
+    if not np.isfinite(ntb_val) or ntb_val < 0.0 or ntb_val >= 1.0:
+        raise ValueError(f"no_trade_band must be finite and in [0, 1), got {no_trade_band!r}.")
+    if min_order is not None:
+        mo_val = float(min_order)
+        if not np.isfinite(mo_val) or mo_val < 0.0:
+            raise ValueError(f"min_order must be finite and >= 0 when specified, got {min_order!r}.")
+
     # Scale minimum trade dust threshold smoothly with account capital ($12.50 at $2,500; $150 at $100k; $375 at $250k)
     min_trade_val = (
         max(10.0, min(150.0, 0.005 * float(capital)), float(min_trade_fraction) * float(capital))
         if capital > 0.0
         else 0.0
     )
+    if min_order is not None:
+        min_trade_val = float(min_order)
+    lot_decimals = 4 if fractional else 0
+
+    def _round_lots(x: pd.Series, mode: str = "round") -> pd.Series:
+        scale = 10.0 ** lot_decimals
+        fn = {"round": np.round, "trunc": np.trunc}[mode]
+        return pd.Series(fn(x.astype(float) * scale) / scale, index=x.index, dtype=float)
+
     exact_target_val = w_target * float(capital)
-    raw_target_shares = np.round(exact_target_val / prices.where(prices > 0.0)).fillna(0.0)
+    raw_target_shares = _round_lots(
+        (exact_target_val / prices.where(prices > 0.0)).fillna(0.0), "trunc" if fractional else "round"
+    )
     # Exited / out-of-universe holdings always target 0 shares
     if exited_tickers:
         raw_target_shares.loc[exited_tickers] = 0.0
 
-    # Whole-share cash-budget & small-tranche lot reconciliation for long-only / benchmark-relative cash accounts:
-    # (a) trims 1-share rounding overshoots so invested notional + execution/FTT costs never exceed available capital;
-    # (b) deploys stranded whole-share rounding cash (e.g. --capital 2500 across 50 stocks) into under-allocated
-    #     positive-alpha targets within per-name concentration bounds.
+    buy_unit_rate = COMMISSION_RATE + half_spread_rate + ftt_rate
+    sell_unit_rate = COMMISSION_RATE + half_spread_rate
     is_cash_long_book = (
         capital > 0.0
         and bool((w_target >= -1e-6).all())
         and bool((sh_curr >= -1e-9).all())
         and (0.90 <= float(w_target.sum()) <= 1.01)
     )
+    dropped_cap = set(map(str, portfolio_bundle.get("max_names_dropped", []) or []))
+    max_names_cap = portfolio_bundle.get("max_names")
+
+    def _total_cash_used(sh_vec: pd.Series) -> float:
+        d_sh = sh_vec - sh_curr
+        t_val = (d_sh * prices).fillna(0.0)
+        c_val = np.where(d_sh >= 0.0, t_val.abs() * buy_unit_rate, t_val.abs() * sell_unit_rate)
+        return float((sh_vec * prices).fillna(0.0).sum() + np.sum(c_val))
+
+    # No-trade band + alpha-vs-round-trip-cost hurdle: frozen names keep their current shares.
+    # Exits required by --max-names are exempt from freezing so cardinality caps cannot be breached,
+    # and funding sells in a long cash book are scored against the replacement buy basket's expected return.
+    band_frozen: List[str] = []
+    band_reasons: Dict[str, str] = {}
+    if ntb_val > 0.0 and capital > 0.0:
+        exp_21 = forecast_table["exp_active_21d_pct"].reindex(tickers).fillna(0.0).astype(float) / 100.0
+        cash_now = float(capital) - float((sh_curr * prices).fillna(0.0).sum())
+        prop_buy_notional = ((raw_target_shares - sh_curr).clip(lower=0.0) * prices).fillna(0.0)
+        has_replacement_buys = float(prop_buy_notional.sum()) > 1e-6
+        replacement_exp_21 = (
+            float((prop_buy_notional * exp_21).sum() / float(prop_buy_notional.sum()))
+            if has_replacement_buys
+            else 0.0
+        )
+        for t in tickers:
+            d_sh = float(raw_target_shares.loc[t] - sh_curr.loc[t])
+            px_t = float(prices.loc[t]) if np.isfinite(prices.loc[t]) else np.nan
+            if abs(d_sh) < 1e-12 or not np.isfinite(px_t) or px_t <= 0.0 or t in set(exited_tickers):
+                continue
+            if max_names_cap and abs(float(raw_target_shares.loc[t])) < 1e-12:
+                continue
+            dw = d_sh * px_t / float(capital)
+            if abs(dw) < ntb_val:
+                band_frozen.append(t)
+                band_reasons[t] = f"|dw| {abs(dw) * 100:.2f}% < band {ntb_val * 100:.2f}%"
+                continue
+            deploys_cash = is_cash_long_book and d_sh > 0.0 and cash_now > 0.01 * float(capital)
+            if deploys_cash:
+                continue
+            if is_cash_long_book and d_sh < 0.0 and has_replacement_buys:
+                gain = abs(dw) * (replacement_exp_21 - float(exp_21.loc[t]))
+            else:
+                gain = abs(dw) * float(np.sign(d_sh)) * float(exp_21.loc[t])
+            rt_cost = abs(dw) * float(buy_unit_rate.loc[t] + sell_unit_rate.loc[t])
+            if gain < rt_cost:
+                band_frozen.append(t)
+                band_reasons[t] = (
+                    f"exp. alpha gain {gain * 1e4:+.1f} bps NAV < round-trip cost {rt_cost * 1e4:.1f} bps NAV"
+                )
+        if band_frozen:
+            raw_target_shares.loc[band_frozen] = sh_curr.loc[band_frozen]
+    frozen_set = set(band_frozen)
+
+    # Whole-share cash-budget & small-tranche lot reconciliation for long-only / benchmark-relative cash accounts:
+    # (a) trims 1-share rounding overshoots so invested notional + execution/FTT costs never exceed available capital;
+    # (b) deploys stranded whole-share rounding cash (e.g. --capital 2500 across 50 stocks) into under-allocated
+    #     positive-alpha targets within per-name concentration bounds.
+    # Names frozen by the no-trade band are never resized here.
+    alpha_s = forecast_table["alpha_composite"].reindex(tickers).fillna(0.0).astype(float)
     if is_cash_long_book:
-        buy_unit_rate = COMMISSION_RATE + half_spread_rate + ftt_rate
-        sell_unit_rate = COMMISSION_RATE + half_spread_rate
-        alpha_s = forecast_table["alpha_composite"].reindex(tickers).fillna(0.0).astype(float)
         exp_act_s = forecast_table["exp_active_21d_pct"].reindex(tickers).fillna(0.0).astype(float)
-        active_set = set(active_tickers)
+        active_set = set(active_tickers) - frozen_set
 
-        def _total_cash_used(sh_vec: pd.Series) -> float:
-            d_sh = sh_vec - sh_curr
-            t_val = (d_sh * prices).fillna(0.0)
-            c_val = np.where(d_sh >= 0.0, t_val.abs() * buy_unit_rate, t_val.abs() * sell_unit_rate)
-            return float((sh_vec * prices).fillna(0.0).sum() + np.sum(c_val))
-
+        if fractional:
+            # Fractional shares: scale every buy down pro rata until notional + costs fit the cash budget
+            for _ in range(8):
+                excess = _total_cash_used(raw_target_shares) - float(capital)
+                if excess <= 1e-6:
+                    break
+                d_buy = (raw_target_shares - sh_curr).clip(lower=0.0)
+                d_buy[list(frozen_set)] = 0.0
+                buy_cash = float((d_buy * prices * (1.0 + buy_unit_rate)).fillna(0.0).sum())
+                if buy_cash <= 1e-9:
+                    break
+                shrink = max(0.0, 1.0 - (excess + 1e-4) / buy_cash)
+                raw_target_shares = sh_curr + (raw_target_shares - sh_curr).where(d_buy <= 0.0, _round_lots(d_buy * shrink, "trunc"))
         # Step A: Never allow whole-share rounding + transaction/FTT costs to exceed cash capital
         for _ in range(max(len(tickers) * 4, 50)):
             if _total_cash_used(raw_target_shares) <= float(capital) + 1e-6:
                 break
+            step = 10.0 ** (-lot_decimals) if fractional else 1.0
             trim_cands = [
                 t
                 for t in tickers
-                if float(raw_target_shares.loc[t]) >= 1.0 and np.isfinite(prices.loc[t]) and float(prices.loc[t]) > 0.0
+                if t not in frozen_set
+                and float(raw_target_shares.loc[t]) >= step
+                and np.isfinite(prices.loc[t])
+                and float(prices.loc[t]) > 0.0
             ]
             if not trim_cands:
                 break
@@ -2267,11 +3489,16 @@ def build_holdings_and_order_blotter(
                     -float(alpha_s.loc[t]),
                 ),
             )
-            raw_target_shares.loc[best_trim] -= 1.0
+            if fractional:
+                over = _total_cash_used(raw_target_shares) - float(capital)
+                cut = max(step, np.ceil(over / float(prices.loc[best_trim]) / step) * step)
+                raw_target_shares.loc[best_trim] = max(float(raw_target_shares.loc[best_trim]) - cut, 0.0)
+            else:
+                raw_target_shares.loc[best_trim] -= 1.0
 
         # Step B: If whole-share granularity stranded >4% of target capital in cash, deploy into top affordable lots
         target_invest_budget = float(w_target.sum()) * float(capital)
-        if float((raw_target_shares * prices).fillna(0.0).sum()) < 0.96 * target_invest_budget:
+        if not fractional and float((raw_target_shares * prices).fillna(0.0).sum()) < 0.96 * target_invest_budget:
             for _ in range(max(len(active_tickers) * 4, 50)):
                 rem_cash = float(capital) - _total_cash_used(raw_target_shares)
                 if rem_cash < max(min_trade_val, 1e-6):
@@ -2293,6 +3520,8 @@ def build_holdings_and_order_blotter(
                     # Ensure resulting trade (if non-zero) clears min_trade_val so dust suppression will not revert it
                     new_delta_notional = abs(new_sh_t - float(sh_curr.loc[t])) * px_t
                     if new_delta_notional > 0.0 and new_delta_notional < min_trade_val:
+                        continue
+                    if ntb_val > 0.0 and new_delta_notional > 0.0 and new_delta_notional < ntb_val * float(capital):
                         continue
                     post_w = (new_sh_t * px_t) / float(capital)
                     w_cap_t = max(float(w_target.loc[t]) * 2.5, min(0.20, float(w_target.loc[t]) + 0.08))
@@ -2317,6 +3546,66 @@ def build_holdings_and_order_blotter(
     closing_all = (raw_target_shares == 0.0) & (sh_curr != 0.0)
     keep_trade = (proposed_notional >= min_trade_val) | closing_all
     target_shares = pd.Series(np.where(keep_trade, raw_target_shares, sh_curr), index=tickers, dtype=float)
+
+    # Post-dust cash-budget guard: if dust suppression cancelled small funding sells while keeping a buy,
+    # trim unfrozen buys (dropping any buy whose remaining notional falls below min_trade_val) so cash_after >= 0.
+    if is_cash_long_book and _total_cash_used(target_shares) > float(capital) + 1e-6:
+        step = 10.0 ** (-lot_decimals) if fractional else 1.0
+        for _ in range(max(len(tickers) * 4, 50)):
+            over = _total_cash_used(target_shares) - float(capital)
+            if over <= 1e-6:
+                break
+            buy_cands = [
+                t
+                for t in tickers
+                if t not in frozen_set
+                and float(target_shares.loc[t] - sh_curr.loc[t]) >= step - 1e-12
+                and np.isfinite(prices.loc[t])
+                and float(prices.loc[t]) > 0.0
+            ]
+            if buy_cands:
+                best_b = max(
+                    buy_cands,
+                    key=lambda t: (
+                        float(target_shares.loc[t] * prices.loc[t] - exact_target_val.loc[t]),
+                        -float(alpha_s.loc[t]),
+                    ),
+                )
+                px_b = float(prices.loc[best_b])
+                if fractional:
+                    cut = max(step, np.ceil(over / (px_b * (1.0 + float(buy_unit_rate.loc[best_b]))) / step) * step)
+                    cand_sh = max(float(sh_curr.loc[best_b]), float(target_shares.loc[best_b]) - cut)
+                else:
+                    cand_sh = max(float(sh_curr.loc[best_b]), float(target_shares.loc[best_b]) - 1.0)
+                if 0.0 < abs(cand_sh - float(sh_curr.loc[best_b])) * px_b < min_trade_val - 1e-9:
+                    cand_sh = float(sh_curr.loc[best_b])
+                target_shares.loc[best_b] = cand_sh
+            else:
+                # No unfrozen buys left (e.g. initial negative cash / margin): sell down an unfrozen holding clearing min_trade_val
+                sell_cands = [
+                    t
+                    for t in tickers
+                    if t not in frozen_set
+                    and float(target_shares.loc[t]) >= step
+                    and np.isfinite(prices.loc[t])
+                    and float(prices.loc[t]) > 0.0
+                ]
+                if not sell_cands:
+                    break
+                best_s = max(
+                    sell_cands,
+                    key=lambda t: (
+                        float(target_shares.loc[t] * prices.loc[t] - exact_target_val.loc[t]),
+                        -float(alpha_s.loc[t]),
+                    ),
+                )
+                px_s = float(prices.loc[best_s])
+                min_lots = max(step, np.ceil(max(min_trade_val, over) / px_s / step) * step) if not fractional else max(step, np.ceil(over / px_s / step) * step)
+                cand_sh = max(0.0, float(target_shares.loc[best_s]) - min_lots)
+                if cand_sh > 0.0 and abs(cand_sh - float(sh_curr.loc[best_s])) * px_s < min_trade_val - 1e-9:
+                    cand_sh = 0.0
+                target_shares.loc[best_s] = cand_sh
+
     trade_shares = target_shares - sh_curr
 
     trade_value = (trade_shares * prices).fillna(0.0)
@@ -2351,6 +3640,50 @@ def build_holdings_and_order_blotter(
         .fillna(0.0)
     )
 
+    whole = all(
+        bool(np.allclose(s.fillna(0.0).to_numpy(dtype=float), np.round(s.fillna(0.0).to_numpy(dtype=float)), atol=1e-9))
+        for s in (sh_curr, target_shares)
+    )
+
+    def _qty(s: pd.Series) -> pd.Series:
+        return s.round().astype(int) if whole else s.astype(float).round(4)
+
+    rank_col = (
+        pd.to_numeric(forecast_table["rank"], errors="coerce").reindex(tickers)
+        if "rank" in forecast_table.columns
+        else pd.Series(np.nan, index=tickers, dtype=float)
+    )
+    alpha_col = pd.to_numeric(forecast_table["alpha_composite"], errors="coerce").reindex(tickers)
+    exp_col = pd.to_numeric(forecast_table["exp_active_21d_pct"], errors="coerce").reindex(tickers)
+    buf = float(limit_buffer_bps) / 1e4
+    limit_px = pd.Series(
+        np.where(is_buy, prices * (1.0 + buf), np.where(is_sell, prices * (1.0 - buf), np.nan)), index=tickers, dtype=float
+    ).round(2)
+    n_universe = int(len(active_tickers))
+    reasons: List[str] = []
+    for t, act in zip(tickers, actions):
+        a_z, rk, ex = alpha_col.get(t, np.nan), rank_col.get(t, np.nan), exp_col.get(t, np.nan)
+        base = (
+            f"alpha z {float(a_z):+.2f}"
+            + (f", rank {int(rk)}/{n_universe}" if np.isfinite(rk) else "")
+            + (f", E[r_active 21d] {float(ex):+.2f}%" if np.isfinite(ex) else "")
+            if np.isfinite(a_z)
+            else ""
+        )
+        if t in set(exited_tickers):
+            why = "left the investable universe: liquidate"
+        elif act == "HOLD":
+            why = f"no trade ({band_reasons[t]})" if t in band_reasons else "hold"
+        elif float(target_shares.loc[t]) == 0.0 and t in dropped_cap:
+            why = "exit: outside the --max-names cap"
+        elif float(target_shares.loc[t]) == 0.0:
+            why = "exit: optimizer target 0%"
+        elif float(sh_curr.loc[t]) == 0.0:
+            why = f"new position to {float(exec_weights.loc[t]) * 100:.1f}% NAV"
+        else:
+            why = f"{'add to' if act == 'BUY' else 'trim to'} {float(exec_weights.loc[t]) * 100:.1f}% NAV"
+        reasons.append(f"{why}; {base}" if base else why)
+
     blotter = pd.DataFrame(
         {
             "company": comp_col,
@@ -2358,10 +3691,11 @@ def build_holdings_and_order_blotter(
             "country": cty_col,
             "exchange": exch_col,
             "action": actions,
-            "current_shares": sh_curr.astype(int),
-            "target_shares": target_shares.astype(int),
-            "trade_shares": trade_shares.astype(int),
+            "current_shares": _qty(sh_curr),
+            "target_shares": _qty(target_shares),
+            "trade_shares": _qty(trade_shares),
             "price": prices,
+            "limit_price": limit_px,
             "current_weight_pct": w_curr * 100.0,
             "target_weight_pct": w_target * 100.0,
             "executed_weight_pct": exec_weights * 100.0,
@@ -2374,6 +3708,8 @@ def build_holdings_and_order_blotter(
             "cost_bps": cost_bps,
             "exp_active_21d_pct": forecast_table["exp_active_21d_pct"].reindex(tickers),
             "alpha_composite": forecast_table["alpha_composite"].reindex(tickers),
+            "rank": rank_col,
+            "reason": reasons,
         },
         index=pd.Index(tickers, name="ticker"),
     )
@@ -2387,7 +3723,9 @@ def build_holdings_and_order_blotter(
 
     invested_val = float((target_shares * prices).fillna(0.0).sum())
     gross_val_out = float((target_shares * prices).fillna(0.0).abs().sum())
+    current_val = float((sh_curr * prices).fillna(0.0).sum())
     one_way_turnover = float(0.5 * abs_trade_val.sum() / float(capital)) if capital > 0.0 else 0.0
+    cash_attr = current_shares.attrs.get("cash_balance")
     summary = {
         "capital": float(capital),
         "n_buys": int((blotter["action"] == "BUY").sum()),
@@ -2403,8 +3741,143 @@ def build_holdings_and_order_blotter(
         "invested_notional": invested_val,
         "gross_notional": gross_val_out,
         "cash_residual": float(capital - invested_val - float(np.sum(total_cost))),
+        "cash_before": float(cash_attr) if cash_attr is not None else float(capital - current_val),
+        "cash_source": "CASH row in holdings file" if cash_attr is not None else "capital - holdings value",
+        "holdings_value_before": current_val,
+        "min_order_value": float(min_trade_val),
+        "fractional": bool(fractional),
+        "no_trade_band_pct": ntb_val * 100.0,
+        "n_band_skipped": int(sum(1 for t in band_frozen if t in band_reasons)),
+        "band_skipped": {t: band_reasons[t] for t in band_frozen},
+        "limit_buffer_bps": float(limit_buffer_bps),
     }
+    summary["cash_after"] = float(summary["cash_before"] - float(trade_value.sum()) - float(np.sum(total_cost)))
     return {"blotter": blotter, "summary": summary}
+
+
+def _md_cell(val: Any) -> str:
+    """Markdown-table-safe text (pipes escaped, CR/LF flattened)."""
+    return str(val).replace("|", "\\|").replace("\r", " ").replace("\n", " ").strip()
+
+
+def render_broker_orders_markdown(
+    blotter: pd.DataFrame,
+    summary: Mapping[str, Any],
+    as_of: str,
+    market_name: str = "",
+    currency_symbol: str = "",
+    portfolio_mode: str = "",
+    warnings_list: Optional[Sequence[str]] = None,
+) -> str:
+    """
+    Render a broker-ready order ticket list as Markdown: all ``SELL`` orders first (they raise the cash),
+    then all ``BUY`` orders, each with ticker, name, shares, suggested limit price, estimated value,
+    estimated cost (commission + half-spread + purchase FTT where modelled), review status and reason.
+
+    The header shows cash before/after, the number of trades, one-way turnover and the warnings
+    (market regime, ``REVIEW`` price flags, survivorship, data-source notes).
+    """
+    ccy = currency_symbol
+    orders = blotter[blotter["action"].astype(str).isin(["SELL", "BUY"])].copy()
+    orders["__abs"] = orders["trade_value"].abs()
+    sells = orders[orders["action"] == "SELL"].sort_values("__abs", ascending=False)
+    buys = orders[orders["action"] == "BUY"].sort_values("__abs", ascending=False)
+    n_review = int((orders.get("status", pd.Series("", index=orders.index)).astype(str) == "REVIEW").sum())
+
+    def _qty(v: Any) -> str:
+        f = abs(float(v))
+        return f"{int(round(f)):,d}" if abs(f - round(f)) < 1e-9 else f"{f:,.4f}"
+
+    def _block(df: pd.DataFrame, side: str, start_no: int) -> List[str]:
+        if df.empty:
+            return [f"_No {side} orders._", ""]
+        lines = [
+            f"| # | Ticker | Name | Side | Shares | Limit ({ccy}) | Last close | Est. value ({ccy}) | Est. cost ({ccy}) | Status | Reason |",
+            "|---:|---|---|---|---:|---:|---:|---:|---:|---|---|",
+        ]
+        for k, (t, r) in enumerate(df.iterrows(), start=start_no):
+            status = str(r.get("status", "") or "OK")
+            reason = str(r.get("reason", "") or "")
+            if status == "REVIEW" and str(r.get("review_reason", "")):
+                reason = f"**REVIEW:** {r['review_reason']} — {reason}"
+            lim = r.get("limit_price", np.nan)
+            lines.append(
+                "| "
+                + " | ".join(
+                    [
+                        str(k),
+                        f"**{_md_cell(t)}**",
+                        _md_cell(r.get("company", "") if pd.notna(r.get("company", "")) else ""),
+                        side,
+                        _qty(r["trade_shares"]),
+                        f"{float(lim):,.2f}" if pd.notna(lim) else "MKT",
+                        f"{float(r['price']):,.2f}" if pd.notna(r["price"]) else "n/a",
+                        f"{abs(float(r['trade_value'])):,.2f}",
+                        f"{float(r['total_cost']):,.2f}" + (f" (FTT {float(r['ftt_tax_cost']):,.2f})" if float(r.get("ftt_tax_cost", 0.0) or 0.0) > 0.0 else ""),
+                        status,
+                        _md_cell(reason),
+                    ]
+                )
+                + " |"
+            )
+        lines.append("")
+        return lines
+
+    sell_val = float(sells["trade_value"].abs().sum()) if not sells.empty else 0.0
+    buy_val = float(buys["trade_value"].abs().sum()) if not buys.empty else 0.0
+    md: List[str] = [
+        f"# Broker orders for {as_of}" + (f" — {market_name}" if market_name else ""),
+        "",
+        f"*Mandate: {portfolio_mode or 'n/a'} | generated by FactorLab daily_alpha_forecast_and_portfolio.py*",
+        "",
+        "| Item | Value |",
+        "|---|---:|",
+        f"| Account value used (NAV) | {ccy}{float(summary.get('capital', 0.0)):,.2f} |",
+        f"| Cash before trades ({_md_cell(summary.get('cash_source', ''))}) | {ccy}{float(summary.get('cash_before', 0.0)):,.2f} |",
+        f"| SELL proceeds (est.) | {ccy}{sell_val:,.2f} |",
+        f"| BUY cost (est.) | {ccy}{buy_val:,.2f} |",
+        f"| Execution costs incl. FTT (est.) | {ccy}{float(summary.get('total_execution_cost', 0.0)):,.2f} (FTT {ccy}{float(summary.get('total_ftt_tax_cost', 0.0)):,.2f}) |",
+        f"| Cash after trades (est.) | {ccy}{float(summary.get('cash_after', summary.get('cash_residual', 0.0))):,.2f} |",
+        f"| Number of trades | {len(orders)} ({len(sells)} SELL, {len(buys)} BUY) |",
+        f"| One-way turnover | {float(summary.get('one_way_turnover_pct', 0.0)):.1f}% of NAV |",
+        f"| Orders flagged REVIEW | {n_review} |",
+        "",
+        "## Warnings",
+        "",
+    ]
+    warn = [w for w in (warnings_list or []) if str(w).strip()]
+    md.extend([f"- {_md_cell(w)}" for w in warn] if warn else ["- None."])
+    md.extend(
+        [
+            "",
+            "## How to place these orders",
+            "",
+            "1. Enter the **SELL** orders first; they free up the cash the BUY orders need.",
+            f"2. Use **limit** orders (DAY). Suggested limits are the last close {float(summary.get('limit_buffer_bps', DEFAULT_LIMIT_BUFFER_BPS)) / 100:+.1f}% "
+            f"for buys and {-float(summary.get('limit_buffer_bps', DEFAULT_LIMIT_BUFFER_BPS)) / 100:+.1f}% for sells; check the live quote first.",
+            "3. Skip or double-check any order marked **REVIEW** (the data sources disagree on its last price).",
+            "4. Tomorrow, update your holdings file (ticker,shares plus a `CASH` row) from the broker and pass it with `--holdings`.",
+            "",
+            "## 1. SELL orders (execute first)",
+            "",
+        ]
+    )
+    md.extend(_block(sells, "SELL", 1))
+    md.extend(["## 2. BUY orders", ""])
+    md.extend(_block(buys, "BUY", len(sells) + 1))
+    band_skipped = dict(summary.get("band_skipped", {}) or {})
+    if band_skipped:
+        md.extend(["## Skipped by the no-trade band", ""])
+        md.extend([f"- **{_md_cell(t)}**: {_md_cell(why)}" for t, why in band_skipped.items()])
+        md.append("")
+    md.extend(
+        [
+            "---",
+            "*Estimates use the last close; real fills, fees and taxes depend on your broker. Not investment advice.*",
+            "",
+        ]
+    )
+    return "\n".join(md)
 
 
 # ---------------------------------------------------------------------------
@@ -3145,10 +4618,12 @@ def write_daily_alpha_dashboard_and_artifacts(
     portfolio_mode: str,
     primary_optimizer: str,
     backtest_bundle: Optional[Dict[str, Any]] = None,
+    data_quality: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, str]:
     """
     Write ``latest.html``, ``forecast_<date>.html``, ``latest_forecasts.csv``,
-    ``latest_orders.csv``, ``whats_new.md``, ``latest.json``, and update ``signal_state.json``.
+    ``latest_orders.csv``, ``orders_<date>.md`` (broker-ready SELL-then-BUY ticket list),
+    ``whats_new.md``, ``latest.json``, and update ``signal_state.json``.
     """
     out_dir = Path(report_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -3190,12 +4665,100 @@ def write_daily_alpha_dashboard_and_artifacts(
             ("warning", "SIMULATED DATA: prices and fundamentals come from SyntheticYahoo, not live market quotes.")
         )
     surv = notes.get("survivorship")
+    price_info = dict(notes.get("price_source") or {})
+    recovered_delisted = list(price_info.get("recovered_delisted", []) or [])
+    recovered_all = list(price_info.get("recovered", []) or [])
+    survivorship_warning = ""
     if surv is not None and getattr(surv, "severity", "none") != "none":
+        if "sp500_pit" in str(notes.get("universe", "")).lower() or getattr(surv, "point_in_time", False):
+            miss_dep = list(getattr(surv, "departed_missing_ids", []) or [])
+            survivorship_warning = (
+                f"Survivorship audit ({surv.severity.upper()}): {notes['universe']}. "
+                + (
+                    f"{len(recovered_delisted)} delisted/departed name(s) recovered from Tiingo/Massive "
+                    f"({', '.join(recovered_delisted[:10])}{'...' if len(recovered_delisted) > 10 else ''}); "
+                    if recovered_delisted
+                    else ""
+                )
+                + (
+                    f"{len(miss_dep)} departed member(s) still lack prices "
+                    f"({', '.join(map(str, miss_dep[:10]))}{'...' if len(miss_dep) > 10 else ''}), so historical factor "
+                    "statistics remain somewhat optimistic."
+                    if miss_dep
+                    else "historical statistics may still be mildly optimistic."
+                )
+                + (
+                    ""
+                    if price_info.get("mode") == "delisting_aware" or notes.get("simulated")
+                    else f" Set {TIINGO_API_KEY_ENV} / {MASSIVE_API_KEY_ENV} to recover delisted names (--price-source auto)."
+                )
+            )
+        else:
+            survivorship_warning = (
+                f"Survivorship audit ({surv.severity.upper()}): {notes['universe']}. "
+                f"Historical factor statistics are overstated on fixed current constituent lists; use --universe sp500_pit for survivorship-aware US research."
+            )
+        status_items.append(("warning", survivorship_warning))
+    elif recovered_delisted:
+        status_items.append(
+            (
+                "good",
+                f"Survivorship: {len(recovered_delisted)} delisted name(s) recovered from Tiingo/Massive "
+                f"({', '.join(recovered_delisted[:10])}{'...' if len(recovered_delisted) > 10 else ''}).",
+            )
+        )
+    if price_info and not notes.get("simulated"):
+        counts = dict(price_info.get("source_counts", {}) or {})
+        cnt_txt = ", ".join(f"{k} {v}" for k, v in sorted(counts.items(), key=lambda kv: -int(kv[1])))
+        lvl = "warning" if price_info.get("error") else ("good" if recovered_all else "info")
+        extra = ""
+        if recovered_all:
+            extra += f" Recovered: {', '.join(recovered_all[:12])}{'...' if len(recovered_all) > 12 else ''}."
+        if price_info.get("not_fetched"):
+            nf = list(price_info["not_fetched"])
+            extra += f" Not fetched (request cap; retried next run): {', '.join(nf[:10])}{'...' if len(nf) > 10 else ''}."
+        if price_info.get("name_mismatches"):
+            extra += f" Rejected for company-name mismatch: {', '.join(list(price_info['name_mismatches'])[:8])}."
+        status_items.append(
+            (lvl, f"Price source ({price_info.get('mode', 'yahoo')}): {price_info.get('reason', '')}. Tickers by source: {cnt_txt}.{extra}")
+        )
+    dq = dict(data_quality or {})
+    if dq.get("flags"):
+        flag_txt = "; ".join(
+            f"{f['ticker']} Yahoo {f['yahoo_close']:,.2f} vs {f['reference_source']} {f['reference_close']:,.2f} ({f['diff_pct']:+.2f}%)"
+            for f in dq["flags"][:8]
+        )
         status_items.append(
             (
                 "warning",
-                f"Survivorship audit ({surv.severity.upper()}): {notes['universe']}. "
-                f"Historical factor statistics are overstated on fixed current constituent lists; use --universe sp500_pit for survivorship-aware US research.",
+                f"Cross-source price check: {len(dq['flags'])} of {dq.get('checked', 0)} order(s) differ by more than "
+                f"{dq.get('tolerance_pct', 2.0):.1f}% and are marked REVIEW in latest_orders.csv: {flag_txt}.",
+            )
+        )
+    elif dq.get("enabled"):
+        status_items.append(
+            (
+                "good",
+                f"Cross-source price check: {dq.get('checked', 0)} largest order(s) agree with Tiingo/Massive within "
+                f"{dq.get('tolerance_pct', 2.0):.1f}%"
+                + (f" ({len(dq.get('unverified', []))} unverified)" if dq.get("unverified") else "")
+                + ".",
+            )
+        )
+    if portfolio_bundle.get("max_names_dropped"):
+        status_items.append(
+            (
+                "info",
+                f"--max-names {portfolio_bundle.get('max_names')}: kept the {portfolio_bundle.get('n_target_names')} largest "
+                f"positions and dropped {len(portfolio_bundle['max_names_dropped'])} small one(s).",
+            )
+        )
+    if bsum.get("n_band_skipped"):
+        status_items.append(
+            (
+                "info",
+                f"No-trade band {bsum.get('no_trade_band_pct', 0.0):.2f}% NAV: {bsum['n_band_skipped']} small or "
+                f"cost-ineffective trade(s) skipped ({', '.join(list(bsum.get('band_skipped', {}))[:10])}).",
             )
         )
     if factor_bundle["holiday_carried_tickers"]:
@@ -3277,22 +4840,25 @@ def write_daily_alpha_dashboard_and_artifacts(
         )
 
     # Persist run summary into signal_state.json
-    current_summary = {
-        "as_of": as_of_str,
-        "run_date": pd.Timestamp.today().strftime("%Y-%m-%d"),
-        "market": market.key,
-        "portfolio_mode": portfolio_mode,
-        "optimizer": primary_optimizer,
-        "score": "alpha_composite",
-        "regime": risk_bundle["regime_label"],
-        "regime_scalar": round(float(risk_bundle["regime_scalar"]), 4),
-        "long": top_names,
-        "short": bot_names,
-        "passing": passing_factors,
-        "scores": {t: round(float(v), 6) for t, v in ftable["alpha_composite"].items()},
-        "exp_active_21d_pct": {t: round(float(v), 4) for t, v in ftable["exp_active_21d_pct"].items()},
-        "target_weights": {t: round(float(v) / 100.0, 6) for t, v in ftable["target_weight_pct"].items()},
-    }
+    current_summary = _jsonable(
+        {
+            "as_of": as_of_str,
+            "run_date": pd.Timestamp.today().strftime("%Y-%m-%d"),
+            "market": market.key,
+            "portfolio_mode": portfolio_mode,
+            "optimizer": primary_optimizer,
+            "score": "alpha_composite",
+            "regime": risk_bundle["regime_label"],
+            "regime_scalar": round(float(risk_bundle["regime_scalar"]), 4) if np.isfinite(float(risk_bundle["regime_scalar"])) else None,
+            "long": top_names,
+            "short": bot_names,
+            "passing": passing_factors,
+            "scores": {t: float(v) for t, v in ftable["alpha_composite"].items()},
+            "exp_active_21d_pct": {t: float(v) for t, v in ftable["exp_active_21d_pct"].items()},
+            "target_weights": {t: float(v) / 100.0 for t, v in ftable["target_weight_pct"].items()},
+        },
+        digits=6,
+    )
     update_signal_state(state_path, current_summary)
 
     # Build HTML Report
@@ -3422,7 +4988,18 @@ def write_daily_alpha_dashboard_and_artifacts(
         caption=f"All {len(ftable)} investable universe stocks ranked by 21-day calibrated active return forecast (Euler risk shares sum to 100.0%).",
     )
 
-    html_rep.heading("Actionable Order Blotter (Whole Shares)")
+    html_rep.heading("Actionable Order Blotter (Whole Shares)" if not bsum.get("fractional") else "Actionable Order Blotter (Fractional Shares)")
+    orders_md_name = f"orders_{as_of_str}.md"
+    try:
+        import html as _html_mod
+
+        html_rep._parts.append(  # raw link: HtmlReport.paragraph escapes all markup
+            f'<p><strong>Broker-ready ticket list:</strong> <a href="{_html_mod.escape(orders_md_name)}">'
+            f"{_html_mod.escape(orders_md_name)}</a> (SELL orders first, then BUY; suggested limit prices, "
+            f"est. costs incl. FTT, REVIEW flags). Machine-readable: <a href=\"latest_orders.csv\">latest_orders.csv</a>.</p>"
+        )
+    except Exception:
+        html_rep.paragraph(f"Broker-ready ticket list: {orders_md_name} (SELL first, then BUY).")
     html_rep.figure(figs[1][0], caption=figs[1][1])
     active_orders = blotter[blotter["action"] != "HOLD"]
     order_cols = [
@@ -3433,6 +5010,7 @@ def write_daily_alpha_dashboard_and_artifacts(
         "target_shares",
         "trade_shares",
         "price",
+        "limit_price",
         "current_weight_pct",
         "executed_weight_pct",
         "euler_risk_share_pct",
@@ -3442,12 +5020,16 @@ def write_daily_alpha_dashboard_and_artifacts(
         "total_cost",
         "cost_bps",
         "exp_active_21d_pct",
+        "status",
     ]
+    order_cols = [c for c in order_cols if c in blotter.columns]
+    qty_fmt = "{:,.4f}" if bsum.get("fractional") else "{:,d}"
     order_formats = {
-        "current_shares": "{:,d}",
-        "target_shares": "{:,d}",
-        "trade_shares": "{:+,d}",
+        "current_shares": qty_fmt if blotter["current_shares"].dtype.kind == "i" or bsum.get("fractional") else "{:,.4f}",
+        "target_shares": qty_fmt if blotter["target_shares"].dtype.kind == "i" or bsum.get("fractional") else "{:,.4f}",
+        "trade_shares": ("{:+,.4f}" if bsum.get("fractional") or blotter["trade_shares"].dtype.kind != "i" else "{:+,d}"),
         "price": "{:,.2f}",
+        "limit_price": "{:,.2f}",
         "current_weight_pct": "{:.2f}%",
         "executed_weight_pct": "{:.2f}%",
         "euler_risk_share_pct": "{:+.2f}%",
@@ -3464,7 +5046,8 @@ def write_daily_alpha_dashboard_and_artifacts(
         index_label="Ticker",
         caption=(
             f"{len(active_orders)} actionable order(s) for {ccy}{bsum['capital']:,.0f} capital "
-            f"(cash residual {ccy}{bsum['cash_residual']:,.2f})."
+            f"(cash before {ccy}{bsum.get('cash_before', bsum['capital']):,.2f}, "
+            f"cash residual {ccy}{bsum['cash_residual']:,.2f})."
         ),
     )
 
@@ -3590,6 +5173,7 @@ def write_daily_alpha_dashboard_and_artifacts(
     dated_html_p = out_dir / f"forecast_{as_of_str}.html"
     forecasts_csv_p = out_dir / "latest_forecasts.csv"
     orders_csv_p = out_dir / "latest_orders.csv"
+    orders_md_p = out_dir / orders_md_name
     md_p = out_dir / "whats_new.md"
     json_p = out_dir / "latest.json"
 
@@ -3597,6 +5181,44 @@ def write_daily_alpha_dashboard_and_artifacts(
     dated_html_p.write_text(latest_html_p.read_text(encoding="utf-8"), encoding="utf-8")
     ftable.to_csv(forecasts_csv_p)
     blotter.to_csv(orders_csv_p)
+
+    # Broker-ready ticket list (SELL first, then BUY) with the warnings a trader must see before sending orders
+    order_warnings: List[str] = []
+    if notes.get("simulated"):
+        order_warnings.append("SIMULATED DATA (SyntheticYahoo): do not trade these orders.")
+    if risk_bundle["regime_label"] != "calm":
+        order_warnings.append(
+            f"Market regime {risk_bundle['regime_label'].upper()} (stress prob {risk_bundle['stress_prob']:.0%}): "
+            f"risk budget scaled to {risk_bundle['regime_scalar']:.2f}x; consider smaller or staggered orders."
+        )
+    for f_rec in dq.get("flags", []) or []:
+        order_warnings.append(
+            f"REVIEW {f_rec['ticker']}: Yahoo close {f_rec['yahoo_close']:,.2f} vs {f_rec['reference_source']} "
+            f"{f_rec['reference_close']:,.2f} ({f_rec['diff_pct']:+.2f}% on {f_rec['date']}); check the live quote."
+        )
+    if survivorship_warning:
+        order_warnings.append(survivorship_warning)
+    if price_info.get("error"):
+        order_warnings.append(f"Price source fallback: {price_info.get('reason', '')}")
+    if price_info.get("missing") and not notes.get("simulated"):
+        miss = list(price_info["missing"])
+        order_warnings.append(f"No prices for {len(miss)} ticker(s): {', '.join(miss[:12])}{'...' if len(miss) > 12 else ''}.")
+    if float(bsum.get("cash_after", 0.0)) < -0.005 * max(float(bsum.get("capital", 0.0)), 1.0):
+        order_warnings.append(
+            f"Estimated cash after trades is negative ({ccy}{float(bsum['cash_after']):,.2f}): this needs margin or short sale proceeds."
+        )
+    orders_md_p.write_text(
+        render_broker_orders_markdown(
+            blotter,
+            bsum,
+            as_of=as_of_str,
+            market_name=f"{market.name} ({market.currency})",
+            currency_symbol=ccy,
+            portfolio_mode=f"{portfolio_mode}, {primary_optimizer}",
+            warnings_list=order_warnings,
+        ),
+        encoding="utf-8",
+    )
 
     md_lines = [
         f"# {title}",
@@ -3612,6 +5234,10 @@ def write_daily_alpha_dashboard_and_artifacts(
         f"- **Gârleanu-Pedersen Trade Rate**: `a = {portfolio_bundle['gp_trade_rate']:.3f}`",
         f"- **Orders**: `{bsum['n_buys']} BUY`, `{bsum['n_sells']} SELL`, 1-way turnover `{bsum['one_way_turnover_pct']:.1f}%`, "
         f"total cost `{ccy}{bsum['total_execution_cost']:,.2f}` (incl. FTT `{ccy}{bsum['total_ftt_tax_cost']:,.2f}`)",
+        f"- **Cash**: before `{ccy}{bsum.get('cash_before', 0.0):,.2f}` -> after `{ccy}{bsum.get('cash_after', bsum['cash_residual']):,.2f}` (est.)",
+        f"- **Broker ticket list**: [`{orders_md_name}`]({orders_md_name}) (SELL first, then BUY, with limit prices"
+        + (f"; {len(dq.get('flags', []))} order(s) marked REVIEW" if dq.get("flags") else "")
+        + ")",
         "",
         "## What Is New",
         *[f"- **[{lvl.upper()}]** {txt}" for lvl, txt in status_items],
@@ -3639,7 +5265,7 @@ def write_daily_alpha_dashboard_and_artifacts(
     md_p.write_text("\n".join(md_lines), encoding="utf-8")
 
     def _clean_json_scalar(val: Any, digits: int = 5) -> Any:
-        if isinstance(val, bool):
+        if isinstance(val, (bool, np.bool_)):
             return bool(val)
         if isinstance(val, (int, np.integer)):
             return int(val)
@@ -3701,31 +5327,45 @@ def write_daily_alpha_dashboard_and_artifacts(
             for k, v in forecast_bundle["ic_calibration"].items()
         },
         "portfolio_metrics": {
-            "predicted_vol_ann": round(float(portfolio_bundle["predicted_vol_ann"]), 5),
-            "predicted_te_ann": round(float(portfolio_bundle["predicted_te_ann"]), 5),
-            "predicted_vol_qis_ann": round(float(portfolio_bundle.get("predicted_vol_qis_ann", portfolio_bundle["predicted_vol_ann"])), 5),
-            "predicted_te_qis_ann": round(float(portfolio_bundle.get("predicted_te_qis_ann", portfolio_bundle["predicted_te_ann"])), 5),
-            "factor_risk_share_pct": round(float(ra.get("factor_risk_share_pct", 0.0)), 4),
-            "specific_risk_share_pct": round(float(ra.get("specific_risk_share_pct", 0.0)), 4),
-            "group_risk_share_pct": {k: round(float(v), 4) for k, v in ra.get("group_risk_share_pct", {}).items()},
-            "exp_portfolio_active_21d_pct": round(float(portfolio_bundle["exp_portfolio_active_21d_pct"]), 4),
-            "exp_portfolio_active_ann_pct": round(float(portfolio_bundle["exp_portfolio_active_ann_pct"]), 4),
-            "gp_trade_rate": round(float(portfolio_bundle["gp_trade_rate"]), 5),
-            "gp_sleeve_multipliers": {k: round(float(v), 5) for k, v in portfolio_bundle["gp_sleeve_multipliers"].items()},
+            "predicted_vol_ann": _clean_json_scalar(portfolio_bundle["predicted_vol_ann"], 5),
+            "predicted_te_ann": _clean_json_scalar(portfolio_bundle["predicted_te_ann"], 5),
+            "predicted_vol_qis_ann": _clean_json_scalar(portfolio_bundle.get("predicted_vol_qis_ann", portfolio_bundle["predicted_vol_ann"]), 5),
+            "predicted_te_qis_ann": _clean_json_scalar(portfolio_bundle.get("predicted_te_qis_ann", portfolio_bundle["predicted_te_ann"]), 5),
+            "factor_risk_share_pct": _clean_json_scalar(ra.get("factor_risk_share_pct", 0.0), 4),
+            "specific_risk_share_pct": _clean_json_scalar(ra.get("specific_risk_share_pct", 0.0), 4),
+            "group_risk_share_pct": {k: _clean_json_scalar(v, 4) for k, v in ra.get("group_risk_share_pct", {}).items()},
+            "exp_portfolio_active_21d_pct": _clean_json_scalar(portfolio_bundle["exp_portfolio_active_21d_pct"], 4),
+            "exp_portfolio_active_ann_pct": _clean_json_scalar(portfolio_bundle["exp_portfolio_active_ann_pct"], 4),
+            "gp_trade_rate": _clean_json_scalar(portfolio_bundle["gp_trade_rate"], 5),
+            "gp_sleeve_multipliers": {k: _clean_json_scalar(v, 5) for k, v in portfolio_bundle["gp_sleeve_multipliers"].items()},
         },
-        "execution_summary": bsum,
-        "walk_forward_backtest": bt_payload,
+        "execution_summary": _jsonable(bsum),
+        "walk_forward_backtest": _jsonable(bt_payload) if bt_payload is not None else None,
         "top_convictions": top_names,
         "bottom_convictions": bot_names,
         "passing_factors": passing_factors,
+        "price_source": _jsonable(price_info) if price_info else None,
+        "data_quality": _jsonable(dq) if dq else None,
+        "order_controls": {
+            "max_names": portfolio_bundle.get("max_names"),
+            "max_names_dropped": list(portfolio_bundle.get("max_names_dropped", []) or []),
+            "no_trade_band_pct": _clean_json_scalar(bsum.get("no_trade_band_pct", 0.0), 4),
+            "fractional": bool(bsum.get("fractional", False)),
+            "min_order_value": _clean_json_scalar(bsum.get("min_order_value", 0.0), 2),
+            "limit_buffer_bps": _clean_json_scalar(bsum.get("limit_buffer_bps", DEFAULT_LIMIT_BUFFER_BPS), 2),
+        },
+        "review_orders": [str(f.get("ticker")) for f in (dq.get("flags", []) or [])],
+        "jkp_prior": _jsonable(notes.get("jkp_prior")) if notes.get("jkp_prior") else None,
+        "orders_md": orders_md_name,
     }
-    json_p.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    json_p.write_text(json.dumps(_jsonable(payload), indent=2, allow_nan=False), encoding="utf-8")
 
     return {
         "html": str(latest_html_p),
         "dated_html": str(dated_html_p),
         "forecasts_csv": str(forecasts_csv_p),
         "orders_csv": str(orders_csv_p),
+        "orders_md": str(orders_md_p),
         "whats_new_md": str(md_p),
         "json": str(json_p),
         "state_json": str(state_path),
@@ -3735,6 +5375,40 @@ def write_daily_alpha_dashboard_and_artifacts(
 # ---------------------------------------------------------------------------
 # Master End-to-End Orchestrator & CLI
 # ---------------------------------------------------------------------------
+
+
+def _validate_runner_controls(
+    capital: float = 100_000.0,
+    portfolio_mode: str = "benchmark_relative",
+    max_names: Optional[int] = None,
+    no_trade_band: float = 0.0,
+    min_order: Optional[float] = None,
+    max_tiingo_requests: Optional[int] = 40,
+    max_massive_requests: Optional[int] = 10,
+    market_vol: str = "default",
+) -> None:
+    """Validate practitioner and price-source parameters eagerly."""
+    if not np.isfinite(float(capital)) or float(capital) <= 0.0:
+        raise ValueError(f"capital must be finite and > 0, got {capital!r}.")
+    if market_vol not in ("default", "garch", "gjr", "none"):
+        raise ValueError(f"market_vol must be 'default', 'garch', 'gjr', or 'none', got {market_vol!r}.")
+    if max_names is not None:
+        if isinstance(max_names, bool) or int(max_names) < 1:
+            raise ValueError(f"max_names must be an integer >= 1 when specified, got {max_names!r}.")
+        if portfolio_mode == "market_neutral" and int(max_names) < 2:
+            raise ValueError("max_names must be >= 2 for market_neutral (dollar-neutral long/short) portfolios.")
+    if no_trade_band is not None:
+        ntb = float(no_trade_band)
+        if not np.isfinite(ntb) or ntb < 0.0 or ntb >= 1.0:
+            raise ValueError(f"no_trade_band must be finite and in [0, 1), got {no_trade_band!r}.")
+    if min_order is not None:
+        mo = float(min_order)
+        if not np.isfinite(mo) or mo < 0.0:
+            raise ValueError(f"min_order must be finite and >= 0 when specified, got {min_order!r}.")
+    if max_tiingo_requests is not None and int(max_tiingo_requests) < 0:
+        raise ValueError(f"max_tiingo_requests must be >= 0, got {max_tiingo_requests!r}.")
+    if max_massive_requests is not None and int(max_massive_requests) < 0:
+        raise ValueError(f"max_massive_requests must be >= 0, got {max_massive_requests!r}.")
 
 
 def run_daily_alpha_forecast_and_portfolio(
@@ -3759,10 +5433,43 @@ def run_daily_alpha_forecast_and_portfolio(
     run_backtest: bool = False,
     run_cpcv: bool = False,
     verbose: bool = True,
+    price_source: str = "auto",
+    max_tiingo_requests: Optional[int] = 40,
+    max_massive_requests: Optional[int] = 10,
+    price_check: bool = True,
+    max_names: Optional[int] = None,
+    no_trade_band: float = 0.0,
+    fractional: bool = False,
+    min_order: Optional[float] = None,
+    use_jkp_prior: bool = False,
+    market_vol: str = "default",
+    tiingo_client: Any = None,
+    massive_client: Any = None,
+    price_fetcher: Any = None,
+    jkp_client: Any = None,
 ) -> Dict[str, Any]:
     """
     Execute the complete end-to-end daily alpha forecasting & portfolio construction workflow.
+
+    Data controls: ``price_source`` (``auto`` / ``yahoo`` / ``delisting_aware``), ``max_tiingo_requests``,
+    ``max_massive_requests``, ``price_check`` (cross-source sanity check of the largest orders'
+    last close against Tiingo/Massive; US live runs with keys only), and ``use_jkp_prior``
+    (causal point-in-time Jensen-Kelly-Pedersen 2023 global theme priors, CC BY-NC 4.0).
+
+    Risk & Order controls: ``market_vol`` (``default`` / ``garch`` / ``gjr`` / ``none`` for the
+    FactorRiskModel market factor), ``max_names`` (cardinality cap), ``no_trade_band`` (fraction of NAV),
+    ``fractional`` shares and ``min_order`` (minimum order value in account currency).
     """
+    _validate_runner_controls(
+        capital=capital,
+        portfolio_mode=portfolio_mode,
+        max_names=max_names,
+        no_trade_band=no_trade_band,
+        min_order=min_order,
+        max_tiingo_requests=max_tiingo_requests,
+        max_massive_requests=max_massive_requests,
+        market_vol=market_vol,
+    )
     # Stage 1: Data & Enriched Multi-Statement PIT Fundamentals
     ingested = ingest_market_and_pit_panel(
         market=market,
@@ -3777,6 +5484,12 @@ def run_daily_alpha_forecast_and_portfolio(
         cache_dir=cache_dir,
         refresh=refresh,
         on_bias=on_bias,
+        price_source=price_source,
+        max_tiingo_requests=max_tiingo_requests,
+        max_massive_requests=max_massive_requests,
+        price_fetcher=price_fetcher,
+        tiingo_client=tiingo_client,
+        massive_client=massive_client,
     )
     panel: pd.DataFrame = ingested["panel"]
     mkt: EquityMarket = ingested["market"]
@@ -3786,16 +5499,25 @@ def run_daily_alpha_forecast_and_portfolio(
     if report_dir is None:
         report_dir = f"factorlab_daily_alpha_{mkt.key}"
 
-    # Stage 2: Full 85-Factor Equity Catalogue
+    # Stage 2: Full 104-Factor Equity Catalogue
     factor_bundle = compute_full_factor_catalogue(panel, mkt)
 
     # Stage 3: Fundamental FactorRiskModel & Online Regime Detection
     risk_bundle = fit_fundamental_risk_model_and_regimes(
-        panel, mkt, ingested["benchmark_ret"], latest_date
+        panel, mkt, ingested["benchmark_ret"], latest_date, market_vol=market_vol
     )
 
-    # Stage 4: Multi-Horizon & ML Walk-Forward Alpha Combinations (5d, 21d, 63d; Ridge, GBDT, IPCA, RFF, PP)
-    alpha_bundle = combine_multi_horizon_alphas(panel, factor_bundle, mkt)
+    # Stage 4: Multi-Horizon & ML Walk-Forward Alpha Combinations (5d, 21d, 63d; Ridge, GBDT, IPCA, RFF, PP, JKP)
+    alpha_bundle = combine_multi_horizon_alphas(
+        panel,
+        factor_bundle,
+        mkt,
+        use_jkp_prior=bool(use_jkp_prior),
+        simulated=bool(notes.get("simulated")),
+        jkp_client=jkp_client,
+        cache_dir=cache_dir,
+    )
+    notes["jkp_prior"] = alpha_bundle.get("jkp_prior")
 
     # Stage 5: Calibrated % Expected Return Forecasts & Multiple-Testing Evidence
     forecast_bundle = calibrate_return_forecasts_and_evidence(
@@ -3835,9 +5557,10 @@ def run_daily_alpha_forecast_and_portfolio(
         portfolio_mode=portfolio_mode,
         primary_optimizer=primary_optimizer,
         current_weights=curr_weights,
+        max_names=max_names,
     )
 
-    # Stage 7: Whole-Share Order Execution Blotter
+    # Stage 7: Whole-Share (or fractional) Order Execution Blotter
     blotter_bundle = build_holdings_and_order_blotter(
         forecast_bundle["forecast_table"],
         portfolio_bundle,
@@ -3846,7 +5569,25 @@ def run_daily_alpha_forecast_and_portfolio(
         eff_capital,
         extra_prices=all_latest_px,
         market=mkt,
+        no_trade_band=no_trade_band,
+        fractional=fractional,
+        min_order=min_order,
     )
+    blotter_bundle["summary"]["capital_source"] = str(curr_shares.attrs.get("capital_source", "--capital"))
+
+    # Stage 7.1: Cross-source last-close sanity check of the largest orders (US live + API keys; never raises)
+    data_quality = cross_source_price_check(
+        blotter_bundle["blotter"],
+        panel,
+        latest_date,
+        mkt,
+        simulated=bool(notes.get("simulated")),
+        enabled=bool(price_check),
+        tiingo=tiingo_client,
+        massive=massive_client,
+    )
+    blotter_bundle["blotter"] = apply_review_flags(blotter_bundle["blotter"], data_quality)
+    blotter_bundle["summary"]["n_review"] = int((blotter_bundle["blotter"]["status"] == "REVIEW").sum())
 
     # Optional Stage 7.5: Walk-Forward Historical Backtest & CPCV Validation (--backtest, --cpcv)
     backtest_bundle: Optional[Dict[str, Any]] = None
@@ -3881,6 +5622,7 @@ def run_daily_alpha_forecast_and_portfolio(
         portfolio_mode=portfolio_mode,
         primary_optimizer=primary_optimizer,
         backtest_bundle=backtest_bundle,
+        data_quality=data_quality,
     )
 
     if verbose:
@@ -3888,6 +5630,7 @@ def run_daily_alpha_forecast_and_portfolio(
         bsum = blotter_bundle["summary"]
         ft = forecast_bundle["forecast_table"]
         ra = portfolio_bundle.get("risk_attribution", {})
+        p_info = dict(notes.get("price_source") or {})
         print("=" * 100)
         print(
             f"FACTORLAB DAILY ALPHA FORECAST & PORTFOLIO RUNNER [{mkt.region.upper()} | {as_of or latest_date.strftime('%Y-%m-%d')}] "
@@ -3899,6 +5642,12 @@ def run_daily_alpha_forecast_and_portfolio(
             f"Fundamentals: {notes['fundamentals_source']} | "
             f"Active factors: {len(factor_bundle['available_names'])}/{len(EQUITY_FACTORS)}"
         )
+        if p_info:
+            print(
+                f"      Prices: {p_info.get('mode', 'yahoo')} ({p_info.get('reason', '')}) | by source: "
+                + ", ".join(f"{k}={v}" for k, v in dict(p_info.get("source_counts", {})).items())
+                + (f" | recovered delisted: {', '.join(p_info['recovered_delisted'][:8])}" if p_info.get("recovered_delisted") else "")
+            )
         print(
             f"[3]   Risk Model: {len(risk_bundle['style_columns'])} Barra styles + industries"
             + (" + countries" if mkt.calendar_min_share is not None else "")
@@ -3917,8 +5666,14 @@ def run_daily_alpha_forecast_and_portfolio(
             f"Specific Risk={ra.get('specific_risk_share_pct', 0.0):.1f}%, "
             f"GP trade rate a={portfolio_bundle['gp_trade_rate']:.2f} | "
             f"Orders: {bsum['n_buys']} BUY / {bsum['n_sells']} SELL on {ccy}{bsum['capital']:,.0f} "
-            f"(est. cost {ccy}{bsum['total_execution_cost']:,.2f}, FTT {ccy}{bsum['total_ftt_tax_cost']:,.2f})"
+            f"(est. cost {ccy}{bsum['total_execution_cost']:,.2f}, FTT {ccy}{bsum['total_ftt_tax_cost']:,.2f}; "
+            f"cash {ccy}{bsum.get('cash_before', 0.0):,.2f} -> {ccy}{bsum.get('cash_after', 0.0):,.2f})"
         )
+        if data_quality.get("enabled") or data_quality.get("flags"):
+            print(
+                f"[7.1] Cross-source price check: {data_quality.get('checked', 0)} compared, "
+                f"{len(data_quality.get('flags', []))} REVIEW flag(s) (> {data_quality.get('tolerance_pct', 2.0):.1f}%)"
+            )
         if backtest_bundle and backtest_bundle.get("available"):
             gp_bt = backtest_bundle["garleanu_pedersen"]
             cm_bt = backtest_bundle["constrained_mvo"]
@@ -3934,6 +5689,7 @@ def run_daily_alpha_forecast_and_portfolio(
         print(f"      - HTML dashboard : {paths['html']}")
         print(f"      - Forecasts CSV  : {paths['forecasts_csv']}")
         print(f"      - Order blotter  : {paths['orders_csv']}")
+        print(f"      - Broker orders  : {paths['orders_md']}")
         print("-" * 100)
         top_disp = ft[
             ["rank", "company", "sector", "alpha_composite", "exp_active_21d_pct", "roundtrip_cost_bps", "net_edge_21d_bps"]
@@ -3954,6 +5710,7 @@ def run_daily_alpha_forecast_and_portfolio(
         "portfolio": portfolio_bundle,
         "blotter": blotter_bundle,
         "backtest": backtest_bundle,
+        "data_quality": data_quality,
         "paths": paths,
     }
 
@@ -3990,7 +5747,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Primary optimizer driving the order blotter (both optimizers are solved and compared).",
     )
     p.add_argument("--capital", type=float, default=100_000.0, help="Portfolio capital in the market's currency ($ or €).")
-    p.add_argument("--holdings", default=None, help="Optional path to current holdings CSV (ticker,shares or ticker,weight) or JSON.")
+    p.add_argument(
+        "--holdings",
+        default=None,
+        help=(
+            "Optional path to current holdings CSV (ticker,shares or ticker,weight) or JSON. Add a 'CASH,1234.56' row "
+            "with your broker cash balance and the account value (positions + cash) replaces --capital. "
+            "See examples/my_holdings_template.csv."
+        ),
+    )
     p.add_argument(
         "--fundamentals",
         choices=("auto", "edgar", "yfinance"),
@@ -4001,11 +5766,79 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--cache-dir", default=None, help="Optional cache directory for downloaded market/fundamental panels.")
     p.add_argument("--refresh", action="store_true", help="Ignore today's cache and force a fresh download.")
     p.add_argument("--n-boot", type=int, default=1000, help="Stationary block-bootstrap draws for Romano-Wolf / BHY multiple testing.")
+    p.add_argument(
+        "--market-vol",
+        choices=("default", "garch", "gjr", "none"),
+        default="default",
+        help=(
+            "Market-factor volatility forecast in FactorRiskModel ('garch' / 'gjr' use expanding out-of-sample "
+            "GARCH(1,1) / GJR-GARCH scaling per Barra Risk Model Handbook; 'default' uses FactorRiskModel default)."
+        ),
+    )
     p.add_argument("--backtest", action="store_true", help="Run causal walk-forward historical BacktestEngine validation (GP vs Conic MVO + PSR/DSR/MinTRL).")
     p.add_argument("--cpcv", action="store_true", help="Also run Combinatorial Purged Cross-Validation (CPCV) on the nonlinear RFF sleeve.")
     p.add_argument("--offline", action="store_true", help="Run offline on SyntheticYahoo(..., rich_statements=True).")
     p.add_argument("--seed", type=int, default=7, help="Random seed for --offline SyntheticYahoo simulation.")
     p.add_argument("--quiet", action="store_true", help="Suppress console summary printout.")
+    g_data = p.add_argument_group("price data sources (US listings: Tiingo / Massive)")
+    g_data.add_argument(
+        "--price-source",
+        choices=PRICE_SOURCE_CHOICES,
+        default="auto",
+        help=(
+            "Equity price source. 'auto' (default): Yahoo Finance, and on live US runs with TIINGO_API_KEY or "
+            "MASSIVE_API_KEY set, tickers Yahoo lacks or covers thinly (e.g. delisted --universe sp500_pit names) are "
+            "filled from Tiingo then Massive. 'yahoo': Yahoo only. 'delisting_aware': like auto but warns when no key is set."
+        ),
+    )
+    g_data.add_argument(
+        "--max-tiingo-requests",
+        type=int,
+        default=40,
+        help="Cap on new Tiingo downloads per run (free plan: ~50/hour, 1000/day, 500 symbols/month; cached tickers are free).",
+    )
+    g_data.add_argument(
+        "--max-massive-requests",
+        type=int,
+        default=10,
+        help="Cap on tickers fetched from Massive per run (free plan: 5 calls/minute, ~2 years of history).",
+    )
+    g_data.add_argument(
+        "--no-price-check",
+        action="store_true",
+        help="Skip the cross-source check of the largest orders' last close against Tiingo/Massive (US only).",
+    )
+    g_data.add_argument(
+        "--jkp-prior",
+        action="store_true",
+        help=(
+            "Tilt cross-sectional theme composites by causal point-in-time Jensen-Kelly-Pedersen (2023) global "
+            "factor theme priors (free download, no API key, CC BY-NC 4.0 non-commercial license)."
+        ),
+    )
+    g_ord = p.add_argument_group("order generation")
+    g_ord.add_argument(
+        "--max-names",
+        type=int,
+        default=None,
+        help="Hold at most N names: keep the N largest target positions and rescale (handy for small accounts).",
+    )
+    g_ord.add_argument(
+        "--no-trade-band",
+        type=float,
+        default=0.0,
+        help=(
+            "No-trade band as a fraction of NAV (e.g. 0.005 = 0.5%%): skip trades with |dw| below it or whose expected "
+            "21d alpha gain does not cover the round-trip cost; in-band holdings are kept. Default 0 (off)."
+        ),
+    )
+    g_ord.add_argument("--fractional", action="store_true", help="Allow fractional share quantities (4 decimals) if your broker supports them.")
+    g_ord.add_argument(
+        "--min-order",
+        type=float,
+        default=None,
+        help="Minimum order value in account currency (default: max(10, min(150, 0.5%% of NAV), 0.15%% of NAV)).",
+    )
     return p
 
 
@@ -4040,6 +5873,16 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         run_backtest=args.backtest,
         run_cpcv=args.cpcv,
         verbose=not args.quiet,
+        price_source=args.price_source,
+        max_tiingo_requests=args.max_tiingo_requests,
+        max_massive_requests=args.max_massive_requests,
+        price_check=not args.no_price_check,
+        max_names=args.max_names,
+        no_trade_band=args.no_trade_band,
+        fractional=args.fractional,
+        min_order=args.min_order,
+        use_jkp_prior=args.jkp_prior,
+        market_vol=args.market_vol,
     )
 
 

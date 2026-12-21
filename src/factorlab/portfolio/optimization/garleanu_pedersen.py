@@ -156,11 +156,38 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         rka_over_g = (2.0 * rho) / denom
         return float(1.0 / (1.0 + phi * rka_over_g))
 
+    @staticmethod
+    def _project_box_simplex(
+        w: np.ndarray,
+        target_sum: float,
+        lb: Union[float, np.ndarray],
+        ub: Union[float, np.ndarray],
+    ) -> np.ndarray:
+        """Exact Euclidean projection onto ``{x : sum(x) == target_sum, lb_i <= x_i <= ub_i}`` via bisection."""
+        n = len(w)
+        if n == 0:
+            return w
+        lb_v = np.broadcast_to(np.asarray(lb, dtype=float), (n,))
+        ub_v = np.broadcast_to(np.asarray(ub, dtype=float), (n,))
+        if float(np.sum(lb_v)) >= target_sum - 1e-12:
+            return lb_v.copy()
+        if float(np.sum(ub_v)) <= target_sum + 1e-12:
+            return ub_v.copy()
+        lo = float(np.min(lb_v - w))
+        hi = float(np.max(ub_v - w))
+        for _ in range(64):
+            mid = 0.5 * (lo + hi)
+            if float(np.sum(np.clip(w + mid, lb_v, ub_v))) < target_sum:
+                lo = mid
+            else:
+                hi = mid
+        return np.clip(w + 0.5 * (lo + hi), lb_v, ub_v)
+
     def _project_prev_to_feasible(
         self,
         prev_w: np.ndarray,
-        lb: float,
-        ub: float,
+        lb: Union[float, np.ndarray],
+        ub: Union[float, np.ndarray],
         aim_w: Optional[np.ndarray] = None,
     ) -> Optional[np.ndarray]:
         """
@@ -181,8 +208,10 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             return np.zeros(n, dtype=float)
 
         w = np.clip(prev_w, lb, ub)
+        if float(np.sum(np.abs(w))) <= 1e-8 and not self.dollar_neutral and self.fully_invested and abs(self.budget) > 1e-12:
+            return None
         if self.dollar_neutral:
-            w = self._project_capped_simplex(w, 0.0, lb, ub)
+            w = self._project_box_simplex(w, 0.0, lb, ub)
             l1_w = float(np.sum(np.abs(w)))
             if l1_w > self.budget + 1e-12 and l1_w > 1e-18:
                 w = w * (self.budget / l1_w)
@@ -205,10 +234,10 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                 if abs(float(self.budget - np.sum(w_cur))) <= 1e-9:
                     return w_cur
                 w = w_cur
-            return self._project_capped_simplex(w, self.budget, lb, ub)
+            return self._project_box_simplex(w, self.budget, lb, ub)
 
         if float(np.sum(w)) > self.budget + 1e-12:
-            return self._project_capped_simplex(w, self.budget, lb, ub)
+            return self._project_box_simplex(w, self.budget, lb, ub)
         return w
 
     def _attenuate_signals(
@@ -658,7 +687,11 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         has_prev = (float(np.abs(prev_active).sum()) + 2.0 * dropped_to) > 1e-10
 
         aim_active = w_aim_series.reindex(active_assets).fillna(0.0).to_numpy(dtype=float)
-        lb, ub = self._effective_bounds(len(active_assets))
+        lb, ub = (
+            self._asset_bound_vectors(active_assets)
+            if getattr(self, "asset_bounds", None)
+            else self._effective_bounds(len(active_assets))
+        )
         prev_feas = self._project_prev_to_feasible(prev_active, lb, ub, aim_w=aim_active)
         if prev_feas is None:
             self.effective_trade_rate_ = 1.0
@@ -752,7 +785,11 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                 prev_feas_post = prev_active
         else:
             lev = float(self.leverage) if float(self.leverage) > 0.0 else 1.0
-            lb, ub = self._effective_bounds(n_active)
+            lb, ub = (
+                self._asset_bound_vectors(active_assets)
+                if getattr(self, "asset_bounds", None)
+                else self._effective_bounds(n_active)
+            )
             prev_unlev = self._project_prev_to_feasible(prev_active / lev, lb, ub, aim_w=aim_active / lev)
             if prev_unlev is None:
                 self.effective_trade_rate_ = 1.0

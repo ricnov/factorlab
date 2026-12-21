@@ -9,6 +9,8 @@ Source                      What it provides
                             filing reports (dead companies included)
 ``KenFrenchLibrary``        Fama-French factor returns, industry portfolios and
                             SIC-to-industry definitions (survivorship-free)
+``JkpClient``               Jensen-Kelly-Pedersen global factor and theme
+                            returns, 93 countries and regions (CC BY-NC)
 ``FredClient``              Treasury yields and other FRED series
 ``EcbClient``               ECB Data Portal: the euro short-term rate (the euro
                             risk-free rate), euro yield curve and exchange rates
@@ -54,6 +56,14 @@ from factorlab.data.sources.industries import (
     SIC_DIVISIONS,
     parse_sic_definitions,
     sic_to_industry,
+)
+from factorlab.data.sources.jkp import (
+    FACTORLAB_THEME_TO_JKP,
+    JKP_THEMES,
+    JkpClient,
+    jkp_available_from,
+    jkp_factor_momentum_prior,
+    jkp_long_run_premia,
 )
 from factorlab.data.sources.massive import MASSIVE_API_KEY_ENV, MassiveClient, fetch_massive_prices
 from factorlab.data.sources.sp500 import fetch_sp500_universe, read_sp500_tables, sp500_universe
@@ -115,6 +125,12 @@ __all__ = [
     "yield_to_period_return",
     "KenFrenchLibrary",
     "parse_french_csv",
+    "JkpClient",
+    "JKP_THEMES",
+    "FACTORLAB_THEME_TO_JKP",
+    "jkp_available_from",
+    "jkp_factor_momentum_prior",
+    "jkp_long_run_premia",
     "FF12_DEFINITIONS",
     "SIC_DIVISIONS",
     "parse_sic_definitions",

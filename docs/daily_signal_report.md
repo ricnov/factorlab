@@ -266,7 +266,144 @@ python examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offlin
 What `daily_alpha_forecast_and_portfolio.py` adds on top of the signal monitor:
 
 1. **Multi-statement point-in-time accounting (`fetch_yahoo_pit_fundamentals` or `EdgarClient`)**: 35 balance-sheet, income-statement, and cash-flow concepts (plus earnings announcement dates and fiscal period timestamps), with positive cash-outflow normalization, quarterly & semi-annual European IFRS TTM aggregation, and IAS 21 FX translation (period-end FX for instants, trailing period-average FX for flows).
-2. **Full 85-factor `EQUITY_FACTORS` catalogue**: computes every available factor (~80 on Yahoo panels, all 85 with SEC EDGAR: 8 styles, 57 published SOTA, and 20 novel FactorLab hypotheses) and carries scores across up to 3 single-exchange holiday bars.
+2. **Full 104-factor `EQUITY_FACTORS` catalogue**: computes every available factor (~99 on Yahoo panels, all 104 with SEC EDGAR: 8 styles, 70 published SOTA, and 26 novel FactorLab hypotheses) and carries scores across up to 3 single-exchange holiday bars.
 3. **Barra-style `FactorRiskModel` + online regime scaling**: wide 15-style `style_characteristics`, `fold_thin_groups` industries, Eurozone country factors, Eigenfactor adjustment, 21-day volatility regime, and causal `StatisticalJumpModel` + `turbulence_index` risk budget scaling.
-4. **Multi-horizon & high-complexity ML walk-forward combinations & calibrated `%` forecasts**: combines `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (Ridge and `HistGradientBoostingRegressor`), `IPCA` (Kelly, Pruitt & Su 2019 *JFE*, `horizon=23` purged), `RandomFourierFeaturesRidge` (Kelly, Malamud & Zhou 2024 *JF*, `horizon=23` purged), and `principal_portfolios(..., singular_value_weighted=True)` at `5d`, `21d`, and `63d`, then maps scores into expected active returns (`%`) via Empirical-Bayes Newey-West shrunk OOS IC $\times$ stock specific volatility $\hat{\sigma}_{\text{spec},i}\sqrt{h}$, compared directly against each stock's round-trip spread + FTT hurdle.
-5. **Dual portfolio construction, Euler risk attribution, order blotter & optional walk-forward validation**: solves both `ConstrainedMeanVarianceOptimizer` (asymmetric `buy_cost` with 40 bps FR / 20 bps IT & ES FTT and `sell_cost`, simultaneous sector & country active bounds, tracking-error cap) and `GarleanuPedersenOptimizer` (multi-horizon `sleeve_decays` aim portfolio and closed-form Riccati partial trade rate), decomposes total & active risk via `FactorRiskModel.decompose` (per-asset Euler risk shares summing to `100.0%` + systematic vs specific variance shares + Ledoit-Wolf `qis_covariance` cross-check), optionally runs causal `BacktestEngine` + `PSR`/`DSR`/`MinTRL`/`CPCV` validation (`--backtest`, `--cpcv`), and writes `latest.html`, `latest_forecasts.csv`, `latest_orders.csv`, `whats_new.md`, `latest.json`, and `signal_state.json`.
+4. **Multi-horizon & high-complexity ML walk-forward combinations & calibrated `%` forecasts**: combines `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (Ridge and `HistGradientBoostingRegressor`), `IPCA` (Kelly, Pruitt & Su 2019 *JFE*, `horizon=23` purged), `RandomFourierFeaturesRidge` (Kelly, Malamud & Zhou 2024 *JF*, `horizon=23` purged), `principal_portfolios(..., singular_value_weighted=True)`, and optional causal Jensen-Kelly-Pedersen (2023) global theme priors (`--jkp-prior`) at `5d`, `21d`, and `63d`, then maps scores into expected active returns (`%`) via Empirical-Bayes Newey-West shrunk OOS IC $\times$ stock specific volatility $\hat{\sigma}_{\text{spec},i}\sqrt{h}$, compared directly against each stock's round-trip spread + FTT hurdle.
+5. **Dual portfolio construction, Euler risk attribution, order blotter & optional walk-forward validation**: solves both `ConstrainedMeanVarianceOptimizer` (asymmetric `buy_cost` with 40 bps FR / 20 bps IT & ES FTT and `sell_cost`, simultaneous sector & country active bounds, tracking-error cap) and `GarleanuPedersenOptimizer` (multi-horizon `sleeve_decays` aim portfolio and closed-form Riccati partial trade rate), decomposes total & active risk via `FactorRiskModel.decompose` (per-asset Euler risk shares summing to `100.0%` + systematic vs specific variance shares + Ledoit-Wolf `qis_covariance` cross-check), optionally runs causal `BacktestEngine` + `PSR`/`DSR`/`MinTRL`/`CPCV` validation (`--backtest`, `--cpcv`), and writes `latest.html`, `latest_forecasts.csv`, `latest_orders.csv`, `orders_<as_of>.md`, `whats_new.md`, `latest.json`, and `signal_state.json`.
+
+### Running your own portfolio (Windows PowerShell)
+
+This section walks through a small personal account from start to finish: EUR 2,500 in Eurozone stocks long-only, or a US account. It covers setup, the daily loop and how to read the broker ticket list. The script produces suggestions only. It never sends orders anywhere. You place every order yourself.
+
+#### 1. One-time setup
+
+```powershell
+# from the folder you cloned factorlab into
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1          # if blocked: Set-ExecutionPolicy -Scope CurrentUser RemoteSigned
+python -m pip install --upgrade pip
+pip install -e .
+```
+
+The API keys are optional. Without them the script uses Yahoo Finance only. With them it can fill US tickers that Yahoo lacks (for example S&P 500 names that were later delisted), cross-check the latest prices, and use SEC EDGAR fundamentals.
+
+```powershell
+# permanent (new terminals pick these up; the current one does not)
+setx TIINGO_API_KEY  "your-tiingo-token"
+setx MASSIVE_API_KEY "your-massive-key"
+setx SEC_USER_AGENT  "Your Name your.email@example.com"
+
+# current terminal only
+$env:TIINGO_API_KEY  = "your-tiingo-token"
+$env:MASSIVE_API_KEY = "your-massive-key"
+$env:SEC_USER_AGENT  = "Your Name your.email@example.com"
+```
+
+Tiingo's free plan allows about 50 requests per hour, 1,000 per day and 500 distinct symbols per month. The script caps new Tiingo downloads at `--max-tiingo-requests` (default 40) per run, and cached tickers don't count against that. Massive's free plan allows 5 calls per minute and holds about 2 years of history. Both sources cover **US listings only**, so Eurozone runs always use Yahoo.
+
+#### 2. Your holdings file
+
+Copy [`examples/my_holdings_template.csv`](../examples/my_holdings_template.csv) and fill in your broker positions:
+
+```csv
+ticker,shares
+ALV.DE,2
+SAN.MC,40
+ENEL.MI,25
+SAP.DE,1
+CASH,1234.56
+```
+
+* Use Yahoo tickers (`ALV.DE`, `SAN.MC`, `AAPL`). Fractional share counts are fine.
+* The `CASH` row holds your uninvested broker cash in the account currency. When it is present (and the file has positive account NAV), the account value is `positions at the last close + CASH`, and that value **replaces `--capital`**. `CASH_USD`, `CASH_EUR`, `EUR` and `CASH_BALANCE` work as row names too (`USD` is left for the ProShares Ultra Semiconductors ETF).
+* Excel exports from European locales also parse: `;` separator, decimal comma, UTF-8 BOM. A `ticker,weight` file or a JSON `{"AAPL": 10, "CASH": 500}` works as well.
+* Positions that drop out of the universe are sold. Their rows appear in the order list with reason `exit`.
+
+#### 3. Daily commands
+
+```powershell
+# Eurozone, EUR 2,500, long-only, at most 15 names, whole shares
+python examples\daily_alpha_forecast_and_portfolio.py --market eurozone --start 2020-01-01 `
+    --capital 2500 --portfolio-mode long_only --max-names 15 --no-trade-band 0.005 `
+    --report-dir reports\ez --cache-dir cache --quiet
+
+# The next day (and every day after): feed your actual positions + cash back in
+python examples\daily_alpha_forecast_and_portfolio.py --market eurozone --start 2020-01-01 `
+    --holdings my_holdings.csv --portfolio-mode long_only --max-names 15 --no-trade-band 0.005 `
+    --report-dir reports\ez --cache-dir cache --quiet
+
+# US: 50 leaders, or point-in-time S&P 500 membership with delisted names filled from Tiingo/Massive
+python examples\daily_alpha_forecast_and_portfolio.py --market us_50 --start 2020-01-01 `
+    --holdings my_us_holdings.csv --portfolio-mode long_only --max-names 20 `
+    --report-dir reports\us --cache-dir cache --quiet
+python examples\daily_alpha_forecast_and_portfolio.py --market us_50 --universe sp500_pit `
+    --start 2020-01-01 --capital 25000 --portfolio-mode long_only --max-names 25 `
+    --report-dir reports\us_pit --cache-dir cache --quiet
+```
+
+Run the script after the close (Europe after about 18:00 CET, US after about 22:30 CET). Its signals use the latest **closed** bar. Then place the orders the next morning. When your broker shows the fills, update `my_holdings.csv`, including the new `CASH`, before the next run.
+
+On EUR 2,500 with whole shares, a few expensive names (ASML, Rheinmetall and so on) may be impossible to buy. The order logic shrinks or skips them and spends the stranded cash on the next-best affordable targets within budget, so the cash left over is usually below the price of one share. If your broker supports fractional shares, `--fractional` lets you hold the exact target weights.
+
+#### 4. Reading `orders_<date>.md`
+
+Every run writes `orders_<as_of>.md` next to `latest.html`. The dashboard links to it, and `whats_new.md` mentions it. The file is the ticket list to work through at your broker:
+
+* **Header**: account value, cash before → estimated cash after, number of trades, one-way turnover, minimum order size and the no-trade band.
+* **Warnings**: read these first. They cover simulated data, a non-calm volatility regime, **REVIEW** flags, survivorship-bias notes, price-source fallbacks, tickers with missing prices and negative estimated cash.
+* **`## 1. SELL orders (execute first)`**, then **`## 2. BUY orders`**. Sell first so the buys are funded. Each row shows ticker, name, shares, a **limit price** suggestion (last close −0.3% for sells, +0.3% for buys; change it with your own judgement), estimated value, estimated cost (spread/commission plus the French/Italian/Spanish FTT on buys where modelled) and the reason (alpha z-score and rank, or `exit`).
+* **REVIEW**: on live US runs with a key set, the latest Yahoo close of up to 15 of the largest orders is compared with Tiingo/Massive. If they differ by more than 2%, the order is marked `REVIEW` in `latest_orders.csv`, `orders_<date>.md`, `whats_new.md` and `latest.json["data_quality"]`. Check the price yourself before you trade it. A frequent harmless cause is Yahoo serving an intraday bar for today.
+* **Band-skipped**: trades below the no-trade band, or whose expected 21-day alpha does not cover the round-trip cost, are listed separately. Those positions stay as they are.
+
+#### 5. Schedule it (Task Scheduler)
+
+Save the daily command as `run_daily.ps1` in the repo folder:
+
+```powershell
+Set-Location "C:\Users\you\factorlab"
+.\.venv\Scripts\Activate.ps1
+python examples\daily_alpha_forecast_and_portfolio.py --market eurozone --start 2020-01-01 `
+    --holdings my_holdings.csv --portfolio-mode long_only --max-names 15 --no-trade-band 0.005 `
+    --report-dir reports\ez --cache-dir cache --quiet *>> reports\ez\run.log
+```
+
+Then register it to run on weekdays at 18:45:
+
+```powershell
+$action  = New-ScheduledTaskAction -Execute "powershell.exe" `
+    -Argument "-NoProfile -ExecutionPolicy Bypass -File C:\Users\you\factorlab\run_daily.ps1"
+$trigger = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At 18:45
+Register-ScheduledTask -TaskName "FactorLab daily EZ" -Action $action -Trigger $trigger
+# or, classic: schtasks /Create /SC WEEKLY /D MON,TUE,WED,THU,FRI /ST 18:45 /TN "FactorLab daily EZ" /TR "powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\you\factorlab\run_daily.ps1"
+```
+
+Variables set with `setx` are visible to scheduled tasks that run as your user.
+
+#### 6. Price-source and order flags
+
+| Flag | Default | Effect |
+|---|---|---|
+| `--price-source {auto,yahoo,delisting_aware}` | `auto` | `auto`: Yahoo. On live US runs with `TIINGO_API_KEY` / `MASSIVE_API_KEY` set, tickers that Yahoo lacks or covers thinly (delisted `sp500_pit` members such as SIVB, FRC, SBNY) are filled from Tiingo, then Massive. The data is converted to Yahoo conventions (`Close` split-adjusted, `Adj Close` total-return, `Dividends`, `Stock Splits`), so dividend yield and split handling stay consistent. Point-in-time membership windows are checked. `yahoo`: Yahoo only. `delisting_aware`: like `auto`, but warns when no key is set. Offline/synthetic runs never touch the network. The source is part of the cache key. |
+| `--max-tiingo-requests N` | 40 | Cap on new Tiingo downloads per run. Names over the cap are listed as `not_fetched`. |
+| `--max-massive-requests N` | 10 | Cap on tickers fetched from Massive per run. |
+| `--no-price-check` | off | Skips the cross-source check (more than 2% discrepancy → REVIEW). |
+| `--jkp-prior` | off | Tilts cross-sectional theme composites by causal point-in-time Jensen-Kelly-Pedersen (2023) global theme priors (`usa` for US, `developed` for Eurozone; no API key required, CC BY-NC 4.0 non-commercial license). |
+| `--market-vol {default,garch,gjr,none}` | `default` | Market-factor volatility forecast in `FactorRiskModel` (`garch` / `gjr` enable expanding out-of-sample GARCH(1,1) / GJR-GARCH scaling per the Barra Risk Model Handbook; `default` follows `FactorRiskModel`'s library default). |
+| `--max-names N` | none | Keeps only the N highest-priority target positions and re-solves the constrained portfolio within that support. Recommended for small accounts. |
+| `--no-trade-band X` | 0 | Skips trades with \|Δw\| < X (fraction of NAV, e.g. `0.005`), or whose expected 21-day alpha gain is below the round-trip cost. In-band holdings are kept. Exits of names leaving the universe or outside `--max-names`, and buys that deploy idle cash in a long-only book, are exempt from freezing / the alpha hurdle. |
+| `--fractional` | off | Fractional share quantities (4 decimals), if your broker supports them. |
+| `--min-order V` | `max(10, min(150, 0.5% of NAV), 0.15% of NAV)` | Minimum order value in account currency. |
+| `--holdings PATH` | none | Current positions, with an optional `CASH` row (see above). |
+
+New outputs:
+
+* `orders_<as_of>.md`: the broker ticket list.
+* `latest_orders.csv`: new columns `limit_price`, `rank`, `reason`, `status` (`OK` / `REVIEW`, empty for `HOLD`), `review_reason`.
+* `latest.json`: new keys
+  * `price_source`: `mode`, `reason`, per-ticker `price_sources`, `source_counts`, `recovered`, `recovered_delisted`, `not_fetched`, `name_mismatches`, `warnings`.
+  * `data_quality`: cross-source `checked`, `compared`, `flags`, `unverified`, `errors`, `skipped_reason`.
+  * `order_controls`: `max_names`, `max_names_dropped`, `no_trade_band_pct`, `fractional`, `min_order_value`, `limit_buffer_bps`.
+  * `review_orders`.
+  * `jkp_prior`.
+  * `orders_md`.
+* Blotter summary: `cash_before` / `cash_after`.
