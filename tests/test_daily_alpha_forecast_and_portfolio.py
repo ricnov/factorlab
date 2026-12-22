@@ -64,7 +64,7 @@ def daily_runner():
 
 
 def test_yahoo_pit_fundamentals_rich_statements_and_positive_outflows():
-    assert len(EQUITY_FACTORS) == 104
+    assert len(EQUITY_FACTORS) == 124
     assert len(US_SECTOR_LEADERS_50.tickers) == 50
     assert get_market("us_50") is US_SECTOR_LEADERS_50
 
@@ -1630,6 +1630,416 @@ def test_no_trade_band_respects_max_names_exits_and_allows_high_alpha_replacemen
     assert b2.loc["OLD1", "action"] == "SELL"
     assert b2.loc["TOP1", "action"] == "BUY"
     assert blot2["summary"]["cash_after"] >= -1e-6
+
+
+def test_wave4_cost_aware_sdf_finnhub_pit_and_openap_prior_integration(daily_runner, tmp_path):
+    """
+    End-to-end Wave 4 check:
+      1. ``FinnhubClient`` enriches US panels with causal ``finnhub_*`` signals in Stages 1-2 and serves as a
+         3rd independent US price verifier in ``cross_source_price_check``.
+      2. ``OpenAssetPricingClient`` (``--openap-prior``) produces a strictly date-causal US theme prior sleeve
+         and degrades cleanly on Eurozone.
+      3. ``cost_aware_sdf_combination`` produces ``wf_cost_sdf_{5d,21d,63d}`` and is evaluated in Stage 5 & JSON.
+    """
+    import json
+    from types import SimpleNamespace
+
+    class _MockFinnhub:
+        def __init__(self):
+            self.http = SimpleNamespace(n_requests=0)
+
+        def insider_sentiment(self, symbol, start="2015-01-01", end=None):
+            self.http.n_requests += 1
+            months = pd.date_range("2024-01-31", periods=24, freq="ME")
+            sign = 1.0 if (hash(symbol) % 2 == 0) else -1.0
+            return pd.DataFrame(
+                {
+                    "month_end": months,
+                    "year": months.year,
+                    "month": months.month,
+                    "change": sign * 1500.0,
+                    "mspr": sign * 22.0 + np.linspace(-3.0, 5.0, len(months)),
+                }
+            )
+
+        def recommendation_trends(self, symbol):
+            self.http.n_requests += 1
+            periods = pd.date_range("2024-01-01", periods=24, freq="MS")
+            sb = 12 if (hash(symbol) % 3 == 0) else 4
+            return pd.DataFrame(
+                {
+                    "period": periods,
+                    "strong_buy": sb,
+                    "buy": 8,
+                    "hold": 5,
+                    "sell": 1,
+                    "strong_sell": 0,
+                    "total": sb + 14,
+                    "consensus_score": np.linspace(0.6, 1.1, len(periods)),
+                }
+            )
+
+        def earnings_surprises(self, symbol, limit=None):
+            self.http.n_requests += 1
+            q_ends = pd.date_range("2024-03-31", periods=8, freq="QE")
+            sp = 6.5 if (hash(symbol) % 2 == 0) else -3.0
+            return pd.DataFrame(
+                {
+                    "period": q_ends,
+                    "year": q_ends.year,
+                    "quarter": ((q_ends.month - 1) // 3) + 1,
+                    "actual": 1.50,
+                    "estimate": 1.40,
+                    "surprise": 0.10,
+                    "surprise_pct": sp,
+                }
+            )
+
+        def quote(self, symbol, max_age=300.0):
+            self.http.n_requests += 1
+            # Return a 10% gap on AAPL to verify Finnhub quote flags stale ticks as REVIEW
+            px = 9999.0 if symbol == "AAPL" else np.nan
+            return {"symbol": symbol, "close": px, "date": pd.Timestamp("2026-12-11")}
+
+    class _MockOpenAP:
+        def theme_returns(self, as_of=None, publication_lag_bdays=70, start=None, end=None):
+            months = pd.date_range("2020-01-31", "2026-06-30", freq="ME")
+            avail = daily_runner.openap_available_from(months, publication_lag_bdays=publication_lag_bdays)
+            if as_of is not None:
+                months = months[avail <= pd.Timestamp(as_of)]
+            idx = np.arange(len(months), dtype=float)
+            return pd.DataFrame(
+                {
+                    "value": 0.004 + 0.002 * np.sin(idx / 3.0),
+                    "momentum": 0.008 + 0.002 * np.cos(idx / 4.0),
+                    "profitability": 0.006 + 0.001 * np.sin(idx / 5.0),
+                    "quality": 0.005 + 0.001 * np.cos(idx / 4.5),
+                    "investment": 0.004 + 0.001 * np.sin(idx / 3.5),
+                    "risk": 0.003 + 0.001 * np.cos(idx / 6.0),
+                },
+                index=pd.DatetimeIndex(months, name="date"),
+            )
+
+    syms = ("AAPL", "MSFT", "NVDA", "JPM", "XOM", "UNH", "PG", "CAT")
+    yahoo = daily_runner.build_offline_yahoo("us", seed=17, today="2026-12-11", rich_statements=True)
+    res = daily_runner.run_daily_alpha_forecast_and_portfolio(
+        market="us",
+        tickers=syms,
+        start="2024-03-01",
+        as_of="2026-12-11",
+        capital=50_000.0,
+        yf_module=yahoo,
+        report_dir=str(tmp_path / "rep_us"),
+        n_boot=50,
+        verbose=False,
+        finnhub_mode="on",
+        finnhub_client=_MockFinnhub(),
+        use_openap_prior=True,
+        openap_client=_MockOpenAP(),
+    )
+    assert res["notes"]["finnhub"]["active"] is True
+    assert set(daily_runner.FINNHUB_PANEL_COLUMNS).issubset(set(res["factors"]["available_names"]))
+    assert res["notes"]["openap_prior"]["active"] is True
+    combs = res["alphas"]["combinations"]
+    assert {"wf_cost_sdf_5d", "wf_cost_sdf_21d", "wf_cost_sdf_63d", "openap_prior_21d"} <= set(combs.columns)
+    assert combs["wf_cost_sdf_21d"].notna().sum() > 0
+
+    payload = json.loads((tmp_path / "rep_us" / "latest.json").read_text(encoding="utf-8"))
+    assert payload["finnhub"]["active"] is True
+    assert payload["openap_prior"]["active"] is True
+
+    # Direct Finnhub fallback check in cross_source_price_check on live-flagged call
+    blotter_test = pd.DataFrame(
+        {"action": ["BUY"], "trade_value": [5000.0]},
+        index=pd.Index(["AAPL"], name="ticker"),
+    )
+    dq = daily_runner.cross_source_price_check(
+        blotter_test,
+        res["panel"],
+        res["latest_date"],
+        daily_runner.get_market("us"),
+        simulated=False,
+        enabled=True,
+        tiingo=False,
+        massive=False,
+        finnhub=_MockFinnhub(),
+    )
+    assert dq["checked"] == 1 and len(dq["flags"]) == 1 and dq["flags"][0]["reference_source"] == "finnhub"
+
+    # Eurozone gracefully disables US-only OpenAP prior without error
+    _, ez_info = daily_runner.compute_causal_openap_theme_sleeve(
+        sleeve_dict={"sleeve_value": combs["ew_all"], "sleeve_momentum": combs["fmom_all"]},
+        full_idx=combs.index,
+        in_univ=res["alphas"]["in_universe"],
+        market=daily_runner.EUROZONE_LARGE_CAP,
+        enabled=True,
+        openap_client=_MockOpenAP(),
+    )
+    assert ez_info["active"] is False and "US CRSP" in ez_info["reason"]
+
+
+def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(daily_runner, tmp_path):
+    """
+    Regression test for Eurozone €2,500 small-account long_only runs & US EDGAR sec_filing_panel CIK mapping:
+      1. Unheld high-ticket stocks whose 1-share cost exceeds 20% of €2,500 (> €500) are filtered into
+         unaffordable_whole_share before --max-names so they never waste slots rounding to 0 shares.
+      2. long_only buys ZERO negative-alpha stocks when positive-alpha diversification capacity is ample.
+      3. latest_forecasts.csv and latest_orders.csv agree on active_weight_pct, predicted_te_ann < predicted_vol_ann,
+         and market_exposure / market_hedge_overlay (EXW1.DE) are populated cleanly.
+      4. US EDGAR ingestion resolves tickers via resolve_ciks into a {ticker: cik} mapping for sec_filing_panel.
+    """
+    ez_20 = (
+        "ASML.AS", "ARGX.BR", "BAYN.DE", "BAS.DE", "BMW.DE", "DBK.DE", "DB1.DE", "DHL.DE", "DTE.DE", "SAP.DE",
+        "AD.AS", "INGA.AS", "NDA-FI.HE", "NOKIA.HE", "ENI.MI", "ENEL.MI", "IBE.MC", "SAN.MC", "TTE.PA", "SAN.PA",
+    )
+    yahoo_ez = daily_runner.build_offline_yahoo("eurozone", seed=23, today="2026-12-21", rich_statements=True)
+    ing = daily_runner.ingest_market_and_pit_panel(
+        market="eurozone",
+        tickers=ez_20,
+        start="2024-01-02",
+        as_of="2026-12-21",
+        yf_module=yahoo_ez,
+    )
+    panel = ing["panel"].copy()
+    mkt = ing["market"]
+    latest_date = ing["latest_date"]
+
+    # Set ASML.AS (€1,250) and ARGX.BR (€1,060) above 20% of €2,500 (€500) while keeping 18 stocks affordable (€25..€95)
+    for hi_sym, hi_px in (("ASML.AS", 1250.0), ("ARGX.BR", 1060.0)):
+        mask_hi = panel.index.get_level_values(1) == hi_sym
+        old_last = float(panel.loc[(latest_date, hi_sym), "close"])
+        scale = hi_px / max(old_last, 1e-6)
+        for p_col in ("open", "high", "low", "close", "raw_close"):
+            if p_col in panel.columns:
+                panel.loc[mask_hi, p_col] = panel.loc[mask_hi, p_col] * scale
+    for lo_i, lo_sym in enumerate([s for s in ez_20 if s not in ("ASML.AS", "ARGX.BR")]):
+        mask_lo = panel.index.get_level_values(1) == lo_sym
+        old_last = float(panel.loc[(latest_date, lo_sym), "close"])
+        target_px = 30.0 + 3.5 * lo_i  # €30..€90 -> well within €2,500 whole-share affordability
+        scale = target_px / max(old_last, 1e-6)
+        for p_col in ("open", "high", "low", "close", "raw_close"):
+            if p_col in panel.columns:
+                panel.loc[mask_lo, p_col] = panel.loc[mask_lo, p_col] * scale
+
+    fac_b = daily_runner.compute_full_factor_catalogue(panel, mkt)
+    risk_b = daily_runner.fit_fundamental_risk_model_and_regimes(panel, mkt, ing["benchmark_ret"], latest_date)
+    alpha_b = daily_runner.combine_multi_horizon_alphas(panel, fac_b, mkt, simulated=True)
+    fc_b = daily_runner.calibrate_return_forecasts_and_evidence(
+        panel, fac_b, alpha_b, risk_b, mkt, ing["benchmark_ret"], ing["rf_annual"], latest_date, n_boot=40
+    )
+
+    # Plant clear positive alphas on 11 affordable stocks across 5+ sectors & 4+ countries and negative alphas on 7 stocks
+    ft = fc_b["forecast_table"].copy()
+    pos_syms = [
+        "BAYN.DE", "BAS.DE", "DBK.DE", "DHL.DE", "SAP.DE",
+        "INGA.AS", "NDA-FI.HE", "NOKIA.HE", "ENI.MI", "IBE.MC", "SAN.MC",
+    ]
+    neg_syms = ["BMW.DE", "DTE.DE", "AD.AS", "ENEL.MI", "TTE.PA", "SAN.PA", "DB1.DE"]
+    for idx_p, s_p in enumerate(pos_syms):
+        z_v = 1.60 - 0.10 * idx_p
+        ft.loc[s_p, ["alpha_5d", "alpha_21d", "alpha_63d", "alpha_composite"]] = z_v
+        ft.loc[s_p, "exp_active_21d_pct"] = 0.45 - 0.025 * idx_p
+        ft.loc[s_p, "exp_active_ann_pct"] = ft.loc[s_p, "exp_active_21d_pct"] * 12.0
+    for idx_n, s_n in enumerate(neg_syms):
+        z_v = -0.35 - 0.15 * idx_n
+        ft.loc[s_n, ["alpha_5d", "alpha_21d", "alpha_63d", "alpha_composite"]] = z_v
+        ft.loc[s_n, "exp_active_21d_pct"] = -0.10 - 0.04 * idx_n
+        ft.loc[s_n, "exp_active_ann_pct"] = ft.loc[s_n, "exp_active_21d_pct"] * 12.0
+    # Give ASML.AS & ARGX.BR huge positive alpha to prove whole-share affordability pre-filter still excludes >€500/sh
+    for s_hi in ("ASML.AS", "ARGX.BR"):
+        ft.loc[s_hi, ["alpha_5d", "alpha_21d", "alpha_63d", "alpha_composite"]] = 2.0
+        ft.loc[s_hi, "exp_active_21d_pct"] = 0.65
+        ft.loc[s_hi, "exp_active_ann_pct"] = 7.8
+    ft = ft.sort_values("exp_active_21d_pct", ascending=False)
+    ft["rank"] = np.arange(1, len(ft) + 1)
+    fc_b["forecast_table"] = ft
+
+    curr_sh = pd.Series(0.0, index=ft.index)
+    curr_w = pd.Series(0.0, index=ft.index)
+    port_b = daily_runner.construct_optimal_portfolios(
+        panel,
+        fc_b,
+        risk_b,
+        mkt,
+        latest_date,
+        portfolio_mode="long_only",
+        primary_optimizer="garleanu_pedersen",
+        current_weights=curr_w,
+        max_names=8,
+        capital=2500.0,
+        fractional=False,
+        current_shares=curr_sh,
+    )
+    assert set(port_b["unaffordable_whole_share"]) == {"ARGX.BR", "ASML.AS"}
+    assert float(port_b["target_weights"].loc[["ASML.AS", "ARGX.BR"]].abs().sum()) == 0.0
+    # Zero target weight on all negative-alpha stocks!
+    assert float(port_b["target_weights"].loc[neg_syms].abs().sum()) < 1e-8
+    assert port_b["predicted_te_ann"] < port_b["predicted_vol_ann"]
+    assert 0.5 < port_b["market_exposure"]["portfolio_market_beta"] < 1.5
+
+    all_px = panel["raw_close"].loc[panel.index.get_level_values(0) <= latest_date].groupby(level=1).last().astype(float)
+    blot_b = daily_runner.build_holdings_and_order_blotter(
+        ft, port_b, curr_sh, curr_w, 2500.0, extra_prices=all_px, market=mkt, no_trade_band=0.005, fractional=False
+    )
+    buys = blot_b["blotter"][blot_b["blotter"]["action"] == "BUY"]
+    assert len(buys) == 8  # All 8 --max-names slots execute as affordable whole-share BUYs!
+    assert (buys["exp_active_21d_pct"] > 0.0).all() and (buys["alpha_composite"] > 0.0).all()
+    assert blot_b["summary"]["market_hedge_overlay"]["benchmark_etf"] == "EXW1.DE"
+    assert blot_b["summary"]["market_hedge_overlay"]["short_hedge_notional"] > 1000.0
+
+    paths = daily_runner.write_daily_alpha_dashboard_and_artifacts(
+        report_dir=tmp_path / "ez_2500_rep",
+        market=mkt,
+        latest_date=latest_date,
+        notes=ing["notes"],
+        factor_bundle=fac_b,
+        risk_bundle=risk_b,
+        forecast_bundle=fc_b,
+        portfolio_bundle=port_b,
+        blotter_bundle=blot_b,
+        benchmark_ret=ing["benchmark_ret"],
+        portfolio_mode="long_only",
+        primary_optimizer="garleanu_pedersen",
+    )
+    fc_csv = pd.read_csv(paths["forecasts_csv"], index_col=0)
+    ord_csv = pd.read_csv(paths["orders_csv"], index_col=0)
+    common_idx = fc_csv.index.intersection(ord_csv.index)
+    assert np.allclose(fc_csv.loc[common_idx, "active_weight_pct"], ord_csv.loc[common_idx, "active_weight_pct"], atol=1e-6)
+    orders_md_txt = Path(paths["orders_md"]).read_text(encoding="utf-8")
+    assert "Optional Pure-Alpha Market Hedge Overlay" in orders_md_txt and "EXW1.DE" in orders_md_txt
+
+    # Verify US EDGAR sec_filing_panel receives {ticker: cik} dictionary via client.resolve_ciks
+    called_ciks: Dict[str, Any] = {}
+
+    class _FakeEdgar:
+        def fundamentals(self, tickers, trading_dates, fields=None, period_end_for=(), universe=None):
+            idx_e = pd.MultiIndex.from_product([trading_dates, list(tickers)], names=["date", "ticker"])
+            return pd.DataFrame(
+                {"book_equity": 100.0, "total_assets": 250.0, "revenue": 150.0, "net_income": 25.0, "shares_outstanding": 10.0},
+                index=idx_e,
+            )
+
+        def sic_codes(self, tickers, universe=None):
+            return pd.Series({t: 3571 for t in tickers})
+
+        def resolve_ciks(self, ids, universe=None):
+            return pd.Series({str(t): f"{100000 + i:010d}" for i, t in enumerate(ids)})
+
+    orig_sec_fn = daily_runner.sec_filing_panel
+
+    def _spy_sec_panel(client, ciks, sessions, **kw):
+        assert isinstance(ciks, dict) and all(len(v) == 10 for v in ciks.values())
+        called_ciks.update(ciks)
+        idx_s = pd.MultiIndex.from_product([sessions, list(ciks.keys())], names=["date", "asset"])
+        df_s = pd.DataFrame(0.0, index=idx_s, columns=["earnings_announcement", "sec_red_flags"])
+        df_s.iloc[-5:, 0] = 1.0
+        return df_s
+
+    daily_runner.sec_filing_panel = _spy_sec_panel
+    try:
+        yahoo_us = daily_runner.build_offline_yahoo("us", seed=5, today="2026-12-11")
+        ing_us = daily_runner.ingest_market_and_pit_panel(
+            market="us",
+            tickers=("AAPL", "MSFT", "NVDA"),
+            start="2025-01-02",
+            as_of="2026-12-11",
+            fundamentals="edgar",
+            edgar=_FakeEdgar(),
+            yf_module=yahoo_us,
+        )
+    finally:
+        daily_runner.sec_filing_panel = orig_sec_fn
+
+    assert set(called_ciks.keys()) == {"AAPL", "MSFT", "NVDA"}
+    assert ing_us["notes"]["sec_filings"]["active"] is True
+    assert "earnings_announcement" in ing_us["panel"].columns
+
+    # Verify benchmark_price is recorded in Stage 1 notes and populates market_hedge_overlay ETF price & shares
+    assert ing["notes"].get("benchmark_price") is not None and float(ing["notes"]["benchmark_price"]) > 0.0
+    all_px_with_etf = all_px.copy()
+    all_px_with_etf.loc[mkt.benchmark] = float(ing["notes"]["benchmark_price"])
+    blot_etf = daily_runner.build_holdings_and_order_blotter(
+        ft, port_b, curr_sh, curr_w, 2500.0, extra_prices=all_px_with_etf, market=mkt, no_trade_band=0.005, fractional=False
+    )
+    ov = blot_etf["summary"]["market_hedge_overlay"]
+    assert ov["benchmark_etf_price"] is not None and ov["benchmark_etf_price"] > 0.0
+    assert ov["short_hedge_shares"] is not None and ov["short_hedge_shares"] > 0.0
+
+    # Verify FTT directionality in --no-trade-band: selling French SAN.PA (40 bps purchase FTT, 3 bps sell cost)
+    # to fund buying German BAYN.DE (0 bps FTT, 3 bps buy cost) faces a 6 bps two-leg cost (not 46 bps),
+    # so a +20 bps 21d active return improvement executes cleanly instead of being locked in!
+    ft_rot = pd.DataFrame(
+        {
+            "company": ["Sanofi", "Bayer"],
+            "sector": ["HealthCare", "HealthCare"],
+            "country": ["France", "Germany"],
+            "exchange": ["Euronext Paris", "Xetra"],
+            "price": [100.0, 50.0],
+            "buy_cost_bps": [43.0, 3.0],
+            "sell_cost_bps": [3.0, 3.0],
+            "ftt_bps": [40.0, 0.0],
+            "exp_active_21d_pct": [0.00, 0.20],  # +20 bps > 6 bps (FR sell -> DE buy), < 46 bps
+            "alpha_composite": [-0.2, 1.2],
+            "rank": [2, 1],
+        },
+        index=pd.Index(["SAN.PA", "BAYN.DE"], name="ticker"),
+    )
+    port_rot = {
+        "target_weights": pd.Series({"SAN.PA": 0.0, "BAYN.DE": 1.0}),
+        "benchmark_weights": pd.Series({"SAN.PA": 0.5, "BAYN.DE": 0.5}),
+    }
+    blot_fr_to_de = daily_runner.build_holdings_and_order_blotter(
+        ft_rot,
+        port_rot,
+        pd.Series({"SAN.PA": 25.0, "BAYN.DE": 0.0}),
+        pd.Series({"SAN.PA": 1.0, "BAYN.DE": 0.0}),
+        2500.0,
+        market=mkt,
+        no_trade_band=0.005,
+        fractional=False,
+    )
+    assert blot_fr_to_de["blotter"].loc["SAN.PA", "action"] == "SELL"
+    assert blot_fr_to_de["blotter"].loc["BAYN.DE", "action"] == "BUY"
+
+    # Conversely, selling German BAYN.DE (3 bps) to buy French SAN.PA (43 bps incl. 40 bps FTT) faces 46 bps > 20 bps -> skipped!
+    ft_rev = ft_rot.copy()
+    ft_rev["exp_active_21d_pct"] = [0.20, 0.00]
+    port_rev = {
+        "target_weights": pd.Series({"SAN.PA": 1.0, "BAYN.DE": 0.0}),
+        "benchmark_weights": pd.Series({"SAN.PA": 0.5, "BAYN.DE": 0.5}),
+    }
+    blot_de_to_fr = daily_runner.build_holdings_and_order_blotter(
+        ft_rev,
+        port_rev,
+        pd.Series({"SAN.PA": 0.0, "BAYN.DE": 50.0}),
+        pd.Series({"SAN.PA": 0.0, "BAYN.DE": 1.0}),
+        2500.0,
+        market=mkt,
+        no_trade_band=0.005,
+        fractional=False,
+    )
+    assert "BAYN.DE" in blot_de_to_fr["summary"]["band_skipped"]
+
+    # Verify PanelView.industry assigns -1 to "Unknown" sentinel strings rather than grouping unmapped tickers together
+    from factorlab.factors.library.equity._wide import PanelView
+
+    mi_unk = pd.MultiIndex.from_product(
+        [pd.bdate_range("2026-01-02", periods=3), ["U1", "U2", "TECH1"]], names=["date", "ticker"]
+    )
+    df_unk = pd.DataFrame(
+        {"close": 100.0, "ret": 0.01, "industry": ["Unknown", "unknown", "Tech"] * 3},
+        index=mi_unk,
+    )
+    pv_unk = PanelView(df_unk)
+    ind_mat = pv_unk.industry
+    u1_col = list(pv_unk.assets).index("U1")
+    u2_col = list(pv_unk.assets).index("U2")
+    t1_col = list(pv_unk.assets).index("TECH1")
+    assert (ind_mat[:, u1_col] == -1).all() and (ind_mat[:, u2_col] == -1).all()
+    assert (ind_mat[:, t1_col] >= 0).all()
+
+
+
 
 
 

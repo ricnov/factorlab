@@ -1,4 +1,5 @@
 from factorlab.research.factor_combination import (
+    cost_aware_sdf_combination,
     equal_weight_composite,
     factor_momentum_composite,
     oriented_ranks,
@@ -87,4 +88,5 @@ __all__ = [
     "factor_momentum_composite",
     "walk_forward_combination",
     "principal_portfolios",
+    "cost_aware_sdf_combination",
 ]

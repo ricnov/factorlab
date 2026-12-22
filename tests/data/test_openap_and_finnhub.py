@@ -1,0 +1,398 @@
+"""
+Offline and live tests for Chen-Zimmermann Open Source Asset Pricing (:mod:`factorlab.data.sources.openap`)
+and Finnhub free-tier point-in-time consensus/insider/quote data (:mod:`factorlab.data.sources.finnhub`).
+"""
+from __future__ import annotations
+
+import io
+import json
+import os
+import urllib.error
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from factorlab.data.sources import (
+    FACTORLAB_THEME_TO_OPENAP,
+    FINNHUB_API_KEY_ENV,
+    FINNHUB_API_URL,
+    FINNHUB_PANEL_COLUMNS,
+    OPENAP_BASE_URL,
+    DataQuotaError,
+    DataSourceError,
+    FinnhubClient,
+    HttpClient,
+    OpenAssetPricingClient,
+    finnhub_pit_panel,
+    openap_available_from,
+    openap_factor_momentum_prior,
+    openap_file_url,
+    openap_long_run_premia,
+    parse_finnhub_earnings,
+    parse_finnhub_insider_sentiment,
+    parse_finnhub_recommendations,
+    parse_openap_ls_wide,
+    parse_openap_signal_doc,
+)
+from tests.data.free_data_fixtures import FakeTransport, make_http
+
+# ---------------------------------------------------------------------------
+# 1. Open Source Asset Pricing (OpenAP) Offline Fixtures & Tests
+# ---------------------------------------------------------------------------
+
+SIGNAL_DOC_CSV = (
+    "Acronym,Authors,Year,Cat.Signal,Cat.Economic,Sign,Return,T-Stat,SampleStartYear,SampleEndYear\n"
+    "BM,Stattman,1980,Predictor,valuation,1,0.58,3.10,1926,1979\n"
+    "Mom12m,Jegadeesh and Titman,1993,Predictor,momentum,1,0.95,4.28,1965,1989\n"
+    "Accruals,Sloan,1996,Predictor,accruals,-1,0.42,4.71,1962,1991\n"
+    "GP,Novy-Marx,2013,Predictor,profitability,1,0.64,3.85,1963,2010\n"
+    "PlaceboX,Chen and Zimmermann,2022,Placebo,valuation,1,0.03,0.40,1963,2020\n"
+)
+
+
+def _make_openap_parquet_bytes(n_months: int = 48) -> bytes:
+    dates = pd.date_range("2022-01-31", periods=n_months, freq="ME")
+    idx = np.arange(n_months, dtype=float)
+    # Stored in percentage points (e.g. 0.80 = +0.80%/month), already OP-signed
+    df = pd.DataFrame(
+        {
+            "date": dates.strftime("%Y-%m-%d"),
+            "BM": 0.50 + 0.15 * np.sin(idx / 3.0),
+            "Mom12m": 0.90 + 0.20 * np.cos(idx / 4.0),
+            "Accruals": 0.40 + 0.10 * np.sin(idx / 5.0),
+            "GP": 0.65 + 0.12 * np.cos(idx / 3.5),
+        }
+    )
+    buf = io.BytesIO()
+    df.to_parquet(buf, index=False)
+    return buf.getvalue()
+
+
+@pytest.fixture
+def openap_client() -> OpenAssetPricingClient:
+    routes = {
+        openap_file_url("SignalDoc.csv", "main"): SIGNAL_DOC_CSV.encode("utf-8"),
+        openap_file_url("Portfolios/Full Sets OP/PredictorLSretWide.parquet", "main"): _make_openap_parquet_bytes(48),
+    }
+    return OpenAssetPricingClient(revision="main", http=make_http(routes))
+
+
+def test_openap_url_and_signal_doc_parsing(openap_client: OpenAssetPricingClient):
+    url = openap_file_url("Portfolios/Full Sets OP/PredictorLSretWide.parquet", "Data-Release-2026.10")
+    assert url == (
+        f"{OPENAP_BASE_URL}/Data-Release-2026.10/Portfolios/Full%20Sets%20OP/PredictorLSretWide.parquet"
+    )
+    with pytest.raises(ValueError):
+        openap_file_url("   ")
+
+    all_doc = openap_client.signal_doc(predictors_only=False)
+    pred_doc = openap_client.signal_doc(predictors_only=True)
+    assert len(all_doc) == 5 and "PlaceboX" in all_doc.index
+    assert len(pred_doc) == 4 and "PlaceboX" not in pred_doc.index
+    assert int(pred_doc.loc["Accruals", "Sign"]) == -1
+    with pytest.raises(DataSourceError):
+        parse_openap_signal_doc("col1,col2\n1,2\n")
+
+
+def test_openap_long_short_returns_decimal_conversion_and_pit_cutoff(openap_client: OpenAssetPricingClient):
+    with pytest.raises(ValueError, match="publication_lag_bdays"):
+        openap_available_from(["2025-12-31"], publication_lag_bdays=-1)
+
+    full = openap_client.long_short_returns(publication_lag_bdays=0)
+    assert len(full) == 48
+    assert full.index.is_month_end.all()
+    # Percentage points (~0.5..1.1) converted to decimal monthly returns (~0.005..0.011)
+    assert 0.003 < float(full["Mom12m"].mean()) < 0.015
+
+    # Strict point-in-time cutoff: 2025-12-31 + 5 business days = 2026-01-07
+    as_of_early = openap_client.long_short_returns(as_of="2026-01-05", publication_lag_bdays=5)
+    as_of_after = openap_client.long_short_returns(as_of="2026-01-08", publication_lag_bdays=5)
+    assert as_of_early.index[-1] == pd.Timestamp("2025-11-30")
+    assert as_of_after.index[-1] == pd.Timestamp("2025-12-31")
+
+    sub = openap_client.long_short_returns(predictors=["BM", "GP"], start="2024-01-01", end="2024-06-30")
+    assert list(sub.columns) == ["BM", "GP"] and len(sub) == 6
+    with pytest.raises(DataSourceError, match="Unknown OpenAP predictor"):
+        openap_client.long_short_returns(predictors=["NOT_A_SIGNAL"])
+    with pytest.raises(DataSourceError):
+        parse_openap_ls_wide(pd.DataFrame())
+
+
+def test_openap_theme_returns_and_empirical_bayes_priors(openap_client: OpenAssetPricingClient):
+    themes = openap_client.theme_returns(as_of="2026-04-01", publication_lag_bdays=5)
+    assert set(themes.columns) == {"value", "momentum", "accruals", "profitability"}
+    assert len(themes) == 48
+    assert set(FACTORLAB_THEME_TO_OPENAP).issuperset(themes.columns)
+
+    premia = openap_long_run_premia(themes, min_months=36, prior_sharpe=0.25, prior_years=10.0, publication_lag_bdays=0)
+    assert (premia["shrunk_sharpe"] > 0.25).all()
+    assert float(premia.loc["momentum", "shrunk_sharpe"]) > float(premia.loc["accruals", "shrunk_sharpe"])
+
+    mom = openap_factor_momentum_prior(themes, lookback_months=12, min_months=6, publication_lag_bdays=0)
+    assert (mom.abs() <= 1.0 + 1e-12).all() and (mom > 0.0).all()
+
+    # Truncating via as_of inside openap_long_run_premia respects publication_lag_bdays; < min_months -> NaN
+    premia_early = openap_long_run_premia(themes, as_of="2023-06-01", min_months=36, publication_lag_bdays=10)
+    assert (premia_early["n_months"] < 36).all()
+    assert premia_early["shrunk_sharpe"].isna().all()
+
+    # Stale OpenAP release (> max_stale_months before as_of) returns NaN momentum tilt; DatetimeIndex wide input works
+    stale_mom = openap_factor_momentum_prior(themes, as_of="2029-01-15", max_stale_months=12)
+    assert stale_mom.isna().all()
+    dt_indexed = pd.DataFrame({"BM": [0.5, -0.2]}, index=pd.to_datetime(["2025-01-31", "2025-02-28"]))
+    parsed_idx = parse_openap_ls_wide(dt_indexed, in_percent=True)
+    assert list(parsed_idx["BM"]) == pytest.approx([0.005, -0.002])
+
+
+# ---------------------------------------------------------------------------
+# 2. Finnhub Client & Point-in-Time Panel Offline Fixtures & Tests
+# ---------------------------------------------------------------------------
+
+
+class _ErrorTransport(FakeTransport):
+    def __init__(self, status_code: int = 429):
+        super().__init__({})
+        self.status_code = status_code
+
+    def __call__(self, url, headers, timeout):
+        self.calls.append(url)
+        self.headers.append(dict(headers))
+        raise urllib.error.HTTPError(url, self.status_code, "Too Many Requests", hdrs=None, fp=None)
+
+
+def test_finnhub_header_auth_never_leaks_key_and_maps_429_to_quota_error(tmp_path, monkeypatch):
+    secret = "fh_test_super_secret_key_98765"
+    monkeypatch.delenv(FINNHUB_API_KEY_ENV, raising=False)
+    with pytest.raises(DataSourceError, match=FINNHUB_API_KEY_ENV):
+        FinnhubClient(cache_dir=tmp_path)
+
+    earn_url = f"{FINNHUB_API_URL}/stock/earnings?symbol=AAPL"
+    quote_url = f"{FINNHUB_API_URL}/quote?symbol=AAPL"
+    # 2025-12-11 20:30:00 America/New_York = 2025-12-12 01:30:00 UTC (1765503000) -> must stay 2025-12-11 NY session!
+    ts_after_hours_et = int(pd.Timestamp("2025-12-11 20:30:00", tz="America/New_York").timestamp())
+    routes = {
+        earn_url: json.dumps(
+            [
+                {
+                    "actual": 1.64,
+                    "estimate": 1.60,
+                    "period": "2025-03-31",
+                    "quarter": 2,
+                    "surprise": 0.04,
+                    "surprisePercent": 2.5,
+                    "symbol": "AAPL",
+                    "year": 2025,
+                }
+            ]
+        ).encode("utf-8"),
+        quote_url: json.dumps(
+            {"c": 228.5, "pc": 226.0, "o": 227.0, "h": 229.0, "l": 226.5, "t": ts_after_hours_et}
+        ).encode("utf-8"),
+    }
+    transport = FakeTransport(routes)
+    http = HttpClient(user_agent="factorlab-tests", cache_dir=tmp_path / "http", backoff=0.0, transport=transport)
+    client = FinnhubClient(api_key=secret, cache_dir=tmp_path / "fh", http=http)
+
+    earn = client.earnings_surprises("aapl")
+    q = client.quote("AAPL")
+    assert len(earn) == 1 and float(earn.loc[0, "surprise_pct"]) == pytest.approx(2.5)
+    assert q["close"] == pytest.approx(228.5) and q["symbol"] == "AAPL"
+    assert q["date"] == pd.Timestamp("2025-12-11")
+
+    # API key must be sent strictly in X-Finnhub-Token header and NEVER appear in URLs or cache filenames
+    assert len(transport.calls) == 2
+    for called_url, sent_headers in zip(transport.calls, transport.headers):
+        assert secret not in called_url
+        assert "token=" not in called_url.lower()
+        assert sent_headers.get("X-Finnhub-Token") == secret
+    for p in tmp_path.rglob("*"):
+        assert secret not in p.name
+
+    # HTTP 429 and JSON {"error": "API limit reached"} both raise DataQuotaError without leaking secret
+    http_429 = HttpClient(user_agent="factorlab-tests", cache_dir=False, backoff=0.0, transport=_ErrorTransport(429))
+    c_429 = FinnhubClient(api_key=secret, cache_dir=False, http=http_429)
+    with pytest.raises(DataQuotaError) as exc_info:
+        c_429.quote("AAPL")
+    assert secret not in str(exc_info.value)
+
+    err_routes = {quote_url: json.dumps({"error": "API limit reached. Please try again later."}).encode("utf-8")}
+    c_json_limit = FinnhubClient(api_key=secret, cache_dir=False, http=make_http(err_routes))
+    with pytest.raises(DataQuotaError):
+        c_json_limit.quote("AAPL")
+
+
+def test_finnhub_pit_archive_preserves_older_quarters_and_first_observed_values(tmp_path):
+    url = f"{FINNHUB_API_URL}/stock/earnings?symbol=MSFT"
+    old_payload = [
+        {"period": "2024-03-31", "actual": 2.94, "estimate": 2.82, "surprise": 0.12, "surprisePercent": 4.2553, "quarter": 3, "year": 2024},
+        {"period": "2024-06-30", "actual": 2.95, "estimate": 2.93, "surprise": 0.02, "surprisePercent": 0.6826, "quarter": 4, "year": 2024},
+    ]
+    # Simulate Finnhub free tier rolling window later dropping 2024-03-31 AND retroactively revising 2024-06-30
+    newer_payload = [
+        {"period": "2024-06-30", "actual": 3.50, "estimate": 2.93, "surprise": 0.57, "surprisePercent": 19.45, "quarter": 4, "year": 2024},
+        {"period": "2024-09-30", "actual": 3.30, "estimate": 3.10, "surprise": 0.20, "surprisePercent": 6.4516, "quarter": 1, "year": 2025},
+    ]
+    c1 = FinnhubClient(api_key="k", cache_dir=tmp_path, http=make_http({url: json.dumps(old_payload).encode()}))
+    df1 = c1.earnings_surprises("MSFT")
+    assert len(df1) == 2
+
+    c2 = FinnhubClient(api_key="k", cache_dir=tmp_path, http=make_http({url: json.dumps(newer_payload).encode()}))
+    df2 = c2.earnings_surprises("MSFT")
+    assert list(df2["period"].dt.strftime("%Y-%m-%d")) == ["2024-03-31", "2024-06-30", "2024-09-30"]
+    # First-observed finite snapshot for 2024-06-30 is preserved against retroactive vendor revision
+    assert float(df2.loc[df2["period"] == "2024-06-30", "surprise_pct"].iloc[0]) == pytest.approx(0.6826)
+
+
+def test_finnhub_pit_panel_enforces_strict_publication_lags_and_calendar_month_windows(tmp_path):
+    sessions = pd.bdate_range("2025-01-02", "2025-07-15")
+    ins_url = f"{FINNHUB_API_URL}/stock/insider-sentiment?symbol=AAPL&from=2023-11-29&to=2025-07-15"
+    rec_url = f"{FINNHUB_API_URL}/stock/recommendation?symbol=AAPL"
+    earn_url = f"{FINNHUB_API_URL}/stock/earnings?symbol=AAPL"
+
+    routes = {
+        ins_url: json.dumps(
+            {
+                "symbol": "AAPL",
+                "data": [
+                    {"symbol": "AAPL", "year": 2025, "month": 1, "change": 5000, "mspr": 24.0},
+                    {"symbol": "AAPL", "year": 2025, "month": 2, "change": 8000, "mspr": 36.0},
+                    # Inactive March/April omitted by Finnhub; May 2025 (4 calendar months after Jan) must NOT average Jan/Feb!
+                    {"symbol": "AAPL", "year": 2025, "month": 5, "change": -2000, "mspr": -12.0},
+                ],
+            }
+        ).encode("utf-8"),
+        rec_url: json.dumps(
+            [
+                {"period": "2025-01-01", "strongBuy": 10, "buy": 10, "hold": 5, "sell": 0, "strongSell": 0},
+                {"period": "2025-02-01", "strongBuy": 15, "buy": 10, "hold": 0, "sell": 0, "strongSell": 0},
+                # 4-month calendar gap to June -> revision must be NaN (stale > 3 calendar months), not June minus Feb!
+                {"period": "2025-06-01", "strongBuy": 5, "buy": 5, "hold": 15, "sell": 0, "strongSell": 0},
+            ]
+        ).encode("utf-8"),
+        earn_url: json.dumps(
+            [
+                # Fiscal quarter ended 2025-03-31: announced on 2025-05-01 -> must NOT be visible in April!
+                {"period": "2025-03-31", "actual": 1.65, "estimate": 1.50, "surprise": 0.15, "surprisePercent": 10.0, "quarter": 2, "year": 2025},
+            ]
+        ).encode("utf-8"),
+    }
+    client = FinnhubClient(api_key="k", cache_dir=tmp_path, http=make_http(routes))
+
+    # Include an unrelated early 8-K 3 days after period-end (2025-04-03 < period + 12d) + real earnings 8-K on 2025-05-01
+    idx = pd.MultiIndex.from_product([sessions, ["AAPL"]], names=["date", "ticker"])
+    ann = pd.Series(0.0, index=idx)
+    ann.loc[(pd.Timestamp("2025-04-03"), "AAPL")] = 1.0
+    ann.loc[(pd.Timestamp("2025-05-01"), "AAPL")] = 1.0
+
+    panel_df, info = finnhub_pit_panel(
+        client,
+        ["AAPL"],
+        sessions,
+        earnings_announcements=ann,
+        insider_lag_bdays=10,
+        recommendation_lag_bdays=3,
+        earnings_lag_bdays=1,
+    )
+    assert list(panel_df.columns) == list(FINNHUB_PANEL_COLUMNS)
+    assert info["tickers_with_insider"] == 1
+    assert info["tickers_with_recommendations"] == 1
+    assert info["tickers_with_earnings"] == 1
+
+    aapl = panel_df.xs("AAPL", level="ticker")
+    # 1. Insider January 2025 (month_end 2025-01-31) + 10 BDays -> 2025-02-14; May 2025 + 10 BDays -> 2025-06-13 (-12.0 alone)
+    assert aapl.loc[:"2025-02-13", "finnhub_insider_mspr"].isna().all()
+    assert aapl.loc["2025-02-14", "finnhub_insider_mspr"] == pytest.approx(24.0)
+    assert aapl.loc["2025-06-16", "finnhub_insider_mspr"] == pytest.approx(-12.0)
+
+    # 2. Recommendation bucket "2025-01-01" covers Jan 2025 -> MonthEnd(2025-01-31) + 3 BDays = 2025-02-05
+    assert aapl.loc[:"2025-02-04", "finnhub_analyst_consensus"].isna().all()
+    expected_jan = (2.0 * 10 + 1.0 * 10) / 25.0
+    assert aapl.loc["2025-02-05", "finnhub_analyst_consensus"] == pytest.approx(expected_jan)
+    # February revision becomes active after MonthEnd(2025-02-28) + 3 BDays = 2025-03-05
+    expected_feb = (2.0 * 15 + 1.0 * 10) / 25.0
+    assert aapl.loc["2025-03-05", "finnhub_analyst_revision"] == pytest.approx(expected_feb - expected_jan)
+    # June revision (>3 calendar months after Feb) is NaN on 2025-07-07 (after prior 90-bday Feb revision expires on ~2025-07-09)
+    assert aapl.loc["2025-07-11", "finnhub_analyst_revision"] != pytest.approx(
+        (2.0 * 5 + 1.0 * 5) / 25.0 - expected_feb
+    )
+    assert np.isnan(aapl.loc["2025-07-11", "finnhub_analyst_revision"])
+
+    # 3. Early 2025-04-03 8-K (< period + 12d) is ignored; real 2025-05-01 announcement + 1 BDay = 2025-05-02
+    assert aapl.loc[:"2025-05-01", "finnhub_eps_surprise_pct"].isna().all()
+    assert aapl.loc["2025-05-02", "finnhub_eps_surprise_pct"] == pytest.approx(10.0)
+
+    # Without announcement dates, conservative default fallback lag is 90 calendar days after 2025-03-31 -> 2025-06-29 (Mon 2025-06-30)
+    panel_fb, _ = finnhub_pit_panel(client, ["AAPL"], sessions, earnings_announcements=None)
+    aapl_fb = panel_fb.xs("AAPL", level="ticker")
+    assert aapl_fb.loc[:"2025-06-27", "finnhub_eps_surprise_pct"].isna().all()
+    assert aapl_fb.loc["2025-06-30", "finnhub_eps_surprise_pct"] == pytest.approx(10.0)
+
+    # Parser unit checks on empty inputs
+    assert parse_finnhub_earnings([]).empty
+    assert parse_finnhub_recommendations([]).empty
+    assert parse_finnhub_insider_sentiment({"data": []}).empty
+
+
+# ---------------------------------------------------------------------------
+# 3. Live Integration Checks (Skipped Offline or Without Optional Keys)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    os.environ.get("FACTORLAB_SKIP_LIVE_DATA") == "1",
+    reason="live data tests disabled by FACTORLAB_SKIP_LIVE_DATA",
+)
+def test_openap_live_huggingface_signal_doc_and_ls_returns(tmp_path):
+    client = OpenAssetPricingClient(cache_dir=tmp_path)
+    try:
+        doc = client.signal_doc(predictors_only=True)
+        ls = client.long_short_returns(predictors=["BM", "Mom12m", "GP"], start="2020-01-01", as_of="2026-12-01")
+    except DataSourceError as exc:
+        if any(tok in str(exc).lower() for tok in ("could not reach", "http 403", "http 429", "http 503", "timed out")):
+            pytest.skip(f"OpenAP Hugging Face host unreachable: {exc}")
+        raise
+    assert len(doc) >= 200
+    assert list(ls.columns) == ["BM", "Mom12m", "GP"] and len(ls) >= 48
+    assert ls["Mom12m"].abs().max() < 1.0  # decimal monthly returns, not raw %
+
+
+@pytest.mark.skipif(
+    os.environ.get("FACTORLAB_SKIP_LIVE_DATA") == "1" or not os.environ.get(FINNHUB_API_KEY_ENV, "").strip(),
+    reason=f"requires live network and {FINNHUB_API_KEY_ENV}",
+)
+def test_finnhub_live_quote_and_recommendations(tmp_path):
+    client = FinnhubClient(cache_dir=tmp_path)
+    try:
+        q = client.quote("AAPL")
+        rec = client.recommendation_trends("AAPL")
+    except DataQuotaError as exc:
+        pytest.skip(f"Finnhub free rate limit reached: {exc}")
+    except DataSourceError as exc:
+        if any(tok in str(exc).lower() for tok in ("could not reach", "http 403", "http 429", "http 503")):
+            pytest.skip(f"Finnhub unreachable: {exc}")
+        raise
+    assert np.isfinite(q["close"]) and q["close"] > 0.0
+    assert not rec.empty and "consensus_score" in rec.columns
+
+
+def test_parse_finnhub_earnings_preserves_sign_on_negative_and_zero_estimates():
+    from factorlab.data.sources.finnhub import parse_finnhub_earnings
+
+    df = parse_finnhub_earnings(
+        [
+            # Negative estimate beat: actual -0.05 vs estimate -0.20 (+0.15 beat); vendor surprisePercent divides by -0.20 -> -75.0
+            {"period": "2025-03-31", "actual": -0.05, "estimate": -0.20, "surprise": 0.15, "surprisePercent": -75.0, "quarter": 1, "year": 2025},
+            # Negative estimate miss: actual -0.35 vs estimate -0.20 (-0.15 miss); vendor surprisePercent divides by -0.20 -> +75.0
+            {"period": "2025-06-30", "actual": -0.35, "estimate": -0.20, "surprise": -0.15, "surprisePercent": 75.0, "quarter": 2, "year": 2025},
+            # Zero estimate beat: actual +0.10 vs estimate 0.00 (+0.10 beat -> floored at $0.05 denom -> +200%)
+            {"period": "2025-09-30", "actual": 0.10, "estimate": 0.00, "surprise": 0.10, "surprisePercent": None, "quarter": 3, "year": 2025},
+        ]
+    )
+    assert float(df.loc[0, "surprise"]) == pytest.approx(0.15)
+    assert float(df.loc[0, "surprise_pct"]) == pytest.approx(75.0)
+    assert float(df.loc[1, "surprise"]) == pytest.approx(-0.15)
+    assert float(df.loc[1, "surprise_pct"]) == pytest.approx(-75.0)
+    assert float(df.loc[2, "surprise"]) == pytest.approx(0.10)
+    assert float(df.loc[2, "surprise_pct"]) == pytest.approx(200.0)
+

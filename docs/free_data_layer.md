@@ -17,12 +17,15 @@
 | SEC EDGAR `full-index` | `EdgarClient.filer_universe` | Who was filing 10-K/10-Q reports, by date | Covers delisted companies |
 | Wikipedia | `fetch_sp500_universe` | S&P 500 membership through time | Removed members restored |
 | Ken French data library | `KenFrenchLibrary` | Factor and industry returns, industry definitions | CRSP-based, bias-free |
+| JKP Global Factor Data | `JkpClient` | 13 theme and 153 factor returns across 95 countries and 5 regions (CC BY-NC 4.0) | CRSP / Compustat Global, bias-free |
+| Open Source Asset Pricing | `OpenAssetPricingClient` | Chen-Zimmermann 212 US predictor returns (`PredictorLSretWide.parquet`) and `SignalDoc.csv` on Hugging Face (no key) | CRSP v2 (CIZ), bias-free |
 | FRED | `FredClient` | Treasury yields, risk-free rate | Not applicable |
 | ECB Data Portal | `EcbClient` | Euro short-term rate (the euro risk-free rate), euro yields and exchange rates | Not applicable |
 | Yahoo Finance | `fetch_yfinance_prices` | Daily prices, dividends, splits | **Survivors only** |
 | Tiingo (free key) | `TiingoClient`, `fetch_tiingo_prices` | Daily prices, dividends, splits, back to the 1960s | Keeps delisted stocks, unless the ticker was reused |
 | Massive, formerly Polygon.io (free key) | `MassiveClient`, `fetch_massive_prices` | Daily prices, dividends, splits for the last two years; list of delisted tickers | Keeps delisted stocks |
-| All three | `fetch_delisting_aware_prices` | Yahoo first, Tiingo then Massive for what Yahoo lacks | Measured by the audit |
+| Finnhub (free key) | `FinnhubClient`, `finnhub_pit_panel` | Quarterly consensus EPS surprises, monthly analyst recommendation trends/revisions, 10-year monthly SEC Form 4 insider MSPR, and live quotes (60 req/min) | Append-only local `pit_archive` |
+| Price waterfall | `fetch_delisting_aware_prices` | Yahoo first, Tiingo then Massive for what Yahoo lacks | Measured by the audit |
 
 ## Point-in-time fundamentals
 
@@ -235,3 +238,20 @@ FACTORLAB_THEME_TO_JKP["risk"]   # "low_risk"
 `FACTORLAB_THEME_TO_JKP` follows JKP's own cluster membership: `issuance` maps to `value` (JKP put net share issuance and payout yields there; their `debt_issuance` theme is debt growth), `earnings` to `profit_growth` (standardised earnings and revenue surprises), `intangibles` (`organizational_capital`) to `quality`, and `volume`, `peers` and `filings` have no counterpart (JKP split turnover into `low_risk` and Amihud illiquidity into `size`). JKP themes are long the anomaly side, as FactorLab factors are once multiplied by their `sign` (`market_beta` has `sign=-1`, i.e. long low beta like `low_risk`), so a theme prior applies to signed FactorLab factors without a flip.
 
 In the December 2026 vintage (monthly, `vw_cap`, `as_of="2026-12-15"`) the US file is 1200 months x 13 themes (1926-01 to 2025-12) and the French one 480 x 13 (1986-01 to 2025-12). The French single-country Sharpe ratios are noisy enough that the empirical-Bayes weights are close to 1 (almost full shrinkage to the prior), while the US weights are about 0.16: use `target=` for euro-area countries.
+
+## Open Source Asset Pricing (Chen & Zimmermann)
+
+`OpenAssetPricingClient` reads Chen and Zimmermann's (2022, *Critical Finance Review*, "Open Source Cross-Sectional Asset Pricing") replicated US anomaly dataset directly from Hugging Face (`https://huggingface.co/datasets/OpenSourceAP/CrossSection`, CRSP v2 CIZ release) with **no account or API key**:
+
+- **`signal_doc(predictors_only=True)`**: `SignalDoc.csv` metadata for 212 replicated predictors (and 119 placebos when `predictors_only=False`), including original authors, publication year, economic category (`Cat.Economic`), and original-paper sign and t-statistic.
+- **`long_short_returns(predictors=..., as_of=..., publication_lag_bdays=...)`**: monthly original-paper-signed long-short returns from `Portfolios/Full Sets OP/PredictorLSretWide.parquet`, converted from percentage points into decimal returns and filtered causally via `openap_available_from(dates, publication_lag_bdays)`.
+- **`theme_returns(...)`, `openap_long_run_premia(...)`, `openap_factor_momentum_prior(...)`**: aggregates the 212 predictors into FactorLab's catalogue themes via `FACTORLAB_THEME_TO_OPENAP` and computes Empirical-Bayes shrunk Sharpe priors and 12-month volatility-scaled factor momentum tilts (wired into `examples/daily_alpha_forecast_and_portfolio.py --openap-prior`).
+
+## Finnhub Free-Tier Consensus, Analyst & Insider Data
+
+`FinnhubClient` (`FINNHUB_API_KEY`, free account at `https://finnhub.io/register` with **60 requests/minute**) adds three alpha signal families that SEC XBRL financial statements alone do not carry — Wall Street consensus expectations, analyst recommendation revisions, and aggregated SEC Form 4 insider buying — plus a third independent US live quote check (`/quote`):
+
+- **Header-only authentication & rate limiting.** `FINNHUB_API_KEY` is sent strictly in the `X-Finnhub-Token` HTTP header (never in URLs, cache filenames, or error messages) under a sliding-window limiter (`55 calls / 60s`).
+- **Append-only local `pit_archive`.** Finnhub's free `/stock/earnings` and `/stock/recommendation` endpoints serve rolling recent windows (while `/stock/insider-sentiment` serves 10+ years of monthly Form 4 aggregates). Every call merges fresh rows into `~/.cache/factorlab/finnhub/pit_archive/{kind}/{SYMBOL}.csv` without overwriting older periods, building a growing point-in-time local database automatically.
+- **Strict point-in-time placement (`finnhub_pit_panel`).** Builds four `(date, ticker)` columns (`FINNHUB_PANEL_COLUMNS`: `finnhub_insider_mspr`, `finnhub_analyst_consensus`, `finnhub_analyst_revision`, `finnhub_eps_surprise_pct`) with conservative causal availability lags and calendar-month windows: Form 4 monthly MSPR becomes usable `insider_lag_bdays=10` business days after month-end; monthly recommendation buckets `YYYY-MM-01` become usable `recommendation_lag_bdays=3` business days after `MonthEnd`; and quarterly EPS surprises become usable `earnings_lag_bdays=1` business day after the stock's matched SEC 8-K Item 2.02 `earnings_announcement` date in `[period + 12d, period + 120d]` (or `fallback_earnings_lag_days=90` calendar days after fiscal period-end when no announcement date is on file, preventing pre-announcement leakage).
+

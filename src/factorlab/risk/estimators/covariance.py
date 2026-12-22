@@ -477,11 +477,17 @@ class RiskMetrics:
             mu = hist.mean(axis=0)
             diff = arr[t, col_mask] - mu
             cov_h = np.atleast_2d(np.cov(hist, rowvar=False, ddof=1))
-            turb_t = float(diff @ np.linalg.pinv(cov_h) @ diff) / float(n_active)
+            diag_h = np.diag(np.diag(cov_h))
+            if n_active >= max(6, len(hist) // 3):
+                alpha_reg = min(0.50, max(0.05, float(n_active) / (2.0 * float(len(hist)))))
+                cov_reg = (1.0 - alpha_reg) * cov_h + alpha_reg * diag_h
+            else:
+                cov_reg = cov_h
+            turb_t = float(diff @ np.linalg.pinv(cov_reg) @ diff) / float(n_active)
             if component == "turbulence":
                 out[t] = turb_t
             else:
-                diag_inv = np.linalg.pinv(np.diag(np.diag(cov_h)))
+                diag_inv = np.linalg.pinv(diag_h)
                 mag_t = float(diff @ diag_inv @ diff) / float(n_active)
                 out[t] = mag_t if component == "magnitude_surprise" else (turb_t / max(mag_t, 1e-15))
         res_df = pd.DataFrame(out, index=returns_sorted.index, columns=[component])

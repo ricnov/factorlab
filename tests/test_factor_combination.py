@@ -8,8 +8,8 @@ import pandas as pd
 import pytest
 
 from factorlab.research.factor_combination import (
-    equal_weight_composite, factor_momentum_composite, oriented_ranks, principal_portfolios, rank_factor_returns,
-    walk_forward_combination,
+    cost_aware_sdf_combination, equal_weight_composite, factor_momentum_composite, oriented_ranks,
+    principal_portfolios, rank_factor_returns, walk_forward_combination,
 )
 
 
@@ -279,3 +279,225 @@ def test_principal_portfolios_never_see_the_future_and_check_their_input():
         principal_portfolios(signals, returns, part="diagonal")
     with pytest.raises(ValueError, match="same columns"):
         principal_portfolios(signals, returns.iloc[:, :3])
+
+
+# ---------------------------------------------------------------------------------------------------------------
+def test_cost_aware_sdf_reduces_to_walk_forward_ridge_when_penalties_are_zero():
+    factors, returns = planted(n_dates=420, n_assets=30, seed=11)
+    factors.iloc[::13, 1] = np.nan
+    kwargs = dict(horizon=10, ridge=0.4, min_train=140, refit_every=20, embargo=1, lag=1, return_weights=True)
+    ridge_scores, ridge_w = walk_forward_combination(factors, returns, **kwargs)
+    sdf_scores, sdf_w = cost_aware_sdf_combination(
+        factors,
+        returns,
+        cost_aversion=0.0,
+        prior_shrinkage=0.0,
+        pc_momentum_weight=0.0,
+        **kwargs,
+    )
+    assert np.allclose(ridge_scores.to_numpy(), sdf_scores.to_numpy(), atol=1e-10, equal_nan=True)
+    assert np.allclose(ridge_w.to_numpy(), sdf_w.to_numpy(), atol=1e-10, equal_nan=True)
+
+
+def test_cost_aware_sdf_never_sees_the_future_including_series_cost_bps():
+    factors, returns = planted(n_dates=420, n_assets=25, seed=17)
+    dates = factors.index.get_level_values(0).unique()
+    rng = np.random.default_rng(71)
+    cost_series = pd.Series(rng.uniform(3.0, 45.0, len(factors)), index=factors.index)
+    # Leave early dates NaN so causal imputation is exercised against future extreme cost changes
+    cost_series.loc[factors.index.get_level_values(0) < dates[30]] = np.nan
+
+    kwargs = dict(
+        horizon=10,
+        ridge=0.25,
+        cost_aversion=1.2,
+        prior_shrinkage=0.20,
+        pc_momentum_weight=0.15,
+        signs={"a": 1, "b": -1, "c": 1},
+        min_train=150,
+        refit_every=15,
+    )
+    assert unchanged_before(cost_aware_sdf_combination, factors, returns, cut=315, cost_bps=cost_series, **kwargs)
+    assert unchanged_before(
+        cost_aware_sdf_combination, factors, returns, cut=300, max_train=120, cost_bps=cost_series, **kwargs
+    )
+
+    # Mutating future cost_bps after cut=300 must not alter a single historical score or weight up to dates[300]
+    later = factors.index.get_level_values(0) > dates[300]
+    cost2 = cost_series.copy()
+    cost2.loc[later] = 950.0
+    s1, w1 = cost_aware_sdf_combination(factors, returns, cost_bps=cost_series, return_weights=True, **kwargs)
+    s2, w2 = cost_aware_sdf_combination(factors, returns, cost_bps=cost2, return_weights=True, **kwargs)
+    assert np.allclose(s1[~later].to_numpy(), s2[~later].to_numpy(), atol=1e-12, equal_nan=True)
+    early_refits = w1.index[w1.index <= dates[300]]
+    assert np.allclose(w1.loc[early_refits].to_numpy(), w2.loc[early_refits].to_numpy(), atol=1e-12)
+
+    # Embargo check on day 300 return & factor changes
+    day300 = returns.index.get_level_values(0) == dates[300]
+    changed_ret = returns.copy()
+    changed_ret.loc[day300] = 0.5 * np.sign(factors.loc[day300, "c"])
+    for embargo, same in ((1, True), (0, False)):
+        sc_base = cost_aware_sdf_combination(factors, returns, cost_bps=20.0, embargo=embargo, **kwargs)
+        sc_pert = cost_aware_sdf_combination(factors, changed_ret, cost_bps=20.0, embargo=embargo, **kwargs)
+        assert np.allclose(sc_base[day300], sc_pert[day300], equal_nan=True) is same
+
+    with pytest.raises(ValueError, match="cost_aversion"):
+        cost_aware_sdf_combination(factors, returns, cost_aversion=-0.1)
+    with pytest.raises(ValueError, match="prior_shrinkage"):
+        cost_aware_sdf_combination(factors, returns, prior_shrinkage=0.7, pc_momentum_weight=0.5)
+
+
+def test_cost_aware_sdf_prefers_trade_canceling_pairs_and_cuts_turnover():
+    rng = np.random.default_rng(42)
+    n_dates, n_assets = 520, 40
+    dates = pd.bdate_range("2022-01-03", periods=n_dates)
+    tickers = [f"S{i:02d}" for i in range(n_assets)]
+    idx = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
+
+    slow = np.zeros((n_dates, n_assets))
+    slow[0] = rng.normal(size=n_assets)
+    for t in range(1, n_dates):
+        slow[t] = 0.985 * slow[t - 1] + np.sqrt(1.0 - 0.985 ** 2) * rng.normal(size=n_assets)
+
+    churn_pair = rng.normal(size=(n_dates, n_assets))
+    churn_solo = rng.normal(size=(n_dates, n_assets))
+    # pair_a + pair_b cancels high-frequency churn to recover 2 * slow; fast_solo has equal gross alpha + un-canceled churn
+    pair_a = 0.75 * slow + 0.85 * churn_pair
+    pair_b = 0.75 * slow - 0.85 * churn_pair
+    fast_solo = 0.75 * slow + 0.85 * churn_solo
+    pure_churn = rng.normal(size=(n_dates, n_assets))
+
+    r = np.zeros((n_dates, n_assets))
+    r[1:] = 0.0025 * slow[:-1] + 0.0022 * churn_solo[:-1] + rng.normal(0.0, 0.018, (n_dates - 1, n_assets))
+
+    factors = pd.DataFrame(
+        {
+            "pair_a": pair_a.ravel(),
+            "pair_b": pair_b.ravel(),
+            "fast_solo": fast_solo.ravel(),
+            "pure_churn": pure_churn.ravel(),
+        },
+        index=idx,
+    )
+    rets = pd.Series(r.ravel(), index=idx, name="ret")
+
+    sc_ridge, w_ridge = walk_forward_combination(
+        factors, rets, horizon=1, ridge=0.25, min_train=180, refit_every=20, lag=0, return_weights=True
+    )
+    sc_sdf, w_sdf = cost_aware_sdf_combination(
+        factors,
+        rets,
+        horizon=1,
+        cost_bps=35.0,
+        ridge=0.25,
+        cost_aversion=2.0,
+        prior_shrinkage=0.10,
+        pc_momentum_weight=0.0,
+        signs={"pair_a": 1, "pair_b": 1, "fast_solo": 1, "pure_churn": 1},
+        min_train=180,
+        refit_every=20,
+        lag=0,
+        return_weights=True,
+    )
+    # Trade-canceling pair receives much larger combined weight share relative to standalone churner fast_solo
+    ridge_ratio = float((w_ridge["pair_a"] + w_ridge["pair_b"]).iloc[-5:].mean() / w_ridge["fast_solo"].iloc[-5:].mean())
+    sdf_ratio = float((w_sdf["pair_a"] + w_sdf["pair_b"]).iloc[-5:].mean() / max(w_sdf["fast_solo"].iloc[-5:].mean(), 1e-9))
+    assert sdf_ratio > 1.8 * ridge_ratio
+    assert float(w_sdf["pure_churn"].iloc[-5:].abs().mean()) < 0.08 * float(w_sdf["pair_a"].iloc[-5:].mean())
+
+    # Realized rank-portfolio turnover is strictly lower and net return is strictly higher under 35 bps one-way cost
+    def _rank_weights(scores: pd.Series) -> pd.DataFrame:
+        wide = scores.unstack("ticker").dropna(how="all")
+        rk = wide.rank(axis=1)
+        n_ok = wide.notna().sum(axis=1)
+        centered = rk.sub((n_ok + 1.0) / 2.0, axis=0)
+        return centered.div(centered.abs().sum(axis=1), axis=0).fillna(0.0)
+
+    wr_ridge = _rank_weights(sc_ridge)
+    wr_sdf = _rank_weights(sc_sdf).reindex_like(wr_ridge)
+    to_ridge = float(wr_ridge.diff().abs().sum(axis=1).iloc[1:].mean())
+    to_sdf = float(wr_sdf.diff().abs().sum(axis=1).iloc[1:].mean())
+    assert to_sdf < 0.75 * to_ridge
+
+    ret_wide = rets.unstack("ticker").reindex_like(wr_ridge)
+    net_ridge = float(((wr_ridge.shift(1) * ret_wide).sum(axis=1) - 0.0035 * wr_ridge.diff().abs().sum(axis=1)).iloc[1:].mean())
+    net_sdf = float(((wr_sdf.shift(1) * ret_wide).sum(axis=1) - 0.0035 * wr_sdf.diff().abs().sum(axis=1)).iloc[1:].mean())
+    assert net_sdf > net_ridge
+
+
+def test_cost_aware_sdf_late_warmup_factor_and_holiday_carry():
+    rng = np.random.default_rng(77)
+    n_dates, n_assets = 420, 30
+    dates = pd.bdate_range("2022-01-03", periods=n_dates)
+    tickers = [f"T{i:02d}" for i in range(n_assets)]
+    idx = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
+
+    sig_early = rng.normal(size=(n_dates, n_assets))
+    sig_late = rng.normal(size=(n_dates, n_assets))
+    r = np.zeros((n_dates, n_assets))
+    r[1:] = 0.0030 * sig_early[:-1] + 0.0030 * sig_late[:-1] + rng.normal(0.0, 0.015, (n_dates - 1, n_assets))
+
+    # Late-starting fundamental factor is NaN for the first 375 bars and active only for the last 45 bars
+    sig_late_masked = sig_late.copy()
+    sig_late_masked[:375, :] = np.nan
+
+    factors = pd.DataFrame(
+        {"early": sig_early.ravel(), "late_fund": sig_late_masked.ravel()},
+        index=idx,
+    )
+    rets = pd.Series(r.ravel(), index=idx, name="ret")
+    _, w_tbl = cost_aware_sdf_combination(
+        factors,
+        rets,
+        horizon=5,
+        min_train=150,
+        refit_every=20,
+        mom_lookback=126,
+        pc_momentum_weight=0.35,
+        prior_shrinkage=0.10,
+        cost_aversion=1.0,
+        min_features=1,
+        signs={"early": 1, "late_fund": 1},
+        return_weights=True,
+    )
+    last_w = w_tbl.iloc[-1]
+    assert last_w["early"] > 0.0 and last_w["late_fund"] > 0.0
+    # Solving PC momentum on exact G_rec prevents n_tr / n_rec (~3x..10x) inflation on late-starting columns
+    assert float(last_w["late_fund"]) < 2.2 * float(last_w["early"])
+
+    # Closed-exchange 1-day holiday on half the universe with allow_closed_bars=3 does not penalize slow constant signal
+    const_sig = np.tile(np.linspace(-1.0, 1.0, n_assets), (n_dates, 1))
+    const_hol = const_sig.copy()
+    ret_hol = r.copy()
+    for h_day in (120, 180, 240, 300):
+        const_hol[h_day, :15] = np.nan
+        ret_hol[h_day, :15] = np.nan
+    f_hol = pd.DataFrame({"const_slow": const_hol.ravel(), "noisy": sig_early.ravel()}, index=idx)
+    r_hol = pd.Series(ret_hol.ravel(), index=idx, name="ret")
+    _, w_hol_carry = cost_aware_sdf_combination(
+        f_hol,
+        r_hol,
+        horizon=5,
+        cost_bps=45.0,
+        cost_aversion=2.0,
+        allow_closed_bars=3,
+        min_features=1,
+        min_train=150,
+        refit_every=50,
+        return_weights=True,
+    )
+    _, w_no_carry = cost_aware_sdf_combination(
+        f_hol,
+        r_hol,
+        horizon=5,
+        cost_bps=45.0,
+        cost_aversion=2.0,
+        allow_closed_bars=0,
+        min_features=1,
+        min_train=150,
+        refit_every=50,
+        return_weights=True,
+    )
+    assert float(w_hol_carry["const_slow"].abs().iloc[-1]) >= float(w_no_carry["const_slow"].abs().iloc[-1])
+
+

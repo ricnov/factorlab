@@ -14,12 +14,13 @@ from typing import Optional
 import numpy as np
 import pandas as pd
 
-from factorlab.factors.library.equity._wide import PanelView, lagged
+from factorlab.factors.library.equity._wide import PanelView, lagged, ratio, rolling_mean
 from factorlab.factors.library.equity.price import _day_night
 
 __all__ = [
     "earnings_announcement_flags", "earnings_announcement_return", "earnings_reaction_intraday",
     "earnings_reaction_gap", "earnings_announcement_premium", "dividend_month",
+    "post_earnings_conviction_drift",
 ]
 
 EARNINGS_ITEM = "2.02"
@@ -171,3 +172,37 @@ def dividend_month(v: PanelView, column: str = "dividends", ahead: int = 21, yea
     expected = np.maximum(_expected(events, year_bars, ahead), _expected(events, quarter_bars, ahead))
     listed = lagged(v.present.astype(float), year_bars) > 0.0
     return np.where(listed & v.present, expected, np.nan)
+
+
+def post_earnings_conviction_drift(
+    v: PanelView, column: str = "earnings_announcement", vol_baseline: int = 63, max_age: int = 60
+) -> np.ndarray:
+    """
+    NEW (factorlab). Multi-day post-release institutional follow-through on sessions ``t+1 .. t+3`` after an
+    earnings reaction day ``t`` (completely disjoint from reaction-day ``earnings_reaction_gap`` and
+    ``earnings_reaction_intraday``), carried causally from ``t+3`` (``known_after=3``) for ``max_age`` bars.
+    Measures ``sum_{k=1..3} (abn_day_{t+k} * sqrt(clip(DV_{t+k} / DV_usual, 0.5, 4.0)))``. Hypothesis (after
+    Brandt et al. 2008 and Garfinkel and Sokobin 2006, *JAR*): institutional committees and fundamental funds
+    digest conference calls and execute multi-day accumulation on sessions ``t+1 .. t+3``; heavy-volume
+    post-announcement daytime follow-through separates durable PEAD from one-day short-covering spikes.
+    """
+    day, _ = _day_night(v)
+    abn_day = np.expm1(day) - _market_part(v, day)
+    dv = np.where(v.dollar_volume > 0.0, v.dollar_volume, np.nan)
+    dv_usual = rolling_mean(dv, vol_baseline, min_periods=max(vol_baseline // 2, 10), skip=4)
+    rel_dv = np.clip(ratio(dv, dv_usual), 0.5, 4.0)
+    weighted_day = abn_day * np.sqrt(np.where(np.isfinite(rel_dv), rel_dv, 1.0))
+
+    n_rows = v.shape[0]
+    follow = np.zeros(v.shape, dtype=float)
+    cnt = np.zeros(v.shape, dtype=int)
+    for k in (1, 2, 3):
+        shifted = np.full(v.shape, np.nan, dtype=float)
+        if n_rows > k:
+            shifted[:-k] = weighted_day[k:]
+        fin = np.isfinite(shifted)
+        follow += np.where(fin, shifted, 0.0)
+        cnt += fin.astype(int)
+    follow_val = np.where(cnt >= 2, follow, np.nan)
+    return _carry(v, _events(v, column), follow_val, known_after=3, max_age=max_age)
+
