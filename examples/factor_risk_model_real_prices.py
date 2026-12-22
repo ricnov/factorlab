@@ -88,11 +88,13 @@ themselves: set `SEC_USER_AGENT` to your own name and e-mail address. Everything
 under `FACTORLAB_CACHE_DIR` (default `~/.cache/factorlab`, about 3 GB, most of it SEC filings data), and
 the assembled panel next to it. Vendor data stays there: do not commit it.
 
-Result of the run of 18 December 2026, the day the market factor's GARCH forecast became the library default
-(prices to 11 December 2026; about 15 minutes on four cores once the panel is cached, and about as long again
-for section 5). The rows `factor model, own market variance` are the model without that forecast
-(`market_vol=None`), the default until then. Section 1 is the panel as it was assembled on 13 December 2026:
-every departed ticker has been through the company-name check at Tiingo; none was left unfetched.
+Result of the run of 18 December 2026, with the two library defaults of that month: the market factor's GARCH
+forecast and the structural specific risk for short histories (prices to 11 December 2026; about 15 minutes on
+four cores once the panel is cached, about as long again for section 5 and 8 minutes for section 6). The rows
+`factor model, own market variance` are the model without that forecast (`market_vol=None`); the rule for short
+histories of earlier versions (`specific_structural=False`) is the first model of section 6. Section 1 is the
+panel as it was assembled on 13 December 2026: every departed ticker has been through the company-name check at
+Tiingo; none was left unfetched.
 
     1. Survivorship since 04 January 2016
        724 companies were in the index, 221 have left it. 24 of those have no price at all and 35 lack some of their member
@@ -136,7 +138,7 @@ every departed ticker has been through the company-name check at Tiingo; none wa
        factor model, regime 42d               1.01           0.95         2.01           1.06    1.10           0.97          1.21         0.90
        factor model, regime 21d               1.01           0.95         1.87           1.06    1.10           0.97          1.17         0.90
        factor model, regime 10d               1.00           0.95         1.74           1.06    1.10           0.96          1.13         0.89
-       factor model, own market variance      0.97           0.96         2.26           0.88    1.05           0.90          1.44         0.79
+       factor model, own market variance      0.97           0.96         2.26           0.88    1.05           0.91          1.44         0.79
        sample covariance                    126.92          46.83       220.86          79.75   96.57         108.55        157.60       264.09
        Ledoit-Wolf                            2.78           2.65         8.46           1.91    2.92           2.79          3.70         2.07
        QIS shrinkage                          2.05           1.68         6.93           1.59    2.01           1.62          3.30         2.38
@@ -166,7 +168,7 @@ every departed ticker has been through the company-name check at Tiingo; none wa
                                             min-var realised  min-var predicted  Mahalanobis  Q long-short  Q index  Q min-var
        factor model, regime 42d                        0.120              0.111        1.093         0.932    0.818      0.818
        factor model, regime 21d                        0.120              0.112        1.091         0.955    0.818      0.818
-       factor model, regime 10d                        0.119              0.114        1.092         0.977    0.795      0.818
+       factor model, regime 10d                        0.119              0.114        1.091         0.977    0.795      0.818
        factor model, own market variance               0.122              0.127        1.091         0.955    0.455      0.568
        sample covariance                               0.744              0.010      146.124         0.818    0.227      0.000
        Ledoit-Wolf                                     0.129              0.049        2.770         0.818    0.227      0.000
@@ -175,7 +177,7 @@ every departed ticker has been through the company-name check at Tiingo; none wa
     3. Backtest: tracking-error limit 3%, industries within 3% and names within 1% of the benchmark, turnover cap
     10% per rebalance.
 
-       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.09, 84s
+       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.09, 72s
                              days  predicted TE  realised TE   bias
        all                   2751         2.95%        2.98%   1.01
        2016-Feb 2020         1039         2.86%        2.83%   0.99
@@ -186,7 +188,7 @@ every departed ticker has been through the company-name check at Tiingo; none wa
        Tariff shock            42         2.97%        3.24%   1.12
        Jun 2025 on            385         3.00%        2.87%   0.96
 
-       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.05, 85s
+       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.05, 73s
                              days  predicted TE  realised TE   bias
        all                   2751         2.94%        3.00%   1.02
        2016-Feb 2020         1039         2.84%        2.82%   1.00
@@ -197,7 +199,7 @@ every departed ticker has been through the company-name check at Tiingo; none wa
        Tariff shock            42         2.96%        3.25%   1.13
        Jun 2025 on            385         3.00%        2.88%   0.96
 
-       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.02, 89s
+       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.03, 73s
                              days  predicted TE  realised TE   bias
        all                   2751         2.94%        3.00%   1.02
        2016-Feb 2020         1039         2.82%        2.82%   1.00
@@ -223,10 +225,10 @@ every departed ticker has been through the company-name check at Tiingo; none wa
 
        Lowest rolling bias statistic
                                              index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d              0.740       0.881      0.992      0.858    0.801
-       factor model, regime 21d              0.740       0.919      0.998      0.894    0.794
-       factor model, regime 10d              0.740       0.952      0.999      0.926    0.790
-       factor model, own market variance     0.608       0.911      0.998      0.894    0.702
+       factor model, regime 42d              0.740       0.880      0.991      0.857    0.801
+       factor model, regime 21d              0.740       0.919      0.998      0.893    0.794
+       factor model, regime 10d              0.740       0.951      0.999      0.926    0.790
+       factor model, own market variance     0.608       0.911      0.998      0.893    0.702
        sample covariance                     0.447       0.763        nan     22.327   22.266
        Ledoit-Wolf                           0.459       0.747        nan      1.289    1.479
        QIS shrinkage                         0.453       0.755        nan      1.074    1.240
@@ -236,14 +238,14 @@ every departed ticker has been through the company-name check at Tiingo; none wa
        factor model, regime 42d              1.190       1.191      1.214      1.186    1.328
        factor model, regime 21d              1.191       1.169      1.197      1.153    1.296
        factor model, regime 10d              1.192       1.145      1.194      1.117    1.260
-       factor model, own market variance     1.267       1.182      1.197      1.153    1.325
+       factor model, own market variance     1.267       1.182      1.196      1.153    1.325
        sample covariance                     1.750       1.424        nan    304.440  314.765
        Ledoit-Wolf                           1.801       1.393        nan      2.605    4.476
        QIS shrinkage                         1.780       1.409        nan      3.453    3.536
 
        Bias statistic, portfolios optimized on random alphas (minimum risk for a unit of alpha)
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d               1.02           1.04         1.59           0.91    1.02           1.04          0.96         0.98
+       factor model, regime 42d               1.02           1.04         1.59           0.91    1.01           1.04          0.96         0.98
        factor model, regime 21d               1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
        factor model, regime 10d               1.02           1.04         1.24           0.95    1.01           1.04          0.96         0.99
        factor model, own market variance      1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
@@ -266,9 +268,9 @@ every departed ticker has been through the company-name check at Tiingo; none wa
        uses the median absolute standardized return, which a few extreme returns do not move.
                            1      2      3      4      5      6      7      8      9     10     all
        bias             0.99   1.06   1.06   1.08   1.05   1.07   1.06   1.07   1.07   1.11    1.06
-       robust bias      0.77   0.79   0.79   0.78   0.77   0.77   0.76   0.77   0.77   0.80    0.78
+       robust bias      0.77   0.79   0.79   0.78   0.77   0.77   0.76   0.76   0.77   0.80    0.78
        Bias by number of returns a stock has had:
-       [0, 60) 1.16 (1,456 stock-days), [60, 252) 1.01 (5,111 stock-days), [252, inf) 1.06 (1,362,250 stock-days)
+       [0, 60) 1.07 (1,456 stock-days), [60, 252) 1.02 (5,111 stock-days), [252, inf) 1.06 (1,362,250 stock-days)
 
        Predicted against realised betas to the capitalization-weighted universe, 43 windows of 63 bars. Slope of
        realised on predicted betas: 1 is right, above 1 the predicted betas are too close together. The weighted
@@ -300,7 +302,7 @@ Section 5 (`--parameters`), same run:
        own market variance                +0.182 (+4.4)   +0.132 (+4.3)   +1.625 (+2.6)   +0.004 (+1.9)   +0.001 (+1.6)   +0.088 (+2.2)
        correlation half-life 504          -0.000 (-2.8)   -0.000 (-2.4)   -0.001 (-2.0)   +0.000 (+1.3)   +0.000 (+1.5)   +0.001 (+0.4)
        lags 5 and 2, factors              +0.016 (+2.0)   +0.015 (+1.8)   +0.044 (+0.5)   +0.000 (+0.1)   +0.001 (+2.6)   -0.031 (-1.3)
-       own market variance, lags 5 and 2  +0.136 (+3.5)   +0.088 (+3.4)   +1.515 (+2.4)   +0.004 (+3.4)   +0.002 (+3.1)   +0.061 (+2.5)
+       own market variance, lags 5 and 2  +0.136 (+3.5)   +0.088 (+3.4)   +1.515 (+2.4)   +0.004 (+3.4)   +0.002 (+3.2)   +0.061 (+2.5)
        lags 5, specific                   -0.000 (-0.9)   -0.000 (-0.6)   -0.001 (-1.2)   +0.000 (+1.0)   +0.001 (+1.8)   -0.008 (-2.1)
        USE4S                              +0.014 (+1.9)   +0.014 (+1.7)   +0.040 (+0.5)   +0.011 (+4.4)   +0.009 (+4.9)   +0.060 (+1.7)
        USE4L                              +0.020 (+2.9)   +0.019 (+2.7)   +0.061 (+1.2)   +0.039 (+3.4)   +0.025 (+4.8)   +0.452 (+2.2)
@@ -310,12 +312,12 @@ Section 5 (`--parameters`), same run:
                                           optimized                                       minimum-variance
                                           all             calm            stress          all             calm            stress
        library defaults                   QLIKE 1.421     QLIKE 1.409     QLIKE 1.784     vol 11.98%      vol 10.30%      vol 35.03%
-       own market variance                +0.000 (+0.8)   +0.000 (+0.7)   +0.001 (+0.8)   +3.3% (+0.9)    +0.6% (+0.3)    +10.1% (+0.9)
+       own market variance                +0.000 (+1.0)   +0.000 (+0.9)   +0.001 (+0.6)   +3.3% (+0.9)    +0.6% (+0.3)    +10.1% (+0.9)
        correlation half-life 504          +0.001 (+0.8)   +0.001 (+0.7)   +0.002 (+0.6)   -1.3% (-0.6)    +1.0% (+2.1)    -7.1% (-0.9)
-       lags 5 and 2, factors              +0.002 (+1.7)   +0.002 (+1.4)   +0.010 (+1.8)   +5.6% (+1.8)    +4.2% (+2.5)    +9.0% (+0.6)
-       own market variance, lags 5 and 2  +0.002 (+2.1)   +0.002 (+1.7)   +0.014 (+2.2)   +7.9% (+1.2)    +1.0% (+0.5)    +24.9% (+1.0)
-       lags 5, specific                   +0.005 (+2.0)   +0.004 (+1.7)   +0.031 (+1.8)   -0.7% (-0.7)    +0.3% (+1.7)    -3.1% (-1.0)
-       USE4S                              +0.019 (+2.8)   +0.011 (+3.5)   +0.240 (+2.0)   +4.1% (+1.0)    +5.5% (+3.1)    +0.6% (+0.0)
+       lags 5 and 2, factors              +0.002 (+1.7)   +0.002 (+1.4)   +0.010 (+1.7)   +5.6% (+1.8)    +4.2% (+2.5)    +9.0% (+0.6)
+       own market variance, lags 5 and 2  +0.002 (+2.1)   +0.002 (+1.7)   +0.014 (+2.1)   +7.9% (+1.2)    +1.0% (+0.5)    +24.9% (+1.0)
+       lags 5, specific                   +0.005 (+2.0)   +0.004 (+1.7)   +0.030 (+1.8)   -0.7% (-0.7)    +0.3% (+1.7)    -3.1% (-1.0)
+       USE4S                              +0.019 (+2.8)   +0.011 (+3.6)   +0.240 (+1.9)   +4.1% (+1.0)    +5.5% (+3.1)    +0.6% (+0.0)
        USE4L                              +0.048 (+2.0)   +0.015 (+2.7)   +0.985 (+2.1)   +4.7% (+2.0)    +3.0% (+1.8)    +9.0% (+0.8)
 
        Bias statistic
@@ -324,7 +326,7 @@ Section 5 (`--parameters`), same run:
        library defaults                   1.03    1.01    1.38    1.06    1.05    1.19    1.02    1.01    1.23    1.01    0.98    1.59
        own market variance                0.96    0.91    1.88    1.06    1.05    1.24    1.02    1.01    1.23    0.97    0.92    1.92
        correlation half-life 504          1.03    1.01    1.38    1.06    1.05    1.19    1.02    1.01    1.23    1.01    0.99    1.54
-       lags 5 and 2, factors              1.10    1.08    1.49    1.06    1.06    1.17    1.02    1.01    1.23    1.05    1.02    1.61
+       lags 5 and 2, factors              1.10    1.08    1.49    1.06    1.05    1.17    1.02    1.01    1.23    1.05    1.02    1.61
        own market variance, lags 5 and 2  1.00    0.96    1.92    1.06    1.05    1.22    1.02    1.01    1.23    0.97    0.92    1.91
        lags 5, specific                   1.03    1.01    1.38    1.07    1.06    1.19    1.05    1.04    1.26    1.01    0.98    1.58
        USE4S                              1.10    1.08    1.49    1.06    1.06    1.26    1.05    1.03    1.38    1.06    1.03    1.66
@@ -342,20 +344,20 @@ Section 5 (`--parameters`), same run:
        own market variance, lags 5 and 2  +0.091 (+2.4)   +0.067 (+1.9)   +0.592 (+2.2)   +0.004 (+2.0)   +0.003 (+1.8)   +0.051 (+3.3)
        lags 5, specific                   +0.000 (+1.7)   +0.000 (+1.5)   +0.000 (+2.6)   +0.000 (+0.5)   +0.000 (+0.5)   -0.003 (-0.8)
        USE4S                              +0.012 (+0.4)   -0.017 (-1.6)   +0.204 (+0.8)   +0.002 (+0.4)   -0.003 (-0.8)   +0.054 (+0.8)
-       USE4L                              +0.010 (+0.4)   -0.016 (-1.6)   +0.207 (+0.9)   -0.007 (-0.8)   -0.010 (-1.4)   +0.026 (+0.2)
+       USE4L                              +0.010 (+0.4)   -0.016 (-1.6)   +0.208 (+0.9)   -0.007 (-0.8)   -0.010 (-1.4)   +0.027 (+0.2)
 
        The same for the portfolios optimized on random alphas, and the realised variance of each model's own
        minimum-variance portfolio against the defaults' (negative: a better precision matrix)
                                           optimized                                       minimum-variance
                                           all             calm            stress          all             calm            stress
        library defaults                   QLIKE 1.398     QLIKE 1.364     QLIKE 1.811     vol 13.31%      vol 10.54%      vol 39.51%
-       own market variance                -0.001 (-1.9)   -0.000 (-1.8)   -0.003 (-1.5)   +2.6% (+1.0)    +4.3% (+1.2)    +0.3% (+0.0)
-       correlation half-life 504          -0.001 (-0.8)   -0.000 (-0.6)   -0.003 (-0.8)   -1.8% (-0.9)    +0.2% (+0.1)    -3.9% (-1.4)
-       lags 5 and 2, factors              -0.002 (-1.6)   -0.002 (-1.8)   -0.007 (-1.4)   -6.2% (-1.0)    -0.1% (-0.0)    -18.6% (-1.3)
-       own market variance, lags 5 and 2  -0.002 (-1.5)   -0.002 (-1.7)   -0.006 (-1.1)   -3.4% (-0.6)    +1.3% (+0.3)    -11.5% (-0.7)
-       lags 5, specific                   +0.002 (+0.6)   +0.002 (+0.4)   +0.003 (+0.1)   -0.4% (-0.4)    +0.7% (+1.3)    -1.8% (-0.7)
-       USE4S                              -0.002 (-0.3)   -0.007 (-1.8)   +0.042 (+0.4)   -6.8% (-1.0)    -0.1% (-0.0)    -17.0% (-1.1)
-       USE4L                              -0.020 (-2.4)   -0.020 (-2.5)   +0.005 (+0.0)   -7.5% (-1.0)    -2.2% (-0.6)    -14.9% (-0.8)
+       own market variance                -0.000 (-2.0)   -0.000 (-2.0)   -0.001 (-1.0)   +2.6% (+1.0)    +4.3% (+1.2)    +0.3% (+0.0)
+       correlation half-life 504          -0.000 (-0.5)   -0.000 (-0.3)   -0.003 (-0.7)   -1.8% (-0.9)    +0.2% (+0.1)    -3.9% (-1.4)
+       lags 5 and 2, factors              -0.002 (-1.4)   -0.002 (-1.5)   -0.008 (-1.5)   -6.2% (-1.0)    -0.1% (-0.0)    -18.6% (-1.3)
+       own market variance, lags 5 and 2  -0.001 (-1.1)   -0.002 (-1.3)   -0.006 (-1.0)   -3.4% (-0.6)    +1.3% (+0.3)    -11.5% (-0.7)
+       lags 5, specific                   +0.002 (+0.6)   +0.002 (+0.5)   +0.004 (+0.2)   -0.4% (-0.4)    +0.7% (+1.3)    -1.8% (-0.7)
+       USE4S                              -0.002 (-0.3)   -0.007 (-1.8)   +0.043 (+0.4)   -6.8% (-1.0)    -0.1% (-0.0)    -17.0% (-1.1)
+       USE4L                              -0.020 (-2.3)   -0.020 (-2.4)   +0.005 (+0.0)   -7.5% (-1.0)    -2.2% (-0.6)    -14.9% (-0.8)
 
        Bias statistic
                                           index                   long-short              optimized               minimum-variance
@@ -369,8 +371,7 @@ Section 5 (`--parameters`), same run:
        USE4S                              1.07    0.90    1.98    1.06    1.03    1.12    1.04    1.02    1.08    1.17    0.95    2.71
        USE4L                              1.08    0.91    1.97    1.05    1.02    1.26    1.02    1.00    1.19    1.15    0.92    2.84
 
-Section 6 (`--short-histories`), run of 18 December 2026 on the same panel, with the structural specific risk that
-became the library's default with it:
+Section 6 (`--short-histories`), same run:
 
     6. Short histories. Each of the 697 stocks with 756 rows and more is listed late 4 times, in 20 runs: it loses the
        start of its history up to a random date, its characteristics are computed again from what is left and the
@@ -384,15 +385,15 @@ became the library's default with it:
                              0-4                  5-19                 20-59                60-119               120-251
        stock-days            8,639                26,042               70,574               108,358              251,330
        size-decile median    1.23                 1.13                 1.12                 1.09                 1.03
-       library defaults      1.03 -0.122 (-3.6)   0.99 -0.047 (-3.7)   1.04 -0.041 (-5.9)   1.06 -0.020 (-4.2)   1.03 -0.001 (-6.6)
+       library defaults      1.03 -0.127 (-3.7)   0.99 -0.049 (-3.9)   1.05 -0.042 (-6.0)   1.06 -0.020 (-4.3)   1.03 -0.001 (-6.7)
        fitted exposures      1.04                 0.99                 1.05                 1.06                 1.04
 
        Total risk of the same stocks: the factor risk of their exposures plus their specific risk, against their returns
                              0-4                  5-19                 20-59                60-119               120-251
        stock-days            8,639                26,042               70,574               108,358              251,330
-       size-decile median    1.11                 1.05                 1.04                 1.02                 1.00
-       library defaults      1.00 -0.041 (-2.7)   0.97 -0.017 (-2.4)   1.01 -0.015 (-4.4)   1.01 -0.003 (-1.9)   1.00 -0.001 (-6.8)
-       fitted exposures      1.01 -0.053 (-3.1)   0.98 -0.024 (-3.2)   1.02 -0.020 (-5.6)   1.02 -0.012 (-3.7)   1.00 -0.002 (-2.8)
+       size-decile median    1.13                 1.07                 1.07                 1.04                 1.01
+       library defaults      1.01 -0.055 (-3.4)   0.99 -0.025 (-3.9)   1.03 -0.020 (-6.2)   1.03 -0.005 (-3.5)   1.01 -0.001 (-6.5)
+       fitted exposures      1.02 -0.065 (-3.7)   1.00 -0.031 (-4.3)   1.04 -0.022 (-7.0)   1.04 -0.011 (-3.9)   1.02 -0.002 (-2.8)
 
        Squared specific returns of the stocks listed late over those of the same stock-days with the whole history
        (above 1: risk of factors the stock has no exposure to yet is left in its specific returns)
@@ -409,26 +410,18 @@ became the library's default with it:
                              0-4                  5-19                 20-59                60-119               120-251
        stock-days            73                   395                  1,094                1,525                2,912
        size-decile median    2.77                 1.49                 0.95                 0.92                 1.15
-       library defaults      2.21 -2.376 (-2.1)   1.30 -0.253 (-3.7)   0.92 -0.010 (-0.9)   0.94 +0.002 (+0.3)   1.14 -0.008 (-0.9)
-       fitted exposures      2.25                 1.33                 0.92                 0.95                 1.14
+       library defaults      2.22 -2.344 (-2.1)   1.30 -0.249 (-3.7)   0.92 -0.011 (-1.0)   0.95 +0.002 (+0.2)   1.14 -0.008 (-0.9)
+       fitted exposures      2.26                 1.33                 0.92                 0.95                 1.14
 
        Total risk
                              0-4                  5-19                 20-59                60-119               120-251
        stock-days            73                   395                  1,094                1,525                2,912
-       size-decile median    2.30                 1.32                 0.92                 0.95                 1.07
-       library defaults      1.95 -1.202 (-2.1)   1.19 -0.135 (-3.0)   0.91 +0.004 (+0.7)   0.97 +0.006 (+1.1)   1.07 -0.001 (-0.4)
-       fitted exposures      1.96 -1.203 (-2.1)   1.20 -0.115 (-2.6)   0.91 +0.013 (+1.9)   0.97 +0.016 (+2.4)   1.07 -0.004 (-0.7)
+       size-decile median    2.41                 1.37                 0.95                 0.97                 1.08
+       library defaults      2.03 -1.408 (-2.2)   1.23 -0.170 (-3.1)   0.93 +0.001 (+0.1)   0.99 +0.006 (+1.0)   1.08 -0.002 (-0.6)
+       fitted exposures      2.02 -1.442 (-2.2)   1.24 -0.157 (-2.9)   0.94 +0.006 (+0.8)   0.99 +0.013 (+1.8)   1.08 -0.008 (-0.7)
 
        Stocks with 252 returns and more, specific risk on the complete panel (1,365,098 stock-days): bias statistic
        size-decile median 1.040, library defaults 1.040 (QLIKE -0.00000, t -0.0), fitted exposures 1.040 (QLIKE -0.00013, t -2.4)
-
-On that library sections 2 and 4 print the figures of the run of 18 December above but for a few cells. Three move
-by 0.01: the minimum-variance portfolio of the default model reads 0.91 in 2023 to March 2025, the portfolios
-optimized on the model with a 42-day regime adjustment 1.01 in 2022, the robust statistic of the eighth decile
-0.76. Three rolling statistics move by 0.001: the lowest of the optimized portfolios reads 0.893 with the 21-day
-regime adjustment and with the GARCH market factor, the highest of the low eigenfactors 1.196 with the 21-day
-one. And one is what the change is for: in the last line of the specific risk test the stocks with fewer than 60
-returns read 1.07 instead of 1.16 (and those with 60 to 251 returns 1.02 instead of 1.01).
 
 What it shows, in short (the full reading is in README section 7.5):
 
@@ -474,16 +467,16 @@ What it shows, in short (the full reading is in README section 7.5):
   not an amount eleven years can confirm.
 - Section 6. A stock the model has hardly seen was given too little risk. With the typical variance of its size
   decile as the stand-in, the bias statistic of its specific risk is 1.23 in its first five returns and 1.13 in
-  the next fifteen, and that of its total risk 1.11 and 1.05. Two causes of about the same size: the median of a
+  the next fifteen, and that of its total risk 1.13 and 1.07. Two causes of about the same size: the median of a
   size decile is a low stand-in for variances that are skewed to the right (the stocks with a year of returns
   read 1.16 against it and 1.06 against their own forecasts), and the stock has no exposure yet to the styles
   that need returns, so what those factors do to it stays in its specific returns, which are 1.29 times as large
-  squared as with its whole history. The structural specific risk, the default since this run, is scaled to the
-  mean of the stocks it is fitted on and counts the factor part in: it reads 1.03 and 0.99 (total risk 1.00 and
-  0.97), with a lower QLIKE at every length of history up to 120 returns (t -3.6 to -5.9). Fitted exposures take
-  a third of the factor part out of the specific returns; they are a little better still for the stocks listed
-  late and a little worse for the 33 that really were young, so they stay an option. The first five days of
-  those 33, spin-offs for the most part, are under-predicted by any of the three (2.2 to 2.8).
+  squared as with its whole history. The structural specific risk, a default since December 2026, is scaled to
+  the mean of the stocks it is fitted on and counts the factor part in: it reads 1.03 and 0.99 (total risk 1.01
+  and 0.99), with a lower QLIKE at every length of history up to 120 returns (t -3.7 to -6.0). Fitted exposures
+  take a third of the factor part out of the specific returns; they are a little better still for the stocks
+  listed late and no better for the 33 that really were young, so they stay an option. The first five days
+  of those 33, spin-offs for the most part, are under-predicted by any of the three (2.2 to 2.8).
 - Specific risk is 6% too low on average and a fifth too high on an ordinary day (robust statistic 0.78): the
   few days with company news make up the difference.
 - The model's betas are right where the variance is (weighted slope 1.01) and too close together in a typical
