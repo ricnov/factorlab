@@ -114,6 +114,10 @@ def simulate_equity_panel(
         "filing_benford_deviation": steps(np.full(n_assets, 0.01), 0.1, 0.0),
         "sec_red_flags": (rng.random((n_dates, n_assets)) > 0.97).astype(float),
     }
+    re_rng = np.random.default_rng(int(seed) + 10007)
+    earned_share = re_rng.uniform(-0.35, 0.95, n_assets)[None, :]
+    re_drift = re_rng.normal(0.0, 0.04, (n_reports, n_assets)).cumsum(axis=0)[report, columns]
+    data["retained_earnings"] = data["book_equity"] * np.clip(earned_share + re_drift, -0.80, 1.05)
     index = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
     panel = pd.DataFrame({name: values.reshape(-1) for name, values in data.items()}, index=index)
     panel["industry"] = np.tile(np.array([f"I{g}" for g in industry], dtype=object), n_dates)

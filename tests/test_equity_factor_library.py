@@ -1260,3 +1260,123 @@ def test_wave4_fundamental_and_event_factors_match_definitions():
     assert np.isnan(pecd[500:503]).all()
     assert pecd[503] > 0.05 and np.isclose(pecd[562], pecd[503]) and np.isnan(pecd[563])
 
+
+def test_wave5_price_and_fundamental_factors_match_definitions_and_causality():
+    rng = np.random.default_rng(77)
+    n = 360
+    step = 150
+    mkt_shock = rng.normal(0.0, 0.015, n)
+    # Asset 0: steady daytime breakout with narrowing H-L spread & rising dollar volume; earned book compounder
+    # Asset 1: heavy overnight gap volatility + crashes harder when market < q25; serial share issuer with margin collapse
+    # Asset 2, 3: neutral non-financial controls
+    # Asset 4: Bank (financials excluded on inventory/gross-margin signals)
+    idio = rng.normal(0.0, 0.006, (n, 5))
+    r = mkt_shock[:, None] + idio
+    # Make asset 1 strongly correlated with market in left tail and uncorrelated in rallies
+    down = mkt_shock < np.quantile(mkt_shock, 0.25)
+    r[:, 1] = np.where(down, 1.8 * mkt_shock + rng.normal(0.0, 0.002, n), rng.normal(0.0, 0.014, n))
+    r[:, 0] += 0.0012
+    close = 100.0 * np.cumprod(1.0 + r, axis=0)
+    prev_close = np.vstack([close[:1], close[:-1]])
+    # Asset 0 accumulates intraday (open ~ prev_close, close > open); Asset 1 jumps overnight then fades intraday
+    opening = prev_close.copy()
+    opening[:, 1] = prev_close[:, 1] * np.exp(rng.normal(0.0, 0.022, n))
+    opening[:, 0] = prev_close[:, 0] * np.exp(rng.normal(0.0, 0.0015, n))
+    # Narrowing intraday range on Asset 0 in last 30 bars + surging dollar volume
+    spread_mult = np.full((n, 5), 0.012)
+    spread_mult[-30:, 0] = 0.0025
+    spread_mult[:, 1] = 0.004
+    high = np.maximum(opening, close) * (1.0 + spread_mult)
+    low = np.minimum(opening, close) * (1.0 - spread_mult)
+    dv = np.full((n, 5), 8.0e7)
+    dv[-30:, 0] = 3.2e8
+    dv[-30:, 1] = 3.0e7
+
+    def two(b, a):
+        return np.r_[np.full(step, b), np.full(n - step, a)]
+
+    cols = {
+        "open": opening,
+        "high": high,
+        "low": low,
+        "close": close,
+        "dollar_volume": dv,
+        "mkt_cap": np.column_stack([np.full(n, 800.0), np.full(n, 800.0), np.full(n, 800.0), np.full(n, 800.0), np.full(n, 800.0)]),
+        "industry": np.array([["Tech", "Tech", "Retail", "Retail", "Banks"]] * n),
+        "total_assets": np.full((n, 5), 500.0),
+        "book_equity": np.column_stack([two(200.0, 250.0), two(150.0, 250.0), np.full(n, 200.0), np.full(n, 200.0), np.full(n, 220.0)]),
+        "revenue": np.column_stack([two(200.0, 280.0), two(200.0, 170.0), two(200.0, 210.0), two(200.0, 200.0), np.full(n, 200.0)]),
+        "cost_of_revenue": np.column_stack([two(120.0, 140.0), two(110.0, 125.0), two(120.0, 124.0), two(120.0, 120.0), np.full(n, 100.0)]),
+        "inventory": np.column_stack([two(30.0, 25.0), two(25.0, 45.0), two(30.0, 30.0), two(30.0, 31.0), np.zeros(n)]),
+        "net_income": np.column_stack([np.full(n, 55.0), np.full(n, -5.0), np.full(n, 25.0), np.full(n, 20.0), np.full(n, 30.0)]),
+        "dividends_paid": np.full((n, 5), 5.0),
+        "stock_issued": np.column_stack([np.zeros(n), np.full(n, 105.0), np.zeros(n), np.zeros(n), np.zeros(n)]),
+        "buybacks": np.column_stack([np.full(n, 10.0), np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)]),
+        "in_universe": np.ones((n, 5), dtype=bool),
+    }
+    panel = tiny(cols, n, ("A_WIN", "B_ISS", "C_CTRL", "D_CTRL", "E_BANK"))
+    view = PanelView(panel, universe_col="in_universe")
+    t = 345
+
+    # 1. overnight_intraday_vol_ratio: Asset 1 has huge overnight gap variance vs intraday range -> higher log ratio than Asset 0
+    oivr = price.overnight_intraday_vol_ratio(view)[t]
+    assert np.isfinite(oivr).all() and oivr[1] > oivr[0]
+
+    # 2. abnormal_intraday_persistence: exact sum over [t-62..t-5] of (day - night)
+    aip = price.abnormal_intraday_persistence(view, window=63, skip=5)[t]
+    day_m, night_m = price._day_night(view)
+    expected_aip = (day_m - night_m)[t - 62 : t - 4].sum(axis=0)
+    assert np.allclose(aip, expected_aip)
+
+    # 3. downside_tail_corr: Asset 1 crashes tightly with left-tail market days while decoupling on up days -> highest tail corr excess
+    dtc = price.downside_tail_corr(view)[t]
+    assert np.isfinite(dtc).all() and dtc[1] > dtc[2]
+
+    # 4. liquidity_confirmed_breakout: Asset 0 at 52w high with spread compression & dollar-volume surge ranks #1
+    lcb = price.liquidity_confirmed_breakout(view)[t]
+    assert np.isfinite(lcb).all() and int(np.argmax(lcb)) == 0
+
+    # 5. inventory_productivity: exact log((COGS_t / Inv_t) / (COGS_{t-252} / Inv_{t-252})), NaN on Bank
+    inv_p = fundamental.inventory_productivity(view)[t]
+    assert np.isnan(inv_p[4])
+    assert np.isclose(inv_p[0], np.log((140.0 / 25.0) / (120.0 / 30.0)))
+    assert np.isclose(inv_p[1], np.log((125.0 / 45.0) / (110.0 / 25.0)))
+
+    # 6. gross_margin_growth: exact (GP_t / Rev_t) - (GP_{t-252} / Rev_{t-252}), NaN on Bank
+    gmg = fundamental.gross_margin_growth(view)[t]
+    assert np.isnan(gmg[4])
+    assert np.isclose(gmg[0], (140.0 / 280.0) - (80.0 / 200.0))
+    assert np.isclose(gmg[1], (45.0 / 170.0) - (90.0 / 200.0))
+
+    # 7. retained_earnings_to_market: A_WIN beats share-issuer B_ISS on flow proxy, and matches exact RE_t / ME_t when reported
+    rem = fundamental.retained_earnings_to_market(view)[t]
+    assert np.isfinite(rem).all() and rem[0] > rem[1] + 0.15
+    panel_re = panel.copy()
+    panel_re["retained_earnings"] = 160.0
+    assert np.allclose(fundamental.retained_earnings_to_market(PanelView(panel_re, universe_col="in_universe"))[t], 160.0 / 800.0)
+
+    # 8. elastic_inventory_momentum: demand-pulled A_WIN > clearance/bloated B_ISS, NaN on Bank
+    eim = fundamental.elastic_inventory_momentum(view)[t]
+    assert np.isnan(eim[4]) and np.isfinite(eim[:4]).all() and eim[0] > eim[2] > eim[1]
+
+    # 9. Strict prefix-truncation causality across all 8 Wave 5 factors
+    wave5_names = [
+        "overnight_intraday_vol_ratio",
+        "abnormal_intraday_persistence",
+        "downside_tail_corr",
+        "liquidity_confirmed_breakout",
+        "inventory_productivity",
+        "gross_margin_growth",
+        "retained_earnings_to_market",
+        "elastic_inventory_momentum",
+    ]
+    full_f = compute_equity_factors(panel, names=wave5_names, universe_col="in_universe")
+    cut_date = panel.index.get_level_values(0).unique()[320]
+    trunc_f = compute_equity_factors(
+        panel.loc[panel.index.get_level_values(0) <= cut_date],
+        names=wave5_names,
+        universe_col="in_universe",
+    )
+    pd.testing.assert_frame_equal(full_f.loc[trunc_f.index], trunc_f)
+
+

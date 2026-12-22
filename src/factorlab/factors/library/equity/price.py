@@ -1484,3 +1484,133 @@ def delayed_information_drift(
     both = np.isfinite(z_qtr) & np.isfinite(u_delay) & np.isfinite(u_corr)
     return np.where(both, z_qtr * (0.5 + u_delay) * (1.25 - 0.75 * u_corr), np.nan)
 
+
+def overnight_intraday_vol_ratio(v: PanelView, window: int = 63, min_periods: int = 42) -> np.ndarray:
+    """
+    Log ratio of trailing ``window``-session overnight return variance to Parkinson (1980) intraday range
+    variance ``log((Var(r_night) + 1e-8) / (Var_Parkinson(H/L) + 1e-8))`` (Bogousslavsky 2021, *JFE*, "The
+    cross-section of intraday and overnight returns"; Hendershott, Livdan and Rosch 2020, *JFE*). Stocks whose
+    volatility arrives primarily overnight around scheduled fundamental/macro news command a positive risk
+    premium, whereas stocks dominated by uninformed daytime trading noise underperform (``sign = +1``).
+    """
+    _, night = _day_night(v)
+    hi, lo = _adjusted_hl(v)
+    ok_hl = v.present & np.isfinite(hi) & np.isfinite(lo) & (hi >= lo) & (lo > 0.0)
+    inv_4ln2 = 1.0 / (4.0 * np.log(2.0))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        hl_log = np.where(ok_hl, np.log(hi / np.where(ok_hl, lo, 1.0)), np.nan)
+    park_var = rolling_mean(inv_4ln2 * (hl_log * hl_log), window=window, min_periods=min_periods)
+    night_sd = rolling_std(night, window=window, min_periods=min_periods)
+    night_var = night_sd * night_sd
+    both = np.isfinite(night_var) & np.isfinite(park_var)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(both, np.clip(np.log((night_var + 1e-8) / (park_var + 1e-8)), -6.0, 6.0), np.nan)
+
+
+def abnormal_intraday_persistence(v: PanelView, window: int = 63, skip: int = 5) -> np.ndarray:
+    """
+    Medium-horizon daytime open-to-close minus overnight close-to-open return spread summed from ``t - window``
+    to ``t - skip`` (Lou, Polk and Skouras 2019, *JFE*, "A tug of war: Overnight versus intraday expected
+    returns"). Skipping the most recent ``skip`` sessions removes short-horizon microstructure reversal and
+    isolates persistent multi-month daytime institutional accumulation relative to retail overnight demand
+    (``sign = +1``).
+    """
+    day, night = _day_night(v)
+    spread_lag = lagged(day - night, skip)
+    span = max(int(window) - int(skip), 5)
+    tot, cnt = window_sum(spread_lag, span)
+    return _masked(tot, cnt, 0.75 * span)
+
+
+def downside_tail_corr(v: PanelView, window: int = 252, min_periods: int = 126, quantile: float = 0.25) -> np.ndarray:
+    """
+    Asymmetric downside market correlation excess ``rho(r_i, r_m | r_m < q_25) - rho(r_i, r_m)`` estimated
+    strictly causally over each trailing ``window``-session block (Ang and Chen 2002, *JFE*, "Asymmetric
+    correlations of equity portfolios"; Hong, Tu and Zhou 2007, *RFS*). Stocks whose correlation with the
+    market jumps during market selloffs fail to provide crash diversification and earn a higher expected return
+    premium (``sign = +1``).
+    """
+    r_mat = np.where(v.present, v.ret, np.nan)
+    mkt = v.market
+    n_rows, n_cols = r_mat.shape
+    out = np.full((n_rows, n_cols), np.nan, dtype=float)
+    min_obs = max(40, int(min_periods))
+    min_down = max(12, int(0.15 * min_obs))
+    _, cnt_r = window_sum(np.where(np.isfinite(r_mat), 1.0, np.nan), window)
+
+    for t in range(min_obs - 1, n_rows):
+        lo = max(0, t - window + 1)
+        m_win = mkt[lo : t + 1]
+        m_fin = np.isfinite(m_win)
+        if int(m_fin.sum()) < min_obs:
+            continue
+        ok_cols = np.isfinite(r_mat[t]) & (cnt_r[t] >= min_obs)
+        if not ok_cols.any():
+            continue
+        q_cut = float(np.quantile(m_win[m_fin], float(quantile)))
+        down_days = m_fin & (m_win < q_cut)
+        if int(down_days.sum()) < min_down:
+            continue
+
+        r_sub = r_mat[lo : t + 1, ok_cols]
+        fin_sub = np.isfinite(r_sub) & m_fin[:, None]
+        n_f = fin_sub.sum(axis=0)
+        m_b = np.where(fin_sub, m_win[:, None], 0.0)
+        r_b = np.where(fin_sub, r_sub, 0.0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mu_m = m_b.sum(axis=0) / np.maximum(n_f, 1)
+            mu_r = r_b.sum(axis=0) / np.maximum(n_f, 1)
+            dm = np.where(fin_sub, m_win[:, None] - mu_m[None, :], 0.0)
+            dr = np.where(fin_sub, r_sub - mu_r[None, :], 0.0)
+            denom_all = np.sqrt((dm * dm).sum(axis=0) * (dr * dr).sum(axis=0))
+            corr_all = np.where((n_f >= min_obs) & (denom_all > 1e-12), (dm * dr).sum(axis=0) / denom_all, np.nan)
+
+            fin_dn = fin_sub & down_days[:, None]
+            n_d = fin_dn.sum(axis=0)
+            md_b = np.where(fin_dn, m_win[:, None], 0.0)
+            rd_b = np.where(fin_dn, r_sub, 0.0)
+            mu_md = md_b.sum(axis=0) / np.maximum(n_d, 1)
+            mu_rd = rd_b.sum(axis=0) / np.maximum(n_d, 1)
+            dmd = np.where(fin_dn, m_win[:, None] - mu_md[None, :], 0.0)
+            drd = np.where(fin_dn, r_sub - mu_rd[None, :], 0.0)
+            denom_dn = np.sqrt((dmd * dmd).sum(axis=0) * (drd * drd).sum(axis=0))
+            corr_dn = np.where((n_d >= min_down) & (denom_dn > 1e-12), (dmd * drd).sum(axis=0) / denom_dn, np.nan)
+
+        diff = corr_dn - corr_all
+        out[t, ok_cols] = np.where(np.isfinite(diff), np.clip(diff, -2.0, 2.0), np.nan)
+    return out
+
+
+def liquidity_confirmed_breakout(v: PanelView, window: int = 252) -> np.ndarray:
+    """
+    NEW (factorlab). Microstructure-confirmed 52-week-high breakout: combines proximity and recency to the
+    ``window``-session high with trailing 21-vs-126-day Abdi-Ranaldo effective spread compression and
+    dollar-volume expansion. Hypothesis (after George and Hwang 2004, Bhootra and Hur 2013, and Abdi and
+    Ranaldo 2017): breakouts accompanied by *narrowing* effective bid-ask spreads and rising institutional
+    dollar volume reflect informed fundamental re-rating rather than illiquid retail short squeezes
+    (``sign = +1``).
+    """
+    r_prox = cs_rank(high_52_week(v, window=window), v.member)
+    r_rec = cs_rank(recency_of_52_week_high(v, window=window), v.member)
+    sp_21 = abdi_ranaldo_spread(v, window=21, min_periods=12)
+    sp_126 = abdi_ranaldo_spread(v, window=126, min_periods=63)
+    dv = np.where(v.present & (v.dollar_volume > 0.0), v.dollar_volume, np.nan)
+    dv_21 = rolling_mean(dv, window=21, min_periods=12)
+    dv_126 = rolling_mean(dv, window=126, min_periods=63)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sp_comp = np.where(
+            np.isfinite(sp_21) & np.isfinite(sp_126),
+            -np.log((np.maximum(sp_21, 0.0) + 1e-4) / (np.maximum(sp_126, 0.0) + 1e-4)),
+            np.nan,
+        )
+        dv_surge = np.where(
+            np.isfinite(dv_21) & np.isfinite(dv_126) & (dv_126 > 0.0),
+            np.log((dv_21 + 1.0) / (dv_126 + 1.0)),
+            np.nan,
+        )
+    u_liq = 0.5 * (cs_rank(sp_comp, v.member) + 0.5) + 0.5 * (cs_rank(dv_surge, v.member) + 0.5)
+    brk = 0.5 * (r_prox + r_rec)
+    ok = np.isfinite(r_prox) & np.isfinite(r_rec) & np.isfinite(u_liq)
+    return np.where(ok, brk * (0.5 + u_liq) + 0.20 * (u_liq - 0.5), np.nan)
+
+

@@ -2,6 +2,7 @@ from factorlab.research.factor_combination import (
     cost_aware_sdf_combination,
     equal_weight_composite,
     factor_momentum_composite,
+    nonlinear_rff_sdf_combination,
     oriented_ranks,
     principal_portfolios,
     rank_factor_returns,
@@ -89,4 +90,5 @@ __all__ = [
     "walk_forward_combination",
     "principal_portfolios",
     "cost_aware_sdf_combination",
+    "nonlinear_rff_sdf_combination",
 ]

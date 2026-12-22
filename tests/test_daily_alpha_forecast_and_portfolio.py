@@ -64,7 +64,7 @@ def daily_runner():
 
 
 def test_yahoo_pit_fundamentals_rich_statements_and_positive_outflows():
-    assert len(EQUITY_FACTORS) == 124
+    assert len(EQUITY_FACTORS) == 132
     assert len(US_SECTOR_LEADERS_50.tickers) == 50
     assert get_market("us_50") is US_SECTOR_LEADERS_50
 
@@ -2037,6 +2037,73 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
     t1_col = list(pv_unk.assets).index("TECH1")
     assert (ind_mat[:, u1_col] == -1).all() and (ind_mat[:, u2_col] == -1).all()
     assert (ind_mat[:, t1_col] >= 0).all()
+
+
+def test_wave5_macro_residual_ml_rff_sdf_epistemic_uncertainty_and_sleeve_decays(daily_runner, tmp_path):
+    from factorlab.data.sources import FINNHUB_PANEL_COLUMNS
+
+    assert set(FINNHUB_PANEL_COLUMNS) == set(daily_runner.FINNHUB_FACTOR_META)
+    assert len(FINNHUB_PANEL_COLUMNS) == 6
+    assert daily_runner.FINNHUB_FACTOR_META["finnhub_analyst_dispersion"]["sign"] == -1
+    assert daily_runner.FINNHUB_FACTOR_META["finnhub_analyst_breadth"]["sign"] == +1
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        res = daily_runner.run_daily_alpha_forecast_and_portfolio(
+            market="eurozone",
+            tickers=EZ_SUBSET,
+            start="2023-01-02",
+            as_of="2025-11-14",
+            portfolio_mode="long_only",
+            primary_optimizer="garleanu_pedersen",
+            capital=2500.0,
+            max_names=6,
+            yf_module=daily_runner.build_offline_yahoo("eurozone", seed=11, today="2025-11-14", split_tickers={}),
+            report_dir=str(tmp_path / "wave5_ez"),
+            n_boot=60,
+            verbose=False,
+        )
+
+    combs = res["alphas"]["combinations"]
+    assert "wf_rff_sdf_21d" in combs.columns
+    assert combs["wf_rff_sdf_21d"].notna().sum() > 0
+    assert "rff_sdf_weights_21d" in res["alphas"]
+
+    # Strictly date-by-date causal macro-residual return invariant: mutating panel after cut_d leaves <= cut_d bitwise identical
+    panel = res["panel"]
+    fac_b = res["factors"]
+    mkt = daily_runner.get_market("eurozone")
+    in_u = res["alphas"]["in_universe"]
+    ret_al = panel["ret"].reindex(fac_b["raw_factors"].index)
+    res_full = daily_runner._causal_macro_residual_returns(
+        panel=panel, raw_factors=fac_b["raw_factors"], in_univ=in_u, ret_aligned=ret_al, closed_bars=3
+    )
+    all_d = panel.index.get_level_values(0).unique().sort_values()
+    cut_d = all_d[len(all_d) // 2]
+    panel_mut = panel.copy()
+    fut_mask = panel_mut.index.get_level_values(0) > cut_d
+    panel_mut.loc[fut_mask, "ret"] = -0.35
+    panel_mut.loc[fut_mask, "mkt_cap"] = 1e13
+    ret_mut = panel_mut["ret"].reindex(fac_b["raw_factors"].index)
+    res_mut = daily_runner._causal_macro_residual_returns(
+        panel=panel_mut, raw_factors=fac_b["raw_factors"], in_univ=in_u, ret_aligned=ret_mut, closed_bars=3
+    )
+    past_idx = res_full.index.get_level_values(0) <= cut_d
+    pd.testing.assert_series_equal(res_full.loc[past_idx], res_mut.loc[past_idx])
+
+    ft = res["forecasts"]["forecast_table"]
+    assert {"alpha_disagreement", "alpha_se_1d_bps"} <= set(ft.columns)
+    assert (ft["alpha_se_1d_bps"] > 0.0).all()
+
+    port = res["portfolio"]
+    assert set(port["gp_empirical_sleeve_decays"]) == {"alpha_5d", "alpha_21d", "alpha_63d"}
+    assert all(0.01 <= float(v) <= 0.85 for v in port["gp_empirical_sleeve_decays"].values())
+    assert port["alpha_uncertainty_penalty"] >= 0.0
+
+    payload = json.loads((tmp_path / "wave5_ez" / "latest.json").read_text(encoding="utf-8"))
+    pm = payload["portfolio_metrics"]
+    assert "gp_empirical_sleeve_decays" in pm and "alpha_uncertainty_penalty_bps" in pm
+
 
 
 

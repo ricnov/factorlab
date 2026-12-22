@@ -1,8 +1,8 @@
 """
 Which equity factors survive costs and multiple testing? Real S&P 500 prices, point-in-time membership.
 
-The equity factor catalogue of factorlab (`factorlab.factors.library.equity`) has 124 factors: 8 textbook
-styles, 82 published anomalies and 34 new ones (including SEC filing signals). This example puts all of them, and seven
+The equity factor catalogue of factorlab (`factorlab.factors.library.equity`) has 132 factors: 8 textbook
+styles, 88 published anomalies and 36 new ones (including SEC filing signals). This example puts all of them, and eight
 ways of combining them, through the same test and prints which ones hold:
 
     1. Panel. The S&P 500 as it was on each day since 2013, departed companies included (the panel of
@@ -18,14 +18,15 @@ ways of combining them, through the same test and prints which ones hold:
        eight styles and the market. Romano-Wolf p-values, the deflated Sharpe ratio and the Sharpe ratio in
        each market period are printed next to it.
 
-The seven combinations are the "can many weak factors make one strong one" candidates:
+The eight combinations are the "can many weak factors make one strong one" candidates:
 
-    combo_equal_weight            average rank of the 82 published factors, nothing estimated
+    combo_equal_weight            average rank of the 88 published factors, nothing estimated
     combo_post2005_survivors      average rank of the eight factors Chen and Welch (2026) found alive after 2005
     combo_factor_momentum         each factor signed by its own return over the past year
-    combo_ridge                   ridge regression on all 124, refitted every month on the past only
-    combo_cost_aware_sdf          trade-canceling cost-aware SDF on all 124, refitted every month on the past only
-    combo_boosted_trees           gradient-boosted trees on all 124, refitted every year on the past only
+    combo_ridge                   ridge regression on all 132, refitted every month on the past only
+    combo_cost_aware_sdf          trade-canceling cost-aware SDF on all 132, refitted every month on the past only
+    combo_nonlinear_rff_sdf       cost-aware nonlinear Random Fourier Feature SDF on all 132, refitted every month on the past only
+    combo_boosted_trees           gradient-boosted trees on all 132, refitted every year on the past only
     principal_industry_momentum   principal portfolios (Kelly, Malamud and Pedersen 2023) of industry momentum
 
 Run:
@@ -58,8 +59,8 @@ import pandas as pd
 from factorlab.factors.library.equity import (EQUITY_FACTORS, SEC_PANEL_COLUMNS, compute_equity_factors, equity_factor_table,
                                               sec_filing_panel, simulate_equity_panel)
 from factorlab.research.factor_combination import (cost_aware_sdf_combination, equal_weight_composite,
-                                                   factor_momentum_composite, principal_portfolios,
-                                                   walk_forward_combination)
+                                                   factor_momentum_composite, nonlinear_rff_sdf_combination,
+                                                   principal_portfolios, walk_forward_combination)
 from factorlab.research.factor_zoo import VERDICTS, FactorZooResult, evaluate_factor_zoo
 from factorlab.research.overfitting import TrialRegistry
 
@@ -78,6 +79,7 @@ COMBINATIONS = {
     "combo_factor_momentum": f"all {len(EQUITY_FACTORS)} factors, each signed by its own long-short return over the past year",
     "combo_ridge": f"ridge regression of the 21-day return rank on all {len(EQUITY_FACTORS)} factors, refitted monthly on the past",
     "combo_cost_aware_sdf": f"trade-canceling cost-aware SDF on all {len(EQUITY_FACTORS)} factors, refitted monthly on the past",
+    "combo_nonlinear_rff_sdf": f"cost-aware nonlinear Random Fourier Feature SDF on all {len(EQUITY_FACTORS)} factors, refitted monthly on the past",
     "combo_boosted_trees": f"gradient-boosted trees on all {len(EQUITY_FACTORS)} factors, refitted yearly on the past",
     "principal_industry_momentum": "principal portfolios of one-month industry momentum (12 industries)",
 }
@@ -204,8 +206,8 @@ def industry_principal_scores(panel: pd.DataFrame, horizon: int = COMBINATION_HO
 def combined_candidates(panel: pd.DataFrame, factors: pd.DataFrame, returns: pd.Series, universe: pd.Series,
                         costs: Optional[pd.Series] = None,
                         min_train: int = 504, tree_refit: int = 252, tree_rounds: int = 200,
-                        window: int = 756) -> Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]:
-    """The seven combinations of `COMBINATIONS`, and the weights the fitted ones used."""
+                        window: int = 756, n_rff: int = 64) -> Tuple[pd.DataFrame, Dict[str, pd.DataFrame]]:
+    """The eight combinations of `COMBINATIONS`, and the weights the fitted ones used."""
     from sklearn.ensemble import HistGradientBoostingRegressor
 
     out, details = {}, {}
@@ -223,6 +225,9 @@ def combined_candidates(panel: pd.DataFrame, factors: pd.DataFrame, returns: pd.
         factors, returns, cost_bps=eff_costs, horizon=COMBINATION_HOLDING, ridge=0.25, cost_aversion=1.0,
         prior_shrinkage=0.15, pc_momentum_weight=0.15, universe=universe, min_train=min_train,
         refit_every=21, return_weights=True)
+    out["combo_nonlinear_rff_sdf"], details["rff_sdf_weights"] = nonlinear_rff_sdf_combination(
+        factors, returns, cost_bps=eff_costs, horizon=COMBINATION_HOLDING, n_rff=n_rff, ridge=2.0,
+        cost_aversion=1.0, universe=universe, min_train=min_train, refit_every=21, return_weights=True)
     trees = HistGradientBoostingRegressor(max_iter=tree_rounds, max_depth=3, learning_rate=0.05, min_samples_leaf=100,
                                           random_state=0)
     out["combo_boosted_trees"] = walk_forward_combination(
@@ -245,7 +250,7 @@ def run_zoo(panel: pd.DataFrame, start: Any, periods: Mapping[str, Tuple[Any, An
     say(f"   {factors.shape[1]} catalogue factors computed ({time.time() - started:.0f}s)")
     started = time.time()
     costs = trading_costs(panel)
-    settings = dict(min_train=150, tree_refit=126, tree_rounds=40, window=300) if offline else {}
+    settings = dict(min_train=150, tree_refit=126, tree_rounds=40, window=300, n_rff=48) if offline else {}
     combos, details = combined_candidates(panel, factors, returns, universe, costs=costs, **settings)
     say(f"   {combos.shape[1]} combinations built, each on past data only ({time.time() - started:.0f}s)")
     started = time.time()
@@ -377,6 +382,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         keep = {"table": result.table, "by_period": result.by_period, "settings": result.settings,
                 "net_returns": result.net_returns, "gross_returns": result.gross_returns,
                 "ridge_weights": details.get("ridge_weights"), "cost_sdf_weights": details.get("cost_sdf_weights"),
+                "rff_sdf_weights": details.get("rff_sdf_weights"),
                 "factor_momentum_signs": details.get("factor_momentum_signs"),
                 "costs": details["costs"], "market": details["market"], "combinations": dict(COMBINATIONS)}
         with open(args.save, "wb") as handle:

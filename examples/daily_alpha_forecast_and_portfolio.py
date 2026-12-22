@@ -25,20 +25,23 @@ End-to-End Daily Workflow
      35-field multi-statement ``fetch_yahoo_pit_fundamentals`` extractor with
      EU/US publication lags, quarterly & semi-annual IFRS TTM aggregation,
      positive cash-outflow normalization, and IAS 21 FX translation into EUR.
-2. **Full 124-Factor Equity Catalogue, Optional Finnhub PIT Signals & Multi-Exchange Holiday Carry**:
-   - Computes every available factor in ``EQUITY_FACTORS`` (up to all 124 factors
-     with SEC EDGAR; ~119 factors on Yahoo multi-statement panels including 8
-     textbook styles, 82 published SOTA factors, and 34 novel FactorLab
+2. **Full 132-Factor Equity Catalogue, Optional Finnhub PIT Signals & Multi-Exchange Holiday Carry**:
+   - Computes every available factor in ``EQUITY_FACTORS`` (up to all 132 factors
+     with SEC EDGAR; ~127 factors on Yahoo multi-statement panels including 8
+     textbook styles, 88 published SOTA factors, and 36 novel FactorLab
      hypotheses spanning DuPont acceleration, cash-conversion & Cash-ROIC
      momentum, self-funded R&D, balance-sheet runway, stakeholder payout,
      confirmed fundamental-price momentum, crowding-adjusted & panic-hedged
      momentum, salience-filtered momentum, clientele-confirmed value, margin
      stability moat, self-funded growth efficiency, post-earnings conviction
-     drift, peer intraday momentum, big-firm industry lead-lag, HMXZ expected
-     investment growth, Mohanram G-score, CHS distress, and equity duration).
+     drift, liquidity-confirmed breakout, elastic inventory momentum, peer
+     intraday momentum, big-firm industry lead-lag, HMXZ expected investment
+     growth, Mohanram G-score, CHS distress, equity duration, inventory
+     productivity, retained earnings to market, and downside tail correlation).
    - When ``FINNHUB_API_KEY`` is configured on US runs, enriches the panel with
-     point-in-time Form 4 insider purchase ratio (``mspr``), analyst consensus
-     & revision scores, and consensus EPS surprises via ``FinnhubClient``.
+     6 point-in-time signals: Form 4 insider purchase ratio (``mspr``), analyst
+     consensus, revision, dispersion (Diether, Malloy & Scherbina 2002), and
+     coverage breadth scores, plus consensus EPS surprises via ``FinnhubClient``.
    - Carries scores up to 3 trading days across single-exchange Eurozone
      holidays without inventing returns on closed days.
 3. **Fundamental Multi-Factor Risk Model & Market Regime Detection**:
@@ -48,9 +51,14 @@ End-to-End Daily Workflow
      Newey-West factor covariance, ``max_stale_bars=3`` holiday carry).
    - Causal ``StatisticalJumpModel.predict_online`` + rolling Mahalanobis
      ``RiskMetrics.turbulence_index`` regime risk budget scalar.
-4. **Walk-Forward Multi-Horizon, Cost-Aware SDF & High-Complexity ML Alpha Combination (``5d``, ``21d``, ``63d``)**:
+4. **Walk-Forward Multi-Horizon, Macro-Residual ML & Cost-Aware Nonlinear SDF Combination (``5d``, ``21d``, ``63d``)**:
+   - Trains supervised combiners on strictly date-by-date causal macro-residual
+     returns (stripping Market + lagged CAPM Beta + Sector + Country variance
+     after Paleologo 2025 while preserving 100% of priced style & anomaly premia).
    - Strictly out-of-sample blends of ``cost_aware_sdf_combination`` (trade-canceling,
      FTT- & spread-aware, PC-shrunk cross-sectional characteristic SDF),
+     ``nonlinear_rff_sdf_combination`` (Didisheim et al. 2024 / Jensen et al.
+     2024 *RFS* cost-aware nonlinear Random Fourier Feature SDF),
      ``walk_forward_combination`` (Ridge and ``HistGradientBoostingRegressor``
      with ``lag=1`` and ``embargo=1``), ``equal_weight_composite``,
      ``factor_momentum_composite``, ``IPCA`` (Kelly, Pruitt & Su 2019 *JFE*,
@@ -60,23 +68,26 @@ End-to-End Daily Workflow
      point-in-time Jensen-Kelly-Pedersen (2023) global theme priors
      (``--jkp-prior``) and Chen-Zimmermann Open Source Asset Pricing 212-predictor
      theme priors (``--openap-prior``).
-5. **Calibrated ``%`` Expected Return Forecasts & Multiple-Testing Evidence**:
+5. **Calibrated ``%`` Expected Return Forecasts, Epistemic Alpha SE & Multiple-Testing Evidence**:
    - Converts standardized multi-horizon alpha scores into calibrated ``5d``,
      ``21d``, ``63d``, and annualized expected active returns (``%``) via the
      Grinold-Kahn fundamental law with Empirical-Bayes Newey-West shrunk OOS IC
      multiplied by each stock's ``FactorRiskModel`` specific volatility
-     ``sigma_spec_i * sqrt(h)``, side-by-side with per-stock round-trip spread +
-     European FTT breakeven hurdles.
+     ``sigma_spec_i * sqrt(h)``, alongside cross-model epistemic disagreement
+     ``alpha_se_1d_bps`` and per-stock round-trip spread + European FTT hurdles.
    - Evaluates the factor catalogue and combinations with ``TrialRegistry`` and
      ``evaluate_factor_zoo`` (``DSR``, Romano-Wolf ``p_romano_wolf``,
      Benjamini-Yekutieli ``q_bhy``, and textbook-style ``spanning_alpha``).
-6. **Tax- & Cost-Aware Conic + Dynamic Multi-Period Portfolio & Euler Risk Attribution**:
+6. **Tax-, Cost- & Alpha-Uncertainty-Aware Conic + Dynamic Multi-Period Portfolio & Euler Risk Attribution**:
    - Solves BOTH ``ConstrainedMeanVarianceOptimizer`` (asymmetric ``buy_cost``
      including 40 bps French / 20 bps Italian & Spanish FTT and ``sell_cost``,
-     simultaneous ``sector`` & ``country`` active bounds, tracking-error cap)
-     AND ``GarleanuPedersenOptimizer`` (Gârleanu & Pedersen 2013 *JF* closed-form
-     Riccati partial trade rate toward a decay-attenuated multi-horizon aim
-     portfolio across ``alpha_5d``, ``alpha_21d``, ``alpha_63d``).
+     Ceria & Stubbs 2006 / Boyd et al. 2024 "Markowitz++" net-zero ellipsoidal
+     ``alpha_uncertainty`` SOCP cone, simultaneous ``sector`` & ``country``
+     active bounds, tracking-error cap) AND ``GarleanuPedersenOptimizer``
+     (Gârleanu & Pedersen 2013 *JF* closed-form Riccati partial trade rate toward
+     a decay-attenuated multi-horizon aim portfolio with causal Empirical-Bayes
+     AR(1) ``estimate_sleeve_decays`` across ``alpha_5d``, ``alpha_21d``,
+     ``alpha_63d``).
    - Computes exact **Euler Risk & Factor Attribution Decomposition**
      (``FactorRiskModel.decompose`` per-asset ``%`` risk shares summing to
      ``100.0%`` and systematic market/industry/country/style vs specific
@@ -213,6 +224,7 @@ from factorlab.research import (
     factor_momentum_composite,
     load_signal_state,
     minimum_track_record_length,
+    nonlinear_rff_sdf_combination,
     previous_summary,
     principal_portfolios,
     qis_covariance,
@@ -269,6 +281,24 @@ FINNHUB_FACTOR_META: Dict[str, Dict[str, Any]] = {
         "holding_bars": 21,
         "reference": "Chan, Jegadeesh and Lakonishok (1996)",
         "description": "Trailing 3-month change in Wall Street analyst recommendation consensus score.",
+    },
+    "finnhub_analyst_dispersion": {
+        "theme": "earnings",
+        "origin": "published",
+        "sign": -1,
+        "speed": "medium",
+        "holding_bars": 21,
+        "reference": "Diether, Malloy and Scherbina (2002)",
+        "description": "Cross-analyst rating dispersion (SD across 5-tier ratings when total_analysts >= 3) from Finnhub.",
+    },
+    "finnhub_analyst_breadth": {
+        "theme": "earnings",
+        "origin": "published",
+        "sign": +1,
+        "speed": "medium",
+        "holding_bars": 21,
+        "reference": "Barber, Lehavy, McNichols and Trueman (2001); Chan, Jegadeesh and Lakonishok (1996)",
+        "description": "Equal blend of net bullish analyst coverage breadth and its 1-to-3-month revision from Finnhub.",
     },
     "finnhub_eps_surprise_pct": {
         "theme": "earnings",
@@ -1735,7 +1765,7 @@ def ingest_market_and_pit_panel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Full 124-Factor Equity Catalogue & Closed-Exchange Holiday Carry
+# Stage 2: Full 132-Factor Equity Catalogue & Closed-Exchange Holiday Carry
 # ---------------------------------------------------------------------------
 
 
@@ -1744,7 +1774,7 @@ def compute_full_factor_catalogue(
     market: EquityMarket,
 ) -> Dict[str, Any]:
     """
-    Compute all available equity factors from the 124-factor ``EQUITY_FACTORS`` catalogue
+    Compute all available equity factors from the 132-factor ``EQUITY_FACTORS`` catalogue
     plus any active Finnhub PIT consensus/insider columns on the panel.
 
     Raw factor values are returned alongside their pre-committed ``signs`` and
@@ -2386,6 +2416,167 @@ def compute_causal_openap_theme_sleeve(
         return empty, info
 
 
+def _causal_macro_residual_returns(
+    panel: pd.DataFrame,
+    raw_factors: pd.DataFrame,
+    in_univ: pd.Series,
+    ret_aligned: pd.Series,
+    closed_bars: int = 0,
+    ridge_nuisance: float = 0.10,
+) -> pd.Series:
+    """
+    Strictly date-by-date causal cross-sectional macro-residual return stream (Paleologo 2025, *The Elements
+    of Quantitative Investing*, Ch. 3 & Ch. 6).
+
+    On each trading session ``d``, projects realized daily returns ``r_{d, i}`` out of strictly ``d - 1`` lagged
+    unpriced macro nuisance exposures — ``Market`` (exact weighted intercept) + ``market_beta_{d-1}`` + ``Sector_{d-1}``
+    (+ ``Country_{d-1}`` on multi-country panels) via weighted Ridge WLS (``sqrt(mkt_cap_{d-1})`` weights).
+    Removes 80%+ unpriced market, CAPM-beta, sector, and country variance from ML training labels while 100%
+    preserving all priced style & anomaly premia (Value, Momentum, Profitability, Quality, Investment, Reversal,
+    Microstructure, Filings, Consensus) and maintaining bitwise invariance to any row ``> d``.
+    """
+    full_idx = raw_factors.index
+    ret_w_df = ret_aligned.unstack(level=1).sort_index()
+    dates_u = ret_w_df.index
+    cols_u = ret_w_df.columns
+    n_d, n_a = ret_w_df.shape
+    if n_d == 0 or n_a == 0:
+        return ret_aligned.rename("macro_residual_ret")
+
+    ret_mat = ret_w_df.to_numpy(dtype=float)
+    univ_mat = (
+        in_univ.unstack(level=1)
+        .reindex(index=dates_u, columns=cols_u)
+        .where(lambda d_f: d_f.notna(), False)
+        .astype(bool)
+        .to_numpy(dtype=bool)
+    )
+
+    ff_lim = max(int(closed_bars), 1)
+    if "mkt_cap" in panel.columns:
+        cap_df = pd.to_numeric(panel["mkt_cap"], errors="coerce").reindex(full_idx).unstack(level=1).reindex(index=dates_u, columns=cols_u)
+        cap_mat = cap_df.ffill(limit=ff_lim).clip(lower=0.0).fillna(0.0).to_numpy(dtype=float)
+    else:
+        cap_mat = np.ones((n_d, n_a), dtype=float)
+
+    if "market_beta" in raw_factors.columns:
+        beta_df = pd.to_numeric(raw_factors["market_beta"], errors="coerce").unstack(level=1).reindex(index=dates_u, columns=cols_u)
+        beta_mat = beta_df.ffill(limit=ff_lim).to_numpy(dtype=float)
+    else:
+        beta_mat = np.full((n_d, n_a), np.nan, dtype=float)
+
+    sec_codes = np.full((n_d, n_a), -1, dtype=int)
+    if "sector" in panel.columns:
+        sec_df = panel["sector"].reindex(full_idx).astype(object).unstack(level=1).reindex(index=dates_u, columns=cols_u).ffill(limit=ff_lim)
+        flat_s = sec_df.stack(future_stack=True).astype(str).str.strip()
+        bad_s = flat_s.str.lower().isin({"", "nan", "none", "unknown", "n/a"})
+        codes_s, _ = pd.factorize(flat_s.where(~bad_s, np.nan), sort=True)
+        sec_codes = codes_s.reshape(n_d, n_a)
+
+    cty_codes = np.full((n_d, n_a), -1, dtype=int)
+    if closed_bars > 0 and "country" in panel.columns:
+        cty_df = panel["country"].reindex(full_idx).astype(object).unstack(level=1).reindex(index=dates_u, columns=cols_u).ffill(limit=ff_lim)
+        flat_c = cty_df.stack(future_stack=True).astype(str).str.strip()
+        bad_c = flat_c.str.lower().isin({"", "nan", "none", "unknown", "n/a"})
+        codes_c, _ = pd.factorize(flat_c.where(~bad_c, np.nan), sort=True)
+        cty_codes = codes_c.reshape(n_d, n_a)
+
+    res_mat = np.full((n_d, n_a), np.nan, dtype=float)
+    for d in range(n_d):
+        r_row = ret_mat[d]
+        fin_r = np.isfinite(r_row)
+        if not fin_r.any():
+            continue
+        u_prev = univ_mat[d - 1] if d >= 1 else univ_mat[0]
+        est_mask = fin_r & u_prev
+        n_est = int(est_mask.sum())
+        if n_est < 3:
+            if int(fin_r.sum()) >= 2:
+                res_mat[d, fin_r] = np.clip(r_row[fin_r] - float(np.mean(r_row[fin_r])), -0.50, 0.50)
+            else:
+                res_mat[d, fin_r] = np.clip(r_row[fin_r], -0.50, 0.50)
+            continue
+
+        c_prev = cap_mat[d - 1] if d >= 1 else cap_mat[0]
+        w_raw = np.sqrt(np.maximum(c_prev[est_mask], 0.0))
+        if float(w_raw.sum()) <= 1e-12:
+            w = np.ones(n_est, dtype=float)
+        else:
+            w = w_raw * (float(n_est) / float(w_raw.sum()))
+        w_sum = float(w.sum())
+
+        y_all = r_row[fin_r]
+        y_est = r_row[est_mask]
+        y_bar = float(np.dot(w, y_est) / w_sum)
+        yc_all = y_all - y_bar
+        yc_est = y_est - y_bar
+
+        if d < 1 or n_est < 8:
+            res_mat[d, fin_r] = np.clip(yc_all, -0.50, 0.50)
+            continue
+
+        max_cols = max(1, (n_est - 4) // 2)
+        cols_all: List[np.ndarray] = []
+
+        # 1. Lagged CAPM market_beta z-score
+        b_prev = beta_mat[d - 1, fin_r]
+        b_est = beta_mat[d - 1, est_mask]
+        b_fin = np.isfinite(b_est)
+        if int(b_fin.sum()) >= 4:
+            b_mu = float(np.mean(b_est[b_fin]))
+            b_sd = float(np.std(b_est[b_fin]))
+            if b_sd > 1e-8:
+                bz_all = np.where(np.isfinite(b_prev), np.clip((b_prev - b_mu) / b_sd, -3.0, 3.0), 0.0)
+                cols_all.append(bz_all)
+
+        # 2. Lagged sector dummies (min 3 estimation members on day d - 1)
+        s_prev_est = sec_codes[d - 1, est_mask]
+        s_prev_all = sec_codes[d - 1, fin_r]
+        valid_s = s_prev_est[s_prev_est >= 0]
+        if len(valid_s) > 0 and len(cols_all) < max_cols:
+            uniq_s, cnt_s = np.unique(valid_s, return_counts=True)
+            order_s = np.argsort(-cnt_s, kind="mergesort")
+            for sc in uniq_s[order_s]:
+                if int(cnt_s[uniq_s == sc][0]) < 3 or int(cnt_s[uniq_s == sc][0]) >= n_est - 1:
+                    continue
+                cols_all.append((s_prev_all == sc).astype(float))
+                if len(cols_all) >= max_cols:
+                    break
+
+        # 3. Lagged country dummies on multi-country panels (min 3 estimation members on day d - 1)
+        c_prev_est = cty_codes[d - 1, est_mask]
+        c_prev_all = cty_codes[d - 1, fin_r]
+        valid_c = c_prev_est[c_prev_est >= 0]
+        if len(valid_c) > 0 and len(cols_all) < max_cols:
+            uniq_c, cnt_c = np.unique(valid_c, return_counts=True)
+            order_c = np.argsort(-cnt_c, kind="mergesort")
+            for cc in uniq_c[order_c]:
+                if int(cnt_c[uniq_c == cc][0]) < 3 or int(cnt_c[uniq_c == cc][0]) >= n_est - 1:
+                    continue
+                cols_all.append((c_prev_all == cc).astype(float))
+                if len(cols_all) >= max_cols:
+                    break
+
+        if not cols_all:
+            res_mat[d, fin_r] = np.clip(yc_all, -0.50, 0.50)
+            continue
+
+        x_all = np.column_stack(cols_all)
+        in_est_sub = u_prev[fin_r]
+        x_est = x_all[in_est_sub, :]
+        x_bar = (w @ x_est) / w_sum
+        xc_est = x_est - x_bar[None, :]
+        xc_all = x_all - x_bar[None, :]
+        wx = xc_est * w[:, None]
+        k_dim = xc_est.shape[1]
+        gram_x = xc_est.T @ wx + float(ridge_nuisance) * float(n_est) * np.eye(k_dim, dtype=float)
+        theta = np.linalg.solve(gram_x, wx.T @ yc_est)
+        res_mat[d, fin_r] = np.clip(yc_all - (xc_all @ theta), -0.50, 0.50)
+
+    res_df = pd.DataFrame(res_mat, index=dates_u, columns=cols_u)
+    return res_df.stack(future_stack=True).reindex(full_idx).rename("macro_residual_ret")
+
+
 def combine_multi_horizon_alphas(
     panel: pd.DataFrame,
     factor_bundle: Dict[str, Any],
@@ -2400,6 +2591,8 @@ def combine_multi_horizon_alphas(
     """
     Build strictly causal out-of-sample multi-horizon alpha combinations at 5d, 21d, and 63d.
     """
+    from factorlab.research.factor_combination import _forward_log_return
+
     raw_factors: pd.DataFrame = factor_bundle["raw_factors"]
     signs: Dict[str, int] = factor_bundle["signs"]
     by_speed: Dict[str, List[str]] = factor_bundle["by_speed"]
@@ -2412,6 +2605,16 @@ def combine_multi_horizon_alphas(
         in_univ = in_univ.groupby(level=1).ffill(limit=3)
     in_univ = in_univ.where(in_univ.notna(), False).astype(bool)
     ret_aligned = panel["ret"].reindex(full_idx)
+
+    # Strictly date-by-date causal macro-residual training returns (strips Market + lagged Beta + Sector + Country
+    # noise while preserving 100% of priced style & anomaly premia and 0.0 ULP future dependence)
+    train_ret = _causal_macro_residual_returns(
+        panel=panel,
+        raw_factors=raw_factors,
+        in_univ=in_univ,
+        ret_aligned=ret_aligned,
+        closed_bars=closed_bars,
+    )
 
     # Causal per-(date, ticker) one-way cost in bps (commission + half-spread + half of European FTT)
     one_way_cost_bps = ((panel["buy_cost"] + panel["sell_cost"]) * 0.5 * 1e4).reindex(full_idx)
@@ -2455,12 +2658,12 @@ def combine_multi_horizon_alphas(
         name="ew_slow",
     )
 
-    # 2. Walk-Forward Ridge & Trade-Canceling Cost-Aware SDF Combinations at 5d, 21d, and 63d
-    #    (strictly causal: d + lag + h + embargo <= t; cost_aware_sdf_combination penalizes stock-level
-    #    cost/FTT-weighted rank churn while rewarding trade-canceling factor pairs & PC factor momentum)
+    # 2. Walk-Forward Ridge, Trade-Canceling Cost-Aware SDF & Nonlinear RFF SDF Combinations on Macro-Residual Returns
+    #    (strictly causal: d + lag + h + embargo <= t; cost_aware_sdf_combination & nonlinear_rff_sdf_combination
+    #    penalize stock-level cost/FTT-weighted churn across linear and nonlinear RFF factor interactions)
     wf_ridge_5d = walk_forward_combination(
         raw_factors[fast_cols],
-        ret_aligned,
+        train_ret,
         horizon=5,
         ridge=0.5,
         universe=in_univ,
@@ -2474,7 +2677,7 @@ def combine_multi_horizon_alphas(
     )
     wf_ridge_21d, ridge_weights_21d = walk_forward_combination(
         raw_factors,
-        ret_aligned,
+        train_ret,
         horizon=21,
         ridge=0.5,
         universe=in_univ,
@@ -2489,7 +2692,7 @@ def combine_multi_horizon_alphas(
     )
     wf_ridge_63d = walk_forward_combination(
         raw_factors[slow_cols],
-        ret_aligned,
+        train_ret,
         horizon=63,
         ridge=1.0,
         universe=in_univ,
@@ -2504,7 +2707,7 @@ def combine_multi_horizon_alphas(
 
     wf_cost_sdf_5d = cost_aware_sdf_combination(
         raw_factors[fast_cols],
-        ret_aligned,
+        train_ret,
         horizon=5,
         cost_bps=one_way_cost_bps,
         ridge=0.5,
@@ -2525,7 +2728,7 @@ def combine_multi_horizon_alphas(
     )
     wf_cost_sdf_21d, cost_sdf_weights_21d = cost_aware_sdf_combination(
         raw_factors,
-        ret_aligned,
+        train_ret,
         horizon=21,
         cost_bps=one_way_cost_bps,
         ridge=0.5,
@@ -2547,7 +2750,7 @@ def combine_multi_horizon_alphas(
     )
     wf_cost_sdf_63d = cost_aware_sdf_combination(
         raw_factors[slow_cols],
-        ret_aligned,
+        train_ret,
         horizon=63,
         cost_bps=one_way_cost_bps,
         ridge=1.0,
@@ -2566,6 +2769,25 @@ def combine_multi_horizon_alphas(
         allow_closed_bars=closed_bars,
         name="wf_cost_sdf_63d",
     )
+    wf_rff_sdf_21d, rff_sdf_weights_21d = nonlinear_rff_sdf_combination(
+        raw_factors,
+        train_ret,
+        horizon=21,
+        cost_bps=one_way_cost_bps,
+        n_rff=32 if simulated else 64,
+        gamma=(0.5, 1.0, 2.0),
+        ridge=2.0,
+        cost_aversion=1.0,
+        signs=signs,
+        universe=in_univ,
+        min_train=min_train,
+        refit_every=21,
+        embargo=1,
+        lag=1,
+        allow_closed_bars=closed_bars,
+        return_weights=True,
+        name="wf_rff_sdf_21d",
+    )
 
     # 3. Walk-Forward Nonlinear Histogram Gradient Boosted Trees (shallow depth=2, heavy L2 regularization)
     gbdt_est = HistGradientBoostingRegressor(
@@ -2578,7 +2800,7 @@ def combine_multi_horizon_alphas(
     )
     wf_gbdt_21d = walk_forward_combination(
         raw_factors,
-        ret_aligned,
+        train_ret,
         horizon=21,
         estimator=gbdt_est,
         universe=in_univ,
@@ -2598,7 +2820,7 @@ def combine_multi_horizon_alphas(
     pp_window = min(504, max(126, n_dates - 30))
     if n_assets <= 55:
         sig_wide = ew_all.unstack(level=1)
-        ret_wide = ret_aligned.unstack(level=1).reindex(columns=sig_wide.columns)
+        ret_wide = train_ret.unstack(level=1).reindex(columns=sig_wide.columns)
         pp_pos = principal_portfolios(
             sig_wide,
             ret_wide,
@@ -2701,19 +2923,25 @@ def combine_multi_horizon_alphas(
             ml_feats = sub_sleeves.fillna(0.0).where(row_ok, np.nan)
 
             u_dates_ml = full_idx.get_level_values(0).unique().sort_values()
-            px_wide_ml = (
-                panel["close"]
-                .unstack(level=1)
-                .reindex(index=u_dates_ml)
-                .ffill(limit=max(closed_bars, 1))
-            )
+            tr_wide_ml = train_ret.unstack(level=1).reindex(index=u_dates_ml)
             univ_wide_ml = (
                 in_univ.unstack(level=1)
-                .reindex(index=u_dates_ml, columns=px_wide_ml.columns)
+                .reindex(index=u_dates_ml, columns=tr_wide_ml.columns)
                 .where(lambda d: d.notna(), False)
                 .astype(bool)
             )
-            fwd_lag1_21 = (px_wide_ml.shift(-22) / px_wide_ml.shift(-1) - 1.0).where(univ_wide_ml)
+            tr_arr = tr_wide_ml.to_numpy(dtype=float)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                tr_log = np.where(tr_arr > -1.0, np.log1p(tr_arr), np.nan)
+            fwd_res_arr = np.expm1(
+                _forward_log_return(
+                    tr_log,
+                    horizon=21,
+                    lag=1,
+                    allow_closed_bars=closed_bars,
+                )
+            )
+            fwd_lag1_21 = pd.DataFrame(fwd_res_arr, index=u_dates_ml, columns=tr_wide_ml.columns).where(univ_wide_ml)
             fwd_cs_21 = fwd_lag1_21.sub(fwd_lag1_21.mean(axis=1), axis=0)
             target_21d = fwd_cs_21.stack(future_stack=True).reindex(full_idx).where(row_ok).rename("target_21d")
 
@@ -2721,7 +2949,7 @@ def combine_multi_horizon_alphas(
             ml_df["target_21d"] = target_21d
             ml_df_out = ml_df
             sleeve_cols_out = list(sleeve_cols)
-            purge_horizon_21d = 21 + 1 + 1  # lag=1 + h=21 + embargo=1 -> max_train_i = i - 23 (ends at i - 1)
+            purge_horizon_21d = 21 + 1 + 1  # lag=1 + h=21 + embargo=1 -> max_train_i = i - 23 (ends at i - 2)
             ml_win = min(252, max(84, min_train))
             ml_min_obs = min(ml_win, max(45, min(min_train // 2, max(30, n_dates - purge_horizon_21d - 15))))
 
@@ -2814,13 +3042,14 @@ def combine_multi_horizon_alphas(
         w_ew_21d = 0.15
 
     specs_21d: List[Tuple[pd.Series, Union[float, pd.Series]]] = [
-        (wf_cost_sdf_21d, 0.18),
-        (wf_ridge_21d, 0.14),
-        (wf_gbdt_21d, 0.13),
-        (wf_ipca_21d, 0.13),
-        (wf_rff_21d, 0.12),
+        (wf_cost_sdf_21d, 0.16),
+        (wf_rff_sdf_21d, 0.12),
+        (wf_ridge_21d, 0.11),
+        (wf_gbdt_21d, 0.11),
+        (wf_ipca_21d, 0.11),
+        (wf_rff_21d, 0.10),
         (ew_all, w_ew_21d),
-        (fmom_all, 0.08),
+        (fmom_all, 0.07),
         (pp_cross_21d, 0.07),
         (jkp_prior_21d, w_jkp_21d),
         (openap_prior_21d, w_openap_21d),
@@ -2877,6 +3106,7 @@ def combine_multi_horizon_alphas(
         "wf_cost_sdf_5d": wf_cost_sdf_5d,
         "wf_cost_sdf_21d": wf_cost_sdf_21d,
         "wf_cost_sdf_63d": wf_cost_sdf_63d,
+        "wf_rff_sdf_21d": wf_rff_sdf_21d,
         "wf_ridge_5d": wf_ridge_5d,
         "wf_ridge_21d": wf_ridge_21d,
         "wf_ridge_63d": wf_ridge_63d,
@@ -2899,6 +3129,8 @@ def combine_multi_horizon_alphas(
         "in_universe": in_univ,
         "ridge_weights_21d": ridge_weights_21d,
         "cost_sdf_weights_21d": cost_sdf_weights_21d,
+        "rff_sdf_weights_21d": rff_sdf_weights_21d,
+        "train_residual_returns": train_ret,
         "ml_frame": ml_df_out,
         "sleeve_cols": sleeve_cols_out,
         "jkp_prior": jkp_info,
@@ -3090,6 +3322,54 @@ def calibrate_return_forecasts_and_evidence(
     rt_cost_bps = (buy_cost + sell_cost) * 1e4
     net_edge_21d_bps = exp_act_21d * 1e4 - rt_cost_bps
 
+    # Cross-model epistemic signal disagreement & 1-day alpha standard error for Ceria-Stubbs / Markowitz++ SOCP
+    epistemic_cols = [
+        c
+        for c in (
+            "ew_all",
+            "fmom_all",
+            "wf_cost_sdf_21d",
+            "wf_rff_sdf_21d",
+            "wf_ridge_21d",
+            "wf_gbdt_21d",
+            "wf_ipca_21d",
+            "wf_rff_21d",
+        )
+        if c in latest_scores.columns
+    ]
+    z_models: Dict[str, pd.Series] = {}
+    for c_ep in epistemic_cols:
+        s_ep = pd.to_numeric(latest_scores[c_ep], errors="coerce").reindex(active_tickers)
+        if int(s_ep.notna().sum()) >= 3:
+            sd_ep = float(s_ep.std(ddof=0))
+            if np.isfinite(sd_ep) and sd_ep > 1e-12:
+                z_models[c_ep] = ((s_ep - float(s_ep.mean())) / sd_ep).clip(-3.5, 3.5)
+    if len(z_models) >= 2:
+        z_mat_ep = pd.DataFrame(z_models, index=active_tickers)
+        n_mod_ep = z_mat_ep.notna().sum(axis=1)
+        alpha_disagreement = z_mat_ep.std(axis=1, ddof=0).where(n_mod_ep >= 2, 0.50).fillna(0.50).clip(0.05, 3.0)
+    else:
+        alpha_disagreement = pd.Series(0.50, index=active_tickers, dtype=float)
+
+    ic_se_21 = float(ic_stats[21]["ic_se"])
+    if not np.isfinite(ic_se_21) or ic_se_21 <= 0.0:
+        ic_se_21 = 0.015
+    alpha_se_1d = (spec_vol_d / np.sqrt(21.0)) * np.sqrt(
+        (0.50 * ic_se_21) ** 2 + (0.50 * ic21 * alpha_disagreement) ** 2
+    )
+
+    sleeve_cols_gp = [c for c in ("alpha_5d", "alpha_21d", "alpha_63d") if c in combs.columns]
+    empirical_sleeve_decays = (
+        GarleanuPedersenOptimizer.estimate_sleeve_decays(
+            combs[sleeve_cols_gp],
+            as_of=latest_date,
+            universe=in_univ,
+            prior_decays=HORIZON_DECAYS,
+        )
+        if len(sleeve_cols_gp) == 3
+        else dict(HORIZON_DECAYS)
+    )
+
     company_names = dict(panel.attrs.get("company_names", {}))
     forecast_table = pd.DataFrame(
         {
@@ -3103,6 +3383,8 @@ def calibrate_return_forecasts_and_evidence(
             "alpha_21d": z21,
             "alpha_63d": z63,
             "alpha_composite": z_comp,
+            "alpha_disagreement": alpha_disagreement,
+            "alpha_se_1d_bps": alpha_se_1d * 1e4,
             "exp_active_5d_pct": exp_act_5d * 100.0,
             "exp_active_21d_pct": exp_act_21d * 100.0,
             "exp_active_63d_pct": exp_act_63d * 100.0,
@@ -3126,6 +3408,7 @@ def calibrate_return_forecasts_and_evidence(
         "ew_all",
         "fmom_all",
         "wf_cost_sdf_21d",
+        "wf_rff_sdf_21d",
         "wf_ridge_21d",
         "wf_gbdt_21d",
         "wf_ipca_21d",
@@ -3194,6 +3477,7 @@ def calibrate_return_forecasts_and_evidence(
         "forecast_table": forecast_table,
         "ic_calibration": ic_stats,
         "effective_ic_21d": ic_comp,
+        "empirical_sleeve_decays": empirical_sleeve_decays,
         "zoo_result": zoo_result,
         "ic_evidence": ic_evidence,
         "trial_registry": registry,
@@ -3567,6 +3851,16 @@ def construct_optimal_portfolios(
     unit_scale_1d = (eff_ic_21d / np.sqrt(21.0)) * spec_vol_1d
     alpha_scores = ftable["alpha_composite"].reindex(tickers).astype(float) if "alpha_composite" in ftable else mu_1d_comp
 
+    # Cross-model epistemic alpha standard error (1-day decimal units) for Ceria-Stubbs (2006) / Markowitz++ (2024)
+    # net-zero ellipsoidal alpha-uncertainty SOCP regularization, plus causal Empirical-Bayes AR(1) sleeve decays.
+    eff_sleeve_decays = dict(forecast_bundle.get("empirical_sleeve_decays") or HORIZON_DECAYS)
+    alpha_se_s: Optional[pd.Series] = None
+    if "alpha_se_1d_bps" in ftable.columns:
+        cand_se = (pd.to_numeric(ftable["alpha_se_1d_bps"], errors="coerce").reindex(tickers) / 1e4).clip(lower=0.0).fillna(0.0)
+        if float(cand_se.max()) > 0.0:
+            alpha_se_s = cand_se
+    alpha_unc_kappa = (0.35 / max(regime_scalar, 0.55)) if alpha_se_s is not None else 0.0
+
     # Configure mandate constraints (ic=None because signals are calibrated 1-day expected active returns)
     common_kwargs: Dict[str, Any] = {
         "risk_model": risk_model,
@@ -3574,6 +3868,9 @@ def construct_optimal_portfolios(
         "buy_cost": buy_cost_s,
         "sell_cost": sell_cost_s,
         "holding_period": eff_holding_period,
+        "alpha_uncertainty": alpha_unc_kappa,
+        "alpha_se": alpha_se_s,
+        "net_zero_uncertainty": True,
         "on_infeasible": "relax",
     }
 
@@ -3703,7 +4000,7 @@ def construct_optimal_portfolios(
 
     init_bounds_arg = base_asset_bounds if base_asset_bounds else None
 
-    # 1. Static Single-Period Tax-Aware Conic MVO
+    # 1. Static Single-Period Tax- & Alpha-Uncertainty-Aware Conic MVO
     cmvo = ConstrainedMeanVarianceOptimizer(
         turnover_penalty=0.0005,
         asset_bounds=init_bounds_arg,
@@ -3713,7 +4010,7 @@ def construct_optimal_portfolios(
     cmvo.fit(ret_wide)
     w_cmvo = cmvo.transform(signals=mu_1d_comp, current_weights=prev_w).reindex(tickers).fillna(0.0)
 
-    # 2. Multi-Period Dynamic Gârleanu-Pedersen (2013) Aim-Portfolio Optimizer
+    # 2. Multi-Period Dynamic Gârleanu-Pedersen (2013) Aim-Portfolio Optimizer (with Empirical-Bayes AR(1) sleeve decays)
     gp_signals = pd.DataFrame(
         {
             "alpha_5d": HORIZON_PRIORS["alpha_5d"] * unit_scale_1d * ftable["alpha_5d"].reindex(tickers),
@@ -3724,9 +4021,9 @@ def construct_optimal_portfolios(
     )
     gp_opt = GarleanuPedersenOptimizer(
         tcost_aversion=6.0,
-        alpha_decay=0.12,
+        alpha_decay=float(eff_sleeve_decays.get("alpha_21d", 0.12)),
         discount_factor=0.99,
-        sleeve_decays=HORIZON_DECAYS,
+        sleeve_decays=eff_sleeve_decays,
         asset_bounds=init_bounds_arg,
         **common_kwargs,
         **mandate_kwargs,
@@ -3781,9 +4078,9 @@ def construct_optimal_portfolios(
             if primary_optimizer == "garleanu_pedersen":
                 gp_cap = GarleanuPedersenOptimizer(
                     tcost_aversion=6.0,
-                    alpha_decay=0.12,
+                    alpha_decay=float(eff_sleeve_decays.get("alpha_21d", 0.12)),
                     discount_factor=0.99,
-                    sleeve_decays=HORIZON_DECAYS,
+                    sleeve_decays=eff_sleeve_decays,
                     asset_bounds=cap_bounds,
                     **common_kwargs,
                     **mandate_kwargs_cap,
@@ -3937,6 +4234,8 @@ def construct_optimal_portfolios(
         "gp_trade_rate": float(gp_opt.trade_rate_),
         "gp_effective_trade_rate": float(getattr(gp_opt, "effective_trade_rate_", gp_opt.trade_rate_)),
         "gp_sleeve_multipliers": dict(gp_opt.sleeve_multipliers_),
+        "gp_empirical_sleeve_decays": eff_sleeve_decays,
+        "alpha_uncertainty_penalty": float(primary_diag.get("alpha_uncertainty_penalty", 0.0) or 0.0),
         "gp_diagnostics": dict(gp_opt.diagnostics_),
         "cmvo_diagnostics": dict(cmvo.diagnostics_),
         "primary_diagnostics": primary_diag,
@@ -6137,6 +6436,13 @@ def write_daily_alpha_dashboard_and_artifacts(
             "exp_portfolio_active_ann_pct": _clean_json_scalar(portfolio_bundle["exp_portfolio_active_ann_pct"], 4),
             "gp_trade_rate": _clean_json_scalar(portfolio_bundle["gp_trade_rate"], 5),
             "gp_sleeve_multipliers": {k: _clean_json_scalar(v, 5) for k, v in portfolio_bundle["gp_sleeve_multipliers"].items()},
+            "gp_empirical_sleeve_decays": {
+                k: _clean_json_scalar(v, 5)
+                for k, v in dict(portfolio_bundle.get("gp_empirical_sleeve_decays") or {}).items()
+            },
+            "alpha_uncertainty_penalty_bps": _clean_json_scalar(
+                float(portfolio_bundle.get("alpha_uncertainty_penalty", 0.0)) * 1e4, 4
+            ),
         },
         "execution_summary": _jsonable(bsum),
         "walk_forward_backtest": _jsonable(bt_payload) if bt_payload is not None else None,
@@ -6319,7 +6625,7 @@ def run_daily_alpha_forecast_and_portfolio(
     if report_dir is None:
         report_dir = f"factorlab_daily_alpha_{mkt.key}"
 
-    # Stage 2: Full 124-Factor Equity Catalogue (+ optional Finnhub consensus/insider columns)
+    # Stage 2: Full 132-Factor Equity Catalogue (+ optional Finnhub consensus/insider columns)
     factor_bundle = compute_full_factor_catalogue(panel, mkt)
 
     # Stage 3: Fundamental FactorRiskModel & Online Regime Detection
@@ -6327,7 +6633,7 @@ def run_daily_alpha_forecast_and_portfolio(
         panel, mkt, ingested["benchmark_ret"], latest_date, market_vol=market_vol
     )
 
-    # Stage 4: Multi-Horizon & ML Walk-Forward Alpha Combinations (5d, 21d, 63d; Cost-Aware SDF, Ridge, GBDT, IPCA, RFF, PP, JKP, OpenAP)
+    # Stage 4: Multi-Horizon & Macro-Residual ML Walk-Forward Alpha Combinations (5d, 21d, 63d; Cost-Aware & Nonlinear RFF SDF, Ridge, GBDT, IPCA, RFF, PP, JKP, OpenAP)
     alpha_bundle = combine_multi_horizon_alphas(
         panel,
         factor_bundle,

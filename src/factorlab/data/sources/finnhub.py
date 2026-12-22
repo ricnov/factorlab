@@ -73,6 +73,8 @@ FINNHUB_PANEL_COLUMNS: Tuple[str, ...] = (
     "finnhub_insider_mspr",
     "finnhub_analyst_consensus",
     "finnhub_analyst_revision",
+    "finnhub_analyst_dispersion",
+    "finnhub_analyst_breadth",
     "finnhub_eps_surprise_pct",
 )
 
@@ -130,12 +132,34 @@ def parse_finnhub_earnings(payload: Any) -> pd.DataFrame:
     return out[cols]
 
 
+def _compute_rec_dispersion_and_breadth(
+    sb: np.ndarray,
+    b: np.ndarray,
+    h: np.ndarray,
+    s: np.ndarray,
+    ss: np.ndarray,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Return ``(total_analysts, consensus_score, rating_dispersion, bull_breadth)`` from 5-tier counts."""
+    tot = sb + b + h + s + ss
+    safe_tot = np.where(tot > 0.0, tot, 1.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        score = np.where(tot > 0.0, (2.0 * sb + b - s - 2.0 * ss) / safe_tot, np.nan)
+        e_r2 = np.where(tot > 0.0, (4.0 * sb + b + s + 4.0 * ss) / safe_tot, np.nan)
+        var_r = np.maximum(e_r2 - score * score, 0.0)
+        # Require >= 3 covering analysts so single/dual-analyst counts do not fabricate zero/binary dispersion
+        dispersion = np.where(tot >= 3.0, np.sqrt(var_r), np.nan)
+        bull_breadth = np.where(tot > 0.0, (sb + b - s - ss) / safe_tot, np.nan)
+    return tot, score, dispersion, bull_breadth
+
+
 def parse_finnhub_recommendations(payload: Any) -> pd.DataFrame:
     """
-    Parse ``/stock/recommendation`` JSON list into a monthly analyst consensus table.
+    Parse ``/stock/recommendation`` JSON list into a monthly analyst consensus & dispersion table.
 
-    Computes ``total_analysts`` and ``consensus_score`` in ``[-2.0, +2.0]``:
-    ``(2 * strong_buy + buy - sell - 2 * strong_sell) / total_analysts``.
+    Computes ``total_analysts``, ``consensus_score`` in ``[-2.0, +2.0]``,
+    ``rating_dispersion`` (cross-analyst rating standard deviation in ``[0.0, 2.0]`` when
+    ``total_analysts >= 3``, after Diether, Malloy & Scherbina 2002, *JF*), and
+    ``bull_breadth`` ``(strong_buy + buy - sell - strong_sell) / total_analysts`` in ``[-1.0, +1.0]``.
     """
     cols = [
         "period",
@@ -146,6 +170,8 @@ def parse_finnhub_recommendations(payload: Any) -> pd.DataFrame:
         "strong_sell",
         "total_analysts",
         "consensus_score",
+        "rating_dispersion",
+        "bull_breadth",
     ]
     empty = pd.DataFrame(columns=cols)
     if payload is None:
@@ -164,14 +190,12 @@ def parse_finnhub_recommendations(payload: Any) -> pd.DataFrame:
     raw = pd.DataFrame(payload)
     if "period" not in raw.columns:
         raise DataSourceError(f"Finnhub recommendation response lacks 'period' column (got {list(raw.columns)}).")
-    sb = pd.to_numeric(raw.get("strongBuy", 0), errors="coerce").fillna(0.0).astype(float)
-    b = pd.to_numeric(raw.get("buy", 0), errors="coerce").fillna(0.0).astype(float)
-    h = pd.to_numeric(raw.get("hold", 0), errors="coerce").fillna(0.0).astype(float)
-    s = pd.to_numeric(raw.get("sell", 0), errors="coerce").fillna(0.0).astype(float)
-    ss = pd.to_numeric(raw.get("strongSell", 0), errors="coerce").fillna(0.0).astype(float)
-    tot = sb + b + h + s + ss
-    with np.errstate(invalid="ignore", divide="ignore"):
-        score = np.where(tot > 0.0, (2.0 * sb + b - s - 2.0 * ss) / np.where(tot > 0.0, tot, 1.0), np.nan)
+    sb = pd.to_numeric(raw.get("strongBuy", 0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    b = pd.to_numeric(raw.get("buy", 0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    h = pd.to_numeric(raw.get("hold", 0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    s = pd.to_numeric(raw.get("sell", 0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    ss = pd.to_numeric(raw.get("strongSell", 0), errors="coerce").fillna(0.0).to_numpy(dtype=float)
+    tot, score, disp, breadth = _compute_rec_dispersion_and_breadth(sb, b, h, s, ss)
     out = pd.DataFrame(
         {
             "period": pd.to_datetime(raw["period"], errors="coerce").dt.tz_localize(None),
@@ -182,6 +206,8 @@ def parse_finnhub_recommendations(payload: Any) -> pd.DataFrame:
             "strong_sell": ss,
             "total_analysts": tot,
             "consensus_score": score,
+            "rating_dispersion": disp,
+            "bull_breadth": breadth,
         }
     )
     out = out.dropna(subset=["period"]).sort_values("period", kind="mergesort")
@@ -559,6 +585,8 @@ def finnhub_pit_panel(
     mspr_blocks: Dict[str, np.ndarray] = {}
     cons_blocks: Dict[str, np.ndarray] = {}
     rev_blocks: Dict[str, np.ndarray] = {}
+    disp_blocks: Dict[str, np.ndarray] = {}
+    breadth_blocks: Dict[str, np.ndarray] = {}
     eps_blocks: Dict[str, np.ndarray] = {}
 
     for sym in clean_tickers:
@@ -594,7 +622,7 @@ def finnhub_pit_panel(
         except Exception as exc:
             info["errors"].append(f"insider {sym}: {type(exc).__name__}: {str(exc)[:120]}")
 
-        # 2. Analyst Recommendation Trends (calendar-month revision differencing)
+        # 2. Analyst Recommendation Trends (consensus, dispersion, breadth & calendar-month revisions)
         spent = max(int(getattr(client.http, "n_requests", 0) or 0) - before_reqs, 0)
         if max_requests is not None and spent >= int(max_requests):
             info["quota_stopped"] = True
@@ -612,9 +640,38 @@ def finnhub_pit_panel(
                 if np.isfinite(arr_c).any():
                     cons_blocks[sym] = arr_c
                     info["tickers_with_recommendations"] += 1
+
+                # Derive rating_dispersion and bull_breadth on-the-fly for any legacy pit_archive or mock rows
+                has_counts = {"strong_buy", "buy", "hold", "sell", "strong_sell"}.issubset(rec.columns)
+                if has_counts:
+                    _, _, calc_d, calc_b = _compute_rec_dispersion_and_breadth(
+                        pd.to_numeric(rec["strong_buy"], errors="coerce").fillna(0.0).to_numpy(dtype=float),
+                        pd.to_numeric(rec["buy"], errors="coerce").fillna(0.0).to_numpy(dtype=float),
+                        pd.to_numeric(rec["hold"], errors="coerce").fillna(0.0).to_numpy(dtype=float),
+                        pd.to_numeric(rec["sell"], errors="coerce").fillna(0.0).to_numpy(dtype=float),
+                        pd.to_numeric(rec["strong_sell"], errors="coerce").fillna(0.0).to_numpy(dtype=float),
+                    )
+                else:
+                    calc_d = np.full(len(c_scores), np.nan, dtype=float)
+                    calc_b = np.full(len(c_scores), np.nan, dtype=float)
+                if "rating_dispersion" in rec.columns:
+                    raw_d = pd.to_numeric(rec["rating_dispersion"], errors="coerce").to_numpy(dtype=float)
+                    d_scores = np.where(np.isfinite(raw_d), raw_d, calc_d)
+                else:
+                    d_scores = calc_d
+                if "bull_breadth" in rec.columns:
+                    raw_b = pd.to_numeric(rec["bull_breadth"], errors="coerce").to_numpy(dtype=float)
+                    b_scores = np.where(np.isfinite(raw_b), raw_b, calc_b)
+                else:
+                    b_scores = calc_b
+
+                arr_d = _step_series_on_sessions(sess, avail_rec, d_scores, max_stale_bdays=90)
+                if np.isfinite(arr_d).any():
+                    disp_blocks[sym] = arr_d
+
+                rec_ym = (rec_per.year * 12 + rec_per.month).to_numpy(dtype=int)
                 if len(c_scores) >= 2:
                     # Strictly 1-to-3 calendar-month revision (NaN if nearest prior snapshot is > 3 calendar months old)
-                    rec_ym = (rec_per.year * 12 + rec_per.month).to_numpy(dtype=int)
                     ym_to_score = {
                         int(ym_k): float(sc_k)
                         for ym_k, sc_k in zip(rec_ym, c_scores)
@@ -632,6 +689,28 @@ def finnhub_pit_panel(
                     arr_r = _step_series_on_sessions(sess, avail_rec, rev, max_stale_bdays=90)
                     if np.isfinite(arr_r).any():
                         rev_blocks[sym] = arr_r
+
+                # Net bullish analyst breadth & 3-month breadth acceleration: 0.5 * bull_breadth + 0.5 * Delta_{1..3m}(bull_breadth)
+                if np.isfinite(b_scores).any():
+                    ym_to_b = {
+                        int(ym_k): float(bk)
+                        for ym_k, bk in zip(rec_ym, b_scores)
+                        if np.isfinite(bk)
+                    }
+                    b_sig = np.full(len(b_scores), np.nan, dtype=float)
+                    for i_b, (ym_cur, b_cur) in enumerate(zip(rec_ym, b_scores)):
+                        if not np.isfinite(b_cur):
+                            continue
+                        b_delta = 0.0
+                        for lag_m in (3, 2, 1):
+                            prev_b = ym_to_b.get(int(ym_cur) - lag_m)
+                            if prev_b is not None:
+                                b_delta = float(b_cur) - prev_b
+                                break
+                        b_sig[i_b] = 0.5 * float(b_cur) + 0.5 * b_delta
+                    arr_b = _step_series_on_sessions(sess, avail_rec, b_sig, max_stale_bdays=90)
+                    if np.isfinite(arr_b).any():
+                        breadth_blocks[sym] = arr_b
         except DataQuotaError as exc:
             info["quota_stopped"] = True
             info["errors"].append(f"recommendation {sym}: {exc}")
@@ -686,6 +765,8 @@ def finnhub_pit_panel(
     mat_mspr = np.full((n_dates, n_tickers), np.nan, dtype=float)
     mat_cons = np.full((n_dates, n_tickers), np.nan, dtype=float)
     mat_rev = np.full((n_dates, n_tickers), np.nan, dtype=float)
+    mat_disp = np.full((n_dates, n_tickers), np.nan, dtype=float)
+    mat_breadth = np.full((n_dates, n_tickers), np.nan, dtype=float)
     mat_eps = np.full((n_dates, n_tickers), np.nan, dtype=float)
     for sym, arr in mspr_blocks.items():
         mat_mspr[:, t_pos[sym]] = arr
@@ -693,6 +774,10 @@ def finnhub_pit_panel(
         mat_cons[:, t_pos[sym]] = arr
     for sym, arr in rev_blocks.items():
         mat_rev[:, t_pos[sym]] = arr
+    for sym, arr in disp_blocks.items():
+        mat_disp[:, t_pos[sym]] = arr
+    for sym, arr in breadth_blocks.items():
+        mat_breadth[:, t_pos[sym]] = arr
     for sym, arr in eps_blocks.items():
         mat_eps[:, t_pos[sym]] = arr
 
@@ -701,6 +786,8 @@ def finnhub_pit_panel(
             "finnhub_insider_mspr": mat_mspr.reshape(-1),
             "finnhub_analyst_consensus": mat_cons.reshape(-1),
             "finnhub_analyst_revision": mat_rev.reshape(-1),
+            "finnhub_analyst_dispersion": mat_disp.reshape(-1),
+            "finnhub_analyst_breadth": mat_breadth.reshape(-1),
             "finnhub_eps_surprise_pct": mat_eps.reshape(-1),
         },
         index=full_idx,

@@ -22,7 +22,7 @@ from factorlab.factors.library.equity import EQUITY_FACTORS, SEC_PANEL_COLUMNS, 
 from factorlab.research.factor_zoo import VERDICTS
 
 EXAMPLE_FILE = Path(__file__).resolve().parents[1] / "examples" / "equity_factor_zoo_real_prices.py"
-OFFLINE = ["--offline", "--n-dates", "760", "--n-assets", "60", "--seed", "2", "--n-boot", "7600"]
+OFFLINE = ["--offline", "--n-dates", "760", "--n-assets", "60", "--seed", "2", "--n-boot", "8200"]
 
 
 @pytest.fixture(scope="module")
@@ -50,14 +50,14 @@ def test_every_candidate_is_traded_logged_and_judged(example, run):
     table = run["table"]
     names = list(EQUITY_FACTORS) + list(example.COMBINATIONS)
     n_expected = len(names)
-    assert set(table.index) == set(names) and len(table) == n_expected and n_expected == 131
+    assert set(table.index) == set(names) and len(table) == n_expected and n_expected == 140
     assert set(table["verdict"]) <= set(VERDICTS)
     assert (table.loc[list(example.COMBINATIONS), "origin"] == "new").all()
     assert (table.loc[list(example.COMBINATIONS), "holding_bars"] == example.COMBINATION_HOLDING).all()
     assert table.loc["short_term_reversal", "holding_bars"] == 5 and table.loc["size", "sign"] == -1
     assert table.loc["principal_industry_momentum", "weighting"] == "rank"
     settings = run["settings"]
-    assert settings["n_trials_registry"] == n_expected and settings["n_boot"] == 7600 and settings["q_floor"] < 0.10
+    assert settings["n_trials_registry"] == n_expected and settings["n_boot"] == 8200 and settings["q_floor"] < 0.10
     assert len(run["result"].registry) == n_expected
     assert table[["ann_gross", "ann_net", "net_sharpe", "ann_turnover", "q_bhy", "p_romano_wolf"]].notna().all().all()
     assert (table["ann_net"] < table["ann_gross"]).all()                 # everything pays to trade
@@ -75,6 +75,7 @@ def test_the_planted_effect_is_found_and_noise_is_not(example, run):
     # combinations fitted on the past find it too; the principal portfolios of industries have nothing to find
     assert table.loc["combo_ridge", "net_sharpe"] > 1.0 and table.loc["combo_post2005_survivors", "net_sharpe"] > 1.0
     assert table.loc["combo_cost_aware_sdf", "net_sharpe"] > 1.0
+    assert table.loc["combo_nonlinear_rff_sdf", "net_sharpe"] > 0.5
     assert table.loc["principal_industry_momentum", "verdict"] in VERDICTS[2:]
     weights = run["details"]["ridge_weights"]
     assert len(weights) > 5 and weights.iloc[-1][planted].sum() > 0
@@ -89,7 +90,17 @@ def test_report_and_saved_file(example, run):
         assert text in printed
     with open(run["saved"], "rb") as handle:
         saved = pickle.load(handle)
-    assert set(saved) >= {"table", "by_period", "settings", "net_returns", "gross_returns", "ridge_weights", "costs"}
+    assert set(saved) >= {
+        "table",
+        "by_period",
+        "settings",
+        "net_returns",
+        "gross_returns",
+        "ridge_weights",
+        "cost_sdf_weights",
+        "rff_sdf_weights",
+        "costs",
+    }
     assert saved["net_returns"].shape == (run["settings"]["n_dates"], n_expected)
     pd.testing.assert_frame_equal(saved["table"], run["table"])
     assert any(run["registry_dir"].iterdir())                            # the trials are on disk for the next study

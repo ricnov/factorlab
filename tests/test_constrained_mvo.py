@@ -435,3 +435,97 @@ def test_argument_validation(s):
         CMV(risk_model=s.model, groups={"A0000": "x"}, group_bounds={"x": 0.1}).fit(s.window).transform(s.alpha, None)
     with pytest.raises(RuntimeError, match="fitted"):
         CMV(risk_model=s.model).transform(s.alpha, None)
+    with pytest.raises(ValueError, match="alpha_uncertainty"):
+        CMV(risk_model=s.model, alpha_uncertainty=-0.1)
+
+
+def test_ceria_stubbs_net_zero_alpha_uncertainty_socp_and_empirical_sleeve_decays():
+    from factorlab.portfolio.optimization import GarleanuPedersenOptimizer
+
+    dates = pd.bdate_range("2024-01-02", periods=160)
+    assets = ["CERTAIN_WIN", "NOISY_WIN", "LOSE_1", "LOSE_2"]
+    rng = np.random.default_rng(7)
+    # Identical diagonal covariance across all 4 assets so any weight difference between CERTAIN_WIN and NOISY_WIN
+    # comes purely from epistemic alpha_se inside the Ceria-Stubbs net-zero ellipsoidal SOCP cone.
+    rets = pd.DataFrame(rng.normal(0.0, 0.012, size=(len(dates), 4)), index=dates, columns=assets)
+    # Override sample covariance symmetry by constructing orthogonal zero-corr equal-vol columns on window
+    q_orth, _ = np.linalg.qr(rng.normal(size=(len(dates), 4)))
+    rets = pd.DataFrame(q_orth * (0.012 * np.sqrt(len(dates))), index=dates, columns=assets)
+
+    mu = pd.Series({"CERTAIN_WIN": 0.0010, "NOISY_WIN": 0.0010, "LOSE_1": -0.0005, "LOSE_2": -0.0005})
+    alpha_se = pd.Series({"CERTAIN_WIN": 0.0001, "NOISY_WIN": 0.0009, "LOSE_1": 0.0003, "LOSE_2": 0.0003})
+    bench = pd.Series(0.25, index=assets)
+
+    opt_nom = ConstrainedMeanVarianceOptimizer(
+        risk_aversion=2.0,
+        benchmark=bench,
+        min_weight=0.0,
+        max_weight=0.60,
+        fully_invested=True,
+        ic=None,
+        alpha_uncertainty=0.0,
+    ).fit(rets)
+    w_nom = opt_nom.transform(mu, None)
+    assert w_nom["CERTAIN_WIN"] == pytest.approx(w_nom["NOISY_WIN"], abs=1e-5)
+
+    kappa = 1.25
+    opt_rob = ConstrainedMeanVarianceOptimizer(
+        risk_aversion=2.0,
+        benchmark=bench,
+        min_weight=0.0,
+        max_weight=0.60,
+        fully_invested=True,
+        ic=None,
+        alpha_uncertainty=kappa,
+        alpha_se=alpha_se,
+        net_zero_uncertainty=True,
+    ).fit(rets)
+    w_rob = opt_rob.transform(mu, None)
+    assert w_rob["CERTAIN_WIN"] > w_rob["NOISY_WIN"] + 0.05
+
+    # Exact KKT Ceria-Stubbs penalty verification: kappa * ||se * (x - (se^2' x / sum(se^2)))||_2
+    x_act = (w_rob - bench).to_numpy(dtype=float)
+    se_v = alpha_se.reindex(assets).to_numpy(dtype=float)
+    se2 = se_v * se_v
+    expected_pen = kappa * float(np.linalg.norm(se_v * (x_act - float((se2 @ x_act) / se2.sum())), ord=2))
+    assert opt_rob.diagnostics_["alpha_uncertainty_penalty"] == pytest.approx(expected_pen, rel=1e-6, abs=1e-9)
+
+    # Zero-alpha solve sits at benchmark -> net-zero active penalty is identically 0.0
+    w_bench = opt_rob.transform(pd.Series(0.0, index=assets), None)
+    assert np.allclose(w_bench.to_numpy(), bench.to_numpy(), atol=1e-5)
+    assert opt_rob.diagnostics_["alpha_uncertainty_penalty"] == pytest.approx(0.0, abs=1e-8)
+
+    # GarleanuPedersenOptimizer inherits Ceria-Stubbs SOCP on its aim portfolio AND estimates causal AR(1) sleeve decays
+    idx_mi = pd.MultiIndex.from_product([dates, [f"A{i}" for i in range(12)]], names=["date", "ticker"])
+    ar_fast = np.zeros((len(dates), 12))
+    ar_slow = np.zeros((len(dates), 12))
+    for t in range(1, len(dates)):
+        ar_fast[t] = 0.55 * ar_fast[t - 1] + rng.normal(0.0, 1.0, 12)
+        ar_slow[t] = 0.97 * ar_slow[t - 1] + rng.normal(0.0, 0.25, 12)
+    sleeve_df = pd.DataFrame({"fast": ar_fast.ravel(), "slow": ar_slow.ravel()}, index=idx_mi)
+    cut = dates[120]
+    decays_cut = GarleanuPedersenOptimizer.estimate_sleeve_decays(
+        sleeve_df, as_of=cut, prior_decays={"fast": 0.30, "slow": 0.05}, prior_weight=5.0
+    )
+    sleeve_mut = sleeve_df.copy()
+    sleeve_mut.loc[idx_mi.get_level_values(0) > cut, "slow"] = rng.normal(0.0, 10.0, int((idx_mi.get_level_values(0) > cut).sum()))
+    decays_mut = GarleanuPedersenOptimizer.estimate_sleeve_decays(
+        sleeve_mut, as_of=cut, prior_decays={"fast": 0.30, "slow": 0.05}, prior_weight=5.0
+    )
+    assert decays_cut == decays_mut
+    assert decays_cut["fast"] > decays_cut["slow"] + 0.15
+
+    gp_rob = GarleanuPedersenOptimizer(
+        risk_aversion=2.0,
+        tcost_aversion=4.0,
+        benchmark=bench,
+        min_weight=0.0,
+        max_weight=0.60,
+        ic=None,
+        alpha_uncertainty=kappa,
+        alpha_se=alpha_se,
+    ).fit(rets)
+    w_gp = gp_rob.transform(mu, current_weights=bench)
+    assert w_gp["CERTAIN_WIN"] > w_gp["NOISY_WIN"] + 0.02
+    assert gp_rob.diagnostics_["alpha_uncertainty_penalty"] > 0.0
+

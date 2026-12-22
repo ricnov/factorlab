@@ -396,3 +396,68 @@ def test_parse_finnhub_earnings_preserves_sign_on_negative_and_zero_estimates():
     assert float(df.loc[2, "surprise"]) == pytest.approx(0.10)
     assert float(df.loc[2, "surprise_pct"]) == pytest.approx(200.0)
 
+
+def test_finnhub_analyst_dispersion_and_breadth_formulas_and_legacy_archive_backcompat(tmp_path):
+    sessions = pd.bdate_range("2025-01-02", "2025-07-15")
+    ins_url = "https://finnhub.io/api/v1/stock/insider-sentiment?symbol=MSFT&from=2024-01-01&to=2025-07-15"
+    rec_url = "https://finnhub.io/api/v1/stock/recommendation?symbol=MSFT"
+    earn_url = "https://finnhub.io/api/v1/stock/earnings?symbol=MSFT&limit=20"
+
+    routes = {
+        ins_url: json.dumps({"data": []}).encode("utf-8"),
+        rec_url: json.dumps(
+            [
+                # Jan: 2 analysts only (<3) -> dispersion must be NaN, bull_breadth = (1 + 1 - 0 - 0)/2 = 1.0
+                {"period": "2025-01-01", "strongBuy": 1, "buy": 1, "hold": 0, "sell": 0, "strongSell": 0},
+                # Feb: 4 analysts polarized (2 strongBuy=+2, 2 strongSell=-2) -> mean=0.0, var=4.0, dispersion=2.0, breadth=0.0
+                {"period": "2025-02-01", "strongBuy": 2, "buy": 0, "hold": 0, "sell": 0, "strongSell": 2},
+                # Mar: 4 analysts unanimous buy (+1) -> mean=1.0, var=0.0, dispersion=0.0, breadth=1.0
+                {"period": "2025-03-01", "strongBuy": 0, "buy": 4, "hold": 0, "sell": 0, "strongSell": 0},
+            ]
+        ).encode("utf-8"),
+        earn_url: json.dumps([]).encode("utf-8"),
+    }
+    client = FinnhubClient(api_key="k", cache_dir=tmp_path, http=make_http(routes))
+
+    # Pre-seed a legacy 4-column recommendation pit_archive CSV lacking rating_dispersion / bull_breadth
+    legacy_dir = tmp_path / "pit_archive" / "recommendations"
+    legacy_dir.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(
+        [
+            {
+                "period": "2024-12-01",
+                "strong_buy": 3,
+                "buy": 0,
+                "hold": 0,
+                "sell": 0,
+                "strong_sell": 1,
+                "total_analysts": 4,
+                "consensus_score": 1.0,
+                "observed_date": "2025-01-05",
+            }
+        ]
+    ).to_csv(legacy_dir / "MSFT.csv", index=False)
+
+    panel_df, _ = finnhub_pit_panel(client, ["MSFT"], sessions, recommendation_lag_bdays=3)
+    assert len(FINNHUB_PANEL_COLUMNS) == 6
+    msft = panel_df.xs("MSFT", level="ticker")
+
+    # Legacy Dec 2024 row (3 strongBuy=+2, 1 strongSell=-2 -> mean=1.0, E[r^2]=(12+4)/4=4.0 -> sd=sqrt(3)) derived on the fly!
+    assert msft.loc["2025-01-07", "finnhub_analyst_dispersion"] == pytest.approx(np.sqrt(3.0))
+    # Jan 2025 row has only 2 analysts -> dispersion becomes NaN once Jan publishes (2025-02-05) if not ffilled?
+    # Note: raw Jan row has NaN dispersion; ffill(limit=90) carries last known valid dispersion unless absent.
+    parsed = parse_finnhub_recommendations(json.loads(routes[rec_url].decode("utf-8")))
+    assert np.isnan(parsed.loc[0, "rating_dispersion"])
+    assert float(parsed.loc[1, "rating_dispersion"]) == pytest.approx(2.0)
+    assert float(parsed.loc[2, "rating_dispersion"]) == pytest.approx(0.0)
+
+    # Feb 2025 publishes MonthEnd(2025-02-28) + 3 BDays = 2025-03-05 -> dispersion = 2.0,
+    # breadth = 0.5*0.0 + 0.5*(Feb 0.0 - Dec 0.5) = -0.25
+    assert msft.loc["2025-03-05", "finnhub_analyst_dispersion"] == pytest.approx(2.0)
+    assert msft.loc["2025-03-05", "finnhub_analyst_breadth"] == pytest.approx(-0.25)
+    # Mar 2025 publishes MonthEnd(2025-03-31) + 3 BDays = 2025-04-03 -> dispersion = 0.0,
+    # breadth = 0.5*1.0 + 0.5*(Mar 1.0 - Dec 0.5) = 0.75
+    assert msft.loc["2025-04-03", "finnhub_analyst_dispersion"] == pytest.approx(0.0)
+    assert msft.loc["2025-04-03", "finnhub_analyst_breadth"] == pytest.approx(0.75)
+
+

@@ -1204,3 +1204,99 @@ def self_funded_growth_efficiency(v: PanelView) -> np.ndarray:
     ok = (~v.financial) & np.isfinite(z_sg) & np.isfinite(z_ag) & np.isfinite(z_cf)
     return np.where(ok, 0.5 * (z_sg - z_ag) + 0.5 * z_cf, np.nan)
 
+
+def inventory_productivity(v: PanelView) -> np.ndarray:
+    """
+    One-year log growth in inventory turnover ``Delta log(COGS / Inventory)`` (falling back to
+    ``Revenue / Inventory`` when ``cost_of_revenue`` is absent; financial companies excluded) (Alan, Gao and
+    Gaur 2014, *Management Science*, "Does Inventory Productivity Predict Future Stock Returns?"). Rising
+    inventory turnover reflects accelerating end-demand sell-through and lean supply-chain execution ahead of
+    consensus earnings revisions (``sign = +1``).
+    """
+    inv = np.where((~v.financial) & (v.wide("inventory") > 0.0), v.wide("inventory"), np.nan)
+    cogs = v.optional("cost_of_revenue")
+    rev = v.wide("revenue")
+    has_cogs = np.isfinite(cogs) & (cogs > 0.0)
+    flow = np.where(has_cogs, cogs, np.where(rev > 0.0, rev, np.nan))
+    turn = ratio(flow, inv)
+    turn_lag = lagged(turn, YEAR)
+    ok = (~v.financial) & np.isfinite(turn) & (turn > 0.0) & np.isfinite(turn_lag) & (turn_lag > 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(ok, np.clip(np.log(ratio(turn, turn_lag)), -2.5, 2.5), np.nan)
+
+
+def gross_margin_growth(v: PanelView) -> np.ndarray:
+    """
+    One-year change in gross profit margin ``(GP_t / Sales_t) - (GP_{t-252} / Sales_{t-252})`` (Abarbanell and
+    Bushee 1997, *TAR*; Piotroski 2000, *JAR*; Novy-Marx 2013, *JFE*). Isolates pure unit pricing-power
+    expansion independent of asset-scale growth (``sign = +1``; financial companies excluded).
+    """
+    sales = np.where((~v.financial) & (v.wide("revenue") > 0.0), v.wide("revenue"), np.nan)
+    gm = np.where(v.financial, np.nan, np.clip(ratio(_gross_profit(v), sales), -1.0, 1.0))
+    gm_lag = lagged(gm, YEAR)
+    ok = (~v.financial) & np.isfinite(gm) & np.isfinite(gm_lag)
+    return np.where(ok, np.clip(gm - gm_lag, -1.0, 1.0), np.nan)
+
+
+def retained_earnings_to_market(v: PanelView) -> np.ndarray:
+    """
+    Retained earnings-to-market ratio ``RE_t / ME_t`` (Ball, Gerakos, Linnainmaa and Nikolaev 2020, *JFE*,
+    "Earnings, retained earnings, and book-to-market in the cross section of expected returns"). Book-to-market
+    predicts stock returns through accumulated *earned* undistributed profits rather than contributed
+    share-issuance capital. Uses reported balance-sheet ``retained_earnings / mkt_cap`` directly wherever
+    ``retained_earnings`` is present (SEC XBRL ``RetainedEarningsAccumulatedDeficit`` and Yahoo balance-sheet
+    ``Retained Earnings``), falling back to trailing 3-year cumulative retained income minus net external share
+    issuance over ``mkt_cap`` when balance-sheet ``retained_earnings`` is absent (``sign = +1``).
+    """
+    me = np.where(v.cap > 0.0, v.cap, np.nan)
+    re_col = v.optional("retained_earnings")
+    ni = v.wide("net_income")
+    be = v.wide("book_equity")
+    div_paid = np.maximum(_zero(v.optional("dividends_paid")), 0.0)
+    stk_iss = v.optional("stock_issued")
+    buybacks = v.optional("buybacks")
+
+    retained_1y = ni - div_paid
+    be_lag = lagged(be, YEAR)
+    cs_iss_1y = np.where(
+        np.isfinite(be) & np.isfinite(be_lag) & np.isfinite(retained_1y),
+        np.maximum((be - be_lag) - retained_1y, 0.0),
+        0.0,
+    )
+    has_cf_iss = _any_known(stk_iss, buybacks)
+    net_iss_1y = np.where(has_cf_iss, _zero(stk_iss) - _zero(buybacks), cs_iss_1y)
+    flow_1y = retained_1y - net_iss_1y
+
+    cum_num = np.zeros(v.shape, dtype=float)
+    cum_cnt = np.zeros(v.shape, dtype=float)
+    for k_yr in range(3):
+        fk = lagged(flow_1y, k_yr * YEAR)
+        fin_k = np.isfinite(fk)
+        cum_num += np.where(fin_k, fk, 0.0)
+        cum_cnt += np.where(fin_k, 1.0, 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cum_flow_3y = np.where(cum_cnt > 0.0, cum_num * (3.0 / np.maximum(cum_cnt, 1.0)), np.nan)
+        proxy_re = np.where(np.isfinite(be) & np.isfinite(cum_flow_3y), 0.35 * be + cum_flow_3y, cum_flow_3y)
+
+    eff_re = np.where(np.isfinite(re_col), re_col, proxy_re)
+    ok = np.isfinite(eff_re) & np.isfinite(me)
+    return np.where(ok, np.clip(ratio(eff_re, me), -5.0, 10.0), np.nan)
+
+
+def elastic_inventory_momentum(v: PanelView) -> np.ndarray:
+    """
+    NEW (factorlab). Demand-pulled inventory velocity confirmed by gross-margin expansion (financial companies
+    excluded): ``0.5 * (z_inv + z_gm) + 0.5 * (min(max(z_inv, 0), max(z_gm, 0)) - min(max(-z_inv, 0),
+    max(-z_gm, 0)))``, where ``z_inv`` and ``z_gm`` are cross-sectional z-scores of ``inventory_productivity``
+    and ``gross_margin_growth``. Hypothesis (after Alan, Gao and Gaur 2014 and Abarbanell and Bushee 1997):
+    separates genuine customer demand pull (inventory turns faster *while* margins expand) from distressed
+    clearance markdowns (inventory liquidated by sacrificing margins; ``sign = +1``).
+    """
+    z_inv = cs_zscore(inventory_productivity(v), v.member)
+    z_gm = cs_zscore(gross_margin_growth(v), v.member)
+    ok = (~v.financial) & np.isfinite(z_inv) & np.isfinite(z_gm)
+    pos = np.minimum(np.maximum(z_inv, 0.0), np.maximum(z_gm, 0.0))
+    neg = np.minimum(np.maximum(-z_inv, 0.0), np.maximum(-z_gm, 0.0))
+    return np.where(ok, 0.5 * (z_inv + z_gm) + 0.5 * (pos - neg), np.nan)
+
+

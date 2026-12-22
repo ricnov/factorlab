@@ -501,3 +501,95 @@ def test_cost_aware_sdf_late_warmup_factor_and_holiday_carry():
     assert float(w_hol_carry["const_slow"].abs().iloc[-1]) >= float(w_no_carry["const_slow"].abs().iloc[-1])
 
 
+def test_nonlinear_rff_sdf_combination_captures_xor_interaction_cost_shrinkage_and_causality():
+    from factorlab.research.factor_combination import nonlinear_rff_sdf_combination
+    from factorlab.research import cross_sectional_ic
+
+    rng = np.random.default_rng(123)
+    n_dates, n_assets = 260, 40
+    dates = pd.bdate_range("2022-01-03", periods=n_dates)
+    tickers = [f"S{i:02d}" for i in range(n_assets)]
+    idx = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
+
+    # Plant pure nonlinear interaction: next-day return follows +f1 * f2 (marginal linear slope on f1 and f2 is ~0)
+    f1 = rng.uniform(-1.0, 1.0, size=(n_dates, n_assets))
+    f2 = rng.uniform(-1.0, 1.0, size=(n_dates, n_assets))
+    # Persist signals across 5-day blocks so realistic cost penalty perceives tradable persistence
+    for d in range(1, n_dates):
+        if d % 5 != 0:
+            f1[d] = 0.85 * f1[d - 1] + 0.15 * f1[d]
+            f2[d] = 0.85 * f2[d - 1] + 0.15 * f2[d]
+    f1 = f1 - f1.mean(axis=1, keepdims=True)
+    f2 = f2 - f2.mean(axis=1, keepdims=True)
+
+    r = rng.normal(0.0, 0.008, size=(n_dates, n_assets))
+    for d in range(n_dates - 1):
+        inter = np.sign(f1[d]) * np.sign(f2[d])
+        r[d + 1] += 0.012 * (inter - inter.mean())
+
+    factors = pd.DataFrame({"f1": f1.ravel(), "f2": f2.ravel()}, index=idx)
+    returns = pd.Series(r.ravel(), index=idx, name="ret")
+
+    lin_scores = walk_forward_combination(
+        factors, returns, horizon=1, lag=0, min_train=80, refit_every=10, ridge=0.5, embargo=1
+    )
+    rff_low_cost, w_low = nonlinear_rff_sdf_combination(
+        factors,
+        returns,
+        horizon=1,
+        lag=0,
+        min_train=80,
+        refit_every=10,
+        n_rff=48,
+        gamma=(1.0, 2.5, 4.0),
+        ridge=0.5,
+        cost_bps=2.0,
+        cost_aversion=0.2,
+        embargo=1,
+        return_weights=True,
+    )
+    _, w_high = nonlinear_rff_sdf_combination(
+        factors,
+        returns,
+        horizon=1,
+        lag=0,
+        min_train=80,
+        refit_every=10,
+        n_rff=48,
+        gamma=(1.0, 2.5, 4.0),
+        ridge=0.5,
+        cost_bps=45.0,
+        cost_aversion=3.0,
+        embargo=1,
+        return_weights=True,
+    )
+
+    fwd_1 = returns.groupby(level=1).shift(-1)
+    oos_mask = idx.get_level_values(0) >= dates[100]
+    ic_rff = float(cross_sectional_ic(rff_low_cost[oos_mask], fwd_1[oos_mask], min_names=10).iloc[:, 0].mean())
+    ic_lin = float(cross_sectional_ic(lin_scores[oos_mask], fwd_1[oos_mask], min_names=10).iloc[:, 0].mean())
+    assert ic_rff > 0.15 and ic_rff > ic_lin + 0.12
+    assert np.linalg.norm(w_high.iloc[-1].to_numpy()) < np.linalg.norm(w_low.iloc[-1].to_numpy())
+
+    # Strict causality: corrupting future returns after bar 180 leaves scores on bars <= 180 bitwise identical
+    ret_corrupt = returns.copy()
+    ret_corrupt.loc[idx.get_level_values(0) > dates[180]] = -0.25
+    rff_corrupt = nonlinear_rff_sdf_combination(
+        factors,
+        ret_corrupt,
+        horizon=1,
+        lag=0,
+        min_train=80,
+        refit_every=10,
+        n_rff=48,
+        gamma=(1.0, 2.5, 4.0),
+        ridge=0.5,
+        cost_bps=2.0,
+        cost_aversion=0.2,
+        embargo=1,
+    )
+    past_mask = idx.get_level_values(0) <= dates[180]
+    pd.testing.assert_series_equal(rff_low_cost[past_mask], rff_corrupt[past_mask])
+
+
+

@@ -168,6 +168,13 @@ def _specs() -> Dict[str, EquityFactorSpec]:
         s("tail_risk_beta", p.tail_risk_beta, "risk", "published", +1, "slow", (), "Kelly and Jiang (2014)"),
         s("abdi_ranaldo_spread", p.abdi_ranaldo_spread, "volume", "published", +1, "slow", ("high", "low"),
           "Abdi and Ranaldo (2017)"),
+        # ---- prices and volumes, published (wave 5)
+        s("overnight_intraday_vol_ratio", p.overnight_intraday_vol_ratio, "risk", "published", +1, "slow",
+          ("open", "high", "low"), "Bogousslavsky (2021); Hendershott, Livdan and Rosch (2020)"),
+        s("abnormal_intraday_persistence", p.abnormal_intraday_persistence, "momentum", "published", +1, "medium",
+          _OHLC, "Lou, Polk and Skouras (2019)"),
+        s("downside_tail_corr", p.downside_tail_corr, "risk", "published", +1, "slow", (),
+          "Ang and Chen (2002); Hong, Tu and Zhou (2007)"),
         # ---- financial statements, published
         s("gross_profitability", f.gross_profitability, "profitability", "published", +1, "slow", ("revenue", "total_assets"),
           "Novy-Marx (2013)"),
@@ -243,6 +250,13 @@ def _specs() -> Dict[str, EquityFactorSpec]:
           ("long_term_debt",), "Lyandres, Sun and Zhang (2008)"),
         s("working_capital_accruals", f.working_capital_accruals, "accruals", "published", -1, "slow",
           ("total_assets",), "Sloan (1996); Richardson, Sloan, Soliman and Tuna (2005)"),
+        # ---- financial statements, published (wave 5)
+        s("inventory_productivity", f.inventory_productivity, "profitability", "published", +1, "slow",
+          ("revenue", "inventory"), "Alan, Gao and Gaur (2014)"),
+        s("gross_margin_growth", f.gross_margin_growth, "profitability", "published", +1, "slow",
+          ("revenue", "total_assets"), "Abarbanell and Bushee (1997); Piotroski (2000)"),
+        s("retained_earnings_to_market", f.retained_earnings_to_market, "value", "published", +1, "slow",
+          ("book_equity", "net_income", "mkt_cap"), "Ball, Gerakos, Linnainmaa and Nikolaev (2020)"),
         # ---- dated events, published
         s("earnings_announcement_return", e.earnings_announcement_return, "earnings", "published", +1, "medium", _ANN,
           "Brandt, Kishore, Santa-Clara and Venkatachalam (2008)"),
@@ -315,6 +329,11 @@ def _specs() -> Dict[str, EquityFactorSpec]:
           ("revenue", "total_assets", "operating_cash_flow"), "factorlab (2026), after Cooper, Gulen and Schill (2008)"),
         s("post_earnings_conviction_drift", e.post_earnings_conviction_drift, "earnings", "new", +1, "medium",
           ("earnings_announcement", "open", "dollar_volume"), "factorlab (2026), after Brandt et al. (2008)"),
+        # ---- new in factorlab (wave 5)
+        s("liquidity_confirmed_breakout", p.liquidity_confirmed_breakout, "momentum", "new", +1, "medium",
+          ("dollar_volume", "high", "low"), "factorlab (2026), after Bhootra and Hur (2013) and Abdi and Ranaldo (2017)"),
+        s("elastic_inventory_momentum", f.elastic_inventory_momentum, "profitability", "new", +1, "slow",
+          ("revenue", "inventory"), "factorlab (2026), after Alan, Gao and Gaur (2014)"),
     ]
     return {item.name: item for item in items}
 
