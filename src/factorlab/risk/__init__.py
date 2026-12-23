@@ -14,6 +14,7 @@ from factorlab.risk.evaluation import (
 )
 from factorlab.risk.groups import fold_thin_groups
 from factorlab.risk.simulation import simulate_factor_panel
+from factorlab.risk.structure import STYLE_PRIORITY, FactorStructure, size_factor_structure, style_stability
 from factorlab.risk.volatility import (
     GarchParameters,
     GarchVolatility,
@@ -36,6 +37,10 @@ __all__ = [
     "bias_statistic",
     "qlike",
     "fold_thin_groups",
+    "size_factor_structure",
+    "FactorStructure",
+    "style_stability",
+    "STYLE_PRIORITY",
     "simulate_factor_panel",
     "GarchVolatility",
     "GarchParameters",
