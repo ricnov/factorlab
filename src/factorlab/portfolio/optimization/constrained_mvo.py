@@ -157,6 +157,10 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         buy_cost: Any = None,
         sell_cost: Any = None,
         holding_period: int = 1,
+        asset_bounds: Optional[Mapping[Any, Bounds]] = None,
+        alpha_uncertainty: float = 0.0,
+        alpha_se: Any = None,
+        net_zero_uncertainty: bool = True,
         **kwargs: Any,
     ):
         if not _HAS_CVXPY:  # pragma: no cover
@@ -167,6 +171,8 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                             ("max_active_weight", max_active_weight), ("max_turnover", max_turnover)):
             if value is not None and not float(value) > 0.0:
                 raise ValueError(f"{name} must be > 0 when given.")
+        if not np.isfinite(float(alpha_uncertainty)) or float(alpha_uncertainty) < 0.0:
+            raise ValueError("alpha_uncertainty must be finite and >= 0.")
         if int(holding_period) < 1:
             raise ValueError("holding_period must be >= 1.")
         if benchmark is None and (tracking_error is not None or max_active_weight is not None):
@@ -219,6 +225,10 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         self.buy_cost = buy_cost
         self.sell_cost = sell_cost
         self.holding_period = int(holding_period)
+        self.asset_bounds = {str(k): _as_bounds(v, f"asset_bounds[{k!r}]") for k, v in (asset_bounds or {}).items()}
+        self.alpha_uncertainty = float(alpha_uncertainty)
+        self.alpha_se = alpha_se
+        self.net_zero_uncertainty = bool(net_zero_uncertainty)
         self.diagnostics_: Dict[str, Any] = {}
         self._date_cache: Dict[str, Tuple[Any, pd.Index]] = {}
 
@@ -228,9 +238,43 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         clone = self.__class__.__new__(self.__class__)
         memo[id(self)] = clone
         for key, value in self.__dict__.items():
-            setattr(clone, key, value if key in (*_SHARED_INPUTS, "buy_cost", "sell_cost") else copy.deepcopy(value, memo))
+            setattr(clone, key, value if key in (*_SHARED_INPUTS, "buy_cost", "sell_cost", "alpha_se") else copy.deepcopy(value, memo))
         clone._date_cache = {}
         return clone
+
+    def _asset_bound_vectors(
+        self,
+        assets: Sequence[Any],
+        lb: Optional[float] = None,
+        ub: Optional[float] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        n = len(assets)
+        if lb is None or ub is None:
+            lb_eff, ub_eff = self._effective_bounds(n)
+            lb = lb_eff if lb is None else lb
+            ub = ub_eff if ub is None else ub
+        lb_vec = np.full(n, float(lb), dtype=float)
+        ub_vec = np.full(n, float(ub), dtype=float)
+        if getattr(self, "asset_bounds", None):
+            for idx_a, a_name in enumerate(assets):
+                b_spec = self.asset_bounds.get(str(a_name))
+                if b_spec is not None:
+                    if np.isfinite(b_spec[0]):
+                        lb_vec[idx_a] = float(b_spec[0])
+                    if np.isfinite(b_spec[1]):
+                        ub_vec[idx_a] = float(b_spec[1])
+        return lb_vec, ub_vec
+
+    def _enforce_box_bounds_if_needed(self, weights: pd.Series, target_budget: float) -> pd.Series:
+        if not getattr(self, "asset_bounds", None):
+            return super()._enforce_box_bounds_if_needed(weights, target_budget)
+        if self.vol_target is not None or getattr(self, "dollar_neutral", False) or len(weights) == 0:
+            return weights
+        lev = float(self.leverage)
+        lb_vec, ub_vec = self._asset_bound_vectors(list(weights.index))
+        lb_s, ub_s = lb_vec * lev, ub_vec * lev
+        w_np = np.clip(weights.to_numpy(dtype=float), lb_s, ub_s)
+        return pd.Series(w_np, index=weights.index, dtype=float)
 
     # ------------------------------------------------------------------------------- as-of lookups
     def _dates_of(self, obj: Any, what: str) -> pd.Index:
@@ -383,10 +427,27 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         amort = 1.0 / float(self.holding_period)
         buy_vec = self._cost_vector(self.buy_cost, assets, as_of, "buy_cost")
         sell_vec = self._cost_vector(self.sell_cost, assets, as_of, "sell_cost")
+        se_vec: Optional[np.ndarray] = None
+        if getattr(self, "alpha_uncertainty", 0.0) > 0.0 and n > 0:
+            if getattr(self, "alpha_se", None) is not None:
+                se_vec = self._cost_vector(self.alpha_se, assets, as_of, "alpha_se")
+            else:
+                base_sd = (
+                    estimators["factor_form"][1]
+                    if estimators.get("factor_form") is not None
+                    else np.sqrt(np.maximum(np.diag(cov), 0.0))
+                )
+                se_vec = (abs(float(self.ic)) * base_sd) if self.ic is not None else base_sd
+        max_unc = (
+            float(self.alpha_uncertainty) * float(np.max(se_vec))
+            if (se_vec is not None and len(se_vec) > 0)
+            else 0.0
+        )
         max_cost = max(
             self.turnover_penalty * amort,
             float(np.max(buy_vec)) * amort if buy_vec is not None and n else 0.0,
             float(np.max(sell_vec)) * amort if sell_vec is not None and n else 0.0,
+            max_unc,
         )
         obj_scale = max(self.risk_aversion * v_scale, float(np.max(np.abs(mu))) if n else 0.0, max_cost, 1e-30)
 
@@ -458,7 +519,13 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                     member = (labels == g).to_numpy(dtype=float)
                     soft.append((f"group:{g}", self._two_sided(member, w, ref, bounds[0], bounds[1]), max(self.budget, 1e-6) * 0.05))
 
-        hard = [w >= lb, w <= ub]
+        if getattr(self, "asset_bounds", None):
+            lb_vec, ub_vec = self._asset_bound_vectors(assets, lb=lb, ub=ub)
+            hard = [w >= lb_vec, w <= ub_vec]
+        else:
+            lb_vec = np.full(n, float(lb), dtype=float)
+            ub_vec = np.full(n, float(ub), dtype=float)
+            hard = [w >= lb, w <= ub]
         if self.dollar_neutral:
             hard += [cp.sum(w) == 0.0, cp.norm1(w) <= self.budget]
         elif self.fully_invested:
@@ -468,6 +535,18 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
 
         x_risk = w - bench if self.active_risk else w
         objective = (self.risk_aversion * v_scale / obj_scale) * cp.sum_squares(root(x_risk)) - (mu / obj_scale) @ w
+        if se_vec is not None and getattr(self, "alpha_uncertainty", 0.0) > 0.0:
+            se2 = se_vec * se_vec
+            se2_sum = float(np.sum(se2))
+            if se2_sum > 1e-30:
+                if getattr(self, "net_zero_uncertainty", True) and n >= 2:
+                    # Exact KKT worst-case penalty under Ceria & Stubbs (2006) net-zero ellipsoidal uncertainty
+                    # {delta : sum_i delta_i^2 / se_i^2 <= kappa^2, sum_i delta_i = 0}
+                    w_omega = se2 / se2_sum
+                    u_expr = cp.multiply(se_vec, x_risk - (w_omega @ x_risk))
+                else:
+                    u_expr = cp.multiply(se_vec, x_risk)
+                objective = objective + (float(self.alpha_uncertainty) / obj_scale) * cp.norm(u_expr, 2)
         if self.turnover_penalty > 0.0 and current_weights is not None:
             objective = objective + (self.turnover_penalty * amort / obj_scale) * cp.norm1(w - prev)
         if buy_vec is not None and current_weights is not None:
@@ -506,7 +585,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                     RuntimeWarning,
                 )
 
-        weights = np.clip(np.asarray(value, dtype=float), lb, ub)
+        weights = np.clip(np.asarray(value, dtype=float), lb_vec, ub_vec)
         weights[np.abs(weights) < 1e-10] = 0.0
         active = weights - bench
         if multi_labels is not None:
@@ -525,6 +604,15 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             c_sell = float((sell_vec * np.clip(-dw, 0.0, None)).sum()) if sell_vec is not None else 0.0
             c_sym = float(self.turnover_penalty * np.abs(dw).sum())
             est_trade_cost = c_buy + c_sell + c_sym
+        alpha_unc_pen = 0.0
+        if se_vec is not None and getattr(self, "alpha_uncertainty", 0.0) > 0.0:
+            se2 = se_vec * se_vec
+            se2_sum = float(np.sum(se2))
+            if se2_sum > 1e-30:
+                x_val = active if self.active_risk else weights
+                if getattr(self, "net_zero_uncertainty", True) and n >= 2:
+                    x_val = x_val - float((se2 @ x_val) / se2_sum)
+                alpha_unc_pen = float(self.alpha_uncertainty * np.linalg.norm(se_vec * x_val, ord=2))
         self.diagnostics_ = {
             "status": status,
             "as_of": pd.Timestamp(as_of),
@@ -534,6 +622,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             "tracking_error": float(np.sqrt(max(active @ cov @ active, 0.0) * self.ann_factor)) if self.benchmark is not None else None,
             "turnover": float(0.5 * np.abs(weights - prev).sum() + dropped_turnover) if has_prev else None,
             "expected_trade_cost": est_trade_cost,
+            "alpha_uncertainty_penalty": alpha_unc_pen,
             "factor_exposures": None if expo is None else pd.Series(expo.to_numpy().T @ (weights - ref), index=expo.columns),
             "group_weights": grp_diag,
             "benchmark_coverage": None if self.benchmark is None else coverage,

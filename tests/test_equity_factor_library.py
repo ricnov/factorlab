@@ -839,3 +839,544 @@ def test_wave2_fundamental_sota_and_novel_factors_match_definitions():
     assert np.isfinite(croic_m).all() and croic_m[0] > croic_m[1]
     assert np.isfinite(runway).all() and runway[0] > runway[1]
 
+
+
+# ------------------------------------------------------------------------------------------------ wave 3
+def _wave3_price_panel(n: int = 820, k: int = 5, seed: int = 23, with_hl: bool = True):
+    rng = np.random.default_rng(seed)
+    r = rng.normal(0.0003, 0.015, (n, k))
+    r[:, 0] += 0.0008
+    close = 100.0 * np.cumprod(1.0 + r, axis=0)
+    opening = np.vstack([close[:1], close[:-1]]) * np.exp(rng.normal(0.0, 0.004, (n, k)))
+    high = np.maximum(opening, close) * np.exp(np.abs(rng.normal(0.0, 0.004, (n, k))))
+    low = np.minimum(opening, close) * np.exp(-np.abs(rng.normal(0.0, 0.004, (n, k))))
+    dv = rng.lognormal(18.0, 0.4, (n, k))
+    cols = {"close": close, "open": opening, "dollar_volume": dv, "mkt_cap": close * 1.0e7}
+    if with_hl:
+        cols.update(high=high, low=low)
+    tickers = tuple("ABCDEFGH"[:k])
+    return tiny(cols, n, tickers), close, high, low, dv
+
+
+def test_wave3_price_factors_match_definitions():
+    panel, close, high, low, dv = _wave3_price_panel()
+    view = PanelView(panel)
+    ret, mkt = view.ret, view.market
+    t, k = 800, close.shape[1]
+
+    # idiosyncratic skewness: skewness (population moments) of the 252-bar market-model residuals
+    rw, mw = ret[t - 251:t + 1], mkt[t - 251:t + 1]
+    X = np.column_stack([np.ones(252), mw])
+    skew = []
+    for j in range(k):
+        e = rw[:, j] - X @ np.linalg.lstsq(X, rw[:, j], rcond=None)[0]
+        skew.append(np.mean(e ** 3) / np.mean(e ** 2) ** 1.5)
+    assert np.allclose(price.idiosyncratic_skewness(view)[t], skew, atol=1e-8)
+
+    # price delay D1 = 1 - R2(market) / R2(market + 4 lags); t = 800 is an estimation row (first = 255, step 5)
+    lags = np.column_stack([lagged(mkt[:, None], L)[:, 0] for L in range(5)])[t - 251:t + 1]
+
+    def r2(y, x):
+        x1 = np.column_stack([np.ones(len(y)), x])
+        res = y - x1 @ np.linalg.lstsq(x1, y, rcond=None)[0]
+        return 1.0 - res @ res / ((y - y.mean()) @ (y - y.mean()))
+
+    expected_delay = [1.0 - r2(rw[:, j], lags[:, :1]) / r2(rw[:, j], lags) for j in range(k)]
+    delay = price.price_delay(view)
+    assert np.allclose(delay[t], np.clip(expected_delay, 0.0, 1.0), atol=1e-8)
+    assert np.allclose(delay[t + 3], delay[t]) and np.isnan(delay[250]).all()        # held between estimates
+
+    # Corwin-Schultz: two-day estimates (day 2 shifted by its overnight gap), floored at zero, averaged over 21 days
+    kappa = 3.0 - 2.0 * np.sqrt(2.0)
+    expected_cs = []
+    for j in range(k):
+        values = []
+        for s in range(t - 20, t + 1):
+            h1, l1, h2, l2, prev = high[s - 1, j], low[s - 1, j], high[s, j], low[s, j], close[s - 1, j]
+            if l2 > prev:
+                h2, l2 = h2 - (l2 - prev), prev
+            elif h2 < prev:
+                h2, l2 = prev, l2 + (prev - h2)
+            beta = np.log(h1 / l1) ** 2 + np.log(h2 / l2) ** 2
+            gamma = np.log(max(h1, h2) / min(l1, l2)) ** 2
+            alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / kappa - np.sqrt(gamma / kappa)
+            values.append(max(2.0 * (np.exp(alpha) - 1.0) / (1.0 + np.exp(alpha)), 0.0))
+        expected_cs.append(np.mean(values))
+    assert np.allclose(price.high_low_spread(view)[t], expected_cs)
+
+    # volatility of volatility: coefficient of variation over 252 bars of the 21-bar Parkinson volatility
+    pk = np.log(high / low) ** 2 / (4.0 * np.log(2.0))
+    sigma = np.sqrt(pd.DataFrame(pk).rolling(21).mean().to_numpy())[t - 251:t + 1]
+    assert np.allclose(price.volatility_of_volatility(view)[t], sigma.std(axis=0, ddof=1) / sigma.mean(axis=0))
+    no_hl = PanelView(_wave3_price_panel(with_hl=False)[0])                          # falls back to close-to-close
+    close_sigma = pd.DataFrame(np.log(close)).diff().rolling(21).std().to_numpy()[t - 251:t + 1]
+    assert np.allclose(price.volatility_of_volatility(no_hl)[t], close_sigma.std(axis=0, ddof=1) / close_sigma.mean(axis=0))
+
+    # long-term reversal: log return from 756 to 252 bars ago; young listings need 200 returns in the window
+    ltr = price.long_term_reversal(view)
+    assert np.allclose(ltr[t], np.log(close[t - 252] / close[t - 756]))
+    assert np.allclose(ltr[460], np.log(close[208] / close[0])) and np.isnan(ltr[450]).all()      # >= 200 returns
+
+    # low-volume reversal: 5-bar move over prior volatility, divided by sqrt of the clipped relative traded value
+    logret = np.log(close[1:] / close[:-1])                                          # logret[s - 1] is bar s
+    move = np.log(close[t] / close[t - 5])
+    vol = logret[t - 257:t - 5].std(axis=0, ddof=1)                                  # bars t-256 .. t-5
+    rel = np.clip(dv[t - 4:t + 1].mean(axis=0) / dv[t - 67:t - 4].mean(axis=0), 0.25, 4.0)
+    assert np.allclose(price.low_volume_reversal(view)[t], move / (vol * np.sqrt(5.0)) / np.sqrt(rel))
+
+    # crowding-conditional momentum: z(momentum) * (1 - 2u), u the rank of turnover growth; u = 0.5 without history
+    from factorlab.factors.library.equity._wide import cs_zscore
+    z = cs_zscore(price.momentum(view), view.member)[t]
+    turnover = dv / (close * 1.0e7)
+    crowd = np.log(turnover[t - 125:t + 1].mean(axis=0) / turnover[t - 377:t - 125].mean(axis=0))
+    u = (pd.Series(crowd).rank().to_numpy() - (k + 1) / 2.0) / k + 0.5
+    cam = price.crowding_adjusted_momentum(view)
+    assert np.allclose(cam[t], z * (1.0 - 2.0 * u))
+    assert np.allclose(cam[230], 0.0) and np.isfinite(price.momentum(view)[230]).all()
+
+
+def test_wave3_trend_factor_uses_past_slopes_and_current_signals():
+    panel = _wave3_price_panel(n=400, k=8, seed=5)[0]
+    view = PanelView(panel)
+    from factorlab.factors.library.equity._wide import cs_zscore, ratio
+    lags, h, step, ridge = (3, 5, 10), 5, 5, 0.05
+    out = price.trend_factor(view, lags=lags, horizon=h, step=step, n_betas=3, min_betas=2, ridge=ridge)
+    signals = np.stack([cs_zscore(ratio(rolling_mean(view.price, L, min_periods=L), view.price), view.member) for L in lags])
+    logp = np.log(view.price)
+    first = max(lags) - 1 + h
+    formations = list(range(first, view.shape[0], step))
+
+    def slope(f):
+        x = signals[:, f - h, :].T
+        y = logp[f] - logp[f - h]                                       # the return realized after the signals
+        xo, yo = x - x.mean(axis=0), y - y.mean()
+        return np.linalg.solve(xo.T @ xo + ridge * len(y) * np.eye(len(lags)), xo.T @ yo)
+
+    i = 40
+    f = formations[i]
+    beta = np.mean([slope(formations[j]) for j in (i - 2, i - 1, i)], axis=0)
+    assert np.allclose(out[f], beta @ signals[:, f, :])
+    assert np.allclose(out[f + 2], beta @ signals[:, f + 2, :])                     # same slopes until the next formation
+    assert np.isnan(out[formations[0]]).all() and np.isfinite(out[formations[1]]).all()
+
+
+def test_wave3_confirmed_momentum_and_drawdown_recovery():
+    panel, close, _, _, _ = _wave3_price_panel()
+    n, t = close.shape[0], 800
+    ni = np.full((n, 5), 5.0)
+    ni[700:] = [9.0, 7.0, 5.0, 3.0, 1.0]
+    panel = panel.assign(net_income=ni.reshape(-1), total_assets=100.0)
+    view = PanelView(panel)
+    rf = np.array([0.4, 0.2, 0.0, -0.2, -0.4])                                       # ranks of the ROA change
+    mom = np.log(close[t - 21] / close[t - 252])
+    rp = (pd.Series(mom).rank().to_numpy() - 3.0) / 5.0
+    expected = (
+        np.minimum(np.maximum(rp, 0.0), np.maximum(rf, 0.0))
+        - np.minimum(np.maximum(-rp, 0.0), np.maximum(-rf, 0.0))
+    )
+    assert np.allclose(price.confirmed_momentum(view)[t], expected)
+    # Global monotonicity check: crashing fundamentals (-0.4) with tiny positive price (+0.1) must never score > 0
+    rp_grid = np.linspace(-0.4, 0.4, 9)[:, None]
+    rf_grid = np.linspace(-0.4, 0.4, 9)[None, :]
+    cm_grid = np.minimum(np.maximum(rp_grid, 0.0), np.maximum(rf_grid, 0.0)) - np.minimum(
+        np.maximum(-rp_grid, 0.0), np.maximum(-rf_grid, 0.0)
+    )
+    assert (np.diff(cm_grid, axis=0) >= -1e-12).all() and (np.diff(cm_grid, axis=1) >= -1e-12).all()
+    assert np.isnan(price.confirmed_momentum(view)[200]).all()                       # no ROA a year earlier yet
+    with pytest.raises(ValueError, match="needs column"):
+        compute_equity_factors(_wave3_price_panel()[0], ["confirmed_momentum"])
+
+    # drawdown recovery: up to 100, down to 60 (worst -40%), back to 90 (dd -10%) -> 0.75 of the loss recovered
+    n = 400
+    deep = np.interp(np.arange(n), [0, 199, 259, 319, 399], [50.0, 100.0, 60.0, 90.0, 90.0])
+    shallow = np.interp(np.arange(n), [0, 199, 259, 319, 399], [50.0, 100.0, 95.0, 98.0, 98.0])
+    view = PanelView(tiny({"close": np.column_stack([deep, shallow])}, n, ("DEEP", "SHALLOW")))
+    rec = price.drawdown_recovery(view)
+    assert np.allclose(rec[319], [0.75, 0.03 / 0.10])                               # the 10% floor tames shallow dips
+    assert (rec[np.isfinite(rec)] >= 0.0).all() and (rec[np.isfinite(rec)] <= 1.0).all()
+
+
+def _wave3_fundamental_panel(n: int = 1100, drop=()):
+    step = 800                                                       # the reported figures change on bar 800
+    def two(before, after):
+        return np.r_[np.full(step, before), np.full(n - step, after)]
+
+    q = np.arange(n) // 63
+    cols = {
+        "close": np.full((n, 4), 50.0), "mkt_cap": np.full((n, 4), 1000.0),
+        "industry": np.array([["Tech", "Retail", "Energy", "Banks"]] * n),
+        "total_assets": np.column_stack([two(200.0, 220.0), np.full(n, 200.0), np.full(n, 200.0), np.full(n, 200.0)]),
+        "revenue": np.column_stack([two(100.0, 120.0), two(100.0, 150.0), np.full(n, 100.0), np.full(n, 100.0)]),
+        "cost_of_revenue": np.column_stack([two(60.0, 80.0), np.full(n, 50.0), np.full(n, 50.0), np.full(n, 50.0)]),
+        "receivables": np.column_stack([two(10.0, 20.0), np.full(n, 10.0), np.full(n, 10.0), np.full(n, 10.0)]),
+        "current_assets": np.column_stack([two(50.0, 60.0), np.full(n, 50.0), np.full(n, 50.0), np.full(n, 50.0)]),
+        "ppe_net": np.full((n, 4), 30.0), "depreciation": np.full((n, 4), 5.0), "sga_expense": np.full((n, 4), 10.0),
+        "current_liabilities": np.column_stack([two(20.0, 30.0), np.full(n, 20.0), np.full(n, 20.0), np.full(n, 20.0)]),
+        "long_term_debt": np.full((n, 4), 40.0), "short_term_debt": np.zeros((n, 4)),
+        "book_equity": np.column_stack([np.full(n, 80.0), np.full(n, 80.0), np.full(n, 10.0), np.full(n, 80.0)]),
+        "cash": np.column_stack([np.full(n, 20.0), np.full(n, 20.0), np.full(n, 90.0), np.full(n, 20.0)]),
+        "inventory": np.full((n, 4), 15.0),
+        "net_income": np.column_stack([np.full(n, 10.0), 10.0 + 2.0 * (q % 2), np.full(n, 10.0), np.full(n, 10.0)]),
+        "operating_cash_flow": np.column_stack([np.full(n, 5.0), 10.0 + (q % 3), np.full(n, 10.0), np.full(n, 10.0)]),
+        "dividends": np.column_stack([(np.arange(n) % 63 == 10) * 0.5] * 4).astype(float),
+        "in_universe": np.ones((n, 4), dtype=bool),
+    }
+    cols = {c: v for c, v in cols.items() if c not in drop}
+    return tiny(cols, n, ("A", "B", "C", "FIN"))
+
+
+def test_wave3_fundamental_factors_match_definitions():
+    view = PanelView(_wave3_fundamental_panel(), universe_col="in_universe")
+    f, t = fundamental, 900                                          # bar 900 compares the new figures with bar 648's
+
+    # Beneish M-score for A from its year-over-year indices
+    dsri, gmi = (20 / 120) / (10 / 100), (40 / 100) / (40 / 120)
+    aqi = (1 - (60 + 30) / 220) / (1 - (50 + 30) / 200)
+    sgi, depi, sgai = 1.2, 1.0, (10 / 120) / (10 / 100)
+    lvgi, tata = ((30 + 40) / 220) / ((20 + 40) / 200), (10 - 5) / 220
+    m_a = (-4.84 + 0.920 * dsri + 0.528 * gmi + 0.404 * aqi + 0.892 * sgi + 0.115 * depi - 0.172 * sgai
+           + 4.679 * tata - 0.327 * lvgi)
+    m = f.beneish_m_score(view)[t]
+    assert np.isclose(m[0], m_a) and np.isnan(m[3])                  # financial companies are left out
+    # without the optional lines every index but SGI and TATA is 1 (no change)
+    bare = PanelView(_wave3_fundamental_panel(drop=("receivables", "current_assets", "ppe_net", "depreciation", "sga_expense",
+                                                    "current_liabilities", "long_term_debt", "cost_of_revenue")),
+                     universe_col="in_universe")
+    expected_bare = -4.84 + 0.920 + 0.528 + 0.404 + 0.892 * sgi + 0.115 - 0.172 + 4.679 * tata - 0.327
+    assert np.isclose(f.beneish_m_score(bare)[t][0], expected_bare)
+
+    # cash-flow volatility: std of OCF / sales over 16 quarterly snapshots (8 at least, and today's must exist)
+    bars = np.arange(1100)
+    cf_to_sales = (10.0 + (bars // 63) % 3) / np.where(bars < 800, 100.0, 150.0)
+    snaps = [cf_to_sales[1000 - 63 * j] for j in range(16)]
+    assert np.isclose(f.cash_flow_volatility(view)[1000][1], np.std(snaps, ddof=1))
+    cfv = f.cash_flow_volatility(view)
+    assert np.isfinite(cfv[500][1]) and np.isnan(cfv[430][1])        # 8 snapshots on bar 500, 7 on bar 430
+    assert np.isclose(cfv[1000][2], 0.0)                             # constant OCF over sales
+
+    # asset turnover change: Sales / NOA, NOA = debt + equity - cash; missing where NOA <= 0
+    atc = f.asset_turnover_change(view)[t]
+    assert np.isclose(atc[1], 150.0 / 100.0 - 100.0 / 100.0) and np.isnan(atc[2]) and np.isnan(atc[3])
+
+    # tangibility: (cash + .715 rec + .547 inv + .535 PPE) / TA; PPE falls back to TA - CA - goodwill - intangibles
+    tang = f.tangibility(view)[t]
+    assert np.isclose(tang[1], (20 + 0.715 * 10 + 0.547 * 15 + 0.535 * 30) / 200)
+    no_ppe = PanelView(_wave3_fundamental_panel(drop=("ppe_net", "receivables", "inventory")), universe_col="in_universe")
+    assert np.isclose(f.tangibility(no_ppe)[t][1], (20 + 0.535 * (200 - 50)) / 200)
+
+    # organization capital: perpetual inventory at 15% from SGA / (g + delta), over total assets
+    def capital(depth):
+        return 10.0 * sum(0.85 ** j for j in range(depth)) + 0.85 ** depth * 10.0 / 0.25
+
+    oc = f.organizational_capital(view)
+    assert np.isclose(oc[1050][1], capital(5) / 200) and np.isclose(oc[300][1], capital(2) / 200) and np.isnan(oc[1050][3])
+
+    # dividend yield: four 0.50 dividends a year on a 50 price; cash over total assets (not for financials)
+    assert np.allclose(f.dividend_yield(view)[t], 0.04)
+    assert np.allclose(f.cash_to_assets(view)[t], [20 / 220, 20 / 200, 90 / 200, np.nan], equal_nan=True)
+
+    # cash-backed value: z(min(NI, OCF) / ME) - 0.5 z(|NI - OCF| / TA); A's earnings are half cash-backed
+    from factorlab.factors.library.equity._wide import cs_zscore
+    ni, ocf = view.wide("net_income"), view.wide("operating_cash_flow")
+    expected = (cs_zscore(np.minimum(ni, ocf) / 1000.0, view.member)
+                - 0.5 * cs_zscore(np.abs(ni - ocf) / view.wide("total_assets"), view.member))[t]
+    cbv = f.cash_backed_value(view)[t]
+    assert np.allclose(cbv, expected) and cbv[0] < cbv[2]
+
+    # earnings stability: mean / std of NI / TA over the snapshots
+    ni_b = (10.0 + 2.0 * ((np.arange(1100) // 63) % 2)) / 200.0
+    snaps = [ni_b[1000 - 63 * j] for j in range(12)]
+    assert np.isclose(f.earnings_stability_ratio(view)[1000][1], np.mean(snaps) / np.std(snaps, ddof=1))
+    assert np.isclose(f.earnings_stability_ratio(view)[1000][3], 0.05 / 0.005)  # zero volatility: std floored at 0.5%
+
+    # missing required inputs raise through the catalogue; optional ones fall back
+    with pytest.raises(ValueError, match="needs column"):
+        compute_equity_factors(_wave3_fundamental_panel(drop=("cash",)), ["tangibility"])
+    with pytest.raises(ValueError, match="needs column"):
+        compute_equity_factors(_wave3_fundamental_panel(drop=("dividends",)), ["dividend_yield"])
+
+
+# ------------------------------------------------------------------------------------------------ wave 4
+def test_wave4_price_factors_match_definitions():
+    rng = np.random.default_rng(31)
+    n, k = 360, 6
+    r = rng.normal(0.0003, 0.015, (n, k))
+    r[:, 0] += 0.0012                                           # A: steady fresh 52-week highs
+    r[:200, 1] += 0.0015                                        # B: peaked ~160 bars ago, flat/down after
+    r[200:, 1] -= 0.0010
+    close = 100.0 * np.cumprod(1.0 + r, axis=0)
+    opening = np.vstack([close[:1], close[:-1]]) * np.exp(rng.normal(0.0, 0.004, (n, k)))
+    high = np.maximum(opening, close) * np.exp(np.abs(rng.normal(0.0, 0.006, (n, k))))
+    low = np.minimum(opening, close) * np.exp(-np.abs(rng.normal(0.0, 0.006, (n, k))))
+    dv = rng.lognormal(18.0, 0.35, (n, k))
+    # Two industries of 3 stocks each: Tech (A, B, C) with caps 900, 500, 100; Ind (D, E, F) with caps 800, 400, 80
+    cap_scales = np.array([900.0, 500.0, 100.0, 800.0, 400.0, 80.0]) * 1.0e8
+    caps = (close / close[0]) * cap_scales[None, :]
+    ind = np.array([["Tech", "Tech", "Tech", "Ind", "Ind", "Ind"]] * n)
+    panel = tiny(
+        {
+            "close": close,
+            "open": opening,
+            "high": high,
+            "low": low,
+            "dollar_volume": dv,
+            "mkt_cap": caps,
+            "industry": ind,
+            "in_universe": np.ones((n, k), dtype=bool),
+        },
+        n,
+        ("A", "B", "C", "D", "E", "F"),
+    )
+    view = PanelView(panel, universe_col="in_universe")
+    t = 340
+
+    # 1. recency_of_52_week_high: (251 - bars_since_high) / 251
+    win_px = close[t - 251 : t + 1]
+    bars_since = np.argmax(win_px[::-1], axis=0)
+    assert np.allclose(price.recency_of_52_week_high(view)[t], (251.0 - bars_since) / 251.0)
+    assert price.recency_of_52_week_high(view)[t, 0] > price.recency_of_52_week_high(view)[t, 1]
+
+    # 2. peer_intraday_momentum: leave-one-out industry average of 21-bar log(close / open)
+    day_21 = np.log(close / opening)[t - 20 : t + 1].sum(axis=0)
+    pim = price.peer_intraday_momentum(view)[t]
+    assert np.isclose(pim[0], 0.5 * (day_21[1] + day_21[2]))
+    assert np.isclose(pim[2], 0.5 * (day_21[0] + day_21[1]))
+
+    # 3. big_firm_industry_lead: in Tech (3 members -> top 2 leaders A & B sorted on pre-window cap[t-21]),
+    #    small firm C hears cap-weighted average of A & B; leader A hears B; leader B hears A.
+    ret_21 = np.log(close[t] / close[t - 21])
+    w_a, w_b = caps[t - 21, 0], caps[t - 21, 1]
+    bfl = price.big_firm_industry_lead(view)[t]
+    assert np.isclose(bfl[2], (w_a * ret_21[0] + w_b * ret_21[1]) / (w_a + w_b))
+    assert np.isclose(bfl[0], ret_21[1]) and np.isclose(bfl[1], ret_21[0])
+
+    # 4. abdi_ranaldo_spread: exact 21-bar average of 2 * sqrt(max((c_{s-1} - eta_{s-1}) * (c_{s-1} - eta_s), 0))
+    c_log = np.log(close)
+    eta = 0.5 * (np.log(high) + np.log(low))
+    ar_exp = []
+    for j in range(k):
+        vals = [
+            2.0 * np.sqrt(max((c_log[s - 1, j] - eta[s - 1, j]) * (c_log[s - 1, j] - eta[s, j]), 0.0))
+            for s in range(t - 20, t + 1)
+        ]
+        ar_exp.append(np.mean(vals))
+    assert np.allclose(price.abdi_ranaldo_spread(view)[t], ar_exp)
+
+    # 5. day_night_beta_spread, tail_risk_beta, and Wave 4 novel price factors produce finite bounded scores
+    dn_beta = price.day_night_beta_spread(view)[t]
+    tr_beta = price.tail_risk_beta(view)[t]
+    sf_mom = price.salience_filtered_momentum(view)[t]
+    ph_mom = price.panic_hedged_momentum(view)[t]
+    poid = price.peer_overnight_intraday_divergence(view)[t]
+    did = price.delayed_information_drift(view)[t]
+    for arr in (dn_beta, tr_beta, sf_mom, ph_mom, poid, did):
+        assert np.isfinite(arr).all()
+
+
+def test_wave4_fundamental_and_event_factors_match_definitions():
+    n, step = 900, 700
+    rng = np.random.default_rng(44)
+    r = rng.normal(0.0002, 0.014, (n, 5))
+    r[:, 1] -= 0.0012                                           # B_DIST: losing equity value + volatile
+    close = 100.0 * np.cumprod(1.0 + r, axis=0)
+    opening = np.vstack([close[:1], close[:-1]])
+    # Set up an earnings release on bar 500 for stock A with strong positive post-release daytime drift on 501..503
+    opening[501:504, 0] = close[500:503, 0] * 0.99
+    close[501:504, 0] = opening[501:504, 0] * 1.04
+    dv = np.full((n, 5), 1.0e8)
+    dv[501:504, 0] = 3.0e8
+    earn_flag = np.zeros((n, 5))
+    earn_flag[500, 0] = 1.0
+
+    def two(b, a):
+        return np.r_[np.full(step, b), np.full(n - step, a)]
+
+    q = np.arange(n) // 63
+    cols = {
+        "close": close,
+        "open": opening,
+        "dollar_volume": dv,
+        "earnings_announcement": earn_flag,
+        "mkt_cap": np.column_stack([np.full(n, 1500.0), np.full(n, 180.0), np.full(n, 900.0), np.full(n, 700.0), np.full(n, 1000.0)]),
+        "industry": np.array([["Tech", "Tech", "Tech", "Tech", "Banks"]] * n),
+        "total_assets": np.column_stack([two(400.0, 440.0), two(400.0, 430.0), two(400.0, 420.0), two(400.0, 410.0), np.full(n, 500.0)]),
+        "book_equity": np.column_stack([np.full(n, 220.0), np.full(n, 40.0), np.full(n, 180.0), np.full(n, 200.0), np.full(n, 200.0)]),
+        "revenue": np.column_stack([two(200.0, 260.0), two(160.0, 140.0) + 15.0 * (q % 2), two(180.0, 210.0), two(190.0, 205.0), np.full(n, 200.0)]),
+        "cost_of_revenue": np.column_stack([two(90.0, 110.0), two(120.0, 115.0), two(100.0, 115.0), two(110.0, 120.0), np.full(n, 100.0)]),
+        "net_income": np.column_stack([two(40.0, 52.0), -25.0 + 8.0 * (q % 3), np.full(n, 22.0), two(26.0, 24.0), np.full(n, 30.0)]),
+        "operating_cash_flow": np.column_stack([np.full(n, 64.0), np.full(n, -15.0), np.full(n, 26.0), np.full(n, 24.0), np.full(n, 35.0)]),
+        "rd_expense": np.column_stack([np.full(n, 28.0), np.full(n, 2.0), np.full(n, 12.0), np.full(n, 8.0), np.zeros(n)]),
+        "capex": np.column_stack([np.full(n, 22.0), np.full(n, 4.0), np.full(n, 14.0), np.full(n, 10.0), np.zeros(n)]),
+        "sga_expense": np.column_stack([np.full(n, 35.0), np.full(n, 8.0), np.full(n, 20.0), np.full(n, 18.0), np.zeros(n)]),
+        "cash": np.column_stack([np.full(n, 90.0), np.full(n, 8.0), np.full(n, 50.0), np.full(n, 55.0), np.full(n, 80.0)]),
+        "long_term_debt": np.column_stack([two(40.0, 35.0), two(150.0, 260.0), two(60.0, 60.0), two(50.0, 55.0), np.full(n, 100.0)]),
+        "short_term_debt": np.column_stack([np.full(n, 10.0), np.full(n, 60.0), np.full(n, 10.0), np.full(n, 10.0), np.full(n, 20.0)]),
+        "receivables": np.column_stack([two(20.0, 22.0), two(25.0, 55.0), np.full(n, 20.0), np.full(n, 20.0), np.zeros(n)]),
+        "inventory": np.column_stack([two(15.0, 16.0), two(20.0, 48.0), np.full(n, 15.0), np.full(n, 15.0), np.zeros(n)]),
+        "payables": np.column_stack([two(18.0, 22.0), two(18.0, 12.0), np.full(n, 18.0), np.full(n, 18.0), np.zeros(n)]),
+        "depreciation": np.full((n, 5), 8.0),
+        "in_universe": np.ones((n, 5), dtype=bool),
+    }
+    panel = tiny(cols, n, ("A_STAR", "B_DIST", "C_MID", "D_VAL", "E_BANK"))
+    view = PanelView(panel, universe_col="in_universe")
+    f, t = fundamental, 800
+
+    # 1. mohanram_g_score: integer 0..8 on non-financials, NaN on Banks, A_STAR beats B_DIST decisively
+    g_sc = f.mohanram_g_score(view)[t]
+    assert np.isnan(g_sc[4])
+    assert set(np.unique(g_sc[:4])).issubset(set(range(9)))
+    assert g_sc[0] >= 6.0 and g_sc[1] <= 2.0
+
+    # 2. chs_distress_risk: distressed loss-making levered B_DIST scores strictly higher failure risk than A_STAR
+    chs = f.chs_distress_risk(view)[t]
+    assert np.isfinite(chs).all() and chs[1] > chs[2] > chs[0]
+
+    # 3. composite_debt_issuance: exact log((LTD + STD)_t / (LTD + STD)_{t-252}) on non-financials
+    cdi = f.composite_debt_issuance(view)[t]
+    assert np.isclose(cdi[0], np.log(45.0 / 50.0))
+    assert np.isclose(cdi[1], np.log(320.0 / 210.0))
+    assert np.isnan(cdi[4])
+
+    # 4. working_capital_accruals: exact (Delta(AR + Inv - AP) - Dep) / avg(TA)
+    wca = f.working_capital_accruals(view)[t]
+    d_nwc_a = (22.0 + 16.0 - 22.0) - (20.0 + 15.0 - 18.0)
+    d_nwc_b = (55.0 + 48.0 - 12.0) - (25.0 + 20.0 - 18.0)
+    assert np.isclose(wca[0], (d_nwc_a - 8.0) / 420.0)
+    assert np.isclose(wca[1], (d_nwc_b - 8.0) / 415.0)
+    assert np.isnan(wca[4])
+
+    # 5. equity_duration: expensive growth A_STAR (ME/BE ~ 6.8, high sales growth) has longer duration than cheap D_VAL
+    dur = f.equity_duration(view)[t]
+    assert np.isfinite(dur[:4]).all() and dur[0] > dur[3] >= 1.0
+
+    # 6. expected_investment_growth & Wave 4 novel fundamentals produce finite non-financial scores
+    for fn in (f.expected_investment_growth, f.clientele_confirmed_value, f.margin_stability_moat, f.self_funded_growth_efficiency):
+        vals = fn(view)[t]
+        assert np.isfinite(vals[:4]).all()
+    assert f.self_funded_growth_efficiency(view)[t, 0] > f.self_funded_growth_efficiency(view)[t, 1]
+
+    # 7. post_earnings_conviction_drift: strictly NaN on reaction day 500, 501, 502 (known_after=3), positive from 503..562
+    pecd = events.post_earnings_conviction_drift(view, max_age=60)[:, 0]
+    assert np.isnan(pecd[500:503]).all()
+    assert pecd[503] > 0.05 and np.isclose(pecd[562], pecd[503]) and np.isnan(pecd[563])
+
+
+def test_wave5_price_and_fundamental_factors_match_definitions_and_causality():
+    rng = np.random.default_rng(77)
+    n = 360
+    step = 150
+    mkt_shock = rng.normal(0.0, 0.015, n)
+    # Asset 0: steady daytime breakout with narrowing H-L spread & rising dollar volume; earned book compounder
+    # Asset 1: heavy overnight gap volatility + crashes harder when market < q25; serial share issuer with margin collapse
+    # Asset 2, 3: neutral non-financial controls
+    # Asset 4: Bank (financials excluded on inventory/gross-margin signals)
+    idio = rng.normal(0.0, 0.006, (n, 5))
+    r = mkt_shock[:, None] + idio
+    # Make asset 1 strongly correlated with market in left tail and uncorrelated in rallies
+    down = mkt_shock < np.quantile(mkt_shock, 0.25)
+    r[:, 1] = np.where(down, 1.8 * mkt_shock + rng.normal(0.0, 0.002, n), rng.normal(0.0, 0.014, n))
+    r[:, 0] += 0.0012
+    close = 100.0 * np.cumprod(1.0 + r, axis=0)
+    prev_close = np.vstack([close[:1], close[:-1]])
+    # Asset 0 accumulates intraday (open ~ prev_close, close > open); Asset 1 jumps overnight then fades intraday
+    opening = prev_close.copy()
+    opening[:, 1] = prev_close[:, 1] * np.exp(rng.normal(0.0, 0.022, n))
+    opening[:, 0] = prev_close[:, 0] * np.exp(rng.normal(0.0, 0.0015, n))
+    # Narrowing intraday range on Asset 0 in last 30 bars + surging dollar volume
+    spread_mult = np.full((n, 5), 0.012)
+    spread_mult[-30:, 0] = 0.0025
+    spread_mult[:, 1] = 0.004
+    high = np.maximum(opening, close) * (1.0 + spread_mult)
+    low = np.minimum(opening, close) * (1.0 - spread_mult)
+    dv = np.full((n, 5), 8.0e7)
+    dv[-30:, 0] = 3.2e8
+    dv[-30:, 1] = 3.0e7
+
+    def two(b, a):
+        return np.r_[np.full(step, b), np.full(n - step, a)]
+
+    cols = {
+        "open": opening,
+        "high": high,
+        "low": low,
+        "close": close,
+        "dollar_volume": dv,
+        "mkt_cap": np.column_stack([np.full(n, 800.0), np.full(n, 800.0), np.full(n, 800.0), np.full(n, 800.0), np.full(n, 800.0)]),
+        "industry": np.array([["Tech", "Tech", "Retail", "Retail", "Banks"]] * n),
+        "total_assets": np.full((n, 5), 500.0),
+        "book_equity": np.column_stack([two(200.0, 250.0), two(150.0, 250.0), np.full(n, 200.0), np.full(n, 200.0), np.full(n, 220.0)]),
+        "revenue": np.column_stack([two(200.0, 280.0), two(200.0, 170.0), two(200.0, 210.0), two(200.0, 200.0), np.full(n, 200.0)]),
+        "cost_of_revenue": np.column_stack([two(120.0, 140.0), two(110.0, 125.0), two(120.0, 124.0), two(120.0, 120.0), np.full(n, 100.0)]),
+        "inventory": np.column_stack([two(30.0, 25.0), two(25.0, 45.0), two(30.0, 30.0), two(30.0, 31.0), np.zeros(n)]),
+        "net_income": np.column_stack([np.full(n, 55.0), np.full(n, -5.0), np.full(n, 25.0), np.full(n, 20.0), np.full(n, 30.0)]),
+        "dividends_paid": np.full((n, 5), 5.0),
+        "stock_issued": np.column_stack([np.zeros(n), np.full(n, 105.0), np.zeros(n), np.zeros(n), np.zeros(n)]),
+        "buybacks": np.column_stack([np.full(n, 10.0), np.zeros(n), np.zeros(n), np.zeros(n), np.zeros(n)]),
+        "in_universe": np.ones((n, 5), dtype=bool),
+    }
+    panel = tiny(cols, n, ("A_WIN", "B_ISS", "C_CTRL", "D_CTRL", "E_BANK"))
+    view = PanelView(panel, universe_col="in_universe")
+    t = 345
+
+    # 1. overnight_intraday_vol_ratio: Asset 1 has huge overnight gap variance vs intraday range -> higher log ratio than Asset 0
+    oivr = price.overnight_intraday_vol_ratio(view)[t]
+    assert np.isfinite(oivr).all() and oivr[1] > oivr[0]
+
+    # 2. abnormal_intraday_persistence: exact sum over [t-62..t-5] of (day - night)
+    aip = price.abnormal_intraday_persistence(view, window=63, skip=5)[t]
+    day_m, night_m = price._day_night(view)
+    expected_aip = (day_m - night_m)[t - 62 : t - 4].sum(axis=0)
+    assert np.allclose(aip, expected_aip)
+
+    # 3. downside_tail_corr: Asset 1 crashes tightly with left-tail market days while decoupling on up days -> highest tail corr excess
+    dtc = price.downside_tail_corr(view)[t]
+    assert np.isfinite(dtc).all() and dtc[1] > dtc[2]
+
+    # 4. liquidity_confirmed_breakout: Asset 0 at 52w high with spread compression & dollar-volume surge ranks #1
+    lcb = price.liquidity_confirmed_breakout(view)[t]
+    assert np.isfinite(lcb).all() and int(np.argmax(lcb)) == 0
+
+    # 5. inventory_productivity: exact log((COGS_t / Inv_t) / (COGS_{t-252} / Inv_{t-252})), NaN on Bank
+    inv_p = fundamental.inventory_productivity(view)[t]
+    assert np.isnan(inv_p[4])
+    assert np.isclose(inv_p[0], np.log((140.0 / 25.0) / (120.0 / 30.0)))
+    assert np.isclose(inv_p[1], np.log((125.0 / 45.0) / (110.0 / 25.0)))
+
+    # 6. gross_margin_growth: exact (GP_t / Rev_t) - (GP_{t-252} / Rev_{t-252}), NaN on Bank
+    gmg = fundamental.gross_margin_growth(view)[t]
+    assert np.isnan(gmg[4])
+    assert np.isclose(gmg[0], (140.0 / 280.0) - (80.0 / 200.0))
+    assert np.isclose(gmg[1], (45.0 / 170.0) - (90.0 / 200.0))
+
+    # 7. retained_earnings_to_market: A_WIN beats share-issuer B_ISS on flow proxy, and matches exact RE_t / ME_t when reported
+    rem = fundamental.retained_earnings_to_market(view)[t]
+    assert np.isfinite(rem).all() and rem[0] > rem[1] + 0.15
+    panel_re = panel.copy()
+    panel_re["retained_earnings"] = 160.0
+    assert np.allclose(fundamental.retained_earnings_to_market(PanelView(panel_re, universe_col="in_universe"))[t], 160.0 / 800.0)
+
+    # 8. elastic_inventory_momentum: demand-pulled A_WIN > clearance/bloated B_ISS, NaN on Bank
+    eim = fundamental.elastic_inventory_momentum(view)[t]
+    assert np.isnan(eim[4]) and np.isfinite(eim[:4]).all() and eim[0] > eim[2] > eim[1]
+
+    # 9. Strict prefix-truncation causality across all 8 Wave 5 factors
+    wave5_names = [
+        "overnight_intraday_vol_ratio",
+        "abnormal_intraday_persistence",
+        "downside_tail_corr",
+        "liquidity_confirmed_breakout",
+        "inventory_productivity",
+        "gross_margin_growth",
+        "retained_earnings_to_market",
+        "elastic_inventory_momentum",
+    ]
+    full_f = compute_equity_factors(panel, names=wave5_names, universe_col="in_universe")
+    cut_date = panel.index.get_level_values(0).unique()[320]
+    trunc_f = compute_equity_factors(
+        panel.loc[panel.index.get_level_values(0) <= cut_date],
+        names=wave5_names,
+        universe_col="in_universe",
+    )
+    pd.testing.assert_frame_equal(full_f.loc[trunc_f.index], trunc_f)
+
+

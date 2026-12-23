@@ -286,7 +286,11 @@ class PanelView:
         def build() -> np.ndarray:
             if self.industry_col not in self.panel.columns:
                 raise KeyError(f"The panel has no industry column '{self.industry_col}'.")
-            codes, _ = pd.factorize(self.panel[self.industry_col], sort=True)
+            raw_ind = self.panel[self.industry_col]
+            is_sentinel = raw_ind.isna() | raw_ind.astype(str).str.strip().str.lower().isin(
+                {"", "unknown", "nan", "none", "n/a", "na"}
+            )
+            codes, _ = pd.factorize(raw_ind.where(~is_sentinel, np.nan), sort=True)
             out = np.full(self.shape, -1.0)
             out[self._rows, self._cols] = codes
             return out

@@ -15,7 +15,9 @@ from typing import Optional
 
 import numpy as np
 
-from factorlab.factors.library.equity._wide import PanelView, cs_zscore, lagged, ratio, window_sum
+from factorlab.factors.library.equity._wide import (
+    PanelView, _masked, cs_rank, cs_zscore, lagged, ratio, rolling_std, window_sum,
+)
 
 __all__ = [
     "book_to_price", "earnings_yield", "gross_profitability", "operating_profitability", "cash_operating_profitability", "return_on_equity",
@@ -26,6 +28,14 @@ __all__ = [
     "cash_conversion_momentum", "margin_turnover_acceleration", "stakeholder_payout_yield",
     "sales_growth", "capex_growth", "ohlson_o_score",
     "rd_cash_self_funding", "operating_cash_roic_momentum", "balance_sheet_runway_delta",
+    # wave 3
+    "beneish_m_score", "cash_flow_volatility", "asset_turnover_change", "tangibility",
+    "organizational_capital", "dividend_yield", "cash_to_assets",
+    "cash_backed_value", "earnings_stability_ratio",
+    # wave 4
+    "mohanram_g_score", "expected_investment_growth", "chs_distress_risk", "equity_duration",
+    "composite_debt_issuance", "working_capital_accruals",
+    "clientele_confirmed_value", "margin_stability_moat", "self_funded_growth_efficiency",
 ]
 
 YEAR = 252
@@ -587,4 +597,706 @@ def balance_sheet_runway_delta(v: PanelView) -> np.ndarray:
     )
     z_runway = cs_zscore(raw_runway, v.member)
     return np.where(np.isfinite(z_runway), z_runway, raw_runway)
+
+
+# --------------------------------------------------------------------------------------------- wave 3: published
+def _index(now: np.ndarray, before: np.ndarray, lo: float = 0.25, hi: float = 4.0) -> np.ndarray:
+    """``now / before`` clipped to ``[lo, hi]``; 1 (no change) where either is missing or the denominator is not positive."""
+    x = ratio(now, before)
+    return np.where(np.isfinite(x), np.clip(x, lo, hi), 1.0)
+
+
+def _snapshot_moments(x: np.ndarray, n: int, step: int, min_n: int):
+    """
+    Mean, sample standard deviation and count of ``x`` at lags ``0, step, ..., (n - 1) * step`` (NaN below
+    ``min_n`` known snapshots or where today's value is missing).
+    """
+    snaps = np.stack([lagged(x, k * step) for k in range(n)])
+    finite = np.isfinite(snaps)
+    count = finite.sum(axis=0).astype(float)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        mean = np.where(finite, snaps, 0.0).sum(axis=0) / count
+        var = np.where(finite, (snaps - mean) ** 2, 0.0).sum(axis=0) / (count - 1.0)
+    ok = (count >= max(min_n, 2)) & finite[0]
+    return np.where(ok, mean, np.nan), np.where(ok, np.sqrt(np.clip(var, 0.0, None)), np.nan), count
+
+
+def beneish_m_score(v: PanelView) -> np.ndarray:
+    """
+    Beneish (1999, *FAJ*) eight-variable earnings-manipulation M-score ``-4.84 + 0.920 DSRI + 0.528 GMI +
+    0.404 AQI + 0.892 SGI + 0.115 DEPI - 0.172 SGAI + 4.679 TATA - 0.327 LVGI``, from the year-over-year
+    indices of receivables to sales, gross margin, asset quality ``1 - (CA + PPE) / TA``, sales, depreciation
+    rate, SG&A to sales and leverage, and total accruals ``(NI - OCF) / TA``. Beneish, Lee and Nichols (2013,
+    *FAJ*) show that a high score predicts low returns. An index whose inputs are not reported is set to 1
+    (no change); indices are clipped to ``[0.25, 4]``. Financial companies are left out.
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    sales = np.where(v.wide("revenue") > 0.0, v.wide("revenue"), np.nan)
+
+    def yoy(x: np.ndarray) -> np.ndarray:
+        return _index(x, lagged(x, YEAR))
+
+    def yoy_inverse(x: np.ndarray) -> np.ndarray:
+        return _index(lagged(x, YEAR), x)
+
+    ppe = v.optional("ppe_net")
+    ca = v.optional("current_assets")
+    dsri = yoy(ratio(v.optional("receivables"), sales))
+    gmi = yoy_inverse(ratio(_gross_profit(v), sales))
+    soft = np.where(np.isfinite(ca), 1.0 - ratio(ca + _zero(ppe), ta), np.nan)
+    aqi = yoy(np.where(soft > 0.0, soft, np.nan))
+    sgi = np.clip(ratio(sales, lagged(sales, YEAR)), 0.25, 4.0)
+    dep = v.optional("depreciation")
+    depi = yoy_inverse(np.where(np.isfinite(ppe), ratio(dep, dep + ppe), np.nan))
+    sgai = yoy(ratio(v.optional("sga_expense"), sales))
+    cl, ltd = v.optional("current_liabilities"), v.optional("long_term_debt")
+    debt_like = np.where(_any_known(cl, ltd), _zero(cl) + _zero(ltd), np.nan)
+    lvgi = yoy(ratio(debt_like, ta))
+    tata = np.clip(ratio(v.wide("net_income") - v.wide("operating_cash_flow"), ta), -1.0, 1.0)
+    score = (-4.84 + 0.920 * dsri + 0.528 * gmi + 0.404 * aqi + 0.892 * sgi + 0.115 * depi - 0.172 * sgai
+             + 4.679 * tata - 0.327 * lvgi)
+    return np.where(v.financial, np.nan, score)
+
+
+def cash_flow_volatility(v: PanelView, quarters: int = 16, min_quarters: int = 8, step: int = 63) -> np.ndarray:
+    """
+    Cash-flow volatility (Huang 2009, *Journal of Empirical Finance*, ``CFSALES``): the standard deviation of
+    operating cash flow over sales across the last ``quarters`` quarterly snapshots (63 bars apart) of the
+    point-in-time trailing-year figures, with at least ``min_quarters`` of them. Firms with volatile cash
+    flows earn lower returns. Because each snapshot is a trailing-twelve-month ratio, consecutive snapshots
+    overlap and the level is smoother than the paper's single-quarter ratios; the ranking is what matters.
+    Missing where sales are not positive.
+    """
+    sales = v.wide("revenue")
+    cf_to_sales = ratio(v.wide("operating_cash_flow"), np.where(sales > 0.0, sales, np.nan))
+    _, std, _ = _snapshot_moments(np.clip(cf_to_sales, -5.0, 5.0), quarters, step, min_quarters)
+    return std
+
+
+def asset_turnover_change(v: PanelView, cap: float = 20.0) -> np.ndarray:
+    """
+    One-year change in asset turnover ``Sales / NOA`` (Soliman 2008, *TAR*, the DuPont decomposition):
+    investors underreact to improvements in the efficiency with which net operating assets (debt plus book
+    equity minus cash) generate sales. Turnover is missing where NOA is not positive and capped at ``cap``.
+    Financial companies are left out.
+    """
+    debt = _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt"))
+    noa = debt + v.wide("book_equity") - _zero(v.optional("cash"))
+    turnover = np.where(v.financial, np.nan, np.clip(ratio(v.wide("revenue"), noa), 0.0, cap))
+    return turnover - lagged(turnover, YEAR)
+
+
+def tangibility(v: PanelView) -> np.ndarray:
+    """
+    Asset tangibility ``(cash + 0.715 receivables + 0.547 inventory + 0.535 PPE) / total assets``, the expected
+    liquidation value of Berger, Ofek and Swary (1996) used by Hahn and Lee (2009, *JF*): firms with more
+    tangible, collateralizable assets earn higher returns in the data (Chen and Zimmermann's ``tang``).
+    Net PPE falls back to total assets minus current assets, goodwill and intangibles; missing receivables or
+    inventory count as zero. Financial companies are left out.
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    ppe = v.optional("ppe_net")
+    ca = v.optional("current_assets")
+    proxy = np.where(np.isfinite(ca), np.maximum(ta - ca - _zero(v.optional("goodwill")) - _zero(v.optional("intangibles")), 0.0), 0.0)
+    ppe = np.where(np.isfinite(ppe), ppe, proxy)
+    value = (v.wide("cash") + 0.715 * _zero(v.optional("receivables")) + 0.547 * _zero(v.optional("inventory"))
+             + 0.535 * ppe)
+    return np.where(v.financial, np.nan, np.clip(ratio(value, ta), 0.0, 1.5))
+
+
+def _capitalized(flow: np.ndarray, delta: float, growth: float, years: int) -> np.ndarray:
+    """
+    Perpetual-inventory stock ``K_t = sum_k (1 - delta)^k F_{t - k years}`` over the consecutive annual lags
+    that are known (at most ``years``), plus the initial stock ``F_oldest / (growth + delta)`` of
+    Eisfeldt and Papanikolaou (2013) depreciated to today. Missing where today's flow is missing.
+    """
+    alive = np.isfinite(flow)
+    stock = np.where(alive, flow, np.nan)
+    oldest = stock.copy()
+    depth = np.where(alive, 1.0, np.nan)
+    for k in range(1, years):
+        past = lagged(flow, k * YEAR)
+        alive = alive & np.isfinite(past)
+        stock = np.where(alive, stock + (1.0 - delta) ** k * past, stock)
+        oldest = np.where(alive, past, oldest)
+        depth = np.where(alive, k + 1.0, depth)
+    return stock + (1.0 - delta) ** depth * oldest / (growth + delta)
+
+
+def organizational_capital(v: PanelView, delta: float = 0.15, growth: float = 0.10, years: int = 5) -> np.ndarray:
+    """
+    Organization capital over total assets (Eisfeldt and Papanikolaou 2013, *JF*): the stock of past selling,
+    general and administrative spending, depreciated at ``delta`` a year and started at
+    ``SGA / (growth + delta)``. Firms rich in organization capital (key talent embodied in the firm) earn
+    higher returns. Built from at most ``years`` annual lags of the point-in-time trailing-year SG&A; no
+    deflation by prices. Financial companies are left out.
+    """
+    sga = v.wide("sga_expense")
+    stock = _capitalized(np.where(sga >= 0.0, sga, np.nan), delta, growth, years)
+    return np.where(v.financial, np.nan, ratio(stock, v.wide("total_assets")))
+
+
+def dividend_yield(v: PanelView, min_coverage: float = 0.90) -> np.ndarray:
+    """
+    Trailing one-year cash dividends per share over the split-basis share price (Litzenberger and Ramaswamy
+    1979, *JFE*; Naranjo, Nimalendran and Ryngaert 1998, *JF*): high-yield stocks earn more. Read from the
+    daily ``dividends`` corporate-action column (no statement publication lag); non-payers are zero.
+    """
+    raw = np.where(v.present, np.maximum(_zero(v.wide("dividends")), 0.0), np.nan)
+    if v.has("close_unadj", "split_factor"):
+        price = ratio(v.wide("close_unadj"), v.wide("split_factor"))
+    elif v.has("close_unadj") and not v.has("splits"):
+        price = v.wide("close_unadj")
+    else:
+        price = v.price
+    total, count = window_sum(raw, YEAR)
+    return np.where(count >= min_coverage * YEAR, ratio(total, price), np.nan)
+
+
+def cash_to_assets(v: PanelView) -> np.ndarray:
+    """
+    Cash holdings over total assets (Palazzo 2012, *JFE* "Cash holdings, risk, and expected returns"): firms
+    hoard cash as a hedge when their cash flows covary with aggregate risk, so cash-rich firms earn higher
+    returns. Financial companies are left out (cash is their inventory).
+    """
+    return np.where(v.financial, np.nan, np.clip(ratio(v.wide("cash"), v.wide("total_assets")), 0.0, 1.0))
+
+
+# --------------------------------------------------------------------------------------------- wave 3: new in factorlab
+def cash_backed_value(v: PanelView, penalty: float = 0.5) -> np.ndarray:
+    """
+    NEW (factorlab). Earnings-quality-weighted value: the cross-sectional z-score of the *cash-backed*
+    earnings yield ``min(NI, OCF) / ME`` minus ``penalty`` times the z-score of absolute accruals
+    ``|NI - OCF| / TA``. Hypothesis: a cheap price on earnings that are not backed by cash (or a large gap
+    between the two in either direction) is a value trap; ranking value on the smaller of the two profit
+    measures, and charging for the gap, keeps the part of the value premium that survives earnings-quality
+    screens (Sloan 1996; Piotroski 2000).
+    """
+    ni, ocf = v.wide("net_income"), v.wide("operating_cash_flow")
+    cheap = cs_zscore(ratio(np.minimum(ni, ocf), v.cap), v.member)
+    gap = cs_zscore(ratio(np.abs(ni - ocf), v.wide("total_assets")), v.member)
+    return np.where(np.isfinite(ni) & np.isfinite(ocf), cheap - penalty * _zero(gap), np.nan)
+
+
+def earnings_stability_ratio(v: PanelView, quarters: int = 12, min_quarters: int = 6, step: int = 63,
+                             floor: float = 0.005) -> np.ndarray:
+    """
+    NEW (factorlab). The "Sharpe ratio" of profitability: mean over standard deviation of return on assets
+    ``NI / TA`` across the last ``quarters`` quarterly snapshots (standard deviation floored at ``floor``,
+    result clipped to ``[-20, 20]``). Hypothesis: investors price the level of profitability but underweight
+    its persistence; durable, steadily high profitability (a moat) is mispriced relative to the same average
+    with large swings, which mean-revert (Huang 2009; Fama and French 2006).
+    """
+    mean, std, _ = _snapshot_moments(ratio(v.wide("net_income"), v.wide("total_assets")), quarters, step, min_quarters)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.clip(mean / np.maximum(std, floor), -20.0, 20.0)
+
+
+# --------------------------------------------------------------------------------------------- wave 4: published & new
+def _industry_or_universe_median(v: PanelView, values: np.ndarray) -> np.ndarray:
+    """
+    Row-wise industry median among active universe members (falling back to cross-sectional median when an
+    industry is missing or has only one member on the date). Zero warnings on empty rows.
+    """
+    import warnings
+
+    n_rows, _ = v.shape
+    out = np.full(v.shape, np.nan, dtype=float)
+    valid = v.member & np.isfinite(values)
+    if not valid.any():
+        return out
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        univ_med = np.nanmedian(np.where(valid, values, np.nan), axis=1, keepdims=True)
+    out[:] = np.broadcast_to(univ_med, v.shape)
+    ind = v.industry
+    has_ind = valid & (ind >= 0)
+    if has_ind.any():
+        max_g = int(ind[has_ind].max())
+        for g in range(max_g + 1):
+            m_g = has_ind & (ind == g)
+            if not m_g.any():
+                continue
+            has_two = m_g.sum(axis=1) >= 2
+            if not has_two.any():
+                continue
+            sub = np.where(m_g[has_two], values[has_two], np.nan)
+            med_g = np.nanmedian(sub, axis=1, keepdims=True)
+            rows = np.flatnonzero(has_two)
+            out[rows] = np.where(m_g[has_two], med_g, out[rows])
+    return np.where(v.member, out, np.nan)
+
+
+def mohanram_g_score(v: PanelView) -> np.ndarray:
+    """
+    Mohanram (2005, *RAST*, "Separating Winners from Losers among Low Book-to-Market Stocks") eight-signal
+    growth-quality G-score (0 to 8): industry-beating return on assets (``G1``), industry-beating operating
+    cash flow to assets (``G2``), operating cash flow above net income (``G3``), below-industry earnings
+    variability (``G4``) and sales-growth variability (``G5``), and above-industry R&D (``G6``), capital
+    expenditure (``G7``), and SG&A/marketing intensity (``G8``). Financial companies are left out.
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    ni = v.wide("net_income")
+    ocf = v.wide("operating_cash_flow")
+    roa = np.where(v.financial, np.nan, ratio(ni, ta))
+    cf_ta = np.where(v.financial, np.nan, ratio(ocf, ta))
+    _, roa_std, _ = _snapshot_moments(roa, n=8, step=63, min_n=4)
+    sg = np.where(v.financial, np.nan, sales_growth(v))
+    _, sg_std, _ = _snapshot_moments(np.clip(sg, -2.0, 5.0), n=8, step=63, min_n=4)
+
+    rd_ta = np.where(v.financial, np.nan, ratio(np.maximum(_zero(v.optional("rd_expense")), 0.0), ta))
+    cx_ta = np.where(v.financial, np.nan, ratio(np.maximum(_zero(_outflow(v.optional("capex"))), 0.0), ta))
+    sga_ta = np.where(v.financial, np.nan, ratio(np.maximum(_zero(v.optional("sga_expense")), 0.0), ta))
+
+    med_roa = _industry_or_universe_median(v, roa)
+    med_cf = _industry_or_universe_median(v, cf_ta)
+    med_roa_std = _industry_or_universe_median(v, roa_std)
+    med_sg_std = _industry_or_universe_median(v, sg_std)
+    med_rd = _industry_or_universe_median(v, rd_ta)
+    med_cx = _industry_or_universe_median(v, cx_ta)
+    med_sga = _industry_or_universe_median(v, sga_ta)
+
+    with np.errstate(invalid="ignore"):
+        g1 = np.isfinite(roa) & np.isfinite(med_roa) & (roa > med_roa)
+        g2 = np.isfinite(cf_ta) & np.isfinite(med_cf) & (cf_ta > med_cf)
+        g3 = np.isfinite(ocf) & np.isfinite(ni) & (ocf > ni)
+        g4 = np.isfinite(roa_std) & np.isfinite(med_roa_std) & (roa_std < med_roa_std)
+        g5 = np.isfinite(sg_std) & np.isfinite(med_sg_std) & (sg_std < med_sg_std)
+        g6 = np.isfinite(rd_ta) & np.isfinite(med_rd) & (rd_ta > med_rd) & (rd_ta > 0.0)
+        g7 = np.isfinite(cx_ta) & np.isfinite(med_cx) & (cx_ta > med_cx) & (cx_ta > 0.0)
+        g8 = np.isfinite(sga_ta) & np.isfinite(med_sga) & (sga_ta > med_sga) & (sga_ta > 0.0)
+    score = (
+        g1.astype(float)
+        + g2.astype(float)
+        + g3.astype(float)
+        + g4.astype(float)
+        + g5.astype(float)
+        + g6.astype(float)
+        + g7.astype(float)
+        + g8.astype(float)
+    )
+    usable = np.isfinite(roa) & np.isfinite(cf_ta) & np.isfinite(med_roa) & (~v.financial)
+    return np.where(usable, score, np.nan)
+
+
+def expected_investment_growth(
+    v: PanelView, step: int = 21, n_betas: int = 12, min_betas: int = 3, ridge: float = 0.05
+) -> np.ndarray:
+    """
+    Expected one-year investment-to-assets growth ``E_t[Delta(I/A)]`` of the Hou, Mo, Xue and Zhang (2021,
+    *RFS*, "An Augmented q-Factor Model with Expected Growth") ``q^5`` model. Every ``step`` bars, realized
+    one-year change in investment-to-assets ``Delta(I/A)_f = ag_f - ag_{f-252}`` is regressed cross-sectionally
+    on predictors known 252 bars earlier — Tobin's log ``q``, operating cash profitability
+    (``cash_operating_profitability``, or ``operating_cash_flow / total_assets`` before a full year of
+    working-capital lags is observed), and standardized change in ``return_on_equity`` — and the causal
+    trailing average of the Fama-MacBeth slopes is applied to today's standardized predictors. High expected
+    investment growth earns higher returns (``sign = +1``), in sharp contrast to past realized ``asset_growth``
+    (``sign = -1``).
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    debt = _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt"))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        log_q = np.where((~v.financial) & (v.cap > 0.0), np.log(ratio(v.cap + debt, ta)), np.nan)
+    cop_raw = cash_operating_profitability(v)
+    ocf_ta = np.where(v.financial, np.nan, ratio(v.optional("operating_cash_flow"), ta))
+    cop_eff = np.where(np.isfinite(cop_raw), cop_raw, np.where(np.isfinite(ocf_ta), ocf_ta, operating_profitability(v)))
+    roe = np.where(v.financial, np.nan, np.clip(return_on_equity(v), -2.0, 2.0))
+    z_droe_1y = cs_zscore(roe - lagged(roe, YEAR), v.member)
+    z_droe_1q = cs_zscore(roe - lagged(roe, 63), v.member)
+    z_droe = np.where(np.isfinite(z_droe_1y), z_droe_1y, z_droe_1q)
+
+    # Realized 1-year change in investment-to-assets Delta(I/A)_f = (I/A)_f - (I/A)_{f-252} (never level I/A):
+    # uses full 1-year pre-formation ag_{f-252} once f >= 504, and annualized 2-quarter pre-formation investment rate
+    # at bars 378..503 so steady-state high-growth firms have Delta(I/A) = 0 without level-ag sign contamination.
+    ag = np.where(v.financial, np.nan, np.clip(asset_growth(v), -0.8, 3.0))
+    ta_lag_6m = lagged(ta, 126)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ia_6m = np.where(
+            (~v.financial) & (ta_lag_6m > 0.0),
+            np.clip((ta / ta_lag_6m) ** 2 - 1.0, -0.8, 3.0),
+            np.nan,
+        )
+    ag_pre_1y = lagged(ag, YEAR)
+    ag_pre_6m = lagged(ia_6m, YEAR)
+    ag_pre = np.where(np.isfinite(ag_pre_1y), ag_pre_1y, ag_pre_6m)
+    d_ia = ag - ag_pre
+
+    signals = np.stack(
+        [
+            cs_zscore(log_q, v.member),
+            cs_zscore(cop_eff, v.member),
+            z_droe,
+        ]
+    )
+    n_sig = signals.shape[0]
+    n_rows = v.shape[0]
+    first = YEAR + 126
+    out = np.full(v.shape, np.nan, dtype=float)
+    if n_rows <= first:
+        return out
+    formations = list(range(first, n_rows, int(step)))
+    slopes = np.full((len(formations), n_sig), np.nan, dtype=float)
+    for i, f in enumerate(formations):
+        x = signals[:, f - YEAR, :].T
+        y = d_ia[f]
+        ok = v.member[f - YEAR] & v.member[f] & np.isfinite(x).all(axis=1) & np.isfinite(y)
+        n_ok = int(ok.sum())
+        if n_ok < n_sig + 1:
+            continue
+        xo = x[ok] - x[ok].mean(axis=0, keepdims=True)
+        yo = y[ok] - float(y[ok].mean())
+        slopes[i] = np.linalg.solve(xo.T @ xo + float(ridge) * n_ok * np.eye(n_sig), xo.T @ yo)
+    good = np.isfinite(slopes).all(axis=1)
+    for i, f in enumerate(formations):
+        win_slice = slice(max(0, i - int(n_betas) + 1), i + 1)
+        recent = slopes[win_slice][good[win_slice]]
+        if len(recent) < int(min_betas):
+            continue
+        stop = formations[i + 1] if i + 1 < len(formations) else n_rows
+        pred = np.einsum("k,ktn->tn", recent.mean(axis=0), signals[:, f:stop, :])
+        valid_now = np.isfinite(signals[:, f:stop, :]).all(axis=0) & (~v.financial[f:stop])
+        out[f:stop] = np.where(valid_now, pred, np.nan)
+    return out
+
+
+def chs_distress_risk(v: PanelView) -> np.ndarray:
+    """
+    Hybrid market-and-accounting financial distress logit index of Campbell, Hilscher and Szilagyi (2008,
+    *JF*, "In Search of Distress Risk", Table IV 12-month model, size-neutralized): combines geometrically
+    weighted 4-quarter market-valued profitability ``NIMTAAVG`` (scaling trailing-12-month ``net_income`` by
+    ``0.25`` to quarterly ``NIMTA`` units), market-valued leverage ``TLMTA = TL / (ME + TL)``, liquidity
+    ``CASHMTA = Cash / (ME + TL)``, 12-month geometrically decaying monthly excess log return ``EXRETAVG``
+    (half-life 3 months, ``phi = 2^(-1/3)``), annualized 63-bar daily return volatility ``SIGMA``, and
+    market-to-adjusted-book ``MB``. Distressed firms with high failure scores earn anomalously low subsequent
+    returns (``sign = -1``).
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    be = v.wide("book_equity")
+    tl_opt = v.optional("total_liabilities")
+    tl = np.maximum(np.where(np.isfinite(tl_opt), tl_opt, ta - be), 0.0)
+    mta = np.where((v.cap > 0.0) & np.isfinite(tl), v.cap + tl, np.nan)
+
+    nimta_0 = np.clip(ratio(0.25 * v.wide("net_income"), mta), -1.0, 1.0)
+    # 4-quarter geometric weighting (phi = 2^(-1/3) across lags 0, 63, 126, 189) as in CHS (2008) eq. (2)
+    q_phi = 2.0 ** (-1.0 / 3.0)
+    q_weights = np.array([q_phi ** k for k in range(4)], dtype=float)
+    nimta_num = np.zeros(v.shape, dtype=float)
+    nimta_den = np.zeros(v.shape, dtype=float)
+    for k, w_k in enumerate(q_weights):
+        nk = lagged(nimta_0, k * 63)
+        fin_k = np.isfinite(nk)
+        nimta_num += np.where(fin_k, w_k * nk, 0.0)
+        nimta_den += np.where(fin_k, w_k, 0.0)
+    nimta = np.where(nimta_den > 0.0, nimta_num / np.where(nimta_den > 0.0, nimta_den, 1.0), np.nan)
+
+    tlmta = np.clip(ratio(tl, mta), 0.0, 1.0)
+    cashmta = np.clip(ratio(np.maximum(v.wide("cash"), 0.0), mta), 0.0, 1.0)
+
+    with np.errstate(invalid="ignore"):
+        m_log = np.log1p(np.clip(v.market, -0.95, None))[:, None]
+    ex_daily = v.logret - m_log
+    ex_1m_sum, ex_1m_cnt = window_sum(ex_daily, 21)
+    ex_1m = _masked(ex_1m_sum, ex_1m_cnt, 15)
+    ex_num = np.zeros(v.shape, dtype=float)
+    ex_den = np.zeros(v.shape, dtype=float)
+    m_weights = np.array([q_phi ** m for m in range(12)], dtype=float)
+    for m_idx, w_m in enumerate(m_weights):
+        em = lagged(ex_1m, m_idx * 21)
+        fin_m = np.isfinite(em)
+        ex_num += np.where(fin_m, w_m * em, 0.0)
+        ex_den += np.where(fin_m, w_m, 0.0)
+    exret = np.where(ex_den >= float(m_weights[:3].sum()) - 1e-9, np.clip(ex_num / np.where(ex_den > 0.0, ex_den, 1.0), -1.5, 1.5), np.nan)
+    sigma = np.clip(rolling_std(v.ret, 63, min_periods=30) * np.sqrt(float(YEAR)), 0.02, 3.0)
+
+    adj_be = be + 0.10 * (v.cap - be)
+    adj_be = np.where(np.isfinite(adj_be), np.where(adj_be > 0.0, adj_be, 0.01 * mta), np.nan)
+    mb = np.clip(ratio(v.cap, adj_be), 0.05, 20.0)
+
+    logit = (
+        -9.16
+        - 20.26 * nimta
+        + 1.42 * tlmta
+        - 7.13 * exret
+        + 1.41 * sigma
+        - 2.13 * cashmta
+        + 0.075 * mb
+    )
+    ok = np.isfinite(nimta) & np.isfinite(tlmta) & np.isfinite(exret) & np.isfinite(sigma) & np.isfinite(cashmta)
+    return np.where(ok, logit, np.nan)
+
+
+def equity_duration(
+    v: PanelView,
+    horizon_years: int = 12,
+    discount_rate: float = 0.12,
+    long_run_growth: float = 0.06,
+    roe_persist: float = 0.57,
+    growth_persist: float = 0.41,
+) -> np.ndarray:
+    """
+    Implied Macaulay equity cash-flow duration (Dechow, Sloan and Soliman 2004, *RAST*; Weber 2018, *JFE*;
+    Gormsen and Lazarus 2023, *JF*, "Duration-Driven Returns"). Projects ``horizon_years`` of clean-surplus
+    equity distributions ``CF_t = BE_{t-1} * (ROE_t - g_t)`` as ``ROE`` and sustainable reinvestment growth
+    ``g`` (blending trailing sales growth and asset reinvestment growth) mean-revert toward ``discount_rate``
+    and ``long_run_growth`` via AR(1) persistence ``roe_persist`` and ``growth_persist``, assigning remaining
+    market value ``ME - PV_finite`` to a terminal perpetuity of duration ``T + (1 + r) / r``. Short-duration
+    equities outperform long-duration growth equities (catalogue ``sign = -1``).
+    """
+    be = np.where(v.wide("book_equity") > 0.0, v.wide("book_equity"), np.nan)
+    me = np.where(v.cap > 0.0, v.cap, np.nan)
+    roe = np.clip(ratio(v.wide("net_income"), be), -0.50, 1.00)
+    sg = sales_growth(v)
+    ag = asset_growth(v) if v.has("total_assets") else sg
+    g_raw = np.where(np.isfinite(sg) & np.isfinite(ag), 0.65 * sg + 0.35 * ag, sg)
+    g = np.clip(g_raw, -0.35, 0.80)
+    ok = np.isfinite(be) & np.isfinite(me) & np.isfinite(roe) & np.isfinite(g)
+
+    r = float(discount_rate)
+    g_inf = float(long_run_growth)
+    be_curr = np.where(ok, be, np.nan)
+    roe_curr = np.where(ok, roe, np.nan)
+    g_curr = np.where(ok, g, np.nan)
+    pv_sum = np.zeros(v.shape, dtype=float)
+    w_pv_sum = np.zeros(v.shape, dtype=float)
+
+    for yr in range(1, int(horizon_years) + 1):
+        roe_curr = r + float(roe_persist) * (roe_curr - r)
+        g_curr = g_inf + float(growth_persist) * (g_curr - g_inf)
+        be_next = be_curr * (1.0 + g_curr)
+        cf_t = be_curr * roe_curr - (be_next - be_curr)
+        disc = (1.0 + r) ** yr
+        pv_t = cf_t / disc
+        pv_sum += np.where(ok, pv_t, 0.0)
+        w_pv_sum += np.where(ok, float(yr) * pv_t, 0.0)
+        be_curr = be_next
+
+    term_dur = float(horizon_years) + (1.0 + r) / r
+    dur = ratio(w_pv_sum + term_dur * (me - pv_sum), me)
+    return np.where(ok, np.clip(dur, 1.0, 50.0), np.nan)
+
+
+def composite_debt_issuance(v: PanelView) -> np.ndarray:
+    """
+    One-year log growth in total book debt ``log((LTD_t + STD_t) / (LTD_{t-252} + STD_{t-252}))`` (Spiess and
+    Affleck-Graves 1999, *JFE*; Lyandres, Sun and Zhang 2008, *RFS*; the JKP ``debt_issuance`` cluster), with
+    ``1% * TA`` boundary padding when either endpoint is zero so debt initiations (``0 -> >0``) and full debt
+    retirements (``>0 -> 0``) remain finite. Firms expanding debt aggressively earn lower subsequent stock
+    returns (``sign = -1``; financial companies excluded).
+    """
+    lt, st = v.optional("long_term_debt"), v.optional("short_term_debt")
+    ta = v.optional("total_assets")
+    known = _any_known(lt, st)
+    debt = np.where(known & (~v.financial), np.maximum(_zero(lt) + _zero(st), 0.0), np.nan)
+    debt_lag = lagged(debt, YEAR)
+    ta_lag = lagged(ta, YEAR)
+    both_fin = np.isfinite(debt) & np.isfinite(debt_lag)
+    both_pos = both_fin & (debt > 0.0) & (debt_lag > 0.0)
+    both_zero = both_fin & (debt == 0.0) & (debt_lag == 0.0)
+    boundary = both_fin & (~both_pos) & (~both_zero) & np.isfinite(ta) & (ta > 0.0) & np.isfinite(ta_lag) & (ta_lag > 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        exact_log = np.where(both_pos, np.log(ratio(debt, debt_lag)), np.nan)
+        bound_log = np.where(boundary, np.log(ratio(debt + 0.01 * ta, debt_lag + 0.01 * ta_lag)), np.nan)
+        raw = np.where(both_zero, 0.0, np.where(both_pos, exact_log, bound_log))
+        return np.clip(raw, -3.0, 3.0)
+
+
+def working_capital_accruals(v: PanelView) -> np.ndarray:
+    """
+    Balance-sheet non-cash working-capital accruals ``(Delta(AR + Inv - AP - DefRev) - Dep) / avg(TA)``
+    (Sloan 1996, *TAR*; Richardson, Sloan, Soliman and Tuna 2005, *JAE*). Isolates operating working-capital
+    bloat (channel-stuffing receivables and unsold inventory net of supplier credit) directly from balance
+    sheets rather than cash-flow-statement ``NI - OCF`` accruals; high working-capital accruals mean-revert
+    and earn lower returns (``sign = -1``; financial companies excluded).
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    ta_lag = np.where(lagged(ta, YEAR) > 0.0, lagged(ta, YEAR), np.nan)
+    avg_ta = 0.5 * (ta + ta_lag)
+
+    ar, inv = v.optional("receivables"), v.optional("inventory")
+    ap, drev = v.optional("payables"), v.optional("deferred_revenue")
+    ca, cl = v.optional("current_assets"), v.optional("current_liabilities")
+    cash, std = v.optional("cash"), v.optional("short_term_debt")
+    dep = _zero(v.optional("depreciation"))
+
+    def _delta_known(arr: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        prev = lagged(arr, YEAR)
+        both = np.isfinite(arr) & np.isfinite(prev)
+        return np.where(both, arr - prev, 0.0), both
+
+    d_ar, k_ar = _delta_known(ar)
+    d_inv, k_inv = _delta_known(inv)
+    d_ap, k_ap = _delta_known(ap)
+    d_drev, k_drev = _delta_known(drev)
+    has_line_delta = k_ar | k_inv | k_ap | k_drev
+    d_nwc_lines = d_ar + d_inv - d_ap - d_drev
+
+    d_ca, k_ca = _delta_known(ca)
+    d_cash, _ = _delta_known(cash)
+    d_cl, k_cl = _delta_known(cl)
+    d_std, _ = _delta_known(std)
+    d_nwc_broad = (d_ca - d_cash) - (d_cl - d_std)
+    d_nwc = np.where(has_line_delta, d_nwc_lines, np.where(k_ca | k_cl, d_nwc_broad, np.nan))
+    ok = (~v.financial) & np.isfinite(d_nwc) & np.isfinite(avg_ta)
+    return np.where(ok, np.clip(ratio(d_nwc - dep, avg_ta), -1.5, 1.5), np.nan)
+
+
+def clientele_confirmed_value(v: PanelView, flow_window: int = 63, min_coverage: float = 0.75) -> np.ndarray:
+    """
+    NEW (factorlab). Intangible-adjusted value confirmed by daytime institutional accumulation: combines
+    centred cross-sectional ranks ``r_v`` of ``intangible_value`` and ``r_f`` of ``flow_window``-bar daytime
+    minus half-overnight log return ``sum(day - 0.5 * night)`` via ``min(max(r_v, 0), max(r_f, 0)) -
+    min(max(-r_v, 0), max(-r_f, 0)) + 0.20 * (r_v + r_f)``. Hypothesis (after Eisfeldt, Kim and Papanikolaou
+    2022 and Lou, Polk and Skouras 2019): value traps are cheap stocks that institutions sell during regular
+    hours while retail traders buy at the open; requiring positive daytime institutional accumulation isolates
+    undervalued firms undergoing genuine institutional re-rating.
+    """
+    from factorlab.factors.library.equity.price import _day_night
+
+    rv = cs_rank(intangible_value(v), v.member)
+    day, night = _day_night(v)
+    f_sum, f_cnt = window_sum(day - 0.5 * night, flow_window)
+    flow = _masked(f_sum, f_cnt, min_coverage * flow_window)
+    rf = cs_rank(flow, v.member)
+    both = np.isfinite(rv) & np.isfinite(rf)
+    pos = np.minimum(np.maximum(rv, 0.0), np.maximum(rf, 0.0))
+    neg = np.minimum(np.maximum(-rv, 0.0), np.maximum(-rf, 0.0))
+    return np.where(both, (pos - neg) + 0.20 * (rv + rf), np.nan)
+
+
+def margin_stability_moat(
+    v: PanelView, quarters: int = 12, min_quarters: int = 6, step: int = 63
+) -> np.ndarray:
+    """
+    NEW (factorlab). Pricing-power stability and trajectory moat index (financial companies excluded):
+    equal-weighted cross-sectional z-score composite of low multi-year gross-margin dispersion
+    ``-log(std(GP / Sales) + 0.005)`` across ``quarters`` quarterly snapshots and one-year gross-margin
+    expansion ``Delta(GP / Sales)``. Hypothesis (after Novy-Marx 2013): isolating margin *stability and
+    direction* rather than static margin level separates durable pricing-power franchises from cyclical
+    commodity peak-margin traps.
+    """
+    sales = np.where(v.wide("revenue") > 0.0, v.wide("revenue"), np.nan)
+    gm = np.where(v.financial, np.nan, np.clip(ratio(_gross_profit(v), sales), -1.0, 1.0))
+    _, std_gm, _ = _snapshot_moments(gm, n=quarters, step=step, min_n=min_quarters)
+    with np.errstate(invalid="ignore"):
+        low_vol_gm = np.where(np.isfinite(std_gm), -np.log(std_gm + 0.005), np.nan)
+    d_gm = gm - lagged(gm, YEAR)
+    z_stab = cs_zscore(low_vol_gm, v.member)
+    z_exp = cs_zscore(d_gm, v.member)
+    both = (~v.financial) & np.isfinite(z_stab) & np.isfinite(z_exp)
+    return np.where(both, 0.5 * (z_stab + z_exp), np.nan)
+
+
+def self_funded_growth_efficiency(v: PanelView) -> np.ndarray:
+    """
+    NEW (factorlab). Capital-light organic scale efficiency (financial companies excluded):
+    ``0.5 * (z(sales_growth) - z(asset_growth)) + 0.5 * z(operating_cash_flow / total_assets)``. Hypothesis
+    (after Cooper, Gulen and Schill 2008 and Ball et al. 2016): top-line expansion that outpaces balance-sheet
+    asset growth while generating abundant operating cash flow captures scalable, self-funding business models
+    free of empire-building dilution.
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    sg = np.where(v.financial, np.nan, np.clip(sales_growth(v), -0.9, 3.0))
+    ag = np.where(v.financial, np.nan, np.clip(asset_growth(v), -0.9, 3.0))
+    ocf_ta = np.where(v.financial, np.nan, np.clip(ratio(v.wide("operating_cash_flow"), ta), -1.5, 1.5))
+    z_sg = cs_zscore(sg, v.member)
+    z_ag = cs_zscore(ag, v.member)
+    z_cf = cs_zscore(ocf_ta, v.member)
+    ok = (~v.financial) & np.isfinite(z_sg) & np.isfinite(z_ag) & np.isfinite(z_cf)
+    return np.where(ok, 0.5 * (z_sg - z_ag) + 0.5 * z_cf, np.nan)
+
+
+def inventory_productivity(v: PanelView) -> np.ndarray:
+    """
+    One-year log growth in inventory turnover ``Delta log(COGS / Inventory)`` (falling back to
+    ``Revenue / Inventory`` when ``cost_of_revenue`` is absent; financial companies excluded) (Alan, Gao and
+    Gaur 2014, *Management Science*, "Does Inventory Productivity Predict Future Stock Returns?"). Rising
+    inventory turnover reflects accelerating end-demand sell-through and lean supply-chain execution ahead of
+    consensus earnings revisions (``sign = +1``).
+    """
+    inv = np.where((~v.financial) & (v.wide("inventory") > 0.0), v.wide("inventory"), np.nan)
+    cogs = v.optional("cost_of_revenue")
+    rev = v.wide("revenue")
+    has_cogs = np.isfinite(cogs) & (cogs > 0.0)
+    flow = np.where(has_cogs, cogs, np.where(rev > 0.0, rev, np.nan))
+    turn = ratio(flow, inv)
+    turn_lag = lagged(turn, YEAR)
+    ok = (~v.financial) & np.isfinite(turn) & (turn > 0.0) & np.isfinite(turn_lag) & (turn_lag > 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(ok, np.clip(np.log(ratio(turn, turn_lag)), -2.5, 2.5), np.nan)
+
+
+def gross_margin_growth(v: PanelView) -> np.ndarray:
+    """
+    One-year change in gross profit margin ``(GP_t / Sales_t) - (GP_{t-252} / Sales_{t-252})`` (Abarbanell and
+    Bushee 1997, *TAR*; Piotroski 2000, *JAR*; Novy-Marx 2013, *JFE*). Isolates pure unit pricing-power
+    expansion independent of asset-scale growth (``sign = +1``; financial companies excluded).
+    """
+    sales = np.where((~v.financial) & (v.wide("revenue") > 0.0), v.wide("revenue"), np.nan)
+    gm = np.where(v.financial, np.nan, np.clip(ratio(_gross_profit(v), sales), -1.0, 1.0))
+    gm_lag = lagged(gm, YEAR)
+    ok = (~v.financial) & np.isfinite(gm) & np.isfinite(gm_lag)
+    return np.where(ok, np.clip(gm - gm_lag, -1.0, 1.0), np.nan)
+
+
+def retained_earnings_to_market(v: PanelView) -> np.ndarray:
+    """
+    Retained earnings-to-market ratio ``RE_t / ME_t`` (Ball, Gerakos, Linnainmaa and Nikolaev 2020, *JFE*,
+    "Earnings, retained earnings, and book-to-market in the cross section of expected returns"). Book-to-market
+    predicts stock returns through accumulated *earned* undistributed profits rather than contributed
+    share-issuance capital. Uses reported balance-sheet ``retained_earnings / mkt_cap`` directly wherever
+    ``retained_earnings`` is present (SEC XBRL ``RetainedEarningsAccumulatedDeficit`` and Yahoo balance-sheet
+    ``Retained Earnings``), falling back to trailing 3-year cumulative retained income minus net external share
+    issuance over ``mkt_cap`` when balance-sheet ``retained_earnings`` is absent (``sign = +1``).
+    """
+    me = np.where(v.cap > 0.0, v.cap, np.nan)
+    re_col = v.optional("retained_earnings")
+    ni = v.wide("net_income")
+    be = v.wide("book_equity")
+    div_paid = np.maximum(_zero(v.optional("dividends_paid")), 0.0)
+    stk_iss = v.optional("stock_issued")
+    buybacks = v.optional("buybacks")
+
+    retained_1y = ni - div_paid
+    be_lag = lagged(be, YEAR)
+    cs_iss_1y = np.where(
+        np.isfinite(be) & np.isfinite(be_lag) & np.isfinite(retained_1y),
+        np.maximum((be - be_lag) - retained_1y, 0.0),
+        0.0,
+    )
+    has_cf_iss = _any_known(stk_iss, buybacks)
+    net_iss_1y = np.where(has_cf_iss, _zero(stk_iss) - _zero(buybacks), cs_iss_1y)
+    flow_1y = retained_1y - net_iss_1y
+
+    cum_num = np.zeros(v.shape, dtype=float)
+    cum_cnt = np.zeros(v.shape, dtype=float)
+    for k_yr in range(3):
+        fk = lagged(flow_1y, k_yr * YEAR)
+        fin_k = np.isfinite(fk)
+        cum_num += np.where(fin_k, fk, 0.0)
+        cum_cnt += np.where(fin_k, 1.0, 0.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        cum_flow_3y = np.where(cum_cnt > 0.0, cum_num * (3.0 / np.maximum(cum_cnt, 1.0)), np.nan)
+        proxy_re = np.where(np.isfinite(be) & np.isfinite(cum_flow_3y), 0.35 * be + cum_flow_3y, cum_flow_3y)
+
+    eff_re = np.where(np.isfinite(re_col), re_col, proxy_re)
+    ok = np.isfinite(eff_re) & np.isfinite(me)
+    return np.where(ok, np.clip(ratio(eff_re, me), -5.0, 10.0), np.nan)
+
+
+def elastic_inventory_momentum(v: PanelView) -> np.ndarray:
+    """
+    NEW (factorlab). Demand-pulled inventory velocity confirmed by gross-margin expansion (financial companies
+    excluded): ``0.5 * (z_inv + z_gm) + 0.5 * (min(max(z_inv, 0), max(z_gm, 0)) - min(max(-z_inv, 0),
+    max(-z_gm, 0)))``, where ``z_inv`` and ``z_gm`` are cross-sectional z-scores of ``inventory_productivity``
+    and ``gross_margin_growth``. Hypothesis (after Alan, Gao and Gaur 2014 and Abarbanell and Bushee 1997):
+    separates genuine customer demand pull (inventory turns faster *while* margins expand) from distressed
+    clearance markdowns (inventory liquidated by sacrificing margins; ``sign = +1``).
+    """
+    z_inv = cs_zscore(inventory_productivity(v), v.member)
+    z_gm = cs_zscore(gross_margin_growth(v), v.member)
+    ok = (~v.financial) & np.isfinite(z_inv) & np.isfinite(z_gm)
+    pos = np.minimum(np.maximum(z_inv, 0.0), np.maximum(z_gm, 0.0))
+    neg = np.minimum(np.maximum(-z_inv, 0.0), np.maximum(-z_gm, 0.0))
+    return np.where(ok, 0.5 * (z_inv + z_gm) + 0.5 * (pos - neg), np.nan)
+
 

@@ -17,12 +17,15 @@
 | SEC EDGAR `full-index` | `EdgarClient.filer_universe` | Who was filing 10-K/10-Q reports, by date | Covers delisted companies |
 | Wikipedia | `fetch_sp500_universe` | S&P 500 membership through time | Removed members restored |
 | Ken French data library | `KenFrenchLibrary` | Factor and industry returns, industry definitions | CRSP-based, bias-free |
+| JKP Global Factor Data | `JkpClient` | 13 theme and 153 factor returns across 95 countries and 5 regions (CC BY-NC 4.0) | CRSP / Compustat Global, bias-free |
+| Open Source Asset Pricing | `OpenAssetPricingClient` | Chen-Zimmermann 212 US predictor returns (`PredictorLSretWide.parquet`) and `SignalDoc.csv` on Hugging Face (no key) | CRSP v2 (CIZ), bias-free |
 | FRED | `FredClient` | Treasury yields, risk-free rate | Not applicable |
 | ECB Data Portal | `EcbClient` | Euro short-term rate (the euro risk-free rate), euro yields and exchange rates | Not applicable |
 | Yahoo Finance | `fetch_yfinance_prices` | Daily prices, dividends, splits | **Survivors only** |
 | Tiingo (free key) | `TiingoClient`, `fetch_tiingo_prices` | Daily prices, dividends, splits, back to the 1960s | Keeps delisted stocks, unless the ticker was reused |
 | Massive, formerly Polygon.io (free key) | `MassiveClient`, `fetch_massive_prices` | Daily prices, dividends, splits for the last two years; list of delisted tickers | Keeps delisted stocks |
-| All three | `fetch_delisting_aware_prices` | Yahoo first, Tiingo then Massive for what Yahoo lacks | Measured by the audit |
+| Finnhub (free key) | `FinnhubClient`, `finnhub_pit_panel` | Quarterly consensus EPS surprises, monthly analyst recommendation trends/revisions, 10-year monthly SEC Form 4 insider MSPR, and live quotes (60 req/min) | Append-only local `pit_archive` |
+| Price waterfall | `fetch_delisting_aware_prices` | Yahoo first, Tiingo then Massive for what Yahoo lacks | Measured by the audit |
 
 ## Point-in-time fundamentals
 
@@ -194,4 +197,61 @@ For the euro area the pieces are:
 - **Licences.** Tiingo's free data is for internal use and Massive's free plan for personal, non-professional use. Keep what you download in the local cache; do not commit it to a public repository.
 - **Cache.** Downloads are cached in `~/.cache/factorlab` (override with `FACTORLAB_CACHE_DIR` or `cache_dir=`). Finished quarters of the filing index, the price history of a delisted stock and finished days of Massive's market file are kept permanently; company data is refreshed daily.
 - **Reproducibility.** Yahoo re-adjusts history after each split and dividend, and the French library is revised. Save the panel with your results when they must be reproducible.
-- **Tests.** `pytest tests/data` runs 138 offline tests on fixtures written in each service's real layout, plus 9 live checks against the services themselves that are skipped when a host is unreachable. The Tiingo and Massive checks are skipped unless their API keys are set.
+- **Tests.** `pytest tests/data` runs 158 offline tests on fixtures written in each service's real layout, plus 9 live checks against the services themselves that are skipped when a host is unreachable. The Tiingo and Massive checks are skipped unless their API keys are set.
+
+## JKP Global Factor Data
+
+`JkpClient` reads the factor returns of Jensen, Kelly and Pedersen (2023, *Journal of Finance*, "Is There a Replication Crisis in Finance?") from https://jkpfactors.com/data: long-short returns of 153 characteristics and of the 13 themes they cluster into (accruals, debt_issuance, investment, low_leverage, low_risk, momentum, profit_growth, profitability, quality, seasonality, size, short_term_reversal, value), plus the market, for 95 countries (93 in the paper) and five regions (world, world_ex_us, developed, emerging, frontier). Monthly and daily, with capped value (`vw_cap`, JKP's default), value (`vw`) or equal (`ew`) weights. Every euro-area market the Eurozone example uses (FRA, DEU, NLD, ITA, ESP, BEL, FIN, IRL, PRT, AUT) has its own files from the late 1980s; the US goes back to 1926.
+
+- **Access and licence.** No account and no key. The data is licensed CC BY-NC 4.0: cite the paper, non-commercial use only, and do not redistribute the files in a public repository.
+- **Files.** `https://data.jkpfactors.com/public/[{location}]_[{name}]_[{frequency}]_[{weighting}].zip` (brackets percent-encoded; a `.parquet` twin exists). `name` is a factor (`be_me`), a theme, `mkt`, `all_themes` or `all_factors`; the site's manifest is `public/availability.json` (`JkpClient().available_locations()`, `available_names(loc)`). Each zip holds one long CSV (`location,name,freq,weighting,...,date,ret`). The theme file of a country is under 0.2 MB zipped; the US `all_factors` file is 2.7 MB monthly and about 50 MB daily (a daily `all_themes` file is 1.7 MB for France, 4.4 MB for the US). A combination that is not published raises `DataNotFoundError` (a `DataSourceError`).
+- **Units.** `ret` is a decimal USD return of a zero-cost portfolio, signed JKP's way (long the side the literature found to earn more, so `low_risk` is long low beta), hence already an excess return. `mkt` is the market return over the US T-bill. Euro-based users get USD returns: a long-short return is close to currency-neutral, the market series is not.
+- **Latency and point in time.** A month's return exists only after the month ends, and the files are rebuilt a few times a year: the vintage online in December 2026 ends in December 2025 and was built in April 2026 (`attrs["file_date"]`). Every reader takes `as_of=` and drops the rows not available by then, available meaning month end plus `publication_lag_bdays` business days (default 1, the mechanical minimum; `jkp_available_from` computes the stamps). To mimic the real release schedule in a backtest use a lag of about 70 business days, and keep in mind that each download is a revised vintage, not the data as first published. The latest months are usually missing: check `attrs["last_date"]`.
+
+```python
+from factorlab.data.sources import (
+    FACTORLAB_THEME_TO_JKP, JkpClient, jkp_factor_momentum_prior, jkp_long_run_premia,
+)
+
+jkp = JkpClient()
+themes = jkp.theme_returns("fra", as_of="2026-12-15")          # 480 x 13, 1986-01 .. 2025-12
+value_factors = jkp.factor_returns("usa", factors=["be_me", "ni_me"], start="2000-01-01")
+daily_mom = jkp.factor_returns("deu", factors="momentum", frequency="daily")
+
+# Ehsani and Linnainmaa (2022): +1 / -1 by the sign of each theme's trailing 12-month return,
+# using only months fully published by as_of ("vol_scaled" gives mean / std instead).
+prior = jkp_factor_momentum_prior(themes, as_of="2026-12-15", lookback_months=12, min_months=6)
+
+# Long-run annualised mean and Sharpe per theme, shrunk toward the cross-theme average with
+# empirical-Bayes weights (or a fixed weight: shrink=0.5).
+premia = jkp_long_run_premia(themes, as_of="2026-12-15")
+
+# Country -> region, as in JKP's hierarchy: shrink each French theme toward the developed-market
+# estimate of the same theme (the 13-theme cross-section of one country is a noisy prior).
+developed = jkp_long_run_premia(jkp.theme_returns("developed", as_of="2026-12-15"), as_of="2026-12-15")
+premia_fra = jkp_long_run_premia(themes, as_of="2026-12-15", target=developed)
+
+# FactorLab theme -> JKP theme (None: no counterpart), e.g. to tilt a FactorLab factor by the prior.
+FACTORLAB_THEME_TO_JKP["risk"]   # "low_risk"
+```
+
+`FACTORLAB_THEME_TO_JKP` follows JKP's own cluster membership: `issuance` maps to `value` (JKP put net share issuance and payout yields there; their `debt_issuance` theme is debt growth), `earnings` to `profit_growth` (standardised earnings and revenue surprises), `intangibles` (`organizational_capital`) to `quality`, and `volume`, `peers` and `filings` have no counterpart (JKP split turnover into `low_risk` and Amihud illiquidity into `size`). JKP themes are long the anomaly side, as FactorLab factors are once multiplied by their `sign` (`market_beta` has `sign=-1`, i.e. long low beta like `low_risk`), so a theme prior applies to signed FactorLab factors without a flip.
+
+In the December 2026 vintage (monthly, `vw_cap`, `as_of="2026-12-15"`) the US file is 1200 months x 13 themes (1926-01 to 2025-12) and the French one 480 x 13 (1986-01 to 2025-12). The French single-country Sharpe ratios are noisy enough that the empirical-Bayes weights are close to 1 (almost full shrinkage to the prior), while the US weights are about 0.16: use `target=` for euro-area countries.
+
+## Open Source Asset Pricing (Chen & Zimmermann)
+
+`OpenAssetPricingClient` reads Chen and Zimmermann's (2022, *Critical Finance Review*, "Open Source Cross-Sectional Asset Pricing") replicated US anomaly dataset directly from Hugging Face (`https://huggingface.co/datasets/OpenSourceAP/CrossSection`, CRSP v2 CIZ release) with **no account or API key**:
+
+- **`signal_doc(predictors_only=True)`**: `SignalDoc.csv` metadata for 212 replicated predictors (and 119 placebos when `predictors_only=False`), including original authors, publication year, economic category (`Cat.Economic`), and original-paper sign and t-statistic.
+- **`long_short_returns(predictors=..., as_of=..., publication_lag_bdays=...)`**: monthly original-paper-signed long-short returns from `Portfolios/Full Sets OP/PredictorLSretWide.parquet`, converted from percentage points into decimal returns and filtered causally via `openap_available_from(dates, publication_lag_bdays)`.
+- **`theme_returns(...)`, `openap_long_run_premia(...)`, `openap_factor_momentum_prior(...)`**: aggregates the 212 predictors into FactorLab's catalogue themes via `FACTORLAB_THEME_TO_OPENAP` and computes Empirical-Bayes shrunk Sharpe priors and 12-month volatility-scaled factor momentum tilts (wired into `examples/daily_alpha_forecast_and_portfolio.py --openap-prior`).
+
+## Finnhub Free-Tier Consensus, Analyst & Insider Data
+
+`FinnhubClient` (`FINNHUB_API_KEY`, free account at `https://finnhub.io/register` with **60 requests/minute**) adds three alpha signal families that SEC XBRL financial statements alone do not carry — Wall Street consensus expectations, analyst recommendation revisions, and aggregated SEC Form 4 insider buying — plus a third independent US live quote check (`/quote`):
+
+- **Header-only authentication & rate limiting.** `FINNHUB_API_KEY` is sent strictly in the `X-Finnhub-Token` HTTP header (never in URLs, cache filenames, or error messages) under a sliding-window limiter (`55 calls / 60s`).
+- **Append-only local `pit_archive`.** Finnhub's free `/stock/earnings` and `/stock/recommendation` endpoints serve rolling recent windows (while `/stock/insider-sentiment` serves 10+ years of monthly Form 4 aggregates). Every call merges fresh rows into `~/.cache/factorlab/finnhub/pit_archive/{kind}/{SYMBOL}.csv` without overwriting older periods, building a growing point-in-time local database automatically.
+- **Strict point-in-time placement (`finnhub_pit_panel`).** Builds six `(date, ticker)` columns (`FINNHUB_PANEL_COLUMNS`: `finnhub_insider_mspr`, `finnhub_analyst_consensus`, `finnhub_analyst_revision`, `finnhub_analyst_dispersion`, `finnhub_analyst_breadth`, `finnhub_eps_surprise_pct`) with conservative causal availability lags and calendar-month windows: Form 4 monthly MSPR becomes usable `insider_lag_bdays=10` business days after month-end; monthly recommendation buckets `YYYY-MM-01` (including Diether-Malloy-Scherbina cross-analyst rating dispersion when `total_analysts >= 3` and bullish coverage breadth + revision) become usable `recommendation_lag_bdays=3` business days after `MonthEnd`; and quarterly EPS surprises become usable `earnings_lag_bdays=1` business day after the stock's matched SEC 8-K Item 2.02 `earnings_announcement` date in `[period + 12d, period + 120d]` (or `fallback_earnings_lag_days=90` calendar days after fiscal period-end when no announcement date is on file, preventing pre-announcement leakage).
+

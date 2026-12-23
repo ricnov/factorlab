@@ -2,15 +2,15 @@
 
 This guide covers three things added in December 2026:
 
-1. `factorlab.factors.library.equity`: 85 equity factors with their direction and holding period fixed in a catalogue (8 textbook styles, 57 published SOTA factors, and 20 novel FactorLab factors).
-2. `factorlab.research.factor_zoo` and `factorlab.research.factor_combination`: a test that says which factors survive trading costs and the fact that many were tried, and four ways to combine factors without looking ahead.
+1. `factorlab.factors.library.equity`: 132 equity factors with their direction and holding period fixed in a catalogue (8 textbook styles, 88 published SOTA factors, and 36 novel FactorLab factors).
+2. `factorlab.research.factor_zoo` and `factorlab.research.factor_combination`: a test that says which factors survive trading costs and the fact that many were tried, and six ways to combine factors without looking ahead (including `cost_aware_sdf_combination` and `nonlinear_rff_sdf_combination`).
 3. What the test says on the S&P 500 from 2016 to 2026 (`examples/equity_factor_zoo_real_prices.py`).
 
 The short version of the empirical benchmark recorded on 14 December 2026 (on the initial 59-factor + 6-combination vintage): **none of the 65 candidates held** after costs and a correction for the number of trials, while one published factor, research spending over market value (`rd_to_market`), was significant when looked at alone. The details and the limits of that statement are in the last section.
 
 ## 1. The factor library
 
-The other families of the factor library work asset by asset on any market. Equity factors mostly need a cross-section (industry averages, peer groups) or point-in-time fundamentals, so they are computed on dense `dates x assets` arrays, all 85 in well under half a minute on 2.25 million rows.
+The other families of the factor library work asset by asset on any market. Equity factors mostly need a cross-section (industry averages, peer groups) or point-in-time fundamentals, so they are computed on dense `dates x assets` arrays, all 132 in under half a minute on 2.25 million rows.
 
 ```python
 from factorlab.factors.library.equity import compute_equity_factors, equity_factor_table
@@ -63,6 +63,12 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `relative_downside_beta` | risk | published | +1 | 63 | Ang, Chen and Xing (2006) |
 | `amihud_illiquidity` | volume | published | +1 | 63 | Amihud (2002) |
 | `echo_momentum` | momentum | published | +1 | 21 | Novy-Marx (2012); Goyal and Wahal (2015) |
+| `idiosyncratic_skewness` | risk | published | -1 | 63 | Boyer, Mitton and Vorkink (2010); Bali, Engle and Murray (2016) |
+| `price_delay` | risk | published | +1 | 63 | Hou and Moskowitz (2005) |
+| `high_low_spread` | volume | published | +1 | 63 | Corwin and Schultz (2012) |
+| `trend_factor` | momentum | published | +1 | 21 | Han, Zhou and Zhu (2016) |
+| `volatility_of_volatility` | risk | published | -1 | 63 | Baltussen, van Bekkum and van der Grient (2018) |
+| `long_term_reversal` | reversal | published | -1 | 63 | De Bondt and Thaler (1985) |
 | `gross_profitability` | profitability | published | +1 | 63 | Novy-Marx (2013) |
 | `operating_profitability` | profitability | published | +1 | 63 | Ball, Gerakos, Linnainmaa and Nikolaev (2015) |
 | `cash_operating_profitability` | profitability | published | +1 | 63 | Ball, Gerakos, Linnainmaa and Nikolaev (2016) |
@@ -88,9 +94,34 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `operating_leverage` | profitability | published | +1 | 63 | Novy-Marx (2011) |
 | `earnings_surprise` | earnings | published | +1 | 21 | Bernard and Thomas (1989) |
 | `revenue_surprise` | earnings | published | +1 | 21 | Jegadeesh and Livnat (2006) |
+| `beneish_m_score` | accruals | published | -1 | 63 | Beneish (1999); Beneish, Lee and Nichols (2013) |
+| `cash_flow_volatility` | quality | published | -1 | 63 | Huang (2009) |
+| `asset_turnover_change` | profitability | published | +1 | 63 | Soliman (2008) |
+| `tangibility` | quality | published | +1 | 63 | Hahn and Lee (2009) |
+| `organizational_capital` | intangibles | published | +1 | 63 | Eisfeldt and Papanikolaou (2013) |
+| `dividend_yield` | value | published | +1 | 63 | Litzenberger and Ramaswamy (1979); Naranjo, Nimalendran and Ryngaert (1998) |
+| `cash_to_assets` | quality | published | +1 | 63 | Palazzo (2012) |
 | `earnings_announcement_return` | earnings | published | +1 | 21 | Brandt, Kishore, Santa-Clara and Venkatachalam (2008) |
 | `earnings_announcement_premium` | seasonality | published | +1 | 5 | Frazzini and Lamont (2007) |
 | `dividend_month` | seasonality | published | +1 | 21 | Hartzmark and Solomon (2013) |
+| `peer_intraday_momentum` | peers | published | +1 | 5 | Wang (2025, *JFQA*) |
+| `big_firm_industry_lead` | peers | published | +1 | 5 | Hou (2007, *RFS*) |
+| `recency_of_52_week_high` | momentum | published | +1 | 21 | Bhootra and Hur (2013, *JBF*) |
+| `day_night_beta_spread` | risk | published | +1 | 63 | Hendershott, Livdan and Rosch (2020, *JFE*) |
+| `tail_risk_beta` | risk | published | +1 | 63 | Kelly and Jiang (2014, *RFS*) |
+| `abdi_ranaldo_spread` | volume | published | +1 | 63 | Abdi and Ranaldo (2017, *RFS*) |
+| `mohanram_g_score` | quality | published | +1 | 63 | Mohanram (2005, *RAST*) |
+| `expected_investment_growth` | investment | published | +1 | 63 | Hou, Mo, Xue and Zhang (2021, *RFS*) |
+| `chs_distress_risk` | risk | published | -1 | 21 | Campbell, Hilscher and Szilagyi (2008, *JF*) |
+| `equity_duration` | value | published | -1 | 63 | Dechow, Sloan and Soliman (2004, *RAST*); Gormsen and Lazarus (2023, *JF*) |
+| `composite_debt_issuance` | issuance | published | -1 | 63 | Spiess and Affleck-Graves (1999); Lyandres, Sun and Zhang (2008, *RFS*) |
+| `working_capital_accruals` | accruals | published | -1 | 63 | Sloan (1996, *TAR*); Richardson, Sloan, Soliman and Tuna (2005, *JAE*) |
+| `overnight_intraday_vol_ratio` | risk | published | +1 | 63 | Bogousslavsky (2021, *JFE*); Hendershott, Livdan and Rosch (2020, *JFE*) |
+| `abnormal_intraday_persistence` | momentum | published | +1 | 21 | Lou, Polk and Skouras (2019, *JFE*) |
+| `downside_tail_corr` | risk | published | +1 | 63 | Ang and Chen (2002, *JFE*); Hong, Tu and Zhou (2007, *RFS*) |
+| `inventory_productivity` | profitability | published | +1 | 63 | Alan, Gao and Gaur (2014, *Management Science*) |
+| `gross_margin_growth` | profitability | published | +1 | 63 | Abarbanell and Bushee (1997, *TAR*); Piotroski (2000, *JAR*) |
+| `retained_earnings_to_market` | value | published | +1 | 63 | Ball, Gerakos, Linnainmaa and Nikolaev (2020, *JFE*) |
 | `volume_weighted_momentum` | momentum | new | +1 | 21 | factorlab |
 | `residual_peer_lead` | peers | new | +1 | 5 | factorlab |
 | `smart_money_accumulation` | volume | new | +1 | 21 | factorlab (2026) |
@@ -104,6 +135,12 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `rd_cash_self_funding` | quality | new | +1 | 63 | factorlab (2026) |
 | `operating_cash_roic_momentum` | profitability | new | +1 | 63 | factorlab (2026) |
 | `balance_sheet_runway_delta` | quality | new | +1 | 63 | factorlab (2026) |
+| `confirmed_momentum` | momentum | new | +1 | 21 | factorlab (2026), after Novy-Marx (2015) |
+| `low_volume_reversal` | reversal | new | -1 | 5 | factorlab (2026), after Llorente, Michaely, Saar and Wang (2002) |
+| `drawdown_recovery` | momentum | new | +1 | 21 | factorlab (2026), after Grinblatt and Han (2005) |
+| `crowding_adjusted_momentum` | momentum | new | +1 | 21 | factorlab (2026), after Lou and Polk (2022) |
+| `cash_backed_value` | value | new | +1 | 63 | factorlab (2026), after Sloan (1996) |
+| `earnings_stability_ratio` | quality | new | +1 | 63 | factorlab (2026) |
 | `earnings_reaction_intraday` | earnings | new | +1 | 21 | factorlab |
 | `earnings_reaction_gap` | earnings | new | +1 | 21 | factorlab |
 | `filing_tag_change` | filings | new | -1 | 63 | factorlab, after Cohen, Malloy and Nguyen (2020) |
@@ -111,8 +148,18 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `filing_delay_change` | filings | new | -1 | 63 | factorlab |
 | `filing_benford_deviation` | filings | new | -1 | 63 | factorlab, after Amiram, Bozanic and Rouen (2015) |
 | `sec_red_flags` | filings | new | -1 | 63 | factorlab |
+| `salience_filtered_momentum` | momentum | new | +1 | 21 | factorlab (2026), after Cosemans and Frehen (2021) |
+| `panic_hedged_momentum` | momentum | new | +1 | 21 | factorlab (2026), after Daniel and Moskowitz (2016) |
+| `peer_overnight_intraday_divergence` | peers | new | -1 | 5 | factorlab (2026), after Wang (2025) |
+| `delayed_information_drift` | momentum | new | +1 | 21 | factorlab (2026), after Hou and Moskowitz (2005) |
+| `clientele_confirmed_value` | value | new | +1 | 21 | factorlab (2026), after Lou, Polk and Skouras (2019) |
+| `margin_stability_moat` | quality | new | +1 | 63 | factorlab (2026), after Novy-Marx (2013) |
+| `self_funded_growth_efficiency` | investment | new | +1 | 63 | factorlab (2026), after Cooper, Gulen and Schill (2008) |
+| `post_earnings_conviction_drift` | earnings | new | +1 | 21 | factorlab (2026), after Brandt et al. (2008) |
+| `liquidity_confirmed_breakout` | momentum | new | +1 | 21 | factorlab (2026), after Bhootra and Hur (2013) and Abdi and Ranaldo (2017) |
+| `elastic_inventory_momentum` | profitability | new | +1 | 63 | factorlab (2026), after Alan, Gao and Gaur (2014) |
 
-### The twenty new factors
+### The thirty-six new factors
 
 They are hypotheses, written down with their direction before the first test.
 
@@ -129,9 +176,25 @@ They are hypotheses, written down with their direction before the first test.
 - `rd_cash_self_funding`: internally cash-funded R&D and organic surplus FCF over total assets `(min(RD, max(OCF, 0)) + 0.5 * max(OCF - CapEx - min(RD, max(OCF, 0)), 0)) / TotalAssets` (financials excluded), separating self-financing R&D compounders from dilutive cash-burning issuers.
 - `operating_cash_roic_momentum`: equal-weighted cross-sectional z-score composite of Cash Return on Invested Capital `(OCF - maint_reinv) / max(BookEquity + Debt - Cash, 0.25 * Assets)` and its 1-year expansion `Delta(CashROIC)` (financials excluded).
 - `balance_sheet_runway_delta`: equal-weighted cross-sectional z-score composite of 1-year net-cash-to-assets expansion `Delta((Cash - Debt) / Assets)` and 1-year current-ratio (or equity-ratio) expansion (financials excluded).
+- `confirmed_momentum`: monotone signed conjunction `min(max(r_p, 0), max(r_f, 0)) - min(max(-r_p, 0), max(-r_f, 0))` of centred cross-sectional 12-1 month price-momentum rank `r_p` and 1-year ROA expansion rank `r_f = rank(Delta(NI / TA))` (after Novy-Marx 2015), scoring positive only when price trends are backed by improving profitability and zero when price and fundamentals disagree.
+- `low_volume_reversal`: 5-bar volatility-standardized log return divided by `sqrt(clip(DV_5 / DV_63_prior, 0.25, 4.0))` with direction `-1` (after Llorente, Michaely, Saar and Wang 2002), distinguishing uninformed thin-volume price dislocations that mean-revert from heavy-volume informed moves.
+- `drawdown_recovery`: recovered share `(dd_t - worst_126) / max(-worst_126, 0.10)` of a stock's deepest recent 252-day drawdown (after Grinblatt and Han 2005), capturing absorption of disposition-effect overhang once a deep sell-off begins to turn.
+- `crowding_adjusted_momentum`: cross-sectional 12-1 month momentum z-score multiplied by `(1 - 2u)` where `u` is the percentile rank of 126-day share-turnover growth over its prior 252-day baseline (after Lou and Polk 2022), staying long uncrowded trends while flipping away from crowded arbitrage trades.
+- `cash_backed_value`: cross-sectional z-score of conservative cash-backed earnings yield `min(NI, OCF) / MarketCap` minus `0.5 * z(|NI - OCF| / TotalAssets)` (after Sloan 1996), filtering accrual-inflated value traps out of earnings yield.
+- `earnings_stability_ratio`: profitability Sharpe ratio `mean(NI / TA) / max(std(NI / TA), 0.005)` across up to 12 trailing quarterly point-in-time snapshots, rewarding durable compounding moats over volatile cyclical earnings.
 - `earnings_reaction_intraday` and `earnings_reaction_gap`: the reaction day of an earnings release split in two. Most releases come out while the market is closed, so the opening gap is the first reading; the open-to-close return is the second opinion, formed after the call.
 - `filing_tag_change`, `filing_restatement_share`, `filing_delay_change`, `filing_benford_deviation`: "Lazy Prices" (Cohen, Malloy and Nguyen 2020) asked whether a change in the *text* of an annual report predicts returns. Since 2009 every figure is also filed as a tagged XBRL fact, so the same question can be asked of the *numbers* without downloading a document: how much the set of reported concepts changed against the same report a year before, how many earlier figures were restated, whether the report came later than last year, and how far the first digits of the amounts are from Benford's law.
 - `sec_red_flags`: filings that signal trouble in the last year: 8-K items 2.05 (restructuring), 2.06 (impairment), 3.01 (delisting notice), 4.01 (auditor change), 4.02 (statements not to be relied on) and notices of late reports.
+- `salience_filtered_momentum`: monotone signed conjunction of 12-1 month momentum rank and `-rank(salience_theory)` (after Cosemans and Frehen 2021 and Da, Gurun and Warachka 2014), isolating quiet compounders whose advances arrived without salient market-relative outlier spikes.
+- `panic_hedged_momentum`: crash-convexity-hedged momentum interacting standardized 12-1 month momentum `z_m` with `(1 - 2 u_up)` (where `u_up` is the percentile rank of upside `realized_semibeta`) plus a causal bear-market short-squeeze shield on high-semibeta losers (after Daniel and Moskowitz 2016).
+- `peer_overnight_intraday_divergence`: 10-bar sector-wide retail overnight hype minus daytime institutional distribution `0.5 * (night_own + night_peers) - 0.5 * (day_own + day_peers)` with `sign = -1` (after Lou, Polk and Skouras 2019 and Wang 2025).
+- `delayed_information_drift`: 63-to-5 bar return drift amplified by Hou-Moskowitz `price_delay` rank and low `market_correlation` rank, capturing slow multi-month news diffusion in neglected low-synchronicity stocks.
+- `clientele_confirmed_value`: monotone signed conjunction of `intangible_value` rank and 63-bar daytime-minus-half-overnight institutional flow rank, filtering out cheap stocks undergoing daytime institutional liquidation.
+- `margin_stability_moat`: equal-weighted cross-sectional z-score composite of low 12-quarter gross-margin dispersion `-log(std(GP / Sales) + 0.005)` and 1-year gross-margin expansion `Delta(GP / Sales)` (financials excluded).
+- `self_funded_growth_efficiency`: capital-light organic scale efficiency `0.5 * (z(sales_growth) - z(asset_growth)) + 0.5 * z(OCF / TA)` (financials excluded), rewarding top-line growth that outpaces balance-sheet expansion and converts into operating cash flow.
+- `post_earnings_conviction_drift`: post-release institutional follow-through on sessions `t+1 .. t+3` (`known_after=3`, disjoint from reaction-day gap/intraday), summing market-adjusted daytime returns weighted by `sqrt(clip(DV / DV_usual, 0.5, 4.0))`.
+- `liquidity_confirmed_breakout`: 52-week-high proximity and recency amplified by trailing 21-vs-126-day Abdi-Ranaldo effective spread compression and dollar-volume expansion (after George and Hwang 2004, Bhootra and Hur 2013, and Abdi and Ranaldo 2017), isolating breakouts backed by improving market-maker liquidity.
+- `elastic_inventory_momentum`: demand-pulled inventory velocity confirmed by gross-margin expansion `0.5 * (z_inv + z_gm) + 0.5 * conj(z_inv, z_gm)` (financials excluded, after Alan, Gao and Gaur 2014 and Abarbanell and Bushee 1997), distinguishing genuine customer sell-through from margin-destroying clearance sales.
 
 ### Earnings dates and filing columns from the SEC, free
 
@@ -197,14 +260,23 @@ What it does, for every column of `factors`:
 | `equal_weight_composite` | average of the factors' ranks, each in its expected direction | nothing |
 | `factor_momentum_composite` | each factor signed by its own long-short return over the past year (Ehsani and Linnainmaa 2022) | the signs, from past returns |
 | `walk_forward_combination` | ridge regression of the future return rank on the factor ranks, or any scikit-learn regressor, refitted through time | the model, on days whose outcome was fully known before the refit |
+| `cost_aware_sdf_combination` | closed-form trade-canceling, PC-shrunk cross-sectional characteristic SDF solving `(G_t + lambda_t I + tau_tc Omega_{Delta Z, t}) beta_t = (1 - a_p - a_m) m_t + a_p G_t (b_+ s) + a_m G_t beta_{pc, t}` across all `T x N` stock-days (Kozak, Nagel and Santosh 2020; DeMiguel et al. 2020; Ehsani and Linnainmaa 2022) | Gram `G_t`, lagged-cost trade-cancellation matrix `Omega_{Delta Z, t}`, Empirical-Bayes prior `b_+`, and top-PC momentum `beta_{pc, t}` via `O(1)` prefix sums |
+| `nonlinear_rff_sdf_combination` | cost-aware nonlinear Random Fourier Feature characteristic-managed SDF solving `(G_t + lambda_t I + kappa_c Omega_{Delta Phi, t}) w_t = m_t` across multi-scale `(cos, sin)` nonlinear factor interactions (Didisheim, Ke, Kelly and Malamud 2024; Jensen, Kelly, Malamud and Pedersen 2024, *RFS*) | nonlinear RFF Gram `G_t` and lagged-cost RFF churn penalty `Omega_{Delta Phi, t}` via `O(1)` prefix sums |
 | `principal_portfolios` | Kelly, Malamud and Pedersen (2023): the whole matrix of which signal predicts which asset, traded through its singular vectors | the prediction matrix, on a rolling window of the past |
 
 ```python
 from sklearn.ensemble import HistGradientBoostingRegressor
-from factorlab.research import walk_forward_combination, principal_portfolios
+from factorlab.research import (cost_aware_sdf_combination, nonlinear_rff_sdf_combination,
+                                principal_portfolios, walk_forward_combination)
 
 ridge, weights = walk_forward_combination(factors, panel["ret"], horizon=21, universe=panel["in_universe"],
                                           min_train=504, refit_every=21, return_weights=True)
+cost_sdf, sdf_w = cost_aware_sdf_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
+                                             signs=signs, universe=panel["in_universe"],
+                                             min_train=504, refit_every=21, lag=1, return_weights=True)
+rff_sdf, rff_w = nonlinear_rff_sdf_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
+                                               n_rff=64, universe=panel["in_universe"],
+                                               min_train=504, refit_every=21, lag=1, return_weights=True)
 trees = walk_forward_combination(factors, panel["ret"], horizon=21, refit_every=252, train_step=5,
                                  estimator=HistGradientBoostingRegressor(max_iter=200, max_depth=3, learning_rate=0.05))
 positions = principal_portfolios(industry_momentum, industry_returns, horizon=21, window=756)   # dates x industries

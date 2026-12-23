@@ -28,6 +28,15 @@ __all__ = [
     "salience_theory", "overnight_reversal_1m", "smart_money_accumulation", "cross_industry_network_lead",
     "max_daily_return", "coskewness", "relative_downside_beta", "amihud_illiquidity", "echo_momentum",
     "intraday_range_efficiency", "downside_liquidity_resilience", "volatility_compressed_breakout",
+    # wave 3
+    "idiosyncratic_skewness", "price_delay", "high_low_spread", "trend_factor", "volatility_of_volatility",
+    "long_term_reversal",
+    "confirmed_momentum", "low_volume_reversal", "drawdown_recovery", "crowding_adjusted_momentum",
+    # wave 4
+    "peer_intraday_momentum", "big_firm_industry_lead", "recency_of_52_week_high", "day_night_beta_spread",
+    "tail_risk_beta", "abdi_ranaldo_spread",
+    "salience_filtered_momentum", "panic_hedged_momentum", "peer_overnight_intraday_divergence",
+    "delayed_information_drift",
 ]
 
 
@@ -884,4 +893,724 @@ def volatility_compressed_breakout(
         pos = np.where(half_span > 1e-10, np.clip((v.price - mid) / np.where(half_span > 1e-10, half_span, 1.0), -1.0, 1.0), np.nan)
         compression = np.clip(ratio(np.where(pk_long > 1e-12, pk_long, np.nan), np.where(pk_short > 1e-12, pk_short, np.nan)), 0.25, 3.0)
     return pos * compression
+
+
+# --------------------------------------------------------------------------------------------- wave 3: published
+def idiosyncratic_skewness(v: PanelView, window: int = 252, min_periods: int = 126) -> np.ndarray:
+    """
+    Skewness of the daily market-model residuals over the last ``window`` bars (Boyer, Mitton and Vorkink
+    2010, *RFS*; the daily-residual form of Bali, Engle and Murray 2016). Investors with a taste for
+    lottery-like payoffs overpay for stocks whose idiosyncratic returns are right-skewed, which then earn less.
+    The alpha and beta are those of the same window; the third central moment of the residuals is expanded
+    in window sums of ``r^a m^b`` (``a + b <= 3``), so no per-date regression is run.
+    """
+    r = v.ret
+    m = np.broadcast_to(v.market[:, None], r.shape)
+    ok = np.isfinite(r) & np.isfinite(m)
+    r = np.where(ok, r, np.nan)
+    m = np.where(ok, m, np.nan)
+    s10, n = window_sum(r, window)
+    s01, _ = window_sum(m, window)
+    s20, _ = window_sum(r * r, window)
+    s11, _ = window_sum(r * m, window)
+    s02, _ = window_sum(m * m, window)
+    s30, _ = window_sum(r * r * r, window)
+    s21, _ = window_sum(r * r * m, window)
+    s12, _ = window_sum(r * m * m, window)
+    s03, _ = window_sum(m * m * m, window)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        s10, s01, s20, s11, s02, s30, s21, s12, s03 = (x / n for x in (s10, s01, s20, s11, s02, s30, s21, s12, s03))
+        var_m = s02 - s01 * s01
+        cov = s11 - s10 * s01
+        beta = cov / np.where(var_m > 1e-18, var_m, np.nan)
+        c30 = s30 - 3.0 * s10 * s20 + 2.0 * s10 ** 3
+        c21 = s21 - s01 * s20 - 2.0 * s10 * s11 + 2.0 * s10 * s10 * s01
+        c12 = s12 - s10 * s02 - 2.0 * s01 * s11 + 2.0 * s01 * s01 * s10
+        c03 = s03 - 3.0 * s01 * s02 + 2.0 * s01 ** 3
+        e3 = c30 - 3.0 * beta * c21 + 3.0 * beta * beta * c12 - beta ** 3 * c03
+        var_e = (s20 - s10 * s10) - beta * cov
+        skew = e3 / np.where(var_e > 1e-14, var_e, np.nan) ** 1.5
+    return np.where(n >= min_periods, skew, np.nan)
+
+
+def price_delay(v: PanelView, window: int = 252, lags: int = 4, min_periods: int = 126, step: int = 5) -> np.ndarray:
+    """
+    Price delay ``D1 = 1 - R2(r_t on m_t) / R2(r_t on m_t, m_{t-1}, ..., m_{t-lags})`` over the last ``window``
+    bars (Hou and Moskowitz 2005, *RFS*). Stocks whose prices respond to market news with a delay are neglected
+    by investors and earn a premium. Estimated every ``step`` bars from window sums (the regressors are the
+    same market series for every stock, so all the stocks are solved in one batched call) and held until the
+    next estimate; clipped to ``[0, 1]``.
+    """
+    r = v.ret
+    n_rows, n_cols = v.shape
+    k = lags + 1
+    mkt = np.column_stack([lagged(v.market[:, None], j)[:, 0] for j in range(k)])     # m_t, m_{t-1}, ...
+    ok = np.isfinite(r) & np.isfinite(mkt).all(axis=1)[:, None]
+    first = window - 1 + lags
+    if n_rows <= first:
+        return np.full(v.shape, np.nan)
+    rows = np.arange(first, n_rows, step)
+    lo = np.clip(rows - window + 1, 0, None)
+    hi = rows + 1
+
+    def at_rows(a: np.ndarray) -> np.ndarray:
+        cum = np.concatenate([np.zeros((1, n_cols)), np.cumsum(np.where(ok, a, 0.0), axis=0)])
+        return cum[hi] - cum[lo]
+
+    y = np.where(ok, r, 0.0)
+    xs = [np.where(ok, mkt[:, j][:, None], 0.0) for j in range(k)]
+    count = at_rows(np.ones(v.shape))
+    sy, syy = at_rows(y), at_rows(y * y)
+    sx = [at_rows(x) for x in xs]
+    sxy = [at_rows(x * y) for x in xs]
+    cross = {(i, j): at_rows(xs[i] * xs[j]) for i in range(k) for j in range(i, k)}
+    usable = count >= max(min_periods, k + 3)
+    eye = np.eye(k + 1)
+    coef_dot_xty = np.full(count.shape, np.nan)
+    block = max(1, int(4_000_000 // max(1, len(rows) * (k + 1) ** 2)))       # bound the (rows, block, k+1, k+1) array
+    for c0 in range(0, n_cols, block):
+        cs = slice(c0, min(c0 + block, n_cols))
+        shape = (len(rows), cs.stop - cs.start)
+        xtx = np.empty(shape + (k + 1, k + 1))
+        xty = np.empty(shape + (k + 1,))
+        xtx[..., 0, 0], xty[..., 0] = count[:, cs], sy[:, cs]
+        for i in range(k):
+            xtx[..., 0, i + 1] = xtx[..., i + 1, 0] = sx[i][:, cs]
+            xty[..., i + 1] = sxy[i][:, cs]
+            for j in range(i, k):
+                xtx[..., i + 1, j + 1] = xtx[..., j + 1, i + 1] = cross[(i, j)][:, cs]
+        use = usable[:, cs]
+        scale = np.trace(xtx, axis1=-2, axis2=-1)[..., None, None]
+        xtx = np.where(use[..., None, None], xtx + 1e-12 * scale * eye, eye)
+        rhs = np.where(use[..., None], xty, 0.0)
+        coef = np.linalg.solve(xtx, rhs[..., None])[..., 0]
+        coef_dot_xty[:, cs] = (coef * rhs).sum(axis=-1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sst = syy - sy * sy / count
+        ssr_full = syy - coef_dot_xty
+        r2_full = 1.0 - ssr_full / sst
+        var_m = cross[(0, 0)] - sx[0] * sx[0] / count
+        cov = sxy[0] - sx[0] * sy / count
+        r2_market = cov * cov / (var_m * sst)
+        delay = np.clip(1.0 - r2_market / r2_full, 0.0, 1.0)
+    delay = np.where(usable & (sst > 0.0) & (r2_full > 1e-12), delay, np.nan)
+    out = np.full(v.shape, np.nan)
+    slot = (np.arange(n_rows) - first) // step
+    live = slot >= 0
+    out[live] = delay[slot[live]]
+    return out
+
+
+def high_low_spread(v: PanelView, window: int = 21, min_periods: int = 15) -> np.ndarray:
+    """
+    Corwin and Schultz (2012, *JF*) bid-ask spread estimated from daily highs and lows, averaged over the last
+    ``window`` bars. The two-day range contains twice the variance but the same spread as a one-day range;
+    ``alpha = (sqrt(2 beta) - sqrt(beta)) / (3 - 2 sqrt 2) - sqrt(gamma / (3 - 2 sqrt 2))``,
+    ``S = 2 (e^alpha - 1) / (1 + e^alpha)``, negative two-day estimates set to zero, and each day's range
+    shifted by the overnight gap as in the paper. Wider spreads are illiquidity, which earns a premium.
+    """
+    hi_raw, lo_raw = _adjusted_hl(v)
+    prev = lagged(v.price, 1)
+    with np.errstate(invalid="ignore"):
+        gap_up = np.where(np.isfinite(prev) & (lo_raw > prev), lo_raw - prev, 0.0)
+        gap_down = np.where(np.isfinite(prev) & (hi_raw < prev), prev - hi_raw, 0.0)
+    # day t of the pair (t-1, t) is shifted by its overnight gap; day t-1 keeps its own range, as in the paper
+    hi, lo = hi_raw - gap_up + gap_down, lo_raw - gap_up + gap_down
+    hi_1, lo_1 = lagged(hi_raw, 1), lagged(lo_raw, 1)
+    kappa = 3.0 - 2.0 * np.sqrt(2.0)
+    with np.errstate(invalid="ignore", divide="ignore", over="ignore"):
+        beta = np.log(hi / lo) ** 2 + np.log(hi_1 / lo_1) ** 2
+        gamma = np.log(np.fmax(hi, hi_1) / np.fmin(lo, lo_1)) ** 2
+        gamma = np.where(np.isfinite(hi_1) & np.isfinite(lo_1), gamma, np.nan)
+        alpha = (np.sqrt(2.0 * beta) - np.sqrt(beta)) / kappa - np.sqrt(gamma / kappa)
+        alpha = np.clip(alpha, -20.0, 20.0)
+        spread = 2.0 * (np.exp(alpha) - 1.0) / (1.0 + np.exp(alpha))
+    spread = np.where(np.isfinite(spread), np.maximum(spread, 0.0), np.nan)
+    return rolling_mean(spread, window, min_periods=min_periods)
+
+
+def trend_factor(v: PanelView, lags: Tuple[int, ...] = (3, 5, 10, 20, 50, 100, 200), horizon: int = 21,
+                 step: int = 21, n_betas: int = 12, min_betas: int = 3, ridge: float = 0.05,
+                 min_assets: Optional[int] = None) -> np.ndarray:
+    """
+    Trend factor of Han, Zhou and Zhu (2016, *JFE*), the moving-average forerunner of the price-trend
+    signals of Jiang, Kelly and Xiu (2023, *JF*): the expected return implied by a stock's moving-average
+    signals ``A_L = MA_L(P) / P`` (``L`` in ``lags``), with the cross-sectional slopes of each signal averaged
+    over the last ``n_betas`` monthly regressions. Every ``step`` bars the ``horizon``-bar return just realized
+    is regressed across the universe on the signals as they stood ``horizon`` bars earlier (cross-sectionally
+    standardized and lightly ridge-shrunk, because the moving averages are close to collinear); the daily value
+    is the averaged slopes times today's standardized signals. Only past returns enter the slopes. A
+    regression needs ``min_assets`` stocks (default: the number of signals plus three, which the ridge keeps
+    well posed on small universes).
+    """
+    price, member = v.price, v.member
+    signals = np.stack([cs_zscore(ratio(rolling_mean(price, lag, min_periods=lag), price), member) for lag in lags])
+    total, count = window_sum(v.logret, horizon)
+    realized = _masked(total, count, 0.8 * horizon)
+    n_rows = v.shape[0]
+    n_sig = len(lags)
+    first = max(lags) - 1 + horizon
+    formations = list(range(first, n_rows, step))
+    slopes = np.full((len(formations), n_sig), np.nan)
+    for i, f in enumerate(formations):
+        x = signals[:, f - horizon, :].T
+        y = realized[f]
+        ok = member[f - horizon] & member[f] & np.isfinite(x).all(axis=1) & np.isfinite(y)
+        n_ok = int(ok.sum())
+        if n_ok < (n_sig + 3 if min_assets is None else min_assets):
+            continue
+        xo, yo = x[ok] - x[ok].mean(axis=0), y[ok] - y[ok].mean()
+        slopes[i] = np.linalg.solve(xo.T @ xo + ridge * n_ok * np.eye(n_sig), xo.T @ yo)
+    out = np.full(v.shape, np.nan)
+    finite = np.isfinite(slopes).all(axis=1)
+    for i, f in enumerate(formations):
+        recent = slopes[max(0, i - n_betas + 1): i + 1][finite[max(0, i - n_betas + 1): i + 1]]
+        if len(recent) < min_betas:
+            continue
+        stop = formations[i + 1] if i + 1 < len(formations) else n_rows
+        out[f:stop] = np.einsum("k,ktn->tn", recent.mean(axis=0), signals[:, f:stop, :])
+    return out
+
+
+def volatility_of_volatility(v: PanelView, vol_window: int = 21, window: int = 252, min_periods: int = 126) -> np.ndarray:
+    """
+    Realized volatility of volatility: the coefficient of variation, over the last ``window`` bars, of the
+    stock's ``vol_window``-bar Parkinson (high-low) volatility, or of its close-to-close volatility where the
+    highs and lows are missing. Baltussen, van Bekkum and van der Grient (2018, *JFQA*) find that stocks whose
+    risk is itself uncertain (high vol-of-vol, measured from options) earn lower returns; this is the
+    option-free, daily-bar proxy.
+    """
+    def vov(sigma: np.ndarray) -> np.ndarray:
+        return ratio(rolling_std(sigma, window, min_periods), rolling_mean(sigma, window, min_periods))
+
+    with np.errstate(invalid="ignore"):
+        close_vol = vov(rolling_std(v.logret, vol_window, min_periods=int(0.75 * vol_window)))
+    if not v.has("high", "low"):
+        return close_vol
+    hi, lo = _adjusted_hl(v)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        range_var = rolling_mean(np.log(hi / lo) ** 2 / (4.0 * np.log(2.0)), vol_window, min_periods=int(0.75 * vol_window))
+        range_vol = vov(np.sqrt(np.clip(range_var, 0.0, None)))
+    return np.where(np.isfinite(range_vol), range_vol, close_vol)
+
+
+def long_term_reversal(v: PanelView, window: int = 756, skip: int = 252, min_obs: int = 200) -> np.ndarray:
+    """
+    Long-term reversal (De Bondt and Thaler 1985, *JF*; the Fama-French ``LT_Rev`` sort): the log return from
+    ``window`` to ``skip`` bars ago, three years to one year back. Investors overreact to long runs of news;
+    long-term losers outperform long-term winners. A stock needs ``min_obs`` returns (about ten months) in the
+    formation window, so a young listing gets the return of the history it has rather than no value.
+    """
+    total, count = window_sum(v.logret, window, skip)
+    return _masked(total, count, min_obs)
+
+
+# --------------------------------------------------------------------------------------------- wave 3: new in factorlab
+def confirmed_momentum(v: PanelView, window: int = 252, skip: int = 21) -> np.ndarray:
+    """
+    NEW (factorlab). Price momentum confirmed by fundamental momentum: given centred cross-sectional
+    ranks ``r_p`` of 12-1 month price momentum and ``r_f`` of the one-year change in return on assets
+    ``Delta(NI / TA)``, computes the monotone signed conjunction
+    ``min(max(r_p, 0), max(r_f, 0)) - min(max(-r_p, 0), max(-r_f, 0))``. The score is strictly positive
+    only when both legs exceed the cross-sectional median (bounded by the weaker leg), strictly negative
+    only when both legs fall below the median, and zero whenever price and fundamentals disagree in direction,
+    preserving global monotonicity in both arguments. Hypothesis (after Novy-Marx 2015, "Fundamentally,
+    momentum is fundamental momentum", and Chan, Jegadeesh and Lakonishok 1996): price trends backed by
+    improving profitability reflect underreaction to fundamental news and persist, whereas unbacked trends
+    fade.
+    """
+    rp = cs_rank(momentum(v, window=window, skip=skip), v.member)
+    roa = ratio(v.wide("net_income"), v.wide("total_assets"))
+    rf = cs_rank(roa - lagged(roa, 252), v.member)
+    both = np.isfinite(rp) & np.isfinite(rf)
+    pos = np.minimum(np.maximum(rp, 0.0), np.maximum(rf, 0.0))
+    neg = np.minimum(np.maximum(-rp, 0.0), np.maximum(-rf, 0.0))
+    return np.where(both, pos - neg, np.nan)
+
+
+def low_volume_reversal(v: PanelView, window: int = 5, vol_window: int = 252, baseline: int = 63) -> np.ndarray:
+    """
+    NEW (factorlab). Volume-discounted short-term move: the last ``window``-bar log return in units of the
+    stock's prior ``vol_window``-bar volatility, divided by the square root of its relative traded value
+    ``clip(DV_5 / DV_63_prior, 0.25, 4)``. Hypothesis (after Campbell, Grossman and Wang 1993 and Llorente,
+    Michaely, Saar and Wang 2002): a large move on light volume is liquidity pressure that reverses, a move
+    on heavy volume carries information; the catalogue sign is -1 (the scaled move reverses).
+    """
+    total, count = window_sum(v.logret, window)
+    move = _masked(total, count, window - 1)
+    sigma = rolling_std(v.logret, vol_window, min_periods=vol_window // 2, skip=window)
+    volume = np.where(v.dollar_volume > 0.0, v.dollar_volume, np.nan)
+    recent = rolling_mean(volume, window, min_periods=max(window - 1, 1))
+    usual = rolling_mean(volume, baseline, min_periods=baseline // 2, skip=window)
+    relative = np.clip(ratio(recent, usual), 0.25, 4.0)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        z = move / (np.where(sigma > 1e-8, sigma, np.nan) * np.sqrt(float(window)))
+        return z / np.sqrt(relative)
+
+
+def drawdown_recovery(v: PanelView, peak_window: int = 252, trough_window: int = 126, floor: float = 0.10,
+                      min_periods: int = 126) -> np.ndarray:
+    """
+    NEW (factorlab). Share of the worst recent drawdown already recovered: with ``dd_t = P_t / max_252(P) - 1``
+    and ``worst = min_126(dd)``, the value is ``(dd_t - worst) / max(-worst, floor)`` clipped to ``[0, 1]``.
+    Hypothesis: a stock that has won back most of a deep sell-off shows buyers absorbing the supply of
+    disposition-prone holders (Grinblatt and Han 2005) and keeps rising, whereas one still at its trough has
+    not found them; ``floor`` keeps shallow, noise-sized dips from looking like recoveries.
+    """
+    frame = v.frame(v.price)
+    peak = frame.rolling(peak_window, min_periods=min_periods).max().to_numpy()
+    dd = ratio(v.price, peak) - 1.0
+    worst = v.frame(dd).rolling(trough_window, min_periods=trough_window // 2).min().to_numpy()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.clip((dd - worst) / np.maximum(-worst, floor), 0.0, 1.0)
+
+
+def crowding_adjusted_momentum(v: PanelView, window: int = 252, skip: int = 21, crowd_window: int = 126,
+                               baseline: int = 252) -> np.ndarray:
+    """
+    NEW (factorlab). Crowding-conditional momentum: the cross-sectional z-score of 12-1 month momentum times
+    ``(1 - 2u)``, where ``u`` in ``(0, 1)`` is the cross-sectional rank of the growth of share turnover over
+    the last ``crowd_window`` bars against the ``baseline`` bars before (``u = 0.5``, a zero weight, where the
+    turnover history is missing). It is momentum among stocks the crowd has not reached and reversal among
+    those it has piled into. Hypothesis (after Lou and Polk 2022, "Comomentum", and Daniel and Moskowitz
+    2016): a surge of trading into winners (or out of losers) is arbitrage capital crowding the same trade,
+    the setting in which momentum crashes, while uncrowded trends keep the underreaction premium. Unlike a
+    plain shrinkage of momentum (which is 0.9+ rank-correlated with momentum itself), the value is nearly
+    orthogonal to momentum and isolates the crowding effect.
+    """
+    z = cs_zscore(momentum(v, window=window, skip=skip), v.member)
+    turnover = ratio(v.dollar_volume, v.cap)
+    recent = rolling_mean(turnover, crowd_window, min_periods=crowd_window // 2)
+    usual = rolling_mean(turnover, baseline, min_periods=baseline // 2, skip=crowd_window)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        crowd = np.log(ratio(recent, usual))
+    u = cs_rank(crowd, v.member) + 0.5
+    u = np.where(np.isfinite(u), u, 0.5)            # no turnover history: neither crowded nor uncrowded
+    return z * (1.0 - 2.0 * u)
+
+
+# --------------------------------------------------------------------------------------------- wave 4: published & new
+def _industry_loo_mean(v: PanelView, values: np.ndarray) -> np.ndarray:
+    """Leave-one-out equal-weighted industry peer mean on each row among active universe members."""
+    ind = v.industry
+    valid = v.member & np.isfinite(values) & (ind >= 0)
+    out = np.full(v.shape, np.nan, dtype=float)
+    if not valid.any():
+        return out
+    max_g = int(ind[valid].max())
+    for g in range(max_g + 1):
+        m = valid & (ind == g)
+        if not m.any():
+            continue
+        cnt = m.sum(axis=1, keepdims=True).astype(float)
+        tot = np.where(m, values, 0.0).sum(axis=1, keepdims=True)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            loo = np.where(m & (cnt >= 2.0), (tot - values) / np.where(cnt >= 2.0, cnt - 1.0, 1.0), np.nan)
+        out = np.where(m, loo, out)
+    return out
+
+
+def _rolling_ols_slope(y: np.ndarray, x: np.ndarray, window: int, min_periods: int) -> np.ndarray:
+    """Closed-form rolling OLS slope of ``y`` on ``x`` over ``window`` bars using O(T*N) window sums."""
+    ok = np.isfinite(y) & np.isfinite(x)
+    yc = np.where(ok, y, np.nan)
+    xc = np.where(ok, x, np.nan)
+    sy, n = window_sum(yc, window)
+    sx, _ = window_sum(xc, window)
+    sxy, _ = window_sum(yc * xc, window)
+    sxx, _ = window_sum(xc * xc, window)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        var_x = sxx - (sx * sx) / n
+        cov_xy = sxy - (sy * sx) / n
+        slope = cov_xy / np.where(var_x > 1e-18, var_x, np.nan)
+    return np.where(n >= int(min_periods), slope, np.nan)
+
+
+def peer_intraday_momentum(v: PanelView, window: int = 21, min_coverage: float = 0.75) -> np.ndarray:
+    """
+    Leave-one-out industry-peer ``window``-bar cumulative open-to-close log return (Wang 2025, *JFQA*,
+    "Decoding Momentum Spillover Effects"). High peer intraday returns reflect slow-moving institutional
+    arbitrage across economically linked firms and positively predict focal-stock future returns without the
+    reversal that plagues peer overnight returns.
+    """
+    day, _ = _day_night(v)
+    day_sum, count = window_sum(day, window)
+    own_day = _masked(day_sum, count, min_coverage * window)
+    return _industry_loo_mean(v, own_day)
+
+
+def big_firm_industry_lead(
+    v: PanelView, window: int = 21, top_share: float = 0.35, min_coverage: float = 0.75
+) -> np.ndarray:
+    """
+    Intra-industry big-firm lead-lag return ``IndRetBig`` (Hou 2007, *RFS*, "Industry Information Diffusion
+    and the Lead-Lag Effect in Stock Returns"): capitalization-weighted ``window``-bar log return of the
+    largest ``top_share`` firms in the stock's industry (sorted on pre-window market capitalization
+    ``lagged(cap, window)`` so return realizations do not contaminate the size sort, excluding the focal stock
+    itself when it belongs to the big-firm basket). Industry news is impounded into large bellwethers first
+    and diffuses to industry peers over subsequent weeks.
+    """
+    tot, cnt = window_sum(v.logret, window)
+    own_ret = _masked(tot, cnt, min_coverage * window)
+    cap_ff = pd.DataFrame(v.cap).ffill(limit=3).to_numpy(dtype=float)
+    cap_pre = lagged(cap_ff, window)
+    ind = v.industry
+    valid = v.member & np.isfinite(own_ret) & np.isfinite(cap_pre) & (cap_pre > 0.0) & (ind >= 0)
+    out = np.full(v.shape, np.nan, dtype=float)
+    if not valid.any():
+        return out
+    max_g = int(ind[valid].max())
+    n_rows = v.shape[0]
+    for g in range(max_g + 1):
+        m_g = valid & (ind == g)
+        if not m_g.any():
+            continue
+        for t in np.flatnonzero(m_g.sum(axis=1) >= 2):
+            cols = np.flatnonzero(m_g[t])
+            caps = cap_pre[t, cols]
+            rets = own_ret[t, cols]
+            k_big = max(1, int(np.ceil(float(top_share) * len(cols))))
+            # Ensure at least 2 leaders when industry has >= 3 members so leave-one-out on leaders is non-empty
+            if len(cols) >= 3:
+                k_big = max(k_big, 2)
+            order = np.argsort(-caps, kind="mergesort")
+            big_idx = order[:k_big]
+            big_cols = cols[big_idx]
+            big_w = caps[big_idx]
+            big_r = rets[big_idx]
+            w_tot = float(big_w.sum())
+            wr_tot = float((big_w * big_r).sum())
+            if w_tot <= 0.0:
+                continue
+            full_big_ret = wr_tot / w_tot
+            out[t, cols] = full_big_ret
+            if len(big_cols) >= 2:
+                for b_pos, c_idx in enumerate(big_cols):
+                    rem_w = w_tot - float(big_w[b_pos])
+                    if rem_w > 0.0:
+                        out[t, c_idx] = (wr_tot - float(big_w[b_pos] * big_r[b_pos])) / rem_w
+            else:
+                # 2-stock industry: small firm hears the big leader; lone big leader has no big-firm peer
+                out[t, cols[order[0]]] = np.nan
+    return out
+
+
+def recency_of_52_week_high(v: PanelView, window: int = 252, min_periods: int = 126) -> np.ndarray:
+    """
+    Recency of the 52-week high ``(W - 1 - bars_since_high) / (W - 1)`` over the trailing ``window`` bars
+    (Bhootra and Hur 2013, *JBF*). Distinct from the price-to-high ratio: stocks that reached their 52-week
+    high recently exhibit stronger anchoring-induced underreaction and higher subsequent momentum returns than
+    stocks whose peak occurred many months earlier.
+    """
+    from numpy.lib.stride_tricks import sliding_window_view
+
+    eff_w = int(window)
+    n_rows, n_cols = v.shape
+    if eff_w < 2 or n_rows < int(min_periods):
+        return np.full(v.shape, np.nan, dtype=float)
+    pad = np.full((eff_w - 1, n_cols), np.nan, dtype=float)
+    padded = np.vstack([pad, v.price])
+    win = sliding_window_view(padded, eff_w, axis=0)            # (n_rows, n_cols, eff_w), last slot = today
+    ok = np.isfinite(win)
+    counts = ok.sum(axis=2)
+    # Reverse window axis so slot 0 is today (lag 0) and ties resolve to the most recent high
+    rev = win[:, :, ::-1]
+    masked = np.where(np.isfinite(rev), rev, -np.inf)
+    bars_since = np.argmax(masked, axis=2).astype(float)
+    recency = np.clip((float(eff_w - 1) - bars_since) / float(eff_w - 1), 0.0, 1.0)
+    return np.where((counts >= int(min_periods)) & v.present, recency, np.nan)
+
+
+def day_night_beta_spread(v: PanelView, window: int = 252, min_periods: int = 126) -> np.ndarray:
+    """
+    Overnight market beta minus daytime market beta ``beta_night - beta_day`` over the trailing ``window``
+    bars (Hendershott, Livdan and Rosch 2020, *JFE*, "Asset pricing: A tale of night and day"). The CAPM
+    security market line slopes upward overnight (high ``beta_night`` earns higher returns) and downward
+    intraday (high ``beta_day`` earns lower returns), so a positive night-minus-day beta spread predicts
+    higher subsequent returns.
+    """
+    day_log, night_log = _day_night(v)
+    r_day = np.expm1(day_log)
+    r_night = np.expm1(night_log)
+    m_day = np.broadcast_to(v.weighted_mean(r_day)[:, None], v.shape)
+    m_night = np.broadcast_to(v.weighted_mean(r_night)[:, None], v.shape)
+    beta_day = _rolling_ols_slope(r_day, m_day, window=window, min_periods=min_periods)
+    beta_night = _rolling_ols_slope(r_night, m_night, window=window, min_periods=min_periods)
+    return beta_night - beta_day
+
+
+def tail_risk_beta(
+    v: PanelView,
+    tail_window: int = 21,
+    horizon: int = 21,
+    window: int = 252,
+    min_periods: int = 126,
+    quantile: float = 0.05,
+) -> np.ndarray:
+    """
+    Predictive loading on aggregate cross-sectional left-tail risk ``lambda_t`` (Kelly and Jiang 2014, *RFS*,
+    "Tail Risk and Asset Prices"). On each session ``t``, ``lambda_t`` is the Hill power-law tail exponent
+    ``mean(log(r / u_t) | r < u_t < 0)`` estimated across all universe daily returns over the last
+    ``tail_window`` sessions with volatility-floored lower-tail threshold ``u_t <= min(-50 bps, -0.75 * sigma)``
+    (preventing near-zero calm-rally thresholds from blowing up ``log(r / u_t)``). Each stock's tail-risk beta
+    is the rolling ``window``-bar predictive slope of completed ``horizon``-bar stock returns on ``lambda_{t-h}``;
+    crash-sensitive stocks with high positive tail-risk beta earn a positive risk premium.
+    """
+    r_univ = np.where(v.member, v.ret, np.nan)
+    n_rows = v.shape[0]
+    lam = np.full(n_rows, np.nan, dtype=float)
+    tw = max(int(tail_window), 1)
+    for t in range(n_rows):
+        block = r_univ[max(0, t - tw + 1) : t + 1]
+        vals = block[np.isfinite(block)]
+        if len(vals) < 20:
+            continue
+        sigma_pool = float(np.std(vals))
+        u_floor = min(-0.005, -0.75 * sigma_pool)
+        q_raw = float(np.quantile(vals, float(quantile)))
+        u_t = min(q_raw, u_floor) if np.isfinite(q_raw) else u_floor
+        exc = vals[vals < u_t]
+        if len(exc) < 3:
+            lam[t] = lam[t - 1] if t > 0 else np.nan
+            continue
+        with np.errstate(invalid="ignore", divide="ignore"):
+            lam[t] = float(np.clip(np.mean(np.log(exc / u_t)), 0.05, 1.50))
+    tot, cnt = window_sum(v.logret, horizon)
+    ret_h = _masked(tot, cnt, 0.75 * horizon)
+    lam_lag = np.broadcast_to(lagged(lam[:, None], horizon), v.shape)
+    return _rolling_ols_slope(ret_h, lam_lag, window=window, min_periods=min_periods)
+
+
+def abdi_ranaldo_spread(v: PanelView, window: int = 21, min_periods: int = 12) -> np.ndarray:
+    """
+    Close-high-low effective bid-ask spread estimator ``2 * sqrt(max((c_{t-1} - eta_{t-1}) * (c_{t-1} - eta_t), 0))``
+    averaged over the trailing ``window`` bars, where ``c`` is log close and ``eta = 0.5 * (log H + log L)``
+    is the daily log midrange (Abdi and Ranaldo 2017, *RFS*). Wider effective spreads reflect illiquidity and
+    command a positive expected return premium.
+    """
+    hi, lo = _adjusted_hl(v)
+    ok = v.present & (v.price > 0.0) & np.isfinite(hi) & np.isfinite(lo)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        c = np.where(ok, np.log(v.price), np.nan)
+        eta = np.where(ok, 0.5 * (np.log(hi) + np.log(lo)), np.nan)
+    c_prev = lagged(c, 1)
+    eta_prev = lagged(eta, 1)
+    prod = (c_prev - eta_prev) * (c_prev - eta)
+    two_day = np.where(np.isfinite(prod), 2.0 * np.sqrt(np.maximum(prod, 0.0)), np.nan)
+    return rolling_mean(two_day, window=window, min_periods=min_periods)
+
+
+def salience_filtered_momentum(
+    v: PanelView, window: int = 252, skip: int = 21, sal_window: int = 21
+) -> np.ndarray:
+    """
+    NEW (factorlab). Quiet-compounder momentum filtered for upside lottery salience: combines centred
+    cross-sectional ranks ``r_m`` of 12-1 month momentum and ``r_q = -rank(salience_theory)`` via the
+    monotone signed conjunction ``min(max(r_m, 0), max(r_q, 0)) - min(max(-r_m, 0), max(-r_q, 0)) + 0.25 *
+    (r_m + r_q)``. Hypothesis (after Cosemans and Frehen 2021 and Da, Gurun and Warachka 2014): winners whose
+    gains arrived without salient market-relative outlier spikes attract less retail lottery overpayment and
+    sustain cleaner medium-horizon continuation.
+    """
+    rm = cs_rank(momentum(v, window=window, skip=skip), v.member)
+    rq = -cs_rank(salience_theory(v, window=sal_window), v.member)
+    both = np.isfinite(rm) & np.isfinite(rq)
+    pos = np.minimum(np.maximum(rm, 0.0), np.maximum(rq, 0.0))
+    neg = np.minimum(np.maximum(-rm, 0.0), np.maximum(-rq, 0.0))
+    return np.where(both, (pos - neg) + 0.25 * (rm + rq), np.nan)
+
+
+def panic_hedged_momentum(v: PanelView, window: int = 252, skip: int = 21) -> np.ndarray:
+    """
+    NEW (factorlab). Crash-convexity-hedged momentum (after Daniel and Moskowitz 2016, *JFE*, "Momentum
+    crashes"): scales standardized 12-1 month momentum ``z_m`` by state-dependent upside-semibeta attenuation
+    ``1 - (0.5 + 1.5 * panic_t) * u_up`` and adds a causal bear-market short-squeeze shield
+    ``(0.35 + 0.65 * panic_t) * (u_up - 0.5) * max(-z_m, 0)``. Preserves positive momentum continuation in calm
+    markets (``panic_t = 0``) while dynamically hedging high-semibeta crash and short-squeeze exposure during
+    bear-market volatility spikes.
+    """
+    z_mom = cs_zscore(momentum(v, window=window, skip=skip), v.member)
+    u_up = cs_rank(realized_semibeta(v, window=window), v.member) + 0.5
+    u_up = np.where(np.isfinite(u_up), np.clip(u_up, 0.0, 1.0), 0.5)
+
+    with np.errstate(invalid="ignore"):
+        m_log = np.log1p(np.clip(v.market, -0.95, None))
+    m_1y = pd.Series(m_log).rolling(252, min_periods=126).sum().to_numpy()
+    v_21 = pd.Series(v.market).rolling(21, min_periods=15).std().to_numpy()
+    v_252 = pd.Series(v.market).rolling(252, min_periods=126).std().to_numpy()
+    with np.errstate(invalid="ignore", divide="ignore"):
+        bear = np.clip(-m_1y / np.maximum(v_252 * np.sqrt(252.0), 1e-6), 0.0, 2.0)
+        vspike = np.clip(v_21 / np.maximum(v_252, 1e-6) - 0.85, 0.0, 2.0)
+    panic_01 = np.nan_to_num(np.clip(0.5 * bear * vspike, 0.0, 1.0), nan=0.0)[:, None]
+
+    core = z_mom * (1.0 - (0.5 + 1.5 * panic_01) * u_up)
+    squeeze_shield = (0.35 + 0.65 * panic_01) * (u_up - 0.5) * np.maximum(-z_mom, 0.0)
+    return np.where(np.isfinite(z_mom), core + squeeze_shield, np.nan)
+
+
+def peer_overnight_intraday_divergence(
+    v: PanelView, window: int = 10, min_coverage: float = 0.70
+) -> np.ndarray:
+    """
+    NEW (factorlab). Sector-wide retail overnight hype versus daytime institutional distribution over
+    ``window`` bars: ``0.5 * (night_own + night_peers) - 0.5 * (day_own + day_peers)``. Hypothesis (after
+    Lou, Polk and Skouras 2019 and Wang 2025, *JFQA*): when both a stock and its industry peers gap up
+    overnight while daytime sessions sell off across the group, attention-driven retail demand has stretched
+    opening prices above fundamental value and reverses over the next 1-2 weeks (catalogue ``sign = -1``).
+    """
+    day, night = _day_night(v)
+    d_sum, d_cnt = window_sum(day, window)
+    n_sum, n_cnt = window_sum(night, window)
+    own_d = _masked(d_sum, d_cnt, min_coverage * window)
+    own_n = _masked(n_sum, n_cnt, min_coverage * window)
+    peer_d = _industry_loo_mean(v, own_d)
+    peer_n = _industry_loo_mean(v, own_n)
+    ok = np.isfinite(own_d) & np.isfinite(own_n) & np.isfinite(peer_d) & np.isfinite(peer_n)
+    return np.where(ok, 0.5 * (own_n + peer_n) - 0.5 * (own_d + peer_d), np.nan)
+
+
+def delayed_information_drift(
+    v: PanelView, drift_window: int = 63, skip: int = 5, corr_window: int = 252
+) -> np.ndarray:
+    """
+    NEW (factorlab). Quarterly return drift amplified by Hou-Moskowitz price delay and idiosyncratic
+    non-synchronicity: ``z(ret_{63..5}) * (0.5 + u_delay) * (1.25 - 0.75 * u_corr)``, where ``u_delay`` and
+    ``u_corr`` in ``(0, 1)`` are the cross-sectional percentile ranks of ``price_delay`` and
+    ``market_correlation``. Hypothesis: news arriving in neglected, slow-diffusion, low-synchronicity stocks
+    takes months rather than days to be arbitraged into prices, generating stronger medium-term continuation.
+    """
+    z_qtr = cs_zscore(momentum(v, window=drift_window, skip=skip), v.member)
+    u_delay = cs_rank(price_delay(v), v.member) + 0.5
+    u_corr = cs_rank(market_correlation(v, window=corr_window, min_periods=corr_window // 2), v.member) + 0.5
+    both = np.isfinite(z_qtr) & np.isfinite(u_delay) & np.isfinite(u_corr)
+    return np.where(both, z_qtr * (0.5 + u_delay) * (1.25 - 0.75 * u_corr), np.nan)
+
+
+def overnight_intraday_vol_ratio(v: PanelView, window: int = 63, min_periods: int = 42) -> np.ndarray:
+    """
+    Log ratio of trailing ``window``-session overnight return variance to Parkinson (1980) intraday range
+    variance ``log((Var(r_night) + 1e-8) / (Var_Parkinson(H/L) + 1e-8))`` (Bogousslavsky 2021, *JFE*, "The
+    cross-section of intraday and overnight returns"; Hendershott, Livdan and Rosch 2020, *JFE*). Stocks whose
+    volatility arrives primarily overnight around scheduled fundamental/macro news command a positive risk
+    premium, whereas stocks dominated by uninformed daytime trading noise underperform (``sign = +1``).
+    """
+    _, night = _day_night(v)
+    hi, lo = _adjusted_hl(v)
+    ok_hl = v.present & np.isfinite(hi) & np.isfinite(lo) & (hi >= lo) & (lo > 0.0)
+    inv_4ln2 = 1.0 / (4.0 * np.log(2.0))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        hl_log = np.where(ok_hl, np.log(hi / np.where(ok_hl, lo, 1.0)), np.nan)
+    park_var = rolling_mean(inv_4ln2 * (hl_log * hl_log), window=window, min_periods=min_periods)
+    night_sd = rolling_std(night, window=window, min_periods=min_periods)
+    night_var = night_sd * night_sd
+    both = np.isfinite(night_var) & np.isfinite(park_var)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(both, np.clip(np.log((night_var + 1e-8) / (park_var + 1e-8)), -6.0, 6.0), np.nan)
+
+
+def abnormal_intraday_persistence(v: PanelView, window: int = 63, skip: int = 5) -> np.ndarray:
+    """
+    Medium-horizon daytime open-to-close minus overnight close-to-open return spread summed from ``t - window``
+    to ``t - skip`` (Lou, Polk and Skouras 2019, *JFE*, "A tug of war: Overnight versus intraday expected
+    returns"). Skipping the most recent ``skip`` sessions removes short-horizon microstructure reversal and
+    isolates persistent multi-month daytime institutional accumulation relative to retail overnight demand
+    (``sign = +1``).
+    """
+    day, night = _day_night(v)
+    spread_lag = lagged(day - night, skip)
+    span = max(int(window) - int(skip), 5)
+    tot, cnt = window_sum(spread_lag, span)
+    return _masked(tot, cnt, 0.75 * span)
+
+
+def downside_tail_corr(v: PanelView, window: int = 252, min_periods: int = 126, quantile: float = 0.25) -> np.ndarray:
+    """
+    Asymmetric downside market correlation excess ``rho(r_i, r_m | r_m < q_25) - rho(r_i, r_m)`` estimated
+    strictly causally over each trailing ``window``-session block (Ang and Chen 2002, *JFE*, "Asymmetric
+    correlations of equity portfolios"; Hong, Tu and Zhou 2007, *RFS*). Stocks whose correlation with the
+    market jumps during market selloffs fail to provide crash diversification and earn a higher expected return
+    premium (``sign = +1``).
+    """
+    r_mat = np.where(v.present, v.ret, np.nan)
+    mkt = v.market
+    n_rows, n_cols = r_mat.shape
+    out = np.full((n_rows, n_cols), np.nan, dtype=float)
+    min_obs = max(40, int(min_periods))
+    min_down = max(12, int(0.15 * min_obs))
+    _, cnt_r = window_sum(np.where(np.isfinite(r_mat), 1.0, np.nan), window)
+
+    for t in range(min_obs - 1, n_rows):
+        lo = max(0, t - window + 1)
+        m_win = mkt[lo : t + 1]
+        m_fin = np.isfinite(m_win)
+        if int(m_fin.sum()) < min_obs:
+            continue
+        ok_cols = np.isfinite(r_mat[t]) & (cnt_r[t] >= min_obs)
+        if not ok_cols.any():
+            continue
+        q_cut = float(np.quantile(m_win[m_fin], float(quantile)))
+        down_days = m_fin & (m_win < q_cut)
+        if int(down_days.sum()) < min_down:
+            continue
+
+        r_sub = r_mat[lo : t + 1, ok_cols]
+        fin_sub = np.isfinite(r_sub) & m_fin[:, None]
+        n_f = fin_sub.sum(axis=0)
+        m_b = np.where(fin_sub, m_win[:, None], 0.0)
+        r_b = np.where(fin_sub, r_sub, 0.0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            mu_m = m_b.sum(axis=0) / np.maximum(n_f, 1)
+            mu_r = r_b.sum(axis=0) / np.maximum(n_f, 1)
+            dm = np.where(fin_sub, m_win[:, None] - mu_m[None, :], 0.0)
+            dr = np.where(fin_sub, r_sub - mu_r[None, :], 0.0)
+            denom_all = np.sqrt((dm * dm).sum(axis=0) * (dr * dr).sum(axis=0))
+            corr_all = np.where((n_f >= min_obs) & (denom_all > 1e-12), (dm * dr).sum(axis=0) / denom_all, np.nan)
+
+            fin_dn = fin_sub & down_days[:, None]
+            n_d = fin_dn.sum(axis=0)
+            md_b = np.where(fin_dn, m_win[:, None], 0.0)
+            rd_b = np.where(fin_dn, r_sub, 0.0)
+            mu_md = md_b.sum(axis=0) / np.maximum(n_d, 1)
+            mu_rd = rd_b.sum(axis=0) / np.maximum(n_d, 1)
+            dmd = np.where(fin_dn, m_win[:, None] - mu_md[None, :], 0.0)
+            drd = np.where(fin_dn, r_sub - mu_rd[None, :], 0.0)
+            denom_dn = np.sqrt((dmd * dmd).sum(axis=0) * (drd * drd).sum(axis=0))
+            corr_dn = np.where((n_d >= min_down) & (denom_dn > 1e-12), (dmd * drd).sum(axis=0) / denom_dn, np.nan)
+
+        diff = corr_dn - corr_all
+        out[t, ok_cols] = np.where(np.isfinite(diff), np.clip(diff, -2.0, 2.0), np.nan)
+    return out
+
+
+def liquidity_confirmed_breakout(v: PanelView, window: int = 252) -> np.ndarray:
+    """
+    NEW (factorlab). Microstructure-confirmed 52-week-high breakout: combines proximity and recency to the
+    ``window``-session high with trailing 21-vs-126-day Abdi-Ranaldo effective spread compression and
+    dollar-volume expansion. Hypothesis (after George and Hwang 2004, Bhootra and Hur 2013, and Abdi and
+    Ranaldo 2017): breakouts accompanied by *narrowing* effective bid-ask spreads and rising institutional
+    dollar volume reflect informed fundamental re-rating rather than illiquid retail short squeezes
+    (``sign = +1``).
+    """
+    r_prox = cs_rank(high_52_week(v, window=window), v.member)
+    r_rec = cs_rank(recency_of_52_week_high(v, window=window), v.member)
+    sp_21 = abdi_ranaldo_spread(v, window=21, min_periods=12)
+    sp_126 = abdi_ranaldo_spread(v, window=126, min_periods=63)
+    dv = np.where(v.present & (v.dollar_volume > 0.0), v.dollar_volume, np.nan)
+    dv_21 = rolling_mean(dv, window=21, min_periods=12)
+    dv_126 = rolling_mean(dv, window=126, min_periods=63)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        sp_comp = np.where(
+            np.isfinite(sp_21) & np.isfinite(sp_126),
+            -np.log((np.maximum(sp_21, 0.0) + 1e-4) / (np.maximum(sp_126, 0.0) + 1e-4)),
+            np.nan,
+        )
+        dv_surge = np.where(
+            np.isfinite(dv_21) & np.isfinite(dv_126) & (dv_126 > 0.0),
+            np.log((dv_21 + 1.0) / (dv_126 + 1.0)),
+            np.nan,
+        )
+    u_liq = 0.5 * (cs_rank(sp_comp, v.member) + 0.5) + 0.5 * (cs_rank(dv_surge, v.member) + 0.5)
+    brk = 0.5 * (r_prox + r_rec)
+    ok = np.isfinite(r_prox) & np.isfinite(r_rec) & np.isfinite(u_liq)
+    return np.where(ok, brk * (0.5 + u_liq) + 0.20 * (u_liq - 0.5), np.nan)
+
 

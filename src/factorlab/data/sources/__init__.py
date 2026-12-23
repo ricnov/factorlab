@@ -9,6 +9,14 @@ Source                      What it provides
                             filing reports (dead companies included)
 ``KenFrenchLibrary``        Fama-French factor returns, industry portfolios and
                             SIC-to-industry definitions (survivorship-free)
+``JkpClient``               Jensen-Kelly-Pedersen global factor and theme
+                            returns, 93 countries and regions (CC BY-NC)
+``OpenAssetPricingClient``  Chen-Zimmermann Open Source Asset Pricing: 212 US
+                            academic predictor returns and documentation on
+                            Hugging Face (no key required)
+``FinnhubClient``           Finnhub free-tier consensus EPS surprises, analyst
+                            recommendation trends, Form 4 insider MSPR, and
+                            live quotes (free API key, 60 requests a minute)
 ``FredClient``              Treasury yields and other FRED series
 ``EcbClient``               ECB Data Portal: the euro short-term rate (the euro
                             risk-free rate), euro yield curve and exchange rates
@@ -47,6 +55,16 @@ from factorlab.data.sources.equity import (
     load_us_equity_panel,
     market_cap,
 )
+from factorlab.data.sources.finnhub import (
+    FINNHUB_API_KEY_ENV,
+    FINNHUB_API_URL,
+    FINNHUB_PANEL_COLUMNS,
+    FinnhubClient,
+    finnhub_pit_panel,
+    parse_finnhub_earnings,
+    parse_finnhub_insider_sentiment,
+    parse_finnhub_recommendations,
+)
 from factorlab.data.sources.fred import FredClient, yield_to_period_return
 from factorlab.data.sources.french import KenFrenchLibrary, parse_french_csv
 from factorlab.data.sources.industries import (
@@ -55,7 +73,26 @@ from factorlab.data.sources.industries import (
     parse_sic_definitions,
     sic_to_industry,
 )
+from factorlab.data.sources.jkp import (
+    FACTORLAB_THEME_TO_JKP,
+    JKP_THEMES,
+    JkpClient,
+    jkp_available_from,
+    jkp_factor_momentum_prior,
+    jkp_long_run_premia,
+)
 from factorlab.data.sources.massive import MASSIVE_API_KEY_ENV, MassiveClient, fetch_massive_prices
+from factorlab.data.sources.openap import (
+    FACTORLAB_THEME_TO_OPENAP,
+    OPENAP_BASE_URL,
+    OpenAssetPricingClient,
+    openap_available_from,
+    openap_factor_momentum_prior,
+    openap_file_url,
+    openap_long_run_premia,
+    parse_openap_ls_wide,
+    parse_openap_signal_doc,
+)
 from factorlab.data.sources.sp500 import fetch_sp500_universe, read_sp500_tables, sp500_universe
 from factorlab.data.sources.synthetic import (
     SyntheticMarket,
@@ -91,6 +128,14 @@ __all__ = [
     "DataSourceError",
     "delisting_aware_price_loader",
     "fetch_delisting_aware_prices",
+    "FINNHUB_API_KEY_ENV",
+    "FINNHUB_API_URL",
+    "FINNHUB_PANEL_COLUMNS",
+    "FinnhubClient",
+    "finnhub_pit_panel",
+    "parse_finnhub_earnings",
+    "parse_finnhub_insider_sentiment",
+    "parse_finnhub_recommendations",
     "MASSIVE_API_KEY_ENV",
     "MassiveClient",
     "fetch_massive_prices",
@@ -115,6 +160,21 @@ __all__ = [
     "yield_to_period_return",
     "KenFrenchLibrary",
     "parse_french_csv",
+    "JkpClient",
+    "JKP_THEMES",
+    "FACTORLAB_THEME_TO_JKP",
+    "jkp_available_from",
+    "jkp_factor_momentum_prior",
+    "jkp_long_run_premia",
+    "OPENAP_BASE_URL",
+    "FACTORLAB_THEME_TO_OPENAP",
+    "OpenAssetPricingClient",
+    "openap_file_url",
+    "openap_available_from",
+    "openap_long_run_premia",
+    "openap_factor_momentum_prior",
+    "parse_openap_signal_doc",
+    "parse_openap_ls_wide",
     "FF12_DEFINITIONS",
     "SIC_DIVISIONS",
     "parse_sic_definitions",

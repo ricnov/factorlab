@@ -156,11 +156,115 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         rka_over_g = (2.0 * rho) / denom
         return float(1.0 / (1.0 + phi * rka_over_g))
 
+    @staticmethod
+    def estimate_sleeve_decays(
+        sleeve_panel: pd.DataFrame,
+        as_of: Optional[Any] = None,
+        universe: Optional[pd.Series] = None,
+        prior_decays: Optional[Dict[str, float]] = None,
+        lookback: int = 252,
+        lag_step: int = 5,
+        prior_weight: float = 40.0,
+        bounds: Tuple[float, float] = (0.01, 0.85),
+    ) -> Dict[str, float]:
+        """
+        Estimate causal daily AR(1) mean-reversion decay rates ``phi_k = 1 - Corr(z_{k, t-lag}, z_{k, t})^(1/lag)``
+        for each alpha sleeve column in a ``(date, asset)`` MultiIndex ``sleeve_panel`` strictly up to ``as_of``.
+
+        Uses Empirical-Bayes shrinkage toward ``prior_decays`` (weight ``prior_weight`` effective non-overlapping
+        observations) so short histories fall back smoothly to theoretical horizon priors while longer histories
+        adapt ``m(phi_k)`` to each signal's realized turnover/persistence (Gârleanu & Pedersen 2013, Section II).
+        """
+        if not isinstance(sleeve_panel, pd.DataFrame) or sleeve_panel.empty:
+            return dict(prior_decays or {})
+        if not isinstance(sleeve_panel.index, pd.MultiIndex) or sleeve_panel.index.nlevels != 2:
+            raise ValueError("sleeve_panel must be a MultiIndex DataFrame indexed by (date, asset).")
+        step = max(int(lag_step), 1)
+        lo_b, hi_b = float(bounds[0]), float(bounds[1])
+        priors = dict(prior_decays or {})
+
+        df = sleeve_panel
+        if universe is not None:
+            u_mask = universe.reindex(df.index).where(lambda s: s.notna(), False).astype(bool)
+            df = df.where(u_mask)
+        if as_of is not None:
+            cutoff = pd.Timestamp(as_of)
+            df = df.loc[df.index.get_level_values(0) <= cutoff]
+
+        out: Dict[str, float] = {}
+        for col in sleeve_panel.columns:
+            p_def = float(np.clip(priors.get(str(col), 0.12), lo_b, hi_b))
+            if col not in df.columns:
+                out[str(col)] = p_def
+                continue
+            wide = pd.to_numeric(df[col], errors="coerce").unstack(level=1).sort_index()
+            if lookback is not None and int(lookback) > step:
+                wide = wide.iloc[-int(lookback) :]
+            if len(wide) <= step + 5:
+                out[str(col)] = p_def
+                continue
+
+            # Cross-sectional rank correlation at lag `step` avoids outlier sensitivity
+            ranked = wide.rank(axis=1, pct=True) - 0.5
+            lagged_r = ranked.shift(step)
+            both_ok = ranked.notna() & lagged_r.notna()
+            n_cs = both_ok.sum(axis=1)
+            valid_days = n_cs >= 4
+            if int(valid_days.sum()) < max(10, 2 * step):
+                out[str(col)] = p_def
+                continue
+
+            a_mat = ranked.loc[valid_days].where(both_ok.loc[valid_days])
+            b_mat = lagged_r.loc[valid_days].where(both_ok.loc[valid_days])
+            a_c = a_mat.sub(a_mat.mean(axis=1), axis=0)
+            b_c = b_mat.sub(b_mat.mean(axis=1), axis=0)
+            num = (a_c * b_c).sum(axis=1)
+            den = np.sqrt((a_c * a_c).sum(axis=1) * (b_c * b_c).sum(axis=1))
+            corrs = (num / den.where(den > 1e-12)).dropna()
+            if len(corrs) < 10:
+                out[str(col)] = p_def
+                continue
+
+            rho_step = float(np.clip(corrs.median(), 0.0, 0.999))
+            phi_emp = float(1.0 - (rho_step ** (1.0 / float(step))))
+            n_eff = float(len(corrs)) / float(step)
+            w_emp = n_eff / (n_eff + max(float(prior_weight), 0.0))
+            phi_shrunk = w_emp * phi_emp + (1.0 - w_emp) * p_def
+            out[str(col)] = float(np.clip(phi_shrunk, lo_b, hi_b))
+        return out
+
+    @staticmethod
+    def _project_box_simplex(
+        w: np.ndarray,
+        target_sum: float,
+        lb: Union[float, np.ndarray],
+        ub: Union[float, np.ndarray],
+    ) -> np.ndarray:
+        """Exact Euclidean projection onto ``{x : sum(x) == target_sum, lb_i <= x_i <= ub_i}`` via bisection."""
+        n = len(w)
+        if n == 0:
+            return w
+        lb_v = np.broadcast_to(np.asarray(lb, dtype=float), (n,))
+        ub_v = np.broadcast_to(np.asarray(ub, dtype=float), (n,))
+        if float(np.sum(lb_v)) >= target_sum - 1e-12:
+            return lb_v.copy()
+        if float(np.sum(ub_v)) <= target_sum + 1e-12:
+            return ub_v.copy()
+        lo = float(np.min(lb_v - w))
+        hi = float(np.max(ub_v - w))
+        for _ in range(64):
+            mid = 0.5 * (lo + hi)
+            if float(np.sum(np.clip(w + mid, lb_v, ub_v))) < target_sum:
+                lo = mid
+            else:
+                hi = mid
+        return np.clip(w + 0.5 * (lo + hi), lb_v, ub_v)
+
     def _project_prev_to_feasible(
         self,
         prev_w: np.ndarray,
-        lb: float,
-        ub: float,
+        lb: Union[float, np.ndarray],
+        ub: Union[float, np.ndarray],
         aim_w: Optional[np.ndarray] = None,
     ) -> Optional[np.ndarray]:
         """
@@ -181,8 +285,10 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             return np.zeros(n, dtype=float)
 
         w = np.clip(prev_w, lb, ub)
+        if float(np.sum(np.abs(w))) <= 1e-8 and not self.dollar_neutral and self.fully_invested and abs(self.budget) > 1e-12:
+            return None
         if self.dollar_neutral:
-            w = self._project_capped_simplex(w, 0.0, lb, ub)
+            w = self._project_box_simplex(w, 0.0, lb, ub)
             l1_w = float(np.sum(np.abs(w)))
             if l1_w > self.budget + 1e-12 and l1_w > 1e-18:
                 w = w * (self.budget / l1_w)
@@ -205,10 +311,10 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                 if abs(float(self.budget - np.sum(w_cur))) <= 1e-9:
                     return w_cur
                 w = w_cur
-            return self._project_capped_simplex(w, self.budget, lb, ub)
+            return self._project_box_simplex(w, self.budget, lb, ub)
 
         if float(np.sum(w)) > self.budget + 1e-12:
-            return self._project_capped_simplex(w, self.budget, lb, ub)
+            return self._project_box_simplex(w, self.budget, lb, ub)
         return w
 
     def _attenuate_signals(
@@ -580,6 +686,26 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                 )
         status = "relaxed" if relaxed else str(self.aim_diagnostics_.get("status", "optimal"))
 
+        alpha_unc_pen = 0.0
+        if getattr(self, "alpha_uncertainty", 0.0) > 0.0 and n > 0:
+            if getattr(self, "alpha_se", None) is not None:
+                se_vec = self._cost_vector(self.alpha_se, assets, as_of, "alpha_se")
+            else:
+                base_sd = (
+                    estimators["factor_form"][1]
+                    if estimators.get("factor_form") is not None
+                    else np.sqrt(np.maximum(np.diag(cov), 0.0))
+                )
+                se_vec = (abs(float(self.ic)) * base_sd) if self.ic is not None else base_sd
+            if se_vec is not None:
+                se2 = se_vec * se_vec
+                se2_sum = float(np.sum(se2))
+                if se2_sum > 1e-30:
+                    x_val = active if self.active_risk else weights
+                    if getattr(self, "net_zero_uncertainty", True) and n >= 2:
+                        x_val = x_val - float((se2 @ x_val) / se2_sum)
+                    alpha_unc_pen = float(self.alpha_uncertainty * np.linalg.norm(se_vec * x_val, ord=2))
+
         self.diagnostics_ = {
             "status": status,
             "as_of": pd.Timestamp(as_of),
@@ -593,6 +719,7 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             ),
             "turnover": float(0.5 * np.abs(weights - prev).sum() + dropped_turnover) if has_prev else None,
             "expected_trade_cost": est_trade_cost,
+            "alpha_uncertainty_penalty": alpha_unc_pen,
             "factor_exposures": fac_exp_diag,
             "group_weights": grp_diag,
             "benchmark_coverage": None if self.benchmark is None else coverage,
@@ -658,7 +785,11 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         has_prev = (float(np.abs(prev_active).sum()) + 2.0 * dropped_to) > 1e-10
 
         aim_active = w_aim_series.reindex(active_assets).fillna(0.0).to_numpy(dtype=float)
-        lb, ub = self._effective_bounds(len(active_assets))
+        lb, ub = (
+            self._asset_bound_vectors(active_assets)
+            if getattr(self, "asset_bounds", None)
+            else self._effective_bounds(len(active_assets))
+        )
         prev_feas = self._project_prev_to_feasible(prev_active, lb, ub, aim_w=aim_active)
         if prev_feas is None:
             self.effective_trade_rate_ = 1.0
@@ -752,7 +883,11 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                 prev_feas_post = prev_active
         else:
             lev = float(self.leverage) if float(self.leverage) > 0.0 else 1.0
-            lb, ub = self._effective_bounds(n_active)
+            lb, ub = (
+                self._asset_bound_vectors(active_assets)
+                if getattr(self, "asset_bounds", None)
+                else self._effective_bounds(n_active)
+            )
             prev_unlev = self._project_prev_to_feasible(prev_active / lev, lb, ub, aim_w=aim_active / lev)
             if prev_unlev is None:
                 self.effective_trade_rate_ = 1.0

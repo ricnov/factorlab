@@ -2,7 +2,7 @@
 Many factors into one score, without looking ahead.
 
 A single factor is rarely worth trading after costs; the question that matters in practice is whether a
-combination is. This module has four ways of building one, from nothing estimated to a fitted model. Each
+combination is. This module has six ways of building one, from nothing estimated to a fitted model. Each
 returns a factor like any other: the value at date ``t`` uses data up to ``t`` only, so it can go through
 :func:`factorlab.research.factor_zoo.evaluate_factor_zoo` next to the factors it is made of.
 
@@ -21,6 +21,21 @@ returns a factor like any other: the value at date ``t`` uses data up to ``t`` o
     Kelly, Malamud and Pedersen (2023): estimate the whole matrix of who predicts whom,
     ``E[R(t+1) S(t)']``, and trade its singular vectors. Own-signal strategies (momentum in each asset from
     its own signal) are the diagonal of that matrix; the rest, which they ignore, is cross-predictability.
+:func:`cost_aware_sdf_combination`
+    Trade-canceling, covariance-shrunk characteristic Stochastic Discount Factor (synthesizing Kozak, Nagel
+    and Santosh 2020, *JFE*; DeMiguel, Martin-Utrera, Nogales and Uppal 2020, *RFS*; and Ehsani and Linnainmaa
+    2022, *JF*): solves in closed form for characteristic weights maximizing expected net-of-cost factor utility
+    with an explicit stock-level cost-weighted trade-cancellation penalty matrix ``Omega_{Delta Z}`` (rewarding
+    signals whose stock-level trades offset one another and penalizing standalone churn in high-spread / FTT
+    markets) and principal-component factor-momentum conditioning.
+:func:`nonlinear_rff_sdf_combination`
+    Cost-aware nonlinear Random Fourier Feature (RFF) characteristic-managed Stochastic Discount Factor
+    (synthesizing Didisheim, Ke, Kelly and Malamud 2024, "Complexity in Factor Pricing Models" / "APT or AIPT?",
+    and Jensen, Kelly, Malamud and Pedersen 2024, *RFS*, "Machine Learning and the Implementable Efficient
+    Frontier"): maps cross-sectional stock characteristics onto multi-scale ``(cos, sin)`` Random Fourier
+    Features to capture nonlinear characteristic interactions (e.g. Value x Momentum, Quality x Distress) and
+    solves the ridge- and turnover-penalized pricing kernel across the nonlinear managed portfolios strictly
+    causally in ``O(1)`` per refit via prefix-sum Gram and ``Omega_{Delta Phi}`` matrices.
 
 :func:`oriented_ranks` and :func:`rank_factor_returns` are the building blocks.
 """
@@ -40,6 +55,8 @@ __all__ = [
     "factor_momentum_composite",
     "walk_forward_combination",
     "principal_portfolios",
+    "cost_aware_sdf_combination",
+    "nonlinear_rff_sdf_combination",
 ]
 
 
@@ -482,3 +499,530 @@ def principal_portfolios(
         with np.errstate(invalid="ignore", divide="ignore"):
             positions[t:stop] = np.where(live_mask & (gross > 0.0), block / gross, np.nan)
     return pd.DataFrame(positions, index=dates, columns=columns)
+
+
+def cost_aware_sdf_combination(
+    factors: pd.DataFrame,
+    returns: pd.Series,
+    cost_bps: Union[float, pd.Series] = 10.0,
+    horizon: int = 21,
+    ridge: float = 0.25,
+    cost_aversion: float = 1.0,
+    prior_shrinkage: float = 0.20,
+    pc_momentum_weight: float = 0.15,
+    n_pc_factors: int = 6,
+    mom_lookback: int = 252,
+    signs: Optional[Mapping[str, int]] = None,
+    universe: Optional[pd.Series] = None,
+    min_train: int = 504,
+    max_train: Optional[int] = None,
+    refit_every: int = 21,
+    embargo: int = 1,
+    min_features: Optional[int] = None,
+    name: str = "cost_aware_sdf_combination",
+    return_weights: bool = False,
+    lag: int = 0,
+    allow_closed_bars: int = 0,
+) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
+    """
+    Walk-forward trade-canceling, PC-shrunk cross-sectional characteristic SDF combiner.
+
+    At each causal refit date ``t`` (using only purged training days ``d + lag + horizon + embargo <= t``),
+    solves the closed-form positive-definite linear system across all ``T x N`` stock-days:
+
+    ``(G_t + lambda_t I + tau_tc * Omega_{Delta Z, t}) beta_t = (1 - a_p - a_m) m_t + a_p G_t (b_+ s) + a_m G_t beta_{pc, t}``
+
+    unifying three econometric mechanisms in one exact closed-form generalization of
+    :func:`walk_forward_combination` and :func:`equal_weight_composite`:
+
+    1. **Cross-Sectional Characteristic Gram & Eigenvalue Shrinkage** (Kozak, Nagel and Santosh 2020, *JFE*):
+       Estimates ``G_t = sum_d Z_d' Z_d`` and ``m_t = sum_d Z_d' y_d`` across all ``T x N`` stock-days rather
+       than ``T / h`` noisy time-series months, and shrinks toward the oriented economic-sign prior ``b_+ s``
+       when broad anomaly premia are positive (reducing exactly to :func:`walk_forward_combination` when
+       ``cost_aversion=0, prior_shrinkage=0, pc_momentum_weight=0``).
+    2. **Stock-Level Cost-Weighted Trade-Cancellation Matrix ``Omega_{Delta Z, t}``** (DeMiguel,
+       Martin-Utrera, Nogales and Uppal 2020, *RFS*):
+       Penalizes ``beta' Omega_{Delta Z, t} beta`` where
+       ``Omega_{Delta Z, d} = 0.5 * Delta_h Z_d' diag(c_{d-1}) Delta_h Z_d + 2.0 * Delta_1 Z_d' diag(c_{d-1}) Delta_1 Z_d``
+       uses each stock's lagged one-way cost ``c_{d-1}`` (commission, half-spread, and transaction taxes such
+       as European FTT). Negative off-diagonals ``(Omega_{Delta Z})_{k,l} < 0`` explicitly reward signal pairs
+       whose stock-level trades offset one another while large diagonals penalize standalone high-turnover churn.
+    3. **Principal-Component Factor Momentum ``beta_{pc, t}``** (Ehsani and Linnainmaa 2022, *JF*):
+       Projects recent ``mom_lookback`` purged cross-sectional predictability onto the top ``n_pc_factors``
+       eigenvectors of ``G_t``, capturing regime persistence in dominant factor PCs without chasing noise.
+    """
+    horizon, refit_every, embargo, lag, min_train = (
+        int(horizon),
+        int(refit_every),
+        int(embargo),
+        int(lag),
+        int(min_train),
+    )
+    if horizon < 1 or refit_every < 1 or min_train < 1 or embargo < 0 or lag < 0:
+        raise ValueError("horizon, refit_every and min_train must be positive; embargo and lag not negative.")
+    if float(ridge) < 0.0 or float(cost_aversion) < 0.0:
+        raise ValueError("ridge and cost_aversion must not be negative.")
+    w_prior = float(prior_shrinkage)
+    w_pc = float(pc_momentum_weight)
+    if w_prior < 0.0 or w_pc < 0.0 or (w_prior + w_pc) > 1.0 + 1e-12:
+        raise ValueError("prior_shrinkage and pc_momentum_weight must be >= 0 and sum to <= 1.")
+    if int(mom_lookback) < 2 or int(n_pc_factors) < 1:
+        raise ValueError("mom_lookback must be >= 2 and n_pc_factors >= 1.")
+
+    grid = _Grid(factors.index)
+    member = grid.flags(universe)
+    sign_vec = _signs(list(factors.columns), signs)
+    cube = _rank_cube(factors, grid, member)
+    n_dates, n_assets, n_factors = cube.shape
+    need = max(1, int(np.ceil(n_factors / 2.0))) if min_features is None else int(min_features)
+    finite_cube = np.isfinite(cube)
+    scored = member & (finite_cube.sum(axis=2) >= need)
+
+    # Per-stock decimal one-way transaction cost matrix (dates x assets), strictly causal row-by-row
+    if isinstance(cost_bps, pd.Series):
+        c_wide = grid.wide(cost_bps.reindex(factors.index).to_numpy(dtype=float)) / 1e4
+        c_wide = np.where(np.isfinite(c_wide), np.maximum(c_wide, 0.0), np.nan)
+        c_ffill = pd.DataFrame(c_wide).ffill().to_numpy(dtype=float)
+        c_mat = np.empty_like(c_ffill)
+        running_med = 10.0 / 1e4
+        for d in range(n_dates):
+            row_c = c_ffill[d]
+            fin_c = np.isfinite(row_c)
+            fin_mem = fin_c & member[d]
+            if fin_mem.any():
+                running_med = float(np.median(row_c[fin_mem]))
+            elif fin_c.any():
+                running_med = float(np.median(row_c[fin_c]))
+            c_mat[d] = np.where(fin_c, row_c, running_med)
+    else:
+        c_mat = np.full(grid.shape, max(float(cost_bps), 0.0) / 1e4, dtype=float)
+
+    ret = grid.wide(returns.reindex(factors.index).to_numpy(dtype=float))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        log_return = np.where(ret > -1.0, np.log1p(ret), np.nan)
+    target = cs_rank(_forward_log_return(log_return, horizon, lag=lag, allow_closed_bars=allow_closed_bars), member)
+    trained = scored & np.isfinite(target)
+    has_rows = trained.any(axis=1)
+    seen = np.concatenate([[0], np.cumsum(has_rows)])
+
+    # Prefix cumulative sums for O(1) walk-forward refits across all T x N stock-days
+    gram = np.zeros((n_dates + 1, n_factors, n_factors), dtype=float)
+    moment = np.zeros((n_dates + 1, n_factors), dtype=float)
+    for d in range(n_dates):
+        rows = trained[d]
+        if rows.any():
+            x = np.nan_to_num(cube[d][rows].astype(float))
+            gram[d + 1] = x.T @ x
+            moment[d + 1] = x.T @ target[d][rows]
+    gram = np.cumsum(gram, axis=0)
+    moment = np.cumsum(moment, axis=0)
+
+    turn_step = max(1, min(horizon, max(1, min_train // 2)))
+    omega_cum = np.zeros((n_dates + 1, n_factors, n_factors), dtype=float)
+    omega_days = np.zeros(n_dates + 1, dtype=int)
+    # Dimensionless calibration constant amortized by sqrt(5 / horizon) so multi-week combiners penalize
+    # holding-period rebalance churn rather than untraded intra-period daily valuation fluctuations
+    cost_scale = 500.0 * float(cost_aversion) * float(np.sqrt(5.0 / max(float(horizon), 1.0)))
+    if cost_scale > 0.0 and n_dates > 1:
+        # Carry rank scores up to allow_closed_bars across single-exchange holidays (where ret is NaN) so closed
+        # exchanges are not penalized as fake 100% liquidations and buybacks, and mask each factor's first-ever
+        # inception bar so late-starting fundamental factors do not register a one-off inception jump as churn.
+        cube_eff = np.where(member[:, :, None] & finite_cube, cube, np.nan)
+        mem_eff = member.copy()
+        if int(allow_closed_bars) > 0:
+            closed_bar = ~np.isfinite(ret)
+            streak = np.zeros(n_assets, dtype=int)
+            for d_c in range(1, n_dates):
+                is_cl = closed_bar[d_c]
+                streak = np.where(is_cl, streak + 1, 0)
+                carry_mask = is_cl & (streak <= int(allow_closed_bars)) & mem_eff[d_c - 1]
+                if carry_mask.any():
+                    mem_eff[d_c, carry_mask] = True
+                    miss_f = carry_mask[:, None] & (~np.isfinite(cube_eff[d_c]))
+                    cube_eff[d_c] = np.where(miss_f, cube_eff[d_c - 1], cube_eff[d_c])
+        fin_eff = np.isfinite(cube_eff)
+        x_clean = np.where(mem_eff[:, :, None] & fin_eff, cube_eff, 0.0)
+        fac_live_day = (mem_eff[:, :, None] & fin_eff).any(axis=1)
+        fac_started = np.maximum.accumulate(fac_live_day, axis=0)
+
+        w1_mult = 2.0 if turn_step <= 1 else 0.5
+        wh_mult = 1.5
+        for d in range(1, n_dates):
+            # Lagged cost c_mat[d - 1] ensures day-d return volatility never leaks into day-d cost weights
+            c_prev = np.maximum(c_mat[d - 1], 0.0)
+            live_1 = mem_eff[d] | mem_eff[d - 1]
+            if not live_1.any():
+                continue
+            dx1 = x_clean[d, live_1, :] - x_clean[d - 1, live_1, :]
+            # Zero out factor columns whose very first active cross-section occurs on day d
+            dx1 = np.where(fac_started[d - 1][None, :], dx1, 0.0)
+            w1 = np.sqrt(w1_mult * c_prev[live_1])[:, None]
+            part = (dx1 * w1).T @ (dx1 * w1)
+            if turn_step > 1 and d >= turn_step:
+                live_h = mem_eff[d] | mem_eff[d - turn_step]
+                if live_h.any():
+                    dxh = x_clean[d, live_h, :] - x_clean[d - turn_step, live_h, :]
+                    dxh = np.where(fac_started[d - turn_step][None, :], dxh, 0.0)
+                    wh = np.sqrt(wh_mult * c_prev[live_h])[:, None]
+                    part = part + (dxh * wh).T @ (dxh * wh)
+            omega_cum[d + 1] = part
+            omega_days[d + 1] = 1
+        omega_cum = np.cumsum(omega_cum, axis=0)
+        omega_days = np.cumsum(omega_days, axis=0)
+
+    scores = np.full((n_dates, n_assets), np.nan, dtype=float)
+    weights: dict = {}
+
+    for t in range(0, n_dates, refit_every):
+        last = t - horizon - lag - embargo
+        if last < 0:
+            continue
+        first = 0
+        if max_train is not None:
+            wanted = seen[last + 1] - int(max_train)
+            first = int(np.searchsorted(seen, wanted, side="right") - 1) if wanted > 0 else 0
+            first = max(first, 0)
+        n_tr = int(seen[last + 1] - seen[first])
+        if n_tr < min_train:
+            continue
+
+        g = gram[last + 1] - gram[first]
+        m = moment[last + 1] - moment[first]
+        diag_g = np.diag(g)
+        active = diag_g > 1e-12
+        if not active.any():
+            continue
+        act_idx = np.flatnonzero(active)
+        k_act = len(act_idx)
+        g_act = g[np.ix_(act_idx, act_idx)]
+        m_act = m[act_idx]
+        s_act = sign_vec[act_idx]
+
+        scale = float(np.trace(g_act)) / float(k_act)
+        if not scale > 0.0:
+            continue
+        ridge_diag = (float(ridge) * scale + 1e-12 * scale) * np.eye(k_act)
+
+        # 1. Oriented Empirical-Bayes cross-factor anomaly prior (shrinks toward equal-weight when median > 0)
+        if w_prior > 0.0:
+            uni_oriented = (s_act * m_act) / np.maximum(diag_g[act_idx], 1e-12)
+            b_plus = max(float(np.median(uni_oriented)), 0.0)
+            m_prior = g_act @ (b_plus * s_act)
+        else:
+            m_prior = np.zeros(k_act, dtype=float)
+
+        # 2. Principal-Component Factor Momentum solved on the exact recent-window Gram matrix G_{rec, t}
+        m_pc = m_act
+        if w_pc > 0.0:
+            rec_wanted = seen[last + 1] - min(int(mom_lookback), n_tr)
+            rec_first = int(np.searchsorted(seen, rec_wanted, side="right") - 1) if rec_wanted > 0 else 0
+            rec_first = max(rec_first, first)
+            n_rec = int(seen[last + 1] - seen[rec_first])
+            if n_rec >= max(10, min(30, min_train // 2)):
+                g_rec = (gram[last + 1] - gram[rec_first])[np.ix_(act_idx, act_idx)]
+                m_rec_raw = moment[last + 1, act_idx] - moment[rec_first, act_idx]
+                scale_rec = float(np.trace(g_rec)) / float(k_act)
+                if scale_rec > 1e-12:
+                    ridge_rec = (float(ridge) * scale_rec + 1e-12 * scale_rec) * np.eye(k_act)
+                    beta_rec = np.linalg.solve(g_rec + ridge_rec, m_rec_raw)
+                    _, eigvecs = np.linalg.eigh(0.5 * (g_act + g_act.T))
+                    j_pc = min(int(n_pc_factors), k_act)
+                    top_u = eigvecs[:, -j_pc:]
+                    beta_pc = top_u @ (top_u.T @ beta_rec)
+                    m_pc = g_act @ beta_pc
+
+        rhs = (1.0 - w_prior - w_pc) * m_act + w_prior * m_prior + w_pc * m_pc
+
+        # 3. Stock-level cost-weighted trade-cancellation penalty Omega_{Delta Z, t}
+        omega_pen = np.zeros((k_act, k_act), dtype=float)
+        om_last = t - 1 - embargo
+        if cost_scale > 0.0 and om_last >= 1:
+            om_end = min(om_last + 1, n_dates)
+            om_start = min(first, om_end)
+            n_om = int(omega_days[om_end] - omega_days[om_start])
+            if n_om >= 1:
+                om_avg = (omega_cum[om_end] - omega_cum[om_start]) / float(n_om)
+                om_act = om_avg[np.ix_(act_idx, act_idx)]
+                omega_pen = cost_scale * float(n_tr) * 0.5 * (om_act + om_act.T)
+
+        beta_act = np.linalg.solve(g_act + ridge_diag + omega_pen, rhs)
+        beta = np.zeros(n_factors, dtype=float)
+        beta[act_idx] = beta_act
+        weights[grid.dates[t]] = beta
+
+        stop = min(t + refit_every, n_dates)
+        block = np.nan_to_num(cube[t:stop].astype(float)) @ beta
+        scores[t:stop] = np.where(scored[t:stop], block, np.nan)
+
+    out = grid.long(scores, name)
+    if return_weights:
+        table = (
+            pd.DataFrame.from_dict(weights, orient="index", columns=list(factors.columns))
+            if weights
+            else pd.DataFrame(columns=list(factors.columns))
+        )
+        table.index.name = "refit"
+        return out, table
+    return out
+
+
+def nonlinear_rff_sdf_combination(
+    factors: pd.DataFrame,
+    returns: pd.Series,
+    horizon: int = 21,
+    lag: int = 0,
+    min_train: int = 252,
+    window: Optional[int] = None,
+    refit_every: int = 21,
+    n_rff: int = 64,
+    gamma: Sequence[float] = (0.5, 1.0, 2.0),
+    ridge: float = 2.0,
+    cost_bps: Union[float, pd.Series] = 10.0,
+    cost_aversion: float = 1.0,
+    embargo: int = 1,
+    allow_closed_bars: int = 0,
+    universe: Optional[pd.Series] = None,
+    signs: Optional[Mapping[str, int]] = None,
+    random_state: int = 42,
+    return_weights: bool = False,
+    name: str = "nonlinear_rff_sdf",
+) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
+    """
+    Cost-aware nonlinear Random Fourier Feature (RFF) characteristic-managed Stochastic Discount Factor.
+
+    Synthesizes two foundational machine-learning asset-pricing results into a closed-form, strictly causal
+    walk-forward cross-sectional combiner:
+
+    1. **Nonlinear Characteristic-Managed SDF ("Virtue of Complexity")** — Didisheim, Ke, Kelly and Malamud
+       (2024, NBER w31689 / w33012, *Complexity in Factor Pricing Models* / *APT or AIPT?*): maps
+       cross-sectionally rank-normalized stock characteristics ``X_{t, i} in [-0.5, +0.5]^K`` onto
+       ``P = 2 * n_rff`` multi-scale trigonometric Random Fourier Features
+       ``Phi_{t, i} = (1 / sqrt(n_rff)) * [cos(X_{t, i} W), sin(X_{t, i} W)]`` (demeaned across active
+       universe members on every session ``t`` so each feature defines a zero-cost dollar-neutral nonlinear
+       characteristic-managed portfolio ``f^{RFF}_{t, p} = (1 / N_t) * sum_i Phi_{t, i, p} * y_{t, i}``),
+       capturing arbitrary smooth nonlinear factor interactions (e.g. Value x Momentum, Quality x Distress,
+       Liquidity x Reversal) without tree-split instability.
+    2. **Implementable Efficient Frontier Turnover Penalty** — Jensen, Kelly, Malamud and Pedersen (2024,
+       *Review of Financial Studies*, *Machine Learning and the Implementable Efficient Frontier*): augments
+       the ridge-shrunk nonlinear factor Gram matrix ``G_t`` with a lagged-cost-weighted RFF rank-churn matrix
+       ``Omega_{Delta Phi, t}`` so high-frequency nonlinear interaction features that induce excessive stock
+       turnover in high-spread or European FTT jurisdictions are automatically shrunk toward slower-moving
+       implementable interaction modes:
+           ``(G_t + ridge * (tr(G_t) / P) * I + kappa_c * Omega_{Delta Phi, t}) w_t = m_t``.
+
+    Causality Invariant
+    -------------------
+    The random projection matrix ``W`` depends solely on ``(K, n_rff, gamma, random_state)``. At refit date
+    ``t``, only nonlinear managed-portfolio realizations ``d`` whose entire forward return window has closed
+    with embargo (``d + lag + horizon + embargo <= t``) enter ``G_t`` and ``m_t``, and ``Omega_{Delta Phi, t}``
+    uses strictly lagged per-stock costs ``c_{d-1}`` through ``om_last = t - 1 - embargo``.
+    """
+    if horizon < 1 or lag < 0 or min_train < 2 or refit_every < 1:
+        raise ValueError("horizon >= 1, lag >= 0, min_train >= 2 and refit_every >= 1 are required.")
+    if int(n_rff) < 2:
+        raise ValueError("n_rff must be >= 2.")
+    if float(ridge) <= 0.0:
+        raise ValueError("ridge must be > 0 for nonlinear RFF SDF shrinkage.")
+    if float(cost_aversion) < 0.0:
+        raise ValueError("cost_aversion must be >= 0.")
+    if int(embargo) < 0:
+        raise ValueError("embargo must be >= 0.")
+    gammas = [float(g) for g in gamma if np.isfinite(float(g)) and float(g) > 0.0]
+    if not gammas:
+        raise ValueError("gamma must contain at least one positive bandwidth.")
+
+    grid = _Grid(factors.index)
+    n_dates, n_assets = grid.shape
+    n_factors = factors.shape[1]
+    m_feat = int(n_rff)
+    p_dim = 2 * m_feat
+    feat_cols = [f"rff_cos_{j}" for j in range(m_feat)] + [f"rff_sin_{j}" for j in range(m_feat)]
+
+    if n_factors == 0 or n_dates == 0 or n_assets == 0:
+        empty_s = pd.Series(np.nan, index=factors.index, name=name, dtype=float)
+        if return_weights:
+            empty_w = pd.DataFrame(columns=feat_cols)
+            empty_w.index.name = "refit"
+            return empty_s, empty_w
+        return empty_s
+
+    member = grid.flags(universe)
+    sign_vec = _signs(list(factors.columns), signs)
+    cube = _rank_cube(factors, grid, member, sign_vec)
+    ret = grid.wide(returns.reindex(factors.index).to_numpy(dtype=float))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        log_return = np.where(ret > -1.0, np.log1p(ret), np.nan)
+    fwd = cs_rank(_forward_log_return(log_return, int(horizon), lag=int(lag), allow_closed_bars=int(allow_closed_bars)), member)
+
+    # Strictly causal cost matrix (decimal one-way cost per unit traded)
+    if isinstance(cost_bps, pd.Series):
+        c_wide = grid.wide(cost_bps.reindex(factors.index).to_numpy(dtype=float)) * 1e-4
+        c_wide = np.where(np.isfinite(c_wide), np.maximum(c_wide, 0.0), np.nan)
+        c_ffill = pd.DataFrame(c_wide).ffill().to_numpy(dtype=float)
+        c_mat = np.empty_like(c_ffill)
+        running_med = 0.0010
+        for d in range(n_dates):
+            row_c = c_ffill[d]
+            fin_c = np.isfinite(row_c)
+            fin_mem = fin_c & member[d]
+            if fin_mem.any():
+                running_med = float(np.median(row_c[fin_mem]))
+            elif fin_c.any():
+                running_med = float(np.median(row_c[fin_c]))
+            c_mat[d] = np.where(fin_c, row_c, running_med)
+        c_mat = np.clip(c_mat, 0.0, 0.05)
+    else:
+        c_val = max(float(cost_bps), 0.0) * 1e-4
+        c_mat = np.full((n_dates, n_assets), c_val, dtype=float)
+
+    # Deterministic data-independent multi-scale Gaussian RFF projection matrix W in R^{K x M},
+    # normalized by 1 / sqrt(K) so inner products X_{d, i} @ W remain O(1) for any factor zoo size K.
+    rng = np.random.default_rng(int(random_state))
+    scale_k = 1.0 / np.sqrt(float(max(n_factors, 1)))
+    w_blocks = []
+    base_chunk = m_feat // len(gammas)
+    rem_chunk = m_feat % len(gammas)
+    for idx_g, g_val in enumerate(gammas):
+        m_g = base_chunk + (1 if idx_g < rem_chunk else 0)
+        if m_g > 0:
+            w_blocks.append(rng.normal(0.0, g_val * scale_k, size=(n_factors, m_g)))
+    w_proj = np.hstack(w_blocks)  # (n_factors, m_feat)
+    inv_sqrt_m = 1.0 / np.sqrt(float(m_feat))
+
+    # Build strictly cross-sectional nonlinear RFF managed-portfolio characteristics Phi in R^{T x N x 2M}
+    finite_cube = np.isfinite(cube)
+    has_any_char = member & finite_cube.any(axis=2)
+    x_in = np.where(member[:, :, None] & finite_cube, cube, 0.0)
+
+    phi = np.zeros((n_dates, n_assets, p_dim), dtype=float)
+    scored = np.zeros((n_dates, n_assets), dtype=bool)
+    for d in range(n_dates):
+        act_d = has_any_char[d]
+        n_act = int(act_d.sum())
+        if n_act < 3:
+            continue
+        proj_d = x_in[d, act_d, :] @ w_proj
+        raw_phi_d = inv_sqrt_m * np.hstack([np.cos(proj_d), np.sin(proj_d)])
+        # Cross-sectional demeaning across active universe members makes every RFF column dollar-neutral
+        raw_phi_d = raw_phi_d - raw_phi_d.mean(axis=0, keepdims=True)
+        phi[d, act_d, :] = raw_phi_d
+        scored[d, act_d] = True
+
+    # Prefix-sum Gram matrix G and mean vector m of realized nonlinear RFF managed-portfolio returns
+    gram = np.zeros((n_dates + 1, p_dim, p_dim), dtype=float)
+    moment = np.zeros((n_dates + 1, p_dim), dtype=float)
+    seen = np.zeros(n_dates + 1, dtype=int)
+
+    for d in range(n_dates):
+        ok = scored[d] & np.isfinite(fwd[d])
+        n_ok = int(ok.sum())
+        if n_ok < 3:
+            continue
+        y = fwd[d, ok] - float(fwd[d, ok].mean())
+        phi_ok = phi[d, ok, :]
+        # Re-center on stocks with finite forward return so m_d is strictly zero-cost, and combine
+        # cross-sectional RFF Gram (Phi_d' Phi_d) with managed-portfolio covariance (m_d m_d' / N_d)
+        # so G_t, m_t, and Omega_{Delta Phi, t} share exact O(T * N) scaling for any universe size N.
+        phi_ok = phi_ok - phi_ok.mean(axis=0, keepdims=True)
+        m_d = phi_ok.T @ y
+        gram[d + 1] = (phi_ok.T @ phi_ok) + (np.outer(m_d, m_d) / float(n_ok))
+        moment[d + 1] = m_d
+        seen[d + 1] = 1
+
+    gram = np.cumsum(gram, axis=0)
+    moment = np.cumsum(moment, axis=0)
+    seen = np.cumsum(seen)
+
+    # Prefix-sum cost-weighted nonlinear turnover matrix Omega_{Delta Phi}
+    turn_step = max(1, min(horizon, max(1, min_train // 2)))
+    omega_cum = np.zeros((n_dates + 1, p_dim, p_dim), dtype=float)
+    omega_days = np.zeros(n_dates + 1, dtype=int)
+    cost_scale = 500.0 * float(cost_aversion) * float(np.sqrt(5.0 / max(float(horizon), 1.0)))
+    if cost_scale > 0.0 and n_dates > 1:
+        phi_eff = phi.copy()
+        mem_eff = scored.copy()
+        if int(allow_closed_bars) > 0:
+            closed_bar = ~np.isfinite(ret)
+            streak = np.zeros(n_assets, dtype=int)
+            for d_c in range(1, n_dates):
+                is_cl = closed_bar[d_c]
+                streak = np.where(is_cl, streak + 1, 0)
+                carry_mask = is_cl & (streak <= int(allow_closed_bars)) & mem_eff[d_c - 1]
+                if carry_mask.any():
+                    mem_eff[d_c, carry_mask] = True
+                    phi_eff[d_c, carry_mask, :] = phi_eff[d_c - 1, carry_mask, :]
+
+        w1_mult = 2.0 if turn_step <= 1 else 0.5
+        wh_mult = 1.5
+        for d in range(1, n_dates):
+            c_prev = np.maximum(c_mat[d - 1], 0.0)
+            live_1 = mem_eff[d] | mem_eff[d - 1]
+            if not live_1.any():
+                continue
+            dx1 = phi_eff[d, live_1, :] - phi_eff[d - 1, live_1, :]
+            w1 = np.sqrt(w1_mult * c_prev[live_1])[:, None]
+            part = (dx1 * w1).T @ (dx1 * w1)
+            if turn_step > 1 and d >= turn_step:
+                live_h = mem_eff[d] | mem_eff[d - turn_step]
+                if live_h.any():
+                    dxh = phi_eff[d, live_h, :] - phi_eff[d - turn_step, live_h, :]
+                    wh = np.sqrt(wh_mult * c_prev[live_h])[:, None]
+                    part = part + (dxh * wh).T @ (dxh * wh)
+            omega_cum[d + 1] = part
+            omega_days[d + 1] = 1
+        omega_cum = np.cumsum(omega_cum, axis=0)
+        omega_days = np.cumsum(omega_days, axis=0)
+
+    scores = np.full((n_dates, n_assets), np.nan, dtype=float)
+    weights: dict = {}
+    eye_p = np.eye(p_dim, dtype=float)
+
+    for t in range(0, n_dates, refit_every):
+        last = t - horizon - lag - embargo
+        if last < 0 or seen[last + 1] < min_train:
+            continue
+        if window is None:
+            first = 0
+        else:
+            wanted = seen[last + 1] - window
+            first = int(np.searchsorted(seen, wanted, side="right") - 1) if wanted > 0 else 0
+            if seen[last + 1] - seen[first] < min_train:
+                continue
+
+        n_tr = int(seen[last + 1] - seen[first])
+        g_mat = gram[last + 1] - gram[first]
+        m_vec = moment[last + 1] - moment[first]
+        scale = float(np.trace(g_mat)) / float(p_dim)
+        if not scale > 0.0:
+            continue
+        ridge_diag = (float(ridge) * scale + 1e-12 * scale) * eye_p
+
+        omega_pen = np.zeros((p_dim, p_dim), dtype=float)
+        om_last = t - 1 - embargo
+        if cost_scale > 0.0 and om_last >= 1:
+            om_end = min(om_last + 1, n_dates)
+            om_start = min(first, om_end)
+            n_om = int(omega_days[om_end] - omega_days[om_start])
+            if n_om >= 1:
+                om_avg = (omega_cum[om_end] - omega_cum[om_start]) / float(n_om)
+                omega_pen = cost_scale * float(n_tr) * 0.5 * (om_avg + om_avg.T)
+
+        beta = np.linalg.solve(g_mat + ridge_diag + omega_pen, m_vec)
+        weights[grid.dates[t]] = beta
+
+        stop = min(t + refit_every, n_dates)
+        block = phi[t:stop] @ beta
+        scores[t:stop] = np.where(scored[t:stop], block, np.nan)
+
+    out = grid.long(scores, name)
+    if return_weights:
+        table = (
+            pd.DataFrame.from_dict(weights, orient="index", columns=feat_cols)
+            if weights
+            else pd.DataFrame(columns=feat_cols)
+        )
+        table.index.name = "refit"
+        return out, table
+    return out
+
+

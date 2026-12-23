@@ -971,6 +971,23 @@ def previous_summary(state: Mapping[str, Any], as_of: Optional[Union[str, pd.Tim
     return dict(runs[-1]) if runs else None
 
 
+def _rfc8259_clean(obj: Any) -> Any:
+    """Recursively convert numpy/pandas scalars and non-finite floats into strict RFC-8259 JSON values."""
+    if isinstance(obj, Mapping):
+        return {str(k): _rfc8259_clean(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple, set)):
+        return [_rfc8259_clean(v) for v in obj]
+    if isinstance(obj, (bool, np.bool_)):
+        return bool(obj)
+    if isinstance(obj, (int, np.integer)):
+        return int(obj)
+    if isinstance(obj, (float, np.floating)):
+        return float(obj) if np.isfinite(obj) else None
+    if isinstance(obj, pd.Timestamp):
+        return obj.strftime("%Y-%m-%d")
+    return obj
+
+
 def update_signal_state(path: Union[str, Path], summary: Mapping[str, Any], keep: int = 750) -> Dict[str, Any]:
     """
     Stores a run summary. A second run for the same as-of date replaces the first, so running
@@ -979,12 +996,12 @@ def update_signal_state(path: Union[str, Path], summary: Mapping[str, Any], keep
     target = Path(path)
     state = load_signal_state(target)
     runs = [run for run in state["runs"] if run["as_of"] != summary["as_of"]]
-    runs.append(json.loads(json.dumps(dict(summary))))
+    runs.append(json.loads(json.dumps(_rfc8259_clean(dict(summary)), allow_nan=False)))
     runs.sort(key=lambda run: run["as_of"])
     state = {"version": _STATE_VERSION, "runs": runs[-int(keep):]}
     target.parent.mkdir(parents=True, exist_ok=True)
     scratch = target.with_suffix(target.suffix + ".tmp")
-    scratch.write_text(json.dumps(state, indent=1, sort_keys=True), encoding="utf-8")
+    scratch.write_text(json.dumps(_rfc8259_clean(state), indent=1, sort_keys=True, allow_nan=False), encoding="utf-8")
     scratch.replace(target)
     return state
 
@@ -1222,6 +1239,8 @@ def write_signal_report(
         "markdown": folder / "whats_new.md",
         "state": folder / state_file,
     }
-    paths["json"].write_text(json.dumps(report.summary, indent=1, sort_keys=True), encoding="utf-8")
+    paths["json"].write_text(
+        json.dumps(_rfc8259_clean(report.summary), indent=1, sort_keys=True, allow_nan=False), encoding="utf-8"
+    )
     paths["markdown"].write_text(report.to_markdown(), encoding="utf-8")
     return paths

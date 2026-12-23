@@ -358,7 +358,8 @@ class StatisticalJumpModel(BaseTransform):
             states = np.argmin(v_table, axis=1) if use_causal_filter else smoothed_states
 
             v_shift = v_table - np.min(v_table, axis=1, keepdims=True)
-            weights = np.exp(-np.clip(v_shift, 0.0, 50.0))
+            temp = max(0.5 * float(self.jump_penalty), 0.5 * float(z_arr.shape[1]), 1.0)
+            weights = np.exp(-np.clip(v_shift / temp, 0.0, 50.0))
             probs = weights / np.sum(weights, axis=1, keepdims=True)
             exposure = 0.25 + 0.75 * (1.0 - states.astype(float) / float(max(self.n_states - 1, 1)))
 
@@ -437,7 +438,8 @@ class StatisticalJumpModel(BaseTransform):
 
             s_t = int(st_seq[-1])
             v_last = v_tab[-1, :] - float(np.min(v_tab[-1, :]))
-            w_last = np.exp(-np.clip(v_last, 0.0, 50.0))
+            temp = max(0.5 * float(self.jump_penalty), 0.5 * float(z_win.shape[1]), 1.0)
+            w_last = np.exp(-np.clip(v_last / temp, 0.0, 50.0))
             p_bull = float(w_last[0] / np.sum(w_last))
 
             states_out[t] = float(s_t)
