@@ -40,6 +40,18 @@ __all__ = [
 ]
 
 
+#: Cells of one ``dates x assets x window`` temporary inside the factors that look at whole windows
+#: (64 MB of float64). The windows are worked through in blocks of dates of this size, so that the memory
+#: these factors need does not grow with the length of the panel.
+_WINDOW_BLOCK_CELLS = 8_000_000
+
+
+def _date_blocks(n_rows: int, n_cols: int, window: int) -> List[slice]:
+    """Slices of consecutive dates whose ``assets x window`` cube stays under :data:`_WINDOW_BLOCK_CELLS`."""
+    step = max(1, int(_WINDOW_BLOCK_CELLS // max(int(n_cols) * int(window), 1)))
+    return [slice(start, min(start + step, int(n_rows))) for start in range(0, int(n_rows), step)]
+
+
 # --------------------------------------------------------------------------------------------- the usual styles
 def size(v: PanelView) -> np.ndarray:
     """Log of the market capitalization (Banz 1981)."""
@@ -579,24 +591,27 @@ def salience_theory(
     with np.errstate(invalid="ignore", divide="ignore"):
         sal = np.abs(r - m) / (np.abs(r) + np.abs(m) + float(theta))
     ok = np.isfinite(r) & np.isfinite(sal)
-    r_win = sliding_window_view(r, eff_w, axis=0)
-    s_win = sliding_window_view(sal, eff_w, axis=0)
-    ok_win = sliding_window_view(ok, eff_w, axis=0)
-    counts = ok_win.sum(axis=2)
-    s_masked = np.where(ok_win, s_win, -np.inf)
-    order = np.argsort(-s_masked, axis=2, kind="mergesort")
-    ranks = np.empty_like(order)
-    np.put_along_axis(ranks, order, np.arange(1, eff_w + 1)[None, None, :], axis=2)
-    raw_w = np.where(ok_win, float(delta) ** ranks, 0.0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        w_sum = raw_w.sum(axis=2, keepdims=True)
-        pi = np.where(ok_win & (w_sum > 0.0), raw_w * (counts[:, :, None] / np.where(w_sum > 0.0, w_sum, 1.0)), 0.0)
-        r_clean = np.where(ok_win, r_win, 0.0)
-        r_mean = r_clean.sum(axis=2, keepdims=True) / np.where(counts[:, :, None] > 0, counts[:, :, None], 1.0)
-        cov = np.where(ok_win, (pi - 1.0) * (r_clean - r_mean), 0.0).sum(axis=2) / np.where(
-            counts > 1, counts - 1.0, 1.0
-        )
-    out[eff_w - 1 :] = np.where(counts >= int(min_periods), cov, np.nan)
+    r_all = sliding_window_view(r, eff_w, axis=0)
+    s_all = sliding_window_view(sal, eff_w, axis=0)
+    ok_all = sliding_window_view(ok, eff_w, axis=0)
+    # The sort needs the whole window of every stock-day at once: a block of dates at a time
+    for block in _date_blocks(r_all.shape[0], r_all.shape[1], eff_w):
+        r_win, s_win, ok_win = r_all[block], s_all[block], ok_all[block]
+        counts = ok_win.sum(axis=2)
+        s_masked = np.where(ok_win, s_win, -np.inf)
+        order = np.argsort(-s_masked, axis=2, kind="mergesort")
+        ranks = np.empty_like(order)
+        np.put_along_axis(ranks, order, np.arange(1, eff_w + 1)[None, None, :], axis=2)
+        raw_w = np.where(ok_win, float(delta) ** ranks, 0.0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            w_sum = raw_w.sum(axis=2, keepdims=True)
+            pi = np.where(ok_win & (w_sum > 0.0), raw_w * (counts[:, :, None] / np.where(w_sum > 0.0, w_sum, 1.0)), 0.0)
+            r_clean = np.where(ok_win, r_win, 0.0)
+            r_mean = r_clean.sum(axis=2, keepdims=True) / np.where(counts[:, :, None] > 0, counts[:, :, None], 1.0)
+            cov = np.where(ok_win, (pi - 1.0) * (r_clean - r_mean), 0.0).sum(axis=2) / np.where(
+                counts > 1, counts - 1.0, 1.0
+            )
+        out[eff_w - 1 + block.start : eff_w - 1 + block.stop] = np.where(counts >= int(min_periods), cov, np.nan)
     return out
 
 
@@ -726,16 +741,20 @@ def max_daily_return(v: PanelView, window: int = 21, top_k: int = 5, min_periods
     if n_rows < max(eff_w, int(min_periods)):
         return out
     ok = np.isfinite(r)
-    r_win = sliding_window_view(r, eff_w, axis=0)
-    ok_win = sliding_window_view(ok, eff_w, axis=0)
-    counts = ok_win.sum(axis=2)
-    masked = np.where(ok_win, r_win, -np.inf)
-    top_vals = -np.partition(-masked, kth=k - 1, axis=2)[:, :, :k]
-    valid_top = np.isfinite(top_vals)
-    top_cnt = valid_top.sum(axis=2)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        avg_top = np.where(valid_top, top_vals, 0.0).sum(axis=2) / np.where(top_cnt > 0, top_cnt, 1.0)
-    out[eff_w - 1 :] = np.where((counts >= int(min_periods)) & (top_cnt >= k), avg_top, np.nan)
+    r_all = sliding_window_view(r, eff_w, axis=0)
+    ok_all = sliding_window_view(ok, eff_w, axis=0)
+    for block in _date_blocks(r_all.shape[0], r_all.shape[1], eff_w):
+        r_win, ok_win = r_all[block], ok_all[block]
+        counts = ok_win.sum(axis=2)
+        masked = np.where(ok_win, r_win, -np.inf)
+        top_vals = -np.partition(-masked, kth=k - 1, axis=2)[:, :, :k]
+        valid_top = np.isfinite(top_vals)
+        top_cnt = valid_top.sum(axis=2)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            avg_top = np.where(valid_top, top_vals, 0.0).sum(axis=2) / np.where(top_cnt > 0, top_cnt, 1.0)
+        out[eff_w - 1 + block.start : eff_w - 1 + block.stop] = np.where(
+            (counts >= int(min_periods)) & (top_cnt >= k), avg_top, np.nan
+        )
     return out
 
 
@@ -1311,12 +1330,15 @@ def recency_of_52_week_high(v: PanelView, window: int = 252, min_periods: int = 
     pad = np.full((eff_w - 1, n_cols), np.nan, dtype=float)
     padded = np.vstack([pad, v.price])
     win = sliding_window_view(padded, eff_w, axis=0)            # (n_rows, n_cols, eff_w), last slot = today
-    ok = np.isfinite(win)
-    counts = ok.sum(axis=2)
-    # Reverse window axis so slot 0 is today (lag 0) and ties resolve to the most recent high
-    rev = win[:, :, ::-1]
-    masked = np.where(np.isfinite(rev), rev, -np.inf)
-    bars_since = np.argmax(masked, axis=2).astype(float)
+    counts = np.zeros(v.shape, dtype=np.int64)
+    bars_since = np.zeros(v.shape, dtype=float)
+    # A block of dates at a time: the whole cube of a year of prices for every stock-day is 5 GB on the S&P 500
+    for block in _date_blocks(n_rows, n_cols, eff_w):
+        # Reverse window axis so slot 0 is today (lag 0) and ties resolve to the most recent high
+        rev = win[block, :, ::-1]
+        ok = np.isfinite(rev)
+        counts[block] = ok.sum(axis=2)
+        bars_since[block] = np.argmax(np.where(ok, rev, -np.inf), axis=2)
     recency = np.clip((float(eff_w - 1) - bars_since) / float(eff_w - 1), 0.0, 1.0)
     return np.where((counts >= int(min_periods)) & v.present, recency, np.nan)
 
