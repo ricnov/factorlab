@@ -238,10 +238,29 @@ from factorlab.strategy.strategy import Strategy
 from factorlab.visualization.report import HtmlReport
 
 ANN_FACTOR = 252
-COMMISSION_RATE = 0.0002          # 2 bps institutional execution commission
+COMMISSION_RATE = 0.0002          # 2 bps institutional execution commission (default of the stage functions)
+# Broker commission assumed by the runner per market region: (bps of trade value, minimum per order in the market's
+# currency). The values follow the fixed-price plan of a low-cost broker (Interactive Brokers, schedule read on
+# 22 Dec 2026: US 0.005 USD a share with a 1.00 USD minimum, about 0.3 to 2.5 bps on a 20 to 200 USD share; Western
+# Europe 0.05% of the trade value with a 3.00 EUR minimum). Set --commission-bps / --min-commission to your broker's.
+BROKER_COMMISSIONS: Dict[str, Tuple[float, float]] = {"us": (2.0, 1.00), "eurozone": (5.0, 3.00)}
+# An order is not worth sending when the minimum commission is more than this share of its value (1% each way).
+MAX_MIN_COMMISSION_SHARE = 0.01
 DEFAULT_HALF_SPREAD = 0.0002      # 2 bps fallback half-spread on liquid large caps
 ASSUMED_ERP_ANNUAL = 0.045        # 4.5% long-run annualized equity risk premium for total-return reference
 HORIZON_PRIORS = {"alpha_5d": 0.20, "alpha_21d": 0.50, "alpha_63d": 0.30}
+# Prior belief on the information coefficient (IC) of each combined signal before its own out-of-sample record is
+# read. "sceptical" (default) centres the belief on zero skill, the reading of the replication literature for a
+# signal that has not yet proven itself (Harvey, Liu & Zhu 2016; McLean & Pontiff 2016; Hou, Xue & Zhang 2020):
+# the forecast then has exactly the size the measured record supports and is zero when the record is negative.
+# "literature" centres it on the IC typical of published composite signals (0.02 to 0.035) and keeps a floor of
+# 0.005, so a forecast is produced even where the record shows no skill; use it for demonstrations only.
+IC_PRIOR_CHOICES = ("sceptical", "literature")
+IC_PRIOR_MEANS: Dict[str, Dict[Any, float]] = {
+    "sceptical": {5: 0.0, 21: 0.0, 63: 0.0, "composite_21": 0.0},
+    "literature": {5: 0.020, 21: 0.028, 63: 0.035, "composite_21": 0.030},
+}
+IC_PRIOR_FLOORS = {"sceptical": 0.0, "literature": 0.005}
 HORIZON_DECAYS = {"alpha_5d": 0.35, "alpha_21d": 0.12, "alpha_63d": 0.04}
 TEXTBOOK_CONTROLS = (
     "size",
@@ -1061,6 +1080,32 @@ def carry_panel_columns_over_holidays(
 # ---------------------------------------------------------------------------
 # Stage 1: Market Prices, Enriched Multi-Statement PIT Fundamentals & Universe
 # ---------------------------------------------------------------------------
+
+
+def resolve_commission(
+    market: EquityMarket,
+    commission_bps: Optional[float] = None,
+    min_commission: Optional[float] = None,
+) -> Tuple[float, float]:
+    """
+    Commission rate (decimal of the trade value) and minimum commission per order (market currency).
+
+    ``None`` takes the market region's entry in ``BROKER_COMMISSIONS``.
+    """
+    d_bps, d_min = BROKER_COMMISSIONS.get(str(market.region).lower(), (COMMISSION_RATE * 1e4, 1.00))
+    bps = float(d_bps if commission_bps is None else commission_bps)
+    min_c = float(d_min if min_commission is None else min_commission)
+    if not np.isfinite(bps) or bps < 0.0 or bps > 500.0:
+        raise ValueError(f"commission_bps must be finite and in [0, 500], got {commission_bps!r}.")
+    if not np.isfinite(min_c) or min_c < 0.0:
+        raise ValueError(f"min_commission must be finite and >= 0, got {min_commission!r}.")
+    return bps / 1e4, min_c
+
+
+def apply_commission_rate(panel: pd.DataFrame, commission_rate: float) -> None:
+    """Rebuild the panel's proportional one-way costs (in place) for a commission rate other than the default."""
+    panel["buy_cost"] = float(commission_rate) + panel["half_spread"] + panel["ftt_rate"]
+    panel["sell_cost"] = float(commission_rate) + panel["half_spread"]
 
 
 def resolve_market_and_universe(
@@ -3182,6 +3227,8 @@ def _shrunk_oos_ic(
             "ic_se": np.nan,
             "shrunk_ic": prior_ic,
             "n_dates": int(n_obs),
+            "prior_ic": float(prior_ic),
+            "evidence_weight": 0.0,
         }
     vals = ic_series.to_numpy(dtype=float)
     mean_ic = float(np.mean(vals))
@@ -3198,7 +3245,7 @@ def _shrunk_oos_ic(
     se = float(np.sqrt(max(nw_var, 1e-12)))
     t_stat = mean_ic / se if se > 0.0 else 0.0
 
-    # Empirical Bayes precision-weighted shrinkage toward conservative positive prior
+    # Precision-weighted shrinkage of the measured IC toward the prior mean (zero under the sceptical prior)
     w_eb = (prior_tau ** 2) / (prior_tau ** 2 + se ** 2)
     shrunk = float(np.clip(w_eb * mean_ic + (1.0 - w_eb) * prior_ic, -0.04, 0.12))
     return {
@@ -3207,6 +3254,8 @@ def _shrunk_oos_ic(
         "ic_se": se,
         "shrunk_ic": shrunk,
         "n_dates": int(n_obs),
+        "prior_ic": float(prior_ic),
+        "evidence_weight": float(w_eb),
     }
 
 
@@ -3220,11 +3269,19 @@ def calibrate_return_forecasts_and_evidence(
     rf_annual: pd.Series,
     latest_date: pd.Timestamp,
     n_boot: int = 1000,
+    ic_prior: str = "sceptical",
 ) -> Dict[str, Any]:
     """
     Convert unitless alpha z-scores into calibrated ``%`` active & total return forecasts,
     compute per-stock FTT/spread net edge, and run multiple-testing factor-zoo evaluation.
+
+    ``ic_prior`` sets the belief the measured out-of-sample IC is shrunk toward (see ``IC_PRIOR_MEANS``):
+    ``"sceptical"`` (zero skill until shown, no floor) or ``"literature"`` (positive prior with a 0.005 floor).
     """
+    if ic_prior not in IC_PRIOR_CHOICES:
+        raise ValueError(f"ic_prior must be one of {IC_PRIOR_CHOICES}, got {ic_prior!r}.")
+    prior_means = IC_PRIOR_MEANS[ic_prior]
+    ic_floor = float(IC_PRIOR_FLOORS[ic_prior])
     combs: pd.DataFrame = alpha_bundle["combinations"]
     in_univ: pd.Series = alpha_bundle["in_universe"]
     raw_factors: pd.DataFrame = factor_bundle["raw_factors"]
@@ -3241,10 +3298,12 @@ def calibrate_return_forecasts_and_evidence(
     n_post_dates = int(post_u[post_u].index.get_level_values(0).nunique())
     ic_mask = post_u if n_post_dates >= 120 else in_univ
     ic_stats = {
-        5: _shrunk_oos_ic(combs["alpha_5d"].where(ic_mask), fwd_5, horizon=5, prior_ic=0.020),
-        21: _shrunk_oos_ic(combs["alpha_21d"].where(ic_mask), fwd_21, horizon=21, prior_ic=0.028),
-        63: _shrunk_oos_ic(combs["alpha_63d"].where(ic_mask), fwd_63, horizon=63, prior_ic=0.035),
-        "composite_21": _shrunk_oos_ic(combs["alpha_composite"].where(ic_mask), fwd_21, horizon=21, prior_ic=0.030),
+        5: _shrunk_oos_ic(combs["alpha_5d"].where(ic_mask), fwd_5, horizon=5, prior_ic=prior_means[5]),
+        21: _shrunk_oos_ic(combs["alpha_21d"].where(ic_mask), fwd_21, horizon=21, prior_ic=prior_means[21]),
+        63: _shrunk_oos_ic(combs["alpha_63d"].where(ic_mask), fwd_63, horizon=63, prior_ic=prior_means[63]),
+        "composite_21": _shrunk_oos_ic(
+            combs["alpha_composite"].where(ic_mask), fwd_21, horizon=21, prior_ic=prior_means["composite_21"]
+        ),
     }
 
     # Latest cross-section of investable universe stocks on latest_date
@@ -3296,10 +3355,11 @@ def calibrate_return_forecasts_and_evidence(
     z_comp = latest_scores["alpha_composite"].reindex(active_tickers).fillna(0.0)
 
     # Grinold-Kahn fundamental law active return forecasts: E[r_active(h)] = IC_shrunk(h) * (sigma_spec * sqrt(h)) * z_h
-    ic5 = max(float(ic_stats[5]["shrunk_ic"]), 0.005)
-    ic21 = max(float(ic_stats[21]["shrunk_ic"]), 0.005)
-    ic63 = max(float(ic_stats[63]["shrunk_ic"]), 0.005)
-    ic_comp = max(float(ic_stats["composite_21"]["shrunk_ic"]), 0.005)
+    # A shrunk IC below the floor is not turned into a forecast of the opposite sign: the signal is switched off.
+    ic5 = max(float(ic_stats[5]["shrunk_ic"]), ic_floor)
+    ic21 = max(float(ic_stats[21]["shrunk_ic"]), ic_floor)
+    ic63 = max(float(ic_stats[63]["shrunk_ic"]), ic_floor)
+    ic_comp = max(float(ic_stats["composite_21"]["shrunk_ic"]), ic_floor)
 
     exp_act_5d = ic5 * (spec_vol_d * np.sqrt(5.0)) * z5
     exp_act_21d = (
@@ -3316,8 +3376,11 @@ def calibrate_return_forecasts_and_evidence(
     exp_tot_21d = sys_21d + exp_act_21d
     exp_tot_ann = sys_ann + exp_act_ann
 
-    buy_cost = latest_snap["buy_cost"].fillna(COMMISSION_RATE + DEFAULT_HALF_SPREAD)
-    sell_cost = latest_snap["sell_cost"].fillna(COMMISSION_RATE + DEFAULT_HALF_SPREAD)
+    fallback_cost = float(pd.to_numeric(latest_snap["sell_cost"], errors="coerce").median())
+    if not np.isfinite(fallback_cost):
+        fallback_cost = COMMISSION_RATE + DEFAULT_HALF_SPREAD
+    buy_cost = latest_snap["buy_cost"].fillna(fallback_cost)
+    sell_cost = latest_snap["sell_cost"].fillna(fallback_cost)
     ftt_rate = latest_snap["ftt_rate"].fillna(0.0)
     rt_cost_bps = (buy_cost + sell_cost) * 1e4
     net_edge_21d_bps = exp_act_21d * 1e4 - rt_cost_bps
@@ -3400,7 +3463,9 @@ def calibrate_return_forecasts_and_evidence(
             "net_edge_21d_bps": net_edge_21d_bps,
         },
         index=pd.Index(active_tickers, name="ticker"),
-    ).sort_values("exp_active_21d_pct", ascending=False)
+    ).sort_values(["exp_active_21d_pct", "alpha_composite"], ascending=False)
+    # Ranked by the 21-day forecast, then by the composite score (which decides the order when the calibrated
+    # forecast is zero for every stock because no skill has been measured).
     forecast_table["rank"] = np.arange(1, len(forecast_table) + 1)
 
     # Multiple-testing factor evidence & honest net-of-cost factor zoo scorecard
@@ -3476,7 +3541,9 @@ def calibrate_return_forecasts_and_evidence(
     return {
         "forecast_table": forecast_table,
         "ic_calibration": ic_stats,
+        "ic_prior": ic_prior,
         "effective_ic_21d": ic_comp,
+        "effective_ic_by_horizon": {"5": ic5, "21": ic21, "63": ic63, "composite_21": ic_comp},
         "empirical_sleeve_decays": empirical_sleeve_decays,
         "zoo_result": zoo_result,
         "ic_evidence": ic_evidence,
@@ -3802,7 +3869,7 @@ def construct_optimal_portfolios(
     n_assets = len(tickers)
     risk_model: FactorRiskModel = risk_bundle["risk_model"]
     regime_scalar = float(risk_bundle["regime_scalar"])
-    eff_ic_21d = float(np.clip(forecast_bundle["effective_ic_21d"], 0.005, 0.10))
+    eff_ic_21d = float(np.clip(forecast_bundle["effective_ic_21d"], 0.0, 0.10))
 
     # Wide return window ending strictly at latest_date so the optimizer resolves risk_model as of latest_date
     ret_wide = (
@@ -3908,7 +3975,7 @@ def construct_optimal_portfolios(
         group_bounds = {"sector": {"*": (0.0, 0.30)}}
         if multi_country:
             group_bounds["country"] = {"*": (0.0, 0.40)}
-        f_bounds_lo = {"beta": (-0.25, 0.25)} if "beta" in risk_bundle["style_columns"] else None
+        # The style-beta band is set below (``_reachable_beta_band``), once the per-name bounds are known.
         # Penalize active benchmark-relative variance (active_risk=True) while keeping absolute group/style bounds
         # (relative=False) so long_only pursues genuine cross-sectional alpha convictions rather than degenerating
         # into a low-beta global-minimum-variance basket of negative-alpha defensive stocks.
@@ -3924,7 +3991,7 @@ def construct_optimal_portfolios(
             "dollar_neutral": False,
             "groups": groups,
             "group_bounds": group_bounds,
-            "factor_bounds": f_bounds_lo,
+            "factor_bounds": None,
         }
     else:  # market_neutral
         max_ls = min(0.08, max(0.04, 2.0 / float(n_assets)))
@@ -4000,6 +4067,57 @@ def construct_optimal_portfolios(
 
     init_bounds_arg = base_asset_bounds if base_asset_bounds else None
 
+    # Long-only: a limit on the style beta that the caps in force can actually meet. The exposures are
+    # standardized on the cap-weighted universe, so the benchmark sits at 0; a portfolio capped at
+    # ``max_weight`` per name cannot hold a concentrated benchmark (seven US mega caps are over 60% of a
+    # 50-stock universe) and may be unable to come within +/-0.25 of it. A limit that cannot be met is
+    # relaxed by the optimizer by the smallest amount first, which fixes the whole portfolio at the corner
+    # nearest to the limit and leaves the forecasts no say. The band is therefore widened just enough to
+    # hold +/-0.25 around the exposure of the no-view portfolio (smallest active risk under the same caps).
+    neutral_info: Dict[str, Any] = {}
+    exp_beta = (
+        risk_bundle["exposures_latest"]["beta"].reindex(tickers).fillna(0.0).astype(float)
+        if "beta" in risk_bundle["exposures_latest"].columns
+        else None
+    )
+
+    def _no_view_portfolio(bounds_now: Optional[Dict[str, Any]], mandate_now: Dict[str, Any]) -> Optional[pd.Series]:
+        try:
+            plain = {k: v for k, v in mandate_now.items() if k != "factor_bounds"}
+            plain["risk_aversion"] = 1.0
+            ref_opt = ConstrainedMeanVarianceOptimizer(
+                risk_model=risk_model, ic=None, on_infeasible="relax", asset_bounds=bounds_now, **plain
+            )
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)
+                ref_opt.fit(ret_wide)
+                return ref_opt.transform(signals=None, current_weights=None).reindex(tickers).fillna(0.0)
+        except Exception:
+            return None
+
+    def _reachable_beta_band(
+        bounds_now: Optional[Dict[str, Any]], mandate_now: Dict[str, Any], half_width: float = 0.25
+    ) -> Tuple[Optional[Dict[str, Tuple[float, float]]], Optional[pd.Series]]:
+        if exp_beta is None or "beta" not in risk_bundle["style_columns"]:
+            return None, None
+        w_ref = _no_view_portfolio(bounds_now, mandate_now)
+        if w_ref is None:
+            return {"beta": (-half_width, half_width)}, None
+        beta_ref = float(exp_beta.to_numpy(dtype=float) @ w_ref.to_numpy(dtype=float))
+        band = (min(-half_width, beta_ref - half_width), max(half_width, beta_ref + half_width))
+        return {"beta": band}, w_ref
+
+    if portfolio_mode == "long_only":
+        lo_band, w_no_view = _reachable_beta_band(init_bounds_arg, mandate_kwargs)
+        mandate_kwargs["factor_bounds"] = lo_band
+        if w_no_view is not None and lo_band is not None:
+            neutral_info = {
+                "weights": w_no_view,
+                "beta_exposure": float(exp_beta.to_numpy(dtype=float) @ w_no_view.to_numpy(dtype=float)),
+                "beta_band": tuple(float(v) for v in lo_band["beta"]),
+                "band_widened": bool(lo_band["beta"] != (-0.25, 0.25)),
+            }
+
     # 1. Static Single-Period Tax- & Alpha-Uncertainty-Aware Conic MVO
     cmvo = ConstrainedMeanVarianceOptimizer(
         turnover_penalty=0.0005,
@@ -4062,6 +4180,9 @@ def construct_optimal_portfolios(
             **base_asset_bounds,
             **{t: (0.0, 0.0) for t in tickers if t not in kept_set},
         }
+        if portfolio_mode == "long_only":
+            cap_band, _ = _reachable_beta_band(cap_bounds, mandate_kwargs_cap)
+            mandate_kwargs_cap["factor_bounds"] = cap_band
         if portfolio_mode == "benchmark_relative":
             ub_def = float(mandate_kwargs_cap["max_weight"])
             neg_under = [
@@ -4118,12 +4239,12 @@ def construct_optimal_portfolios(
     act_arr = w_arr - b_arr
     pred_vol_ann = float(np.sqrt(max(float(w_arr @ cov_mat @ w_arr), 0.0) * float(ANN_FACTOR)))
     pred_te_ann = float(np.sqrt(max(float(act_arr @ cov_mat @ act_arr), 0.0) * float(ANN_FACTOR)))
-    exp_port_active_21d_pct = float(
-        np.dot(act_arr if portfolio_mode == "benchmark_relative" else w_arr, ftable["exp_active_21d_pct"].reindex(tickers))
-    )
-    exp_port_active_ann_pct = float(
-        np.dot(act_arr if portfolio_mode == "benchmark_relative" else w_arr, ftable["exp_active_ann_pct"].reindex(tickers))
-    )
+    # Expected active return against the cap-weighted benchmark: the active weights (w - b) times the forecasts.
+    # (The forecasts are relative to the equal-weighted universe; weighting them by w alone would credit a
+    # long-only portfolio with the forecast of the benchmark itself, which is not zero when the largest stocks
+    # carry a view.) A market-neutral book has no benchmark and uses its weights.
+    exp_port_active_21d_pct = float(np.dot(act_arr, ftable["exp_active_21d_pct"].reindex(tickers).fillna(0.0)))
+    exp_port_active_ann_pct = float(np.dot(act_arr, ftable["exp_active_ann_pct"].reindex(tickers).fillna(0.0)))
 
     # Exact Euler Risk & Systematic/Specific Variance Attribution (FactorRiskModel.decompose)
     try:
@@ -4252,6 +4373,7 @@ def construct_optimal_portfolios(
         "unaffordable_whole_share": unaffordable_whole_share,
         "uncapped_target_weights": w_uncapped.rename("uncapped_target_weight"),
         "n_target_names": int((w_target.abs() > 1e-8).sum()),
+        "long_only_no_view": neutral_info,
     }
 
 
@@ -4273,6 +4395,8 @@ def build_holdings_and_order_blotter(
     fractional: bool = False,
     min_order: Optional[float] = None,
     limit_buffer_bps: float = DEFAULT_LIMIT_BUFFER_BPS,
+    commission_rate: float = COMMISSION_RATE,
+    min_commission: float = 0.0,
 ) -> Dict[str, Any]:
     """
     Convert target portfolio weights and current holdings into a whole-share order blotter
@@ -4292,6 +4416,10 @@ def build_holdings_and_order_blotter(
     * ``fractional``: share quantities to 4 decimals (brokers with fractional shares) instead of
       whole shares; the cash budget is then met by scaling buys down pro rata.
     * ``min_order``: minimum order value in account currency (overrides the capital-scaled dust floor).
+    * ``commission_rate`` / ``min_commission``: the broker's commission as a share of the trade value and its
+      minimum per order (account currency). Each order is charged ``max(min_commission, rate x value)``; the
+      cash budget and the alpha hurdle of the no-trade band use the same amount, and unless ``min_order`` is
+      given no order is sent whose minimum commission exceeds ``MAX_MIN_COMMISSION_SHARE`` (1%) of its value.
 
     Every order also gets a suggested ``limit_price`` (last close ``± limit_buffer_bps``; buys above,
     sells below), the forecast ``rank`` and a plain-language ``reason``.
@@ -4317,9 +4445,15 @@ def build_holdings_and_order_blotter(
     w_curr = current_weights.reindex(tickers).fillna(0.0)
     sh_curr = current_shares.reindex(tickers).fillna(0.0)
 
+    comm_rate = float(commission_rate)
+    min_comm = float(min_commission or 0.0)
+    if not np.isfinite(comm_rate) or comm_rate < 0.0:
+        raise ValueError(f"commission_rate must be finite and >= 0, got {commission_rate!r}.")
+    if not np.isfinite(min_comm) or min_comm < 0.0:
+        raise ValueError(f"min_commission must be finite and >= 0, got {min_commission!r}.")
     half_spread_rate = (
-        forecast_table["sell_cost_bps"].reindex(tickers).fillna((COMMISSION_RATE + DEFAULT_HALF_SPREAD) * 1e4) / 1e4
-        - COMMISSION_RATE
+        forecast_table["sell_cost_bps"].reindex(tickers).fillna((comm_rate + DEFAULT_HALF_SPREAD) * 1e4) / 1e4
+        - comm_rate
     ).clip(lower=0.0)
     default_ftt = pd.Series(
         [market.tax_rate_of(t) if market is not None else 0.0 for t in tickers],
@@ -4348,6 +4482,9 @@ def build_holdings_and_order_blotter(
     )
     if min_order is not None:
         min_trade_val = float(min_order)
+    elif min_comm > 0.0 and capital > 0.0:
+        # An order on which the broker's minimum commission is more than 1% of the value is not worth sending
+        min_trade_val = max(min_trade_val, min_comm / MAX_MIN_COMMISSION_SHARE)
     lot_decimals = 4 if fractional else 0
 
     def _round_lots(x: pd.Series, mode: str = "round") -> pd.Series:
@@ -4363,8 +4500,16 @@ def build_holdings_and_order_blotter(
     if exited_tickers:
         raw_target_shares.loc[exited_tickers] = 0.0
 
-    buy_unit_rate = COMMISSION_RATE + half_spread_rate + ftt_rate
-    sell_unit_rate = COMMISSION_RATE + half_spread_rate
+    buy_unit_rate = comm_rate + half_spread_rate + ftt_rate
+    sell_unit_rate = comm_rate + half_spread_rate
+
+    def _min_commission_topup(abs_val: Any) -> Any:
+        """Amount by which the minimum commission exceeds the proportional one, per order (0 where no order)."""
+        if min_comm <= 0.0:
+            return np.zeros_like(np.asarray(abs_val, dtype=float))
+        v = np.asarray(abs_val, dtype=float)
+        return np.where(v > 1e-9, np.maximum(min_comm - v * comm_rate, 0.0), 0.0)
+
     is_cash_long_book = (
         capital > 0.0
         and bool((w_target >= -1e-6).all())
@@ -4378,6 +4523,7 @@ def build_holdings_and_order_blotter(
         d_sh = sh_vec - sh_curr
         t_val = (d_sh * prices).fillna(0.0)
         c_val = np.where(d_sh >= 0.0, t_val.abs() * buy_unit_rate, t_val.abs() * sell_unit_rate)
+        c_val = c_val + _min_commission_topup(t_val.abs())
         return float((sh_vec * prices).fillna(0.0).sum() + np.sum(c_val))
 
     # No-trade band + alpha-vs-round-trip-cost hurdle: frozen names keep their current shares.
@@ -4415,12 +4561,14 @@ def build_holdings_and_order_blotter(
             deploys_cash = is_cash_long_book and d_sh > 0.0 and cash_now > 0.01 * float(capital)
             if deploys_cash:
                 continue
+            # Both legs of the round trip pay at least the broker's minimum commission (as a fraction of NAV)
+            min_comm_rt = 2.0 * float(_min_commission_topup(abs(d_sh) * px_t)) / float(capital)
             if is_cash_long_book and d_sh < 0.0 and has_replacement_buys:
                 gain = abs(dw) * (replacement_exp_21 - float(exp_21.loc[t]))
-                rt_cost = abs(dw) * float(sell_unit_rate.loc[t] + replacement_buy_rate)
+                rt_cost = abs(dw) * float(sell_unit_rate.loc[t] + replacement_buy_rate) + min_comm_rt
             else:
                 gain = abs(dw) * float(np.sign(d_sh)) * float(exp_21.loc[t])
-                rt_cost = abs(dw) * float(buy_unit_rate.loc[t] + sell_unit_rate.loc[t])
+                rt_cost = abs(dw) * float(buy_unit_rate.loc[t] + sell_unit_rate.loc[t]) + min_comm_rt
             if gain < rt_cost:
                 band_frozen.append(t)
                 band_reasons[t] = (
@@ -4604,7 +4752,10 @@ def build_holdings_and_order_blotter(
     is_buy = trade_shares > 0.0
     is_sell = trade_shares < 0.0
 
-    comm_and_spread = abs_trade_val * (COMMISSION_RATE + half_spread_rate)
+    commission_cost = pd.Series(
+        abs_trade_val.to_numpy(dtype=float) * comm_rate + _min_commission_topup(abs_trade_val), index=tickers, dtype=float
+    )
+    comm_and_spread = commission_cost + abs_trade_val * half_spread_rate
     # Statutory purchase FTT applies to net share purchases (and short covers; positive trade_shares)
     ftt_cost = np.where(is_buy, abs_trade_val * ftt_rate, 0.0)
     total_cost = comm_and_spread + ftt_cost
@@ -4745,6 +4896,9 @@ def build_holdings_and_order_blotter(
         "gross_traded_notional": float(abs_trade_val.sum()),
         "one_way_turnover_pct": one_way_turnover * 100.0,
         "total_comm_spread_cost": float(comm_and_spread.sum()),
+        "total_commission": float(commission_cost.sum()),
+        "commission_bps": comm_rate * 1e4,
+        "min_commission": min_comm,
         "total_ftt_tax_cost": float(np.sum(ftt_cost)),
         "total_execution_cost": float(total_cost.sum()),
         "total_execution_cost_bps_of_nav": float(total_cost.sum() / float(capital) * 1e4) if capital > 0.0 else 0.0,
@@ -5028,6 +5182,7 @@ def run_walk_forward_backtest_validation(
     primary_optimizer: str = "garleanu_pedersen",
     capital: float = 100_000.0,
     run_cpcv: bool = False,
+    commission_rate: float = COMMISSION_RATE,
 ) -> Dict[str, Any]:
     """
     Strictly causal walk-forward historical simulation comparing ``GarleanuPedersenOptimizer``
@@ -5197,7 +5352,7 @@ def run_walk_forward_backtest_validation(
 
     def _build_cost_model() -> CompositeCostModel:
         models: List[Any] = [
-            FixedCommissionModel(rate=COMMISSION_RATE),
+            FixedCommissionModel(rate=float(commission_rate)),
             SpreadCostModel(
                 spreads=2.0 * sub["half_spread"],
                 half_spread_factor=0.5,
@@ -6496,8 +6651,21 @@ def _validate_runner_controls(
     finnhub_mode: str = "auto",
     max_finnhub_requests: Optional[int] = 180,
     market_vol: str = "default",
+    ic_prior: str = "sceptical",
+    commission_bps: Optional[float] = None,
+    min_commission: Optional[float] = None,
 ) -> None:
     """Validate practitioner and price-source parameters eagerly."""
+    if ic_prior not in IC_PRIOR_CHOICES:
+        raise ValueError(f"ic_prior must be one of {IC_PRIOR_CHOICES}, got {ic_prior!r}.")
+    if commission_bps is not None:
+        cb = float(commission_bps)
+        if not np.isfinite(cb) or cb < 0.0 or cb > 500.0:
+            raise ValueError(f"commission_bps must be finite and in [0, 500], got {commission_bps!r}.")
+    if min_commission is not None:
+        mc = float(min_commission)
+        if not np.isfinite(mc) or mc < 0.0:
+            raise ValueError(f"min_commission must be finite and >= 0, got {min_commission!r}.")
     if not np.isfinite(float(capital)) or float(capital) <= 0.0:
         raise ValueError(f"capital must be finite and > 0, got {capital!r}.")
     if market_vol not in ("default", "garch", "gjr", "none"):
@@ -6560,6 +6728,9 @@ def run_daily_alpha_forecast_and_portfolio(
     use_jkp_prior: bool = False,
     use_openap_prior: bool = False,
     market_vol: str = "default",
+    ic_prior: str = "sceptical",
+    commission_bps: Optional[float] = None,
+    min_commission: Optional[float] = None,
     tiingo_client: Any = None,
     massive_client: Any = None,
     finnhub_client: Any = None,
@@ -6580,6 +6751,11 @@ def run_daily_alpha_forecast_and_portfolio(
     Risk & Order controls: ``market_vol`` (``default`` / ``garch`` / ``gjr`` / ``none`` for the
     FactorRiskModel market factor), ``max_names`` (cardinality cap), ``no_trade_band`` (fraction of NAV),
     ``fractional`` shares and ``min_order`` (minimum order value in account currency).
+
+    Calibration & cost controls: ``ic_prior`` (``sceptical``: the forecast has the size the signal's own
+    out-of-sample record supports and is zero without one; ``literature``: the positive prior of published
+    signals with a floor), ``commission_bps`` and ``min_commission`` (the broker's commission as bps of the
+    trade value and its minimum per order; ``None`` takes the market's entry in ``BROKER_COMMISSIONS``).
     """
     _validate_runner_controls(
         capital=capital,
@@ -6592,6 +6768,9 @@ def run_daily_alpha_forecast_and_portfolio(
         finnhub_mode=finnhub_mode,
         max_finnhub_requests=max_finnhub_requests,
         market_vol=market_vol,
+        ic_prior=ic_prior,
+        commission_bps=commission_bps,
+        min_commission=min_commission,
     )
     # Stage 1: Data & Enriched Multi-Statement PIT Fundamentals (+ Finnhub consensus/insider on US runs)
     ingested = ingest_market_and_pit_panel(
@@ -6624,6 +6803,16 @@ def run_daily_alpha_forecast_and_portfolio(
 
     if report_dir is None:
         report_dir = f"factorlab_daily_alpha_{mkt.key}"
+
+    # Broker commission: the panel's proportional costs feed the cost-aware combiners, the forecast table and
+    # both optimizers; the minimum per order enters the order sheet (cash budget, dust floor, no-trade hurdle).
+    comm_rate, min_comm = resolve_commission(mkt, commission_bps, min_commission)
+    apply_commission_rate(panel, comm_rate)
+    notes["commission"] = {
+        "commission_bps": comm_rate * 1e4,
+        "min_commission": min_comm,
+        "source": "market default (BROKER_COMMISSIONS)" if commission_bps is None and min_commission is None else "user",
+    }
 
     # Stage 2: Full 132-Factor Equity Catalogue (+ optional Finnhub consensus/insider columns)
     factor_bundle = compute_full_factor_catalogue(panel, mkt)
@@ -6659,6 +6848,7 @@ def run_daily_alpha_forecast_and_portfolio(
         ingested["rf_annual"],
         latest_date,
         n_boot=n_boot,
+        ic_prior=ic_prior,
     )
 
     # Parse existing holdings (if supplied) before portfolio construction so turnover/FTT penalties anchor on them
@@ -6708,6 +6898,8 @@ def run_daily_alpha_forecast_and_portfolio(
         no_trade_band=no_trade_band,
         fractional=fractional,
         min_order=min_order,
+        commission_rate=comm_rate,
+        min_commission=min_comm,
     )
     blotter_bundle["summary"]["capital_source"] = str(curr_shares.attrs.get("capital_source", "--capital"))
 
@@ -6742,6 +6934,7 @@ def run_daily_alpha_forecast_and_portfolio(
             primary_optimizer=primary_optimizer,
             capital=eff_capital,
             run_cpcv=bool(run_cpcv),
+            commission_rate=comm_rate,
         )
 
     # Stage 8: Self-Contained HTML Dashboard, CSVs & Persistent State
@@ -7004,7 +7197,36 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--min-order",
         type=float,
         default=None,
-        help="Minimum order value in account currency (default: max(10, min(150, 0.5%% of NAV), 0.15%% of NAV)).",
+        help=(
+            "Minimum order value in account currency (default: max(10, min(150, 0.5%% of NAV), 0.15%% of NAV), and "
+            "at least 100 times the minimum commission)."
+        ),
+    )
+    g_ord.add_argument(
+        "--commission-bps",
+        type=float,
+        default=None,
+        help=(
+            "Broker commission in basis points of the trade value (default: 2 for US, 5 for Eurozone listings; "
+            "an Italian bank account is typically near 19)."
+        ),
+    )
+    g_ord.add_argument(
+        "--min-commission",
+        type=float,
+        default=None,
+        help="Broker's minimum commission per order in account currency (default: 1.00 US, 3.00 Eurozone; 0 = none).",
+    )
+    g_cal = p.add_argument_group("forecast calibration")
+    g_cal.add_argument(
+        "--ic-prior",
+        choices=IC_PRIOR_CHOICES,
+        default="sceptical",
+        help=(
+            "Belief the measured out-of-sample IC is shrunk toward. 'sceptical' (default): zero skill until the "
+            "signal's own record shows it, so forecasts are zero when the record is flat or negative. 'literature': "
+            "the IC of published signals (0.02 to 0.035) with a floor of 0.005, for demonstrations."
+        ),
     )
     return p
 
@@ -7050,6 +7272,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         no_trade_band=args.no_trade_band,
         fractional=args.fractional,
         min_order=args.min_order,
+        commission_bps=args.commission_bps,
+        min_commission=args.min_commission,
+        ic_prior=args.ic_prior,
         use_jkp_prior=args.jkp_prior,
         use_openap_prior=args.openap_prior,
         market_vol=args.market_vol,
