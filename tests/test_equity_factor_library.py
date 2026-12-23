@@ -39,7 +39,8 @@ def make_panel(n_dates: int = 700, n_assets: int = 40, seed: int = 0) -> pd.Data
         period = pd.Series(dates).where(np.arange(n_dates) % 63 == 0).ffill().to_numpy() - np.timedelta64(30, "D")
         frames.append(pd.DataFrame({
             "date": dates, "ticker": f"S{i:03d}", "open": opening, "high": np.maximum(opening, close) * 1.003,
-            "low": np.minimum(opening, close) * 0.997, "close": close, "volume": volume, "dollar_volume": volume * close,
+            "low": np.minimum(opening, close) * 0.997, "close": close, "close_unadj": close, "volume": volume,
+            "dollar_volume": volume * close,
             "mkt_cap": close * shares, "industry": f"I{i % 5}", "in_universe": True,
             "dividends": np.where(np.arange(n_dates) % 63 == (i % 63), 0.3, 0.0),
             "total_assets": assets, "revenue": revenue, "cost_of_revenue": revenue * rng.uniform(0.4, 0.8),
@@ -1003,7 +1004,7 @@ def _wave3_fundamental_panel(n: int = 1100, drop=()):
 
     q = np.arange(n) // 63
     cols = {
-        "close": np.full((n, 4), 50.0), "mkt_cap": np.full((n, 4), 1000.0),
+        "close": np.full((n, 4), 50.0), "close_unadj": np.full((n, 4), 50.0), "mkt_cap": np.full((n, 4), 1000.0),
         "industry": np.array([["Tech", "Retail", "Energy", "Banks"]] * n),
         "total_assets": np.column_stack([two(200.0, 220.0), np.full(n, 200.0), np.full(n, 200.0), np.full(n, 200.0)]),
         "revenue": np.column_stack([two(100.0, 120.0), two(100.0, 150.0), np.full(n, 100.0), np.full(n, 100.0)]),
@@ -1416,3 +1417,30 @@ def test_mohanram_score_without_an_industry_column_compares_with_the_universe(pa
     # the same as a panel whose industry is unknown for every stock
     unknown = panel.assign(industry="Unknown")
     pd.testing.assert_series_equal(score, compute_equity_factors(unknown, ["mohanram_g_score"], universe_col="in_universe")["mohanram_g_score"])
+
+
+def test_dividend_yield_is_paid_on_the_traded_price_never_on_the_total_return_price():
+    # A total-return price is scaled down by every dividend paid AFTER the date. A yield over it is higher for
+    # the stocks that go on to pay more: it knows the dividends of the following years. The factor therefore
+    # needs the unadjusted close, and is not offered on a panel without it.
+    n = 600
+    paid = (np.arange(n) % 63 == 10)[:, None] * np.array([[0.5, 0.5]])        # the same dividends for both stocks
+    unadj = np.full((n, 2), 50.0)
+    later = np.column_stack([np.ones(n), np.linspace(0.6, 1.0, n)])           # B's price is scaled by what it pays later
+    full = tiny({"close": unadj * later, "close_unadj": unadj, "dividends": paid}, n, ("A", "B"))
+    value = wide(full, fundamental.dividend_yield(PanelView(full)))
+    assert np.allclose(value.iloc[400], [0.04, 0.04])                         # 4 x 0.50 on a price of 50, for both
+    assert "dividend_yield" in available_equity_factors(full)
+
+    adjusted_only = full.drop(columns=["close_unadj"])
+    assert "dividend_yield" not in available_equity_factors(adjusted_only)
+    assert "dividend_yield" not in compute_equity_factors(adjusted_only).columns
+    with pytest.raises(ValueError, match="close_unadj"):
+        compute_equity_factors(adjusted_only, ["dividend_yield"])
+
+    # with splits in the panel the price is put on today's share basis: a 2-for-1 split halves price and dividend
+    split = np.where(np.arange(n) >= 300, 1.0, 0.5)[:, None] * np.ones((1, 2))  # shares of the day per share of today
+    raw_close = unadj / split                                                  # 100 before the split, 50 after
+    with_split = tiny({"close": unadj, "close_unadj": raw_close, "split_factor": 1.0 / split, "splits": np.zeros((n, 2)),
+                       "dividends": paid}, n, ("A", "B"))
+    assert np.allclose(wide(with_split, fundamental.dividend_yield(PanelView(with_split))).iloc[[280, 400]], 0.04)

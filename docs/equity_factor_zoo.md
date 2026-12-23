@@ -111,7 +111,7 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `tail_risk_beta` | risk | published | +1 | 63 | Kelly and Jiang (2014, *RFS*) |
 | `abdi_ranaldo_spread` | volume | published | +1 | 63 | Abdi and Ranaldo (2017, *RFS*) |
 | `mohanram_g_score` | quality | published | +1 | 63 | Mohanram (2005, *RAST*) |
-| `expected_investment_growth` | investment | published | +1 | 63 | Hou, Mo, Xue and Zhang (2021, *RFS*) |
+| `expected_investment_growth` | investment | published | +1 | 63 | Hou, Mo, Xue and Zhang (2021, *Review of Finance*) |
 | `chs_distress_risk` | risk | published | -1 | 21 | Campbell, Hilscher and Szilagyi (2008, *JF*) |
 | `equity_duration` | value | published | -1 | 63 | Dechow, Sloan and Soliman (2004, *RAST*); Gormsen and Lazarus (2023, *JF*) |
 | `composite_debt_issuance` | issuance | published | -1 | 63 | Spiess and Affleck-Graves (1999); Lyandres, Sun and Zhang (2008, *RFS*) |
@@ -120,7 +120,7 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `abnormal_intraday_persistence` | momentum | published | +1 | 21 | Lou, Polk and Skouras (2019, *JFE*) |
 | `downside_tail_corr` | risk | published | +1 | 63 | Ang and Chen (2002, *JFE*); Hong, Tu and Zhou (2007, *RFS*) |
 | `inventory_productivity` | profitability | published | +1 | 63 | Alan, Gao and Gaur (2014, *Management Science*) |
-| `gross_margin_growth` | profitability | published | +1 | 63 | Abarbanell and Bushee (1997, *TAR*); Piotroski (2000, *JAR*) |
+| `gross_margin_growth` | profitability | published | +1 | 63 | Abarbanell and Bushee (1997, *JAR*); Piotroski (2000, *JAR*) |
 | `retained_earnings_to_market` | value | published | +1 | 63 | Ball, Gerakos, Linnainmaa and Nikolaev (2020, *JFE*) |
 | `volume_weighted_momentum` | momentum | new | +1 | 21 | factorlab |
 | `residual_peer_lead` | peers | new | +1 | 5 | factorlab |
