@@ -7487,6 +7487,9 @@ def run_daily_alpha_forecast_and_portfolio(
         min_commission=min_comm,
     )
     blotter_bundle["summary"]["capital_source"] = str(curr_shares.attrs.get("capital_source", "--capital"))
+    if paper:
+        # The paper holdings reach the parser through a temporary file; name the ledger, not that file.
+        blotter_bundle["summary"]["cash_source"] = f"paper portfolio ledger ({PAPER_LEDGER_NAME})"
 
     # Stage 7.1: Cross-source last-close sanity check of the largest orders (US live + API keys; never raises)
     data_quality = cross_source_price_check(

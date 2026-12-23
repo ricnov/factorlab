@@ -81,6 +81,7 @@ def test_paper_portfolio_fills_previous_orders_and_starts_each_run_from_its_posi
     assert len(orders_1) >= 3 and len(ledgers[0]["pending_orders"]) == len(orders_1)
     assert first["blotter"]["summary"]["cash_before"] == pytest.approx(50_000.0)
     assert "paper portfolio ledger" in first["blotter"]["summary"]["capital_source"]
+    assert "paper portfolio ledger" in first["blotter"]["summary"]["cash_source"]
     assert ledgers[0]["simulated"] is True and ledgers[0]["portfolio_mode"] == "long_only"
 
     # Day 2: yesterday's orders are filled at today's close, not at yesterday's prices
