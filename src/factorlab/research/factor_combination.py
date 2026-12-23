@@ -543,9 +543,10 @@ def cost_aware_sdf_combination(
     2. **Stock-Level Cost-Weighted Trade-Cancellation Matrix ``Omega_{Delta Z, t}``** (DeMiguel,
        Martin-Utrera, Nogales and Uppal 2020, *RFS*):
        Penalizes ``beta' Omega_{Delta Z, t} beta`` where
-       ``Omega_{Delta Z, d} = 0.5 * Delta_h Z_d' diag(c_{d-1}) Delta_h Z_d + 2.0 * Delta_1 Z_d' diag(c_{d-1}) Delta_1 Z_d``
-       uses each stock's lagged one-way cost ``c_{d-1}`` (commission, half-spread, and transaction taxes such
-       as European FTT). Negative off-diagonals ``(Omega_{Delta Z})_{k,l} < 0`` explicitly reward signal pairs
+       ``Omega_{Delta Z, d} = 1.5 * Delta_h Z_d' diag(c_{d-1}) Delta_h Z_d + 0.5 * Delta_1 Z_d' diag(c_{d-1}) Delta_1 Z_d``
+       (``h = min(horizon, min_train // 2)`` bars; ``2.0 * Delta_1 Z_d' diag(c_{d-1}) Delta_1 Z_d`` alone when
+       ``h = 1``) uses each stock's lagged one-way cost ``c_{d-1}`` (commission, half-spread, and transaction
+       taxes such as European FTT). Negative off-diagonals ``(Omega_{Delta Z})_{k,l} < 0`` explicitly reward signal pairs
        whose stock-level trades offset one another while large diagonals penalize standalone high-turnover churn.
     3. **Principal-Component Factor Momentum ``beta_{pc, t}``** (Ehsani and Linnainmaa 2022, *JF*):
        Projects recent ``mom_lookback`` purged cross-sectional predictability onto the top ``n_pc_factors``
@@ -828,6 +829,10 @@ def nonlinear_rff_sdf_combination(
     """
     if horizon < 1 or lag < 0 or min_train < 2 or refit_every < 1:
         raise ValueError("horizon >= 1, lag >= 0, min_train >= 2 and refit_every >= 1 are required.")
+    # the counts index arrays below: 21.0 is taken as 21, and one bandwidth may be given as a number
+    horizon, lag, min_train, refit_every, embargo = int(horizon), int(lag), int(min_train), int(refit_every), int(embargo)
+    window = None if window is None else int(window)
+    gamma = [gamma] if np.isscalar(gamma) else gamma
     if int(n_rff) < 2:
         raise ValueError("n_rff must be >= 2.")
     if float(ridge) <= 0.0:

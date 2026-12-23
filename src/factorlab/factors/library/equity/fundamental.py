@@ -809,6 +809,9 @@ def _industry_or_universe_median(v: PanelView, values: np.ndarray) -> np.ndarray
         warnings.simplefilter("ignore", RuntimeWarning)
         univ_med = np.nanmedian(np.where(valid, values, np.nan), axis=1, keepdims=True)
     out[:] = np.broadcast_to(univ_med, v.shape)
+    if not v.has(v.industry_col):
+        # no industry column at all: every stock is compared with the universe, as for an unknown industry
+        return np.where(v.member, out, np.nan)
     ind = v.industry
     has_ind = valid & (ind >= 0)
     if has_ind.any():

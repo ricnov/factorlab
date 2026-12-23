@@ -1380,3 +1380,39 @@ def test_wave5_price_and_fundamental_factors_match_definitions_and_causality():
     pd.testing.assert_frame_equal(full_f.loc[trunc_f.index], trunc_f)
 
 
+
+
+def test_windowed_price_factors_do_not_depend_on_the_block_size(panel, monkeypatch):
+    # recency_of_52_week_high, salience_theory and max_daily_return look at a window of bars per stock and
+    # date. They work through the dates in blocks (in one piece the S&P 500 panel needs 11 GB for one factor):
+    # the size of the block must not change a single value.
+    from factorlab.factors.library.equity import price
+
+    names = ["recency_of_52_week_high", "liquidity_confirmed_breakout", "salience_theory",
+             "salience_filtered_momentum", "max_daily_return"]
+    reference = compute_equity_factors(panel, names, universe_col="in_universe")
+    assert reference.notna().any().all()
+    n_dates = panel.index.get_level_values(0).nunique()
+    assert len(price._date_blocks(n_dates, 40, 252)) == 1                       # one block at this size
+    assert [(b.start, b.stop) for b in price._date_blocks(7, 3, 2)] == [(0, 7)]
+    for cells in (1, 40 * 252 * 7, 40 * 252 * 100):                             # one date, seven, a hundred per block
+        monkeypatch.setattr(price, "_WINDOW_BLOCK_CELLS", cells)
+        blocks = price._date_blocks(n_dates, 40, 252)
+        assert blocks[0].start == 0 and blocks[-1].stop == n_dates
+        assert all(a.stop == b.start for a, b in zip(blocks[:-1], blocks[1:]))
+        pd.testing.assert_frame_equal(compute_equity_factors(panel, names, universe_col="in_universe"), reference,
+                                      check_exact=True)
+
+
+def test_mohanram_score_without_an_industry_column_compares_with_the_universe(panel):
+    # Before the fix the score raised KeyError on a panel without the column, although the catalogue does not
+    # list it as an input: compute_equity_factors(panel) with its default names then failed on such a panel.
+    no_industry = panel.drop(columns=["industry"])
+    assert "mohanram_g_score" in available_equity_factors(no_industry)
+    out = compute_equity_factors(no_industry, universe_col="in_universe")
+    assert "mohanram_g_score" in out.columns and "industry_momentum" not in out.columns
+    score = out["mohanram_g_score"]
+    assert score.notna().mean() > 0.3 and score.dropna().between(0.0, 8.0).all()
+    # the same as a panel whose industry is unknown for every stock
+    unknown = panel.assign(industry="Unknown")
+    pd.testing.assert_series_equal(score, compute_equity_factors(unknown, ["mohanram_g_score"], universe_col="in_universe")["mohanram_g_score"])
