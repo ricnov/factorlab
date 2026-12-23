@@ -45,10 +45,14 @@ End-to-End Daily Workflow
    - Carries scores up to 3 trading days across single-exchange Eurozone
      holidays without inventing returns on closed days.
 3. **Fundamental Multi-Factor Risk Model & Market Regime Detection**:
-   - Wide 15-descriptor Barra ``style_characteristics`` + ``fold_thin_groups``
-     industry folding + Eurozone country factors + ``FactorRiskModel``
-     (Eigenfactor Monte Carlo adjustment, 21-day volatility regime multiplier,
-     Newey-West factor covariance, ``max_stale_bars=3`` holiday carry).
+   - ``FactorRiskModel`` sized to the universe by ``size_factor_structure``: one
+     free parameter per three stocks, spent on the market, then on the industries
+     and Eurozone countries with five stocks (thin ones pooled), then on the
+     Barra ``style_characteristics`` that are known and last a month. Twenty
+     stocks carry the market and five styles; the S&P 500 carries every style
+     but the 21-day reversal. The model's settings: Eigenfactor Monte Carlo
+     adjustment, 21-day volatility regime multiplier, Newey-West factor
+     covariance, ``max_stale_bars=3`` holiday carry.
    - Causal ``StatisticalJumpModel.predict_online`` + rolling Mahalanobis
      ``RiskMetrics.turbulence_index`` regime risk budget scalar.
 4. **Walk-Forward Multi-Horizon, Macro-Residual ML & Cost-Aware Nonlinear SDF Combination (``5d``, ``21d``, ``63d``)**:
@@ -232,7 +236,7 @@ from factorlab.research import (
     update_signal_state,
     walk_forward_combination,
 )
-from factorlab.risk import FactorRiskModel, RiskMetrics, fold_thin_groups
+from factorlab.risk import FactorRiskModel, RiskMetrics, size_factor_structure
 from factorlab.risk.characteristics import style_characteristics
 from factorlab.strategy.strategy import Strategy
 from factorlab.visualization.report import HtmlReport
@@ -1885,53 +1889,38 @@ def fit_fundamental_risk_model_and_regimes(
     if market_vol not in ("default", "garch", "gjr", "none"):
         raise ValueError(f"market_vol must be 'default', 'garch', 'gjr', or 'none', got {market_vol!r}.")
     is_multi_exchange = market.calendar_min_share is not None
-    n_tickers = int(panel.index.get_level_values(1).nunique())
+    lookback = 5 if is_multi_exchange else 1
 
+    # Regression weights: capitalizations, and equal weights on a day on which none is known.
+    sized = panel
+    weight_col: Optional[str] = None
+    if "mkt_cap" in panel.columns and panel["mkt_cap"].notna().any():
+        has_cap_day = panel["mkt_cap"].gt(0.0).groupby(level=0).transform("any")
+        sized = panel.assign(reg_weight=np.where(has_cap_day, panel["mkt_cap"], 1.0))
+        weight_col = "reg_weight"
+
+    # The factors this universe can carry (``factorlab.risk.size_factor_structure``). Every factor return is
+    # estimated from one day's cross-section, so the stocks set the number of factors: one free parameter per
+    # three stocks. The market comes first, then the industries and the countries that have five stocks (thin
+    # ones are pooled point in time, and a single remaining label is no factor because it would repeat the
+    # market), then the styles that are known for most stocks and whose exposures last a month (which leaves
+    # the 21-day reversal out), in the library's order of priority. Twenty stocks get the market and five
+    # styles; with thirteen parameters a day's regression would have seven degrees of freedom left and its
+    # factor returns would be the specific returns of a few stocks (README, section 5.7).
     styles = style_characteristics(panel, universe_col="in_universe")
-    active_styles = [c for c in styles.columns if styles[c].notna().sum() >= max(30, n_tickers * 3)]
-
-    risk_panel = panel.join(styles[active_styles], how="left")
-    min_group = max(2, min(5, n_tickers // 5)) if n_tickers < 30 else max(3, min(8, n_tickers // 8))
-    risk_panel["risk_industry"] = fold_thin_groups(
-        risk_panel,
-        group_col="industry",
-        min_names=min_group,
-        min_keep=max(1, min_group - 1),
+    structure = size_factor_structure(
+        sized,
+        styles,
+        industry_col="industry" if "industry" in sized.columns else None,
+        country_col="country" if (is_multi_exchange and "country" in sized.columns) else None,
+        return_col="ret",
+        weight_col=weight_col,
         universe_col="in_universe",
-        other="OtherIndustry",
-        lookback_bars=5 if is_multi_exchange else 1,
+        lookback_bars=lookback,
     )
-    n_ind = int(risk_panel["risk_industry"].nunique())
-
-    use_country = is_multi_exchange and int(risk_panel["country"].nunique()) > 1 and n_tickers >= 20
-    if use_country:
-        min_cty = max(2, min(4, n_tickers // 10))
-        risk_panel["risk_country"] = fold_thin_groups(
-            risk_panel,
-            group_col="country",
-            min_names=min_cty,
-            min_keep=max(1, min_cty - 1),
-            universe_col="in_universe",
-            other="OtherEurozone",
-            lookback_bars=5,
-        )
-        n_cty = int(risk_panel["risk_country"].nunique())
-    else:
-        n_cty = 0
-
-    # Ensure positive cross-sectional degrees of freedom (~35% DoF cushion) across 10..500+ stock panels.
-    target_est = max(6, int(0.68 * n_tickers))
-    free_groups = 1 + max(n_ind - 1, 0) + (max(n_cty - 1, 0) if use_country else 0)
-    max_styles = max(2, target_est - free_groups)
-    active_styles = active_styles[:max_styles]
-    min_assets_cfg = None if n_tickers >= 100 else max(5, min(target_est, n_tickers - 2))
-
-    if "mkt_cap" in risk_panel.columns and risk_panel["mkt_cap"].notna().any():
-        has_cap_day = risk_panel["mkt_cap"].gt(0.0).groupby(level=0).transform("any")
-        risk_panel["reg_weight"] = np.where(has_cap_day, risk_panel["mkt_cap"], 1.0)
-        weight_col: Optional[str] = "reg_weight"
-    else:
-        weight_col = None
+    if weight_col is not None and not structure.weights_known:
+        weight_col = None  # capitalizations for fewer than half of the stocks: every stock counts the same
+    risk_panel, chosen = structure.apply(sized, styles)
 
     rm_extra: Dict[str, Any] = {}
     if market_vol in ("garch", "gjr"):
@@ -1941,14 +1930,14 @@ def fit_fundamental_risk_model_and_regimes(
 
     min_hist = min(126, max(40, int(panel.index.get_level_values(0).nunique() // 4)))
     risk_model = FactorRiskModel(
-        style_factors=active_styles,
-        industry_col="risk_industry",
-        country_col="risk_country" if use_country else None,
+        style_factors=chosen["style_factors"],
+        industry_col=chosen["industry_col"],
+        country_col=chosen["country_col"],
         return_col="ret",
         weight_col=weight_col,
         universe_col="in_universe",
         regime_half_life=21.0,
-        min_assets=min_assets_cfg,
+        min_assets=chosen["min_assets"],
         min_history=min_hist,
         eigen_adjust=True,
         eigen_simulations=64,
@@ -2010,7 +1999,8 @@ def fit_fundamental_risk_model_and_regimes(
     return {
         "risk_model": risk_model,
         "risk_panel": risk_panel,
-        "style_columns": active_styles,
+        "risk_structure": structure,
+        "style_columns": list(structure.style_factors),
         "cov_latest": cov_latest,
         "spec_vol_daily": spec_vol_daily,
         "spec_vol_ann": spec_vol_ann,
@@ -6792,9 +6782,10 @@ def run_daily_alpha_forecast_and_portfolio(
                 f"      Finnhub PIT: {len(fh_info.get('columns', []))} signals active "
                 f"({', '.join(fh_info.get('columns', []))}; {fh_info.get('requests_spent', 0)} reqs)"
             )
+        risk_structure = risk_bundle["risk_structure"]
         print(
-            f"[3]   Risk Model: {len(risk_bundle['style_columns'])} Barra styles + industries"
-            + (" + countries" if mkt.calendar_min_share is not None else "")
+            f"[3]   Risk Model: {risk_structure.describe()} "
+            f"({risk_structure.n_free_factors} free factors for {risk_structure.n_names} stocks)"
             + f" | Regime: {risk_bundle['regime_label'].upper()} "
             f"(stress={risk_bundle['stress_prob']:.0%}, turb_pct={risk_bundle['turbulence_percentile']:.0%}, scalar={risk_bundle['regime_scalar']:.2f})"
         )
