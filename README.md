@@ -1089,6 +1089,8 @@ band = betting_confidence_sequence(x, -1.0, 1.0).iloc[-1]              # valid o
 
 `factorlab.research.paper_portfolio` (the ledger behind `--paper` of the daily alpha example) records the series these tests need and `evidence_summary` reports them: each day's return of the beta-neutral long-short portfolios of the scores stored on the previous 21 trading days (`score_portfolio_weights`), and each day's return and active return of the account over the risk predicted for it. The evidence is a return and not a rank IC for a measured reason: on four years of out-of-sample history of the US and Eurozone runs the composite ranked returns on calm days and failed on the fifth of days with the widest moves, so the t-statistic of the mean daily rank IC (3.9 and 1.6) stood two to three times above that of what the scores earned (1.6 and 0.7).
 
+`replay_evidence(scores, total_returns, betas=...)` runs the same daily step over a history of scores and returns the observations, the summary and the mean return by fifth of days from calm to wide; the daily alpha example prints it for its own walk-forward composite as "Forecast history check", so a new paper portfolio starts next to what a ledger kept through the backtest would hold. That number is a backtest of today's code on today's universe and no track record: it gives the units, the size check and the kind of days the scores earn on.
+
 ### 5.15 Equity Factor Library, Factor Zoo Test & Combinations
 
 Guide: `docs/equity_factor_zoo.md`. Three pieces that answer one question: which equity factors are still worth trading after costs, when many were tried?
