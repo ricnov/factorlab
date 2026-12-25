@@ -19,8 +19,8 @@
 | Ken French data library | `KenFrenchLibrary` | Factor and industry returns, industry definitions | CRSP-based, bias-free |
 | JKP Global Factor Data | `JkpClient` | 13 theme and 153 factor returns across 95 countries and 5 regions (CC BY-NC 4.0) | CRSP / Compustat Global, bias-free |
 | Open Source Asset Pricing | `OpenAssetPricingClient` | Chen-Zimmermann 212 US predictor returns (`PredictorLSretWide.parquet`) and `SignalDoc.csv` on Hugging Face (no key) | CRSP v2 (CIZ), bias-free |
-| FRED | `FredClient` | Treasury yields, risk-free rate | Not applicable |
-| ECB Data Portal | `EcbClient` | Euro short-term rate (the euro risk-free rate), euro yields and exchange rates | Not applicable |
+| FRED | `FredClient` | Treasury yields, risk-free rate; ten-year yield, oil and the dollar index for the risk model's macro sensitivities (`macro_levels`) | Not applicable |
+| ECB Data Portal | `EcbClient` | Euro short-term rate (the euro risk-free rate), euro yields and exchange rates; ten-year AAA yield and the euro against the dollar for the macro sensitivities (`macro_levels`) | Not applicable |
 | Yahoo Finance | `fetch_yfinance_prices` | Daily prices, dividends, splits | **Survivors only** |
 | Tiingo (free key) | `TiingoClient`, `fetch_tiingo_prices` | Daily prices, dividends, splits, back to the 1960s | Keeps delisted stocks, unless the ticker was reused |
 | Massive, formerly Polygon.io (free key) | `MassiveClient`, `fetch_massive_prices` | Daily prices, dividends, splits for the last two years; list of delisted tickers | Keeps delisted stocks |
@@ -188,7 +188,7 @@ For the euro area the pieces are:
 - **XBRL coverage.** Structured fundamentals begin in 2009 for the largest companies and 2011 for all. Figures reported in a currency other than USD are skipped.
 - **Wikipedia.** The change log is volunteer-maintained, reliable from about 2000, and uses the tickers of the time. Pass `aliases={"FB": "META"}` for renamed companies.
 - **Ken French library.** Updated monthly with a one to two month lag, and historical values are revised.
-- **FRED.** The CSV endpoint serves the latest vintage. That is exact for market rates. Revised macro series need first-release data.
+- **FRED.** Both endpoints serve the latest vintage. That is exact for market rates and prices. Revised macro series need first-release data. The CSV endpoint (`fred.stlouisfed.org`) needs no key but does not answer from every cloud network; with a free key in `FRED_API_KEY` the client uses the API (`api.stlouisfed.org`) instead, and `FredClient(api_key="")` forces the CSV endpoint. The key travels as a query parameter only: it is not part of a cache file's name and is removed from error messages. The oil price (`DCOILWTICO`) is published about a week late and was negative on 20 April 2020; the broad dollar index (`DTWEXBGS`) is a noon rate. `macro_shocks` therefore treats a price that is not positive as missing, and the sensitivities use returns of five bars.
 
 ## Practicalities
 
