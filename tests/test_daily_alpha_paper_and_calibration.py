@@ -337,3 +337,169 @@ def test_treynor_black_share_of_the_account(daily_runner):
     assert tilted["residual_vol_ann"] == pytest.approx(np.sqrt(resid_var))
     assert tilted["share_of_account"] == pytest.approx(w0 / (1.0 + 0.2 * w0))
     assert guide(*_sizing_inputs(1.0, 0.05, mode="market_neutral"))["available"] is False
+
+
+# ---------------------------------------------------------------------------
+# 6. Long-only bar that follows the evidence, and the standard error behind it
+# ---------------------------------------------------------------------------
+
+
+def _bundle_with_scores(run, ic_used, ic_se, evidence_weight, low=("AAPL", "XOM")):
+    """The run's forecasts with hand-set scores: two clear laggards, the rest ranked above zero."""
+    fc = dict(run["forecasts"])
+    ft = fc["forecast_table"].copy()
+    names = sorted(ft.index)
+    high = [t for t in names if t not in low]
+    z = pd.Series(np.linspace(1.5, 0.2, len(high)), index=high)
+    for i, t in enumerate(low):
+        z.loc[t] = -2.0 + 0.2 * i
+    z = z.reindex(ft.index)
+    for col in ("alpha_composite", "alpha_5d", "alpha_21d", "alpha_63d"):
+        ft[col] = z
+    ft["alpha_disagreement"] = 0.5
+    ft["exp_active_21d_pct"] = 0.10 * z
+    fc["forecast_table"] = ft
+    fc["effective_ic_21d"] = ic_used
+    cal = {k: dict(v) for k, v in fc["ic_calibration"].items()}
+    cal["composite_21"].update({"ic_se": ic_se, "evidence_weight": evidence_weight})
+    fc["ic_calibration"] = cal
+    return fc
+
+
+def _rebuild(daily_runner, run, forecasts, **kwargs):
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        return daily_runner.construct_optimal_portfolios(
+            run["panel"],
+            forecasts,
+            run["risk"],
+            daily_runner.get_market(run["market"]),
+            run["latest_date"],
+            portfolio_mode="long_only",
+            capital=50_000.0,
+            **kwargs,
+        )
+
+
+def test_forecast_t_ratio_is_bounded_by_the_record_of_the_signal(daily_runner):
+    names = [f"S{i}" for i in range(9)]
+    z = pd.Series(np.linspace(-2.0, 2.0, 9), index=names)
+    ft = pd.DataFrame({"alpha_composite": z, "alpha_disagreement": 0.5})
+    bundle = {
+        "forecast_table": ft,
+        "effective_ic_21d": 0.03,
+        "ic_calibration": {"composite_21": {"ic_se": 0.02, "evidence_weight": 0.5}},
+    }
+    t = daily_runner.forecast_t_ratio(bundle)
+    s_post = np.sqrt(0.5) * 0.02
+    assert t.loc["S8"] == pytest.approx(0.03 * 2.0 / np.sqrt(4.0 * s_post**2 + 0.03**2 * 0.25))
+    # Odd in the score, rising with it, and never beyond the t-ratio of the IC itself
+    assert np.allclose(t.to_numpy(), -t.to_numpy()[::-1]) and t.is_monotonic_increasing
+    assert float(t.abs().max()) < 0.03 / s_post
+    # More disagreement among the models, less certainty about a forecast
+    ft_wide = ft.assign(alpha_disagreement=1.5)
+    assert abs(daily_runner.forecast_t_ratio({**bundle, "forecast_table": ft_wide}).loc["S8"]) < abs(t.loc["S8"])
+    # No record, or no skill in it: no forecast stands apart from zero
+    for change in (
+        {"effective_ic_21d": 0.0},
+        {"ic_calibration": {"composite_21": {"ic_se": float("nan"), "evidence_weight": 0.0}}},
+        {"ic_calibration": {}},
+    ):
+        assert (daily_runner.forecast_t_ratio({**bundle, **change}) == 0.0).all()
+
+
+def test_long_only_bar_follows_the_evidence(daily_runner, paper_runs, literature_run):
+    low = ["AAPL", "XOM"]
+    strong = _bundle_with_scores(literature_run, ic_used=0.05, ic_se=0.01, evidence_weight=0.9)
+    weak = _bundle_with_scores(literature_run, ic_used=0.005, ic_se=0.02, evidence_weight=0.5)
+
+    by_sign = _rebuild(daily_runner, literature_run, strong, long_only_guard="sign")
+    g_sign = by_sign["long_only_guard"]
+    assert g_sign["rule"] == "sign" and g_sign["applied"] and g_sign["barred"] == low
+    assert float(by_sign["target_weights"].reindex(low).abs().sum()) == pytest.approx(0.0, abs=1e-9)
+
+    # A strong record: the same two laggards are more than one standard error below zero
+    by_evidence = _rebuild(daily_runner, literature_run, strong, long_only_guard="evidence")
+    g_ev = by_evidence["long_only_guard"]
+    assert g_ev["rule"] == "evidence" and g_ev["barred"] == low and g_ev["lowest_t_ratio"] < -1.0
+    assert 0.0 < g_ev["barred_benchmark_weight"] < 1.0
+    assert np.allclose(by_evidence["target_weights"], by_sign["target_weights"].reindex(by_evidence["target_weights"].index), atol=1e-6)
+
+    # A weak record: the sign of a forecast is not evidence, so nothing is barred and the optimizer decides
+    weak_sign = _rebuild(daily_runner, literature_run, weak, long_only_guard="sign")
+    weak_evidence = _rebuild(daily_runner, literature_run, weak, long_only_guard="evidence")
+    weak_off = _rebuild(daily_runner, literature_run, weak, long_only_guard="off")
+    assert weak_sign["long_only_guard"]["barred"] == low
+    assert weak_evidence["long_only_guard"]["barred"] == [] and -1.0 < weak_evidence["long_only_guard"]["lowest_t_ratio"] < 0.0
+    assert weak_off["long_only_guard"]["n_barred"] == 0 and not weak_off["long_only_guard"]["applied"]
+    assert np.allclose(weak_evidence["target_weights"], weak_off["target_weights"].reindex(weak_evidence["target_weights"].index), atol=1e-8)
+    # Without the bar the portfolio stays at least as close to the benchmark as with it
+    assert weak_off["predicted_te_ann"] <= weak_sign["predicted_te_ann"] + 1e-6
+    for port in (by_sign, by_evidence, weak_sign, weak_evidence, weak_off):
+        assert port["primary_diagnostics"]["status"] == "optimal" and not port["primary_diagnostics"]["relaxed"]
+
+    with pytest.raises(ValueError, match="long_only_guard"):
+        _rebuild(daily_runner, literature_run, strong, long_only_guard="always")
+    with pytest.raises(ValueError, match="long_only_guard"):
+        daily_runner.run_daily_alpha_forecast_and_portfolio(market="us_50", long_only_guard="always")
+
+    # The daily run uses the evidence rule, reports it and writes each forecast's t-ratio
+    report_dir, outs, _ = paper_runs
+    assert outs[-1]["portfolio"]["long_only_guard"]["rule"] == "evidence"
+    latest = json.loads((report_dir / "latest.json").read_text(encoding="utf-8"))
+    assert latest["long_only_guard"]["rule"] == "evidence" and "n_barred" in latest["long_only_guard"]
+    assert "Long-only bar (evidence rule)" in (report_dir / "whats_new.md").read_text(encoding="utf-8")
+    csv = pd.read_csv(report_dir / "latest_forecasts.csv", index_col=0)
+    assert "forecast_t" in csv.columns
+    bound = outs[-1]["forecasts"]["effective_ic_21d"]
+    assert (csv["forecast_t"] == 0.0).all() if bound == 0.0 else float(csv["forecast_t"].abs().max()) > 0.0
+
+
+def test_ic_standard_error_counts_overlapping_returns_in_full(daily_runner):
+    se = daily_runner.mean_ic_standard_error
+    rng = np.random.default_rng(3)
+    n_days, n_names, h = 900, 40, 21
+    shocks = rng.normal(size=(n_days + h, n_names))
+    score = np.empty((n_days, n_names))
+    score[0] = rng.normal(size=n_names)
+    for t in range(1, n_days):
+        score[t] = 0.98 * score[t - 1] + np.sqrt(1.0 - 0.98**2) * rng.normal(size=n_names)
+    csum = np.cumsum(shocks, axis=0)
+    fwd = csum[h : h + n_days] - csum[:n_days]
+    sc = score - score.mean(axis=1, keepdims=True)
+    fw = fwd - fwd.mean(axis=1, keepdims=True)
+    ic = (sc * fw).sum(axis=1) / np.sqrt((sc**2).sum(axis=1) * (fw**2).sum(axis=1))
+    # The series is a moving average of order h - 1: its error is several times the one of independent draws
+    naive = float(np.std(ic) / np.sqrt(n_days))
+    assert se(ic, h) > 2.5 * naive
+    # Bartlett weights alone (the estimate before) fall short of it
+    c = ic - ic.mean()
+    g0 = float(c @ c / n_days)
+    bartlett = g0 + sum(2.0 * (1.0 - k / h) * float(c[k:] @ c[:-k] / n_days) for k in range(1, h))
+    assert se(ic, h) >= np.sqrt(max(bartlett, 0.25 * g0) / n_days) - 1e-15
+    assert se(ic, h) > 1.05 * np.sqrt(bartlett / n_days)
+    # Independent draws: the plain standard error, within sampling noise, and never under half of it
+    iid = rng.normal(scale=0.15, size=n_days)
+    assert 0.5 * np.std(iid) / np.sqrt(n_days) <= se(iid, 1) <= 1.3 * np.std(iid) / np.sqrt(n_days)
+    assert np.isnan(se([0.1], 5)) and np.isnan(se([], 5))
+
+
+def test_euro_risk_free_fallback_needs_a_month_of_fund_returns(daily_runner):
+    class NoEcb:
+        def risk_free_rate(self, **_kwargs):
+            raise RuntimeError("no answer")
+
+    dates = pd.bdate_range("2023-01-02", periods=120)
+    fund = EUROZONE_LARGE_CAP.risk_free_fallback_fund
+    # A fund quoted to the cent that accrues 1.9% a year: single daily returns are steps, not a rate
+    price = np.round(100.0 * (1.0 + 0.019) ** (np.arange(len(dates)) / 252.0), 2)
+    adj = pd.DataFrame({fund: price}, index=dates)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        rate, source = daily_runner._causal_risk_free_rate(EUROZONE_LARGE_CAP, adj, adj, dates, simulated=False, ecb=NoEcb())
+    assert "fallback" in source
+    default = float(EUROZONE_LARGE_CAP.risk_free_default)
+    # The first month stands on the market's default rate, then the accrual of the fund takes over
+    assert np.allclose(rate.iloc[:21], default)
+    assert rate.iloc[21:].between(0.005, 0.035).all()
+    assert rate.iloc[-1] == pytest.approx(0.019, abs=0.004)
