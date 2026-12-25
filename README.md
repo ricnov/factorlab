@@ -596,6 +596,118 @@ earlier = FactorRiskModel(**settings, specific_structural=False).fit(panel)   # 
 
 **Limits.** The first days of a real new listing stay under-predicted: 2.2 instead of 2.8 in the first five returns of the stocks that really were young, most of them spin-offs (73 stock-days). The test lists seasoned companies late, which a new company is not, and this index takes in spin-offs, not IPOs: a universe of young companies was not tested. The weight $h/(h+40)$ and the year it runs over were chosen on this panel. And one limit is older than this change and stays: once a stock's exposures arrive, its own history still holds the factor risk that had been left in its specific returns, and its forecast runs high until the history has forgotten it. In the simulated markets of the tests, where three volatile styles arrive on the same day, the bias statistic of specific risk is 0.84 over the next 50 returns and 0.90 over the 100 after them, under both rules, against 0.99 when the exposures are known from the start. On the S&P 500 listings, where exposures arrive one after the other, nothing of it shows (1.03 between 120 and 251 returns, 1.04 for older stocks).
 
+#### Earnings Days & Other Scheduled Events (`event_col`, `reaction_dates`, `bars_to_next_event`)
+
+A stock's specific risk is not spread evenly over the quarter. The day the market reacts to the company's earnings release holds a large part of it, and that day is known in advance: companies announce the date weeks ahead. On the S&P 500 panel of section 7.5 (index members, 2016 to December 2026, 1.37 million stock-days, with the time of every release from the SEC's filing index) the reaction day is 1.7% of the stock-days and holds 21% of the specific variance. A stock's variance on that day is on average 21 times that of its ordinary days, and its median absolute specific return 2.7% against 0.6%. That prices move more on earnings days is one of the oldest findings of accounting research (**Beaver 1968**), the reaction has grown since 2001 (**Beaver, McNichols & Wang 2018**), and option prices show that investors expect it before each release (**Dubinsky, Johannes, Kaeck & Seeger 2019**). A commercial trading-horizon model corrects for the risk around events with option-implied volatilities (**Qontigo 2022**). Free data has no option prices. It has the calendar.
+
+A model that does not know the calendar averages those days into all the others, and is wrong three ways. Its forecast for the reaction day has a bias statistic of 3.96: the specific return is four times the predicted volatility. Its forecasts for ordinary days are too high (0.92), because every stock's history holds its own releases. And a large reaction enters the stock's exponentially weighted variance at full weight on the day after, when the next release is a quarter away: eleven to twenty days after a release the forecasts read 0.86.
+
+`FactorRiskModel(event_col=...)` takes a panel column with the number of bars from each date to the asset's next scheduled event, as known at the close of that date, and gives the bars around an event a forecast of their own:
+
+| Setting | What it does |
+| :--- | :--- |
+| `event_col` | Name of the column: 1 when the event is the next bar, 2 the bar before that, NaN when nothing is scheduled. Default `None`: no calendar, and the model of before to the last digit. |
+| `event_window=(1, 5)` | Bars before and after the event bar that get a multiplier of their own. On the S&P 500 the variance is 1.24 times an ordinary bar's the bar before a reaction and 2.47, 1.55, 1.28, 1.25 and 1.15 times on the five bars after it. |
+| `event_half_life=252` | Half-life, in bars, of the weights of past events in the multipliers, which move: the reaction day's was 24.9 at the end of 2019, 15.9 at the end of 2021 and 25.7 at the end of 2025. |
+| `event_shrinkage=8` | How far an asset's multiplier on the event bar follows its own past events: their ratios to the common multiplier are averaged with this many events at 1. `None`: the common multiplier for every asset. |
+
+Two helpers build the column from what a data source gives, the time of each release, and three accessors show what the model made of it:
+
+```python
+from factorlab.data.sources.edgar import EdgarClient
+from factorlab.risk import FactorRiskModel, bars_to_next_event, evaluate_specific_risk, reaction_dates
+
+client = EdgarClient()                                                    # free; set SEC_USER_AGENT
+ciks = client.resolve_ciks(panel.index.levels[1]).dropna()                # the companies of the panel
+rows = []
+for ticker, cik in ciks.items():
+    filed = client.filings(cik, forms=["8-K"], start="2012-01-01")
+    filed = filed[filed["items"].fillna("").str.contains("2.02", regex=False)]   # item 2.02: results of operations
+    rows.append(filed.assign(ticker=ticker))
+times = pd.concat(rows).set_index("ticker")["accepted"]                   # when each release became public, US Eastern time
+
+days = reaction_dates(times, sessions=panel.index.levels[0])              # after the close: the next session
+panel["bars_to_earnings"] = bars_to_next_event(panel.index, days)         # 1 on the bar before a reaction day
+model = FactorRiskModel(event_col="bars_to_earnings", **settings).fit(panel)
+
+model.event_multiplier_.iloc[-1]        # the common multiplier of each bar of the window, as of the last date
+model.event_multipliers().iloc[-1]      # per asset: the multiple of an ordinary bar's variance inside its forecast
+model.event_offsets()                   # the place of every bar in its asset's window (0: the event bar, NaN: ordinary)
+
+# the scorecard's own test of specific risk, by place in the window (the place of the next bar is known today)
+place = model.event_offsets().shift(-1).fillna(99.0)
+evaluate_specific_risk(model, by=place, bins=[-1.5, -0.5, 0.5, 1.5, 5.5, 100.0])
+```
+
+The time of day matters: 41% of the releases on this panel come out after the close, and their reaction is in the next session's return, which is what `reaction_dates` works out. A history built from the releases that took place treats each of them as scheduled, which earnings releases are. A forecast for tomorrow needs the dates still to come, which a filing index cannot have and a calendar source has; `bars_to_next_event` places a date after the panel's last by business days. Any event with a date known in advance and a price reaction of its own can go in the column.
+
+**How it works.**
+
+- An asset's variance is the variance of its ordinary bars. The event bar stays out of it: its size differs too much from one event to the next to say anything about an ordinary bar. The other bars of the window count, each squared return divided by the multiplier of its place: a week after a release a return is still a sample of the asset's variance, only a larger one by a known factor. Leaving them out was tried first and forecast worse, the more so the longer the window (QLIKE +0.002 to +0.014 for five to twenty bars after the event bar, t 3.6 to 4.8).
+- Each bar of the window has a multiplier common to all assets: the exponentially weighted mean, over past events, of the squared specific return over the variance of an ordinary bar predicted for it. A day's regression takes back part of an asset's own return (its leverage $h$), so the residual of a bar with multiplier $m$ has $(1-h)^2 m + h(1-h)$ times an ordinary bar's variance and not $m$ times; the multipliers are solved from that relation.
+- On the event bar the multiplier is scaled by the asset's own history. Some companies move several times more on their release than others, year after year: on the S&P 500 the multiple inside a reaction day's forecast runs from 7.8 at the 5th percentile to 45 at the 95th, and following it lowers that day's QLIKE by a further 0.127 (t -10.4). On the other bars of the window an asset's own history forecast no better than the common multiplier, and neither did multipliers by size, by volatility or by the time of day of the release.
+- The regime adjustment of specific risk is read off the bars that are not event bars. On the busiest days of an earnings season it would otherwise rise for every stock.
+- The forecast of a date holds the multiplier of the bar it is made for, and with `horizon` the mean over the bars of the horizon. A model without a market factor may have a `horizon` once it has a calendar.
+
+**What does not change.** Factor returns, specific returns, exposures and the factor covariance are those of the model without the column, element by element. A column that marks no event gives that model's specific variances exactly. A forecast uses the rows of the calendar and the returns up to its own date and nothing later: a model fitted on the panel cut at a date gives the same forecasts and multipliers up to that date.
+
+**On simulated markets**, where the multiple of every event is known (`simulate_factor_panel(event_every=63, event_multiple=16, event_after=2, event_spread=0.5)`: every stock reports each 63 bars, with a variance 16 times an ordinary bar's on average, some stocks more and some less, and twice on the bar after; 1,000 bars, 200 stocks, 12 seeds; `tests/test_factor_risk_events.py`). Without the calendar the bias statistic is 3.57 on event bars (3.43 to 3.79), 1.26 on the bar after (1.21 to 1.30) and 0.925 on ordinary bars (0.915 to 0.935), and the variance of an ordinary bar is 24% above the true one (22 to 27%). With it the three read 1.00 (0.97 to 1.01), 1.00 (1.00 to 1.02) and 1.00 (1.00 to 1.01), and the variance of an ordinary bar is 4% above the true one (3 to 6%), against 3% for the same model on a market without events. The common multiplier of the event bar ends within 8% of the mean true multiple, the bar after reads 1.97 for a true 2 (1.84 to 2.08), the bars where nothing happens 0.95 to 1.09, and an asset's own multiplier has a correlation of 0.76 with its true one (0.70 to 0.79, in logarithms). A calendar that marks bars on which nothing happens leaves the multipliers near 1 and the forecasts where they were.
+
+**On real prices.** The S&P 500 panel of section 7.5 with eight styles, index members from 2016 to December 2026 (2,752 days; the model starts in 2013), and 40,866 releases of 730 companies (8-K filings with item 2.02). The QLIKE is the mean over days of the mean loss of the stocks in the row, against the same model without the calendar, with a Newey-West t-statistic (10 lags):
+
+| Place of the bar | Share of stock-days | Share of specific variance | Bias, no calendar | Bias, calendar | QLIKE (t) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| The day before the reaction | 1.7% | 1.5% | 1.043 | 1.039 | -0.014 (-1.9) |
+| **The reaction day** | 1.7% | 21.3% | **3.959** | **0.999** | -13.73 (-20.5) |
+| One day after | 1.7% | 2.6% | 1.328 | 1.009 | -0.194 (-7.0) |
+| Two days after | 1.7% | 1.8% | 1.071 | 1.023 | +0.007 (0.9) |
+| Three to five days after | 5.0% | 4.3% | 0.951 | 1.019 | -0.001 (-0.2) |
+| Every other day | 88.3% | 68.6% | 0.923 | 1.026 | -0.018 (-3.8) |
+| All days | 100% | 100% | 1.062 | 1.025 | **-0.222 (-14.8)** |
+
+Nine tenths of the gain is on the reaction day, and most of the rest on ordinary days, whose forecast no longer carries the releases: it is 19% lower than without the calendar. By distance from the reaction day the forecasts without the calendar read 0.94 five to two days before, then 1.04, 3.96, 1.33, 1.07 and 0.97 up to the third day after, 0.94 on the fourth and fifth, 0.90 six to ten days after and 0.86 eleven to twenty days after; with it they stay between 1.00 and 1.06 (1.055 six to ten days after, the first days outside the window). The multiplier of the reaction day averages 21 since 2016 and moved between 15 and 26. The largest 50 stocks read 0.97 on the reaction day and the others 1.00. Standardized by its own forecast, the reaction day has thinner tails than an ordinary day (kurtosis 5.6 against 34; 1.0% of the returns beyond three standard deviations against 1.2%), and both are far from normal.
+
+**In portfolios** (the same days; random portfolios are 100 draws of members redrawn each year, the minimum-variance portfolio is fully invested without bounds from each model's own covariance):
+
+| Portfolio | Bias, no calendar | Bias, calendar | QLIKE (t) |
+| :--- | ---: | ---: | ---: |
+| The stocks whose reaction day is the next bar, equal weights | 1.93 | 1.00 | -1.564 (-7.3) |
+| 5 random stocks | 1.025 | 1.008 | -0.034 (-9.5) |
+| 20 random stocks, active against the index | 1.062 | 1.034 | -0.036 (-6.6) |
+| 20 random stocks | 1.015 | 1.008 | -0.002 (-1.8) |
+| Minimum variance | 1.008 | 1.000 | -0.030 (-4.3) |
+| Cap-weighted index | 1.030 | 1.025 | -0.004 (-2.0) |
+| Equal-weighted index | 1.011 | 1.011 | 0.000 (0.4) |
+
+The gain is where specific risk is: concentrated portfolios, active risk, optimized portfolios. In an index specific risk diversifies away and so does the correction. The minimum-variance portfolio built with the calendar also realises 1.6% less variance (t -2.0): it holds less of a stock that is about to report.
+
+**When the calendar is wrong**, scored on the true reaction days:
+
+| Calendar | Bias on the true reaction day | QLIKE, all days (t) | Share of the gain |
+| :--- | ---: | ---: | ---: |
+| The true release times | 1.00 | -0.222 (-14.8) | 100% |
+| One release in five a day early or late | 1.49 | -0.201 (-14.7) | 91% |
+| Dates without the time of day (41% of the reactions a day early) | 1.29 | -0.208 (-14.7) | 94% |
+| Only the releases with no other release of the company within 45 days (86% of them) | 1.47 | -0.207 (-14.5) | 93% |
+| Random dates, four a year for every stock | 3.97 | +0.002 (4.8) | none |
+| No calendar | 3.96 | | |
+
+The model spreads the multiple over the neighbouring bars by itself: with every fifth date a day off its multipliers for the day before, the day and the day after are 2.8, 17.3 and 4.1 instead of 1.2, 21.2 and 2.5, and without the time of day the day and the day after share it (12.3 and 10.8). A calendar of random dates gets multipliers between 0.94 and 1.06 and costs a hundredth of what the true one gains.
+
+**The settings.** A window that ends two bars after the event bar leaves bars three to five under-predicted (bias 1.14 and 1.10) and forecasts slightly worse than the default (QLIKE +0.001, t 2.3); one that ends ten bars after forecasts no better (-0.000, t -0.8), and without the bar before, that bar reads 1.14. A half-life of 126 bars is a little better on the reaction day of this panel (-0.013, t -4.2) and 504 or 1,008 a little worse (+0.007 and +0.009, t 2.8 and 2.4); none of them moves the QLIKE of all days in the third decimal, so one year stands. On the reaction day an `event_shrinkage` of 4 forecasts like 8 (t -1.8) and 16 worse (+0.012, t 5.3). The market beta does not rise measurably on the reaction day here: the slope of specific returns on the market factor's return is 0.013 (t 0.5), so the model has no beta of its own for event bars (**Patton & Verardo 2012** find that betas rise on announcement days and revert within two to five days).
+
+**In small universes.** A daily portfolio of 20 to 50 stocks gives the common multipliers a few dozen events a year to rest on. Thirty random universes of 20 stocks that were index members throughout, each with a model of its own (the market and five styles), scored from 2016: the QLIKE per stock-day falls by 0.152 (t -14.6). The reaction day's bias statistic goes from 3.42 to 1.05 and the two days after it from 1.18 to 1.04; a multiplier estimated from so few events is noisy, and a noisy forecast reads above 1 even when it is right on average. Days three to five read 1.04, against 1.11 with a window that ends at two. Windows from `(0, 1)` to `(1, 10)` are within 0.001 of each other in QLIKE. The common multiplier alone leaves the reaction day at 1.18, so the asset's own history counts for more here than in the whole index, and a calendar without the time of day keeps 91% of the gain.
+
+**Longer horizons.** With `horizon=5` the forecast is the mean variance of the next five bars: its QLIKE falls by 0.165 (t -12.6), and the stock-weeks that hold a reaction day (8% of them) go from a bias statistic of 2.05 to 0.99. With `horizon=21` the QLIKE falls by 0.074 (t -4.8) and the stock-months that hold a reaction day (35%) go from 1.34 to 1.02. The months without one read 1.07 with the calendar and 0.95 without it, each off by about as much, with an unchanged QLIKE (+0.004, t 0.2).
+
+**Limits.**
+
+- The date has to be known the day before. That holds for earnings releases, and the test takes the releases that took place as scheduled. A profit warning or any other surprise must not be in the column: the day before, nobody could have marked it. Item 2.02 of an 8-K also covers preliminary results, and a release within 45 days of another one of the same company moves the price less (bias 3.06 without the calendar against 4.06, and 0.85 with it): pass the regular quarterly releases where a source tells them apart.
+- The reaction day stays a fat-tailed day: one return in a hundred is beyond three predicted standard deviations.
+- The regression of the day still weighs a reporting stock like any other, so part of its return goes into the factor returns of that day and into the residuals of the other stocks. In the simulated markets that is one to two percent of an ordinary bar's variance. A regression that weighs a stock by the variance forecast for its day is a step of its own.
+- Only specific variances change. Betas and the factor covariance are those of the model without the calendar, also on the days when a large part of an industry reports.
+- The evidence is for US large caps and their earnings releases. Other markets need a calendar source of their own (the SEC's index covers companies that file in the US), and the window, the half-life and the shrinkage were chosen on this panel.
+
 #### Style Characteristics (`style_characteristics`, `exposure_diagnostics`)
 
 `factorlab.risk.characteristics.style_characteristics(panel)` computes the raw characteristics a fundamental risk model is given, from a `(date, ticker)` panel of the free data layer. Each value uses data up to its own date only; `FactorRiskModel` standardizes and lags them. The first thirteen styles are the twelve of the Barra US equity model (**Menchero, Orr & Wang 2011**) plus short-term reversal, as far as free data go: there is no analyst forecast. Long-term reversal and profitability are carried by later commercial models, and so are the last three, read from the cash-flow statement, from five years of accounts and from the growth of the balance sheet and of the share count (the "earnings quality", "earnings variability" and "investment quality" of the Barra models after USE4). Each definition was chosen on the S&P 500 panel of section 7.5.
@@ -1650,7 +1762,7 @@ factorlab/
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, TransactionTax, Composite
 │   │   └── optimization/                     # 16 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, ConstrainedMVO, GarleanuPedersen, ...)
 │   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report), factor_zoo.py (factors net of costs, judged together), factor_combination.py (composites, cost-aware & nonlinear RFF SDF, walk-forward models, principal portfolios)
-│   ├── risk/                                 # FactorRiskModel (industries, countries, styles, GARCH forecast of the market factor), thin-group folding, style characteristics, scorecard, GARCH volatility, simulated factor panel
+│   ├── risk/                                 # FactorRiskModel (industries, countries, styles, GARCH forecast of the market factor, specific risk around scheduled events), thin-group folding, style characteristics, scorecard, GARCH volatility, event calendar helpers, simulated factor panel
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
 │   ├── strategy/                             # Declarative Strategy configuration
@@ -1689,6 +1801,7 @@ factorlab/
 │   ├── test_factor_risk_serial.py            # Newey-West lags of volatilities, correlations and specific risk on markets with known serial correlation; the regime adjustment measures one bar
 │   ├── test_risk_model_paired_tests.py       # Paired tests of two risk models on forecasts wrong by a known factor: size and t-statistic, overlapping forecasts, scorecards compared later
 │   ├── test_factor_risk_short_history.py     # Fitted values for missing exposures and the structural specific risk of short histories on markets where both are known; what must not change; the regime adjustment read from full histories
+│   ├── test_factor_risk_events.py            # Specific risk around scheduled events on markets where the multiple of every event is known; what must not change; calendars that are wrong, silent or changed; the calendar helpers
 │   ├── test_factor_risk_stage_example.py     # The risk model stage of the equities example: factor budget, styles left out, thin data, a closed exchange
 │   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
 │   ├── test_eurozone_example_offline.py      # The Eurozone run offline: calendar, ECB rate and fallbacks, currencies, taxes, daily run over a Milan holiday
@@ -1744,6 +1857,8 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Bailey, D. H., Borwein, J., López de Prado, M., & Zhu, Q. J. (2017).** *The Probability of Backtest Overfitting (`CSCV PBO`).* Journal of Computational Finance, 20(4), 39–69.
 - **Bali, T. G., Cakici, N., & Whitelaw, R. F. (2011).** *Maxing out: Stocks as lotteries and the cross-section of expected returns.* Journal of Financial Economics, 99(2), 427–446.
 - **Barra (2004).** *Barra Risk Model Handbook ("Covariance matrix scaling: computing market volatility", `market_vol`).* Barra, Inc.
+- **Beaver, W. H. (1968).** *The Information Content of Annual Earnings Announcements (`event_col`).* Journal of Accounting Research, 6, 67–92.
+- **Beaver, W. H., McNichols, M. F., & Wang, Z. Z. (2018).** *The information content of earnings announcements: new insights from intertemporal and cross-sectional behavior (`event_col`).* Review of Accounting Studies, 23(1), 95–135.
 - **Black, F., & Litterman, R. (1992).** *Global Portfolio Optimization (`BlackLittermanOptimizer`).* Financial Analysts Journal, 48(5), 28–43.
 - **Bollerslev, T. (1986).** *Generalized Autoregressive Conditional Heteroskedasticity (`fit_garch`, `GarchVolatility`).* Journal of Econometrics, 31(3), 307–327.
 - **Bollerslev, T., Li, S. Z., & Zhao, B. (2020).** *Good Volatility, Bad Volatility, and the Cross Section of Stock Returns (`signed_jump_asymmetry`).* Journal of Financial and Quantitative Analysis, 55(3), 751–781.
@@ -1759,6 +1874,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Da, Z., Gurun, U. G., & Warachka, M. (2014).** *Frog in the Pan: Continuous Information and Momentum (`InformationDiscreteness`, `frog_in_the_pan`).* Review of Financial Studies, 27(7), 2171–2218.
 - **Dichev, I. D. (1998).** *Is the Risk of Bankruptcy a Systematic Risk? (`ohlson_o_score`).* Journal of Finance, 53(3), 1131–1147.
 - **Diebold, F. X., & Mariano, R. S. (1995).** *Comparing Predictive Accuracy (`compare_risk_models(baseline=...)`).* Journal of Business & Economic Statistics, 13(3), 253–263.
+- **Dubinsky, A., Johannes, M., Kaeck, A., & Seeger, N. J. (2019).** *Option Pricing of Earnings Announcement Risks (`event_col`).* Review of Financial Studies, 32(2), 646–687.
 - **Engle, R., & Colacito, R. (2006).** *Testing and Valuing Dynamic Correlations for Asset Allocation (minimum-variance test in `evaluate_risk_model`).* Journal of Business & Economic Statistics, 24(2), 238–253.
 - **Engle, R., & Mezrich, J. (1996).** *GARCH for Groups (variance targeting, `fit_garch`).* Risk, 9(8), 36–40.
 - **Fama, E. F., & French, K. R. (1997).** *Industry Costs of Equity (`sic_to_industry`, `KenFrenchLibrary`).* Journal of Financial Economics, 43(2), 153–193.
@@ -1803,8 +1919,10 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Paleologo, G. A. (2025).** *The Elements of Quantitative Investing (`FactorRiskModel`, `evaluate_risk_model`).* Wiley.
 - **Pástor, L., & Stambaugh, R. F. (2003).** *Liquidity Risk and Expected Stock Returns (`PastorStambaughLiquidity`).* Journal of Political Economy, 111(3), 642–685.
 - **Patton, A. J. (2011).** *Volatility Forecast Comparison Using Imperfect Volatility Proxies (`qlike`).* Journal of Econometrics, 160(1), 246–256.
+- **Patton, A. J., & Verardo, M. (2012).** *Does Beta Move with News? Firm-Specific Information Flows and Learning about Profitability (betas on announcement days, `event_col`).* Review of Financial Studies, 25(9), 2789–2839.
 - **Pontiff, J., & Woodgate, A. (2008).** *Share Issuance and Cross-Sectional Returns (`investment_quality`).* Journal of Finance, 63(2), 921–945.
 - **Qian, E. E., Hua, R. H., & Sorensen, E. H. (2007).** *Quantitative Equity Portfolio Management: Modern Techniques and Applications* (`OptimalICFactorCombiner`). Chapman & Hall/CRC.
+- **Qontigo (2022).** *Qontigo adds US trading model to Axioma line of global equity factor risk models (an implied-volatility adjustment for the risk around events).* Press release, New York, 3 February 2022.
 - **Raffinot, T. (2018).** *The Hierarchical Equal Risk Contribution Portfolio (`HERC`).* SSRN Working Paper 3237540.
 - **Rockafellar, R. T., & Uryasev, S. (2000).** *Optimization of Conditional Value-at-Risk (`CVaR`).* Journal of Risk, 2(3), 21–41.
 - **Roll, R. (1984).** *A Simple Implicit Measure of the Effective Bid-Ask Spread in an Efficient Market (`RollSpread`).* Journal of Finance, 39(4), 1127–1139.

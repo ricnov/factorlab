@@ -13,6 +13,7 @@ from factorlab.risk.evaluation import (
     rolling_bias_statistics,
     tilt_portfolios,
 )
+from factorlab.risk.events import bars_to_next_event, reaction_dates
 from factorlab.risk.groups import fold_thin_groups
 from factorlab.risk.simulation import simulate_factor_panel
 from factorlab.risk.structure import STYLE_PRIORITY, FactorStructure, size_factor_structure, style_stability
@@ -43,6 +44,8 @@ __all__ = [
     "FactorStructure",
     "style_stability",
     "STYLE_PRIORITY",
+    "reaction_dates",
+    "bars_to_next_event",
     "simulate_factor_panel",
     "GarchVolatility",
     "GarchParameters",
