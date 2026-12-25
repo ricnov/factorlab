@@ -233,33 +233,6 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             out[str(col)] = float(np.clip(phi_shrunk, lo_b, hi_b))
         return out
 
-    @staticmethod
-    def _project_box_simplex(
-        w: np.ndarray,
-        target_sum: float,
-        lb: Union[float, np.ndarray],
-        ub: Union[float, np.ndarray],
-    ) -> np.ndarray:
-        """Exact Euclidean projection onto ``{x : sum(x) == target_sum, lb_i <= x_i <= ub_i}`` via bisection."""
-        n = len(w)
-        if n == 0:
-            return w
-        lb_v = np.broadcast_to(np.asarray(lb, dtype=float), (n,))
-        ub_v = np.broadcast_to(np.asarray(ub, dtype=float), (n,))
-        if float(np.sum(lb_v)) >= target_sum - 1e-12:
-            return lb_v.copy()
-        if float(np.sum(ub_v)) <= target_sum + 1e-12:
-            return ub_v.copy()
-        lo = float(np.min(lb_v - w))
-        hi = float(np.max(ub_v - w))
-        for _ in range(64):
-            mid = 0.5 * (lo + hi)
-            if float(np.sum(np.clip(w + mid, lb_v, ub_v))) < target_sum:
-                lo = mid
-            else:
-                hi = mid
-        return np.clip(w + 0.5 * (lo + hi), lb_v, ub_v)
-
     def _project_prev_to_feasible(
         self,
         prev_w: np.ndarray,

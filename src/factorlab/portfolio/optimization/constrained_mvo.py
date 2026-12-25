@@ -273,8 +273,45 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         lev = float(self.leverage)
         lb_vec, ub_vec = self._asset_bound_vectors(list(weights.index))
         lb_s, ub_s = lb_vec * lev, ub_vec * lev
-        w_np = np.clip(weights.to_numpy(dtype=float), lb_s, ub_s)
+        raw = weights.to_numpy(dtype=float)
+        w_np = np.clip(raw, lb_s, ub_s)
+        total = float(target_budget) * lev
+        if (
+            not np.allclose(w_np, raw, rtol=0.0, atol=1e-12)
+            and np.isclose(float(raw.sum()), total, rtol=1e-4, atol=1e-5)
+            and float(lb_s.sum()) <= total + 1e-9 <= float(ub_s.sum()) + 2e-9
+        ):
+            # Weights rescaled to the budget (normalize_weights) can leave their bounds. Clipping alone would
+            # leave the difference in cash: move it to the assets that still have room instead.
+            w_np = self._project_box_simplex(raw, total, lb_s, ub_s)
         return pd.Series(w_np, index=weights.index, dtype=float)
+
+    @staticmethod
+    def _project_box_simplex(
+        w: np.ndarray,
+        target_sum: float,
+        lb: Union[float, np.ndarray],
+        ub: Union[float, np.ndarray],
+    ) -> np.ndarray:
+        """Exact Euclidean projection onto ``{x : sum(x) == target_sum, lb_i <= x_i <= ub_i}`` via bisection."""
+        n = len(w)
+        if n == 0:
+            return w
+        lb_v = np.broadcast_to(np.asarray(lb, dtype=float), (n,))
+        ub_v = np.broadcast_to(np.asarray(ub, dtype=float), (n,))
+        if float(np.sum(lb_v)) >= target_sum - 1e-12:
+            return lb_v.copy()
+        if float(np.sum(ub_v)) <= target_sum + 1e-12:
+            return ub_v.copy()
+        lo = float(np.min(lb_v - w))
+        hi = float(np.max(ub_v - w))
+        for _ in range(64):
+            mid = 0.5 * (lo + hi)
+            if float(np.sum(np.clip(w + mid, lb_v, ub_v))) < target_sum:
+                lo = mid
+            else:
+                hi = mid
+        return np.clip(w + 0.5 * (lo + hi), lb_v, ub_v)
 
     # ------------------------------------------------------------------------------- as-of lookups
     def _dates_of(self, obj: Any, what: str) -> pd.Index:
@@ -319,6 +356,42 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         vec = s.reindex(assets).replace([np.inf, -np.inf], np.nan).fillna(0.0).to_numpy(dtype=float)
         if (vec < 0.0).any():
             raise ValueError(f"{self.name}: {what} must be >= 0.")
+        return vec
+
+    def _alpha_se_vector(self, assets: Sequence[Any], as_of: Any) -> np.ndarray:
+        """
+        Standard error of the alpha of each optimized asset. An asset without a finite standard error is the
+        one whose alpha is known least, so it takes the largest standard error of the cross-section (with a
+        warning), never zero: zero would make the robust term push the portfolio towards it.
+        """
+        spec = self.alpha_se
+        if isinstance(spec, (int, float, np.integer, np.floating)) and not isinstance(spec, bool):
+            if not np.isfinite(float(spec)):
+                raise ValueError(f"{self.name}: alpha_se must be finite.")
+            return self._cost_vector(spec, assets, as_of, "alpha_se")
+        if isinstance(spec, Mapping):
+            s = pd.Series(dict(spec), dtype=float)
+        elif isinstance(spec, (pd.Series, pd.DataFrame)):
+            s = self._by_asset(spec, as_of, "alpha_se").astype(float)
+        else:
+            raise TypeError(f"{self.name}: alpha_se must be a non-negative float, dict, Series or DataFrame.")
+        vec = s.reindex(assets).replace([np.inf, -np.inf], np.nan).to_numpy(dtype=float)
+        known = np.isfinite(vec)
+        if (vec[known] < 0.0).any():
+            raise ValueError(f"{self.name}: alpha_se must be >= 0.")
+        if not known.any():
+            raise ValueError(
+                f"{self.name}: alpha_se has no finite value for any of the {len(vec)} optimized assets as of "
+                f"{pd.Timestamp(as_of).date()}. Give it the asset labels of the signals, or leave it out."
+            )
+        if not known.all():
+            warn(
+                f"{self.name}: alpha_se is missing for {int((~known).sum())} of {len(vec)} assets as of "
+                f"{pd.Timestamp(as_of).date()}; they take the largest known standard error.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            vec = np.where(known, vec, float(vec[known].max()))
         return vec
 
     # ----------------------------------------------------------------------------------- estimators
@@ -430,7 +503,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         se_vec: Optional[np.ndarray] = None
         if getattr(self, "alpha_uncertainty", 0.0) > 0.0 and n > 0:
             if getattr(self, "alpha_se", None) is not None:
-                se_vec = self._cost_vector(self.alpha_se, assets, as_of, "alpha_se")
+                se_vec = self._alpha_se_vector(assets, as_of)
             else:
                 base_sd = (
                     estimators["factor_form"][1]
