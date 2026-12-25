@@ -281,10 +281,13 @@ def empirical_bayes_shrinkage(
             Dim 2023). It can keep a small group of strong trials almost unshrunk while shrinking the
             rest hard. Needs a few hundred trials; raises below 50.
     prior_mean : {"zero", "estimate"}, for prior="normal"
-        "zero": the average tried strategy has no edge; Var[t] is the mean of t^2. Appropriate when
-            trials have a natural direction (a wrong-way strategy is simply a bad one).
-        "estimate": m is the average t-statistic (use when every trial was signed to have a positive
-            in-sample mean, or all share a common premium).
+        "zero": the average tried strategy has no edge; Var[t] is the mean of t^2. Use it when trials
+            have a natural direction (a wrong-way strategy is simply a bad one) and also when every
+            trial was signed to have a positive in-sample mean: signing leaves the mean of t^2 as it is.
+        "estimate": m is the average t-statistic. For trials in their natural direction that share a
+            premium (long-only strategies that all earn the market's, say). Not for signed trials, and
+            neither is the mixture: the average of |t| is 0.8 for pure noise, and a prior mean fitted
+            to signed t-statistics hands that 0.8 to every trial as if it were an edge.
 
     Returns
     -------
@@ -293,8 +296,18 @@ def empirical_bayes_shrinkage(
     the mixture it is only a ratio and can leave that range, so read `shrinkage_factor` in `.attrs` there)
     and `prob_nonpositive` (posterior probability that the true value is <= 0).
     `.attrs` holds the fitted prior and `shrinkage_factor`: the share of the average excess t-statistic
-    expected to survive out of sample (0 = everything is noise). The t-statistics are treated as
-    independent draws; strongly correlated trials make the fit less precise, not biased toward keeping more.
+    expected to survive out of sample (0 = everything is noise).
+
+    A prior mean that is estimated is known only to its standard error, and `posterior_std` and
+    `prob_nonpositive` carry that error: when the t-statistics are no more dispersed than noise every
+    trial gets the estimated mean with the standard error of that mean, not a certainty decided by its
+    sign. With the zero-mean prior the same case gives a posterior of exactly zero for every trial.
+
+    The t-statistics are treated as independent draws. Correlated trials make the estimate of their
+    dispersion noisier, and because the shrinkage factor is cut off at zero a noisier estimate is on
+    average a higher one: for 200 trials without any edge the factor averages 0.03 when they are
+    independent, 0.12 at a pairwise correlation of 0.6 and 0.15 at 0.9, and it exceeds one half in 0%,
+    10% and 15% of such sets. For a ledger of close variants read the factor as an upper estimate.
     """
     if prior not in {"normal", "mixture"}:
         raise ValueError("prior must be 'normal' or 'mixture'.")
@@ -313,7 +326,10 @@ def empirical_bayes_shrinkage(
             m, var_t = float(t.mean()), float(t.var(ddof=1))
         factor = float(max(1.0 - 1.0 / var_t, 0.0)) if var_t > 0.0 else 0.0
         post_mean = m + factor * (t - m) + 0.0  # "+ 0.0" turns -0.0 into 0.0
-        post_std = np.full(n, np.sqrt(factor))
+        # An estimated prior mean enters the posterior mean with weight (1 - factor) and is itself known
+        # only to its standard error; Var[t] is at least the noise variance of 1 under the model.
+        mean_var = (1.0 - factor) ** 2 * max(var_t, 1.0) / n if prior_mean == "estimate" else 0.0
+        post_std = np.full(n, np.sqrt(factor + mean_var))
         attrs: Dict[str, Any] = {"prior": "normal", "prior_mean": m, "prior_var": max(var_t - 1.0, 0.0), "var_t": var_t}
         with np.errstate(divide="ignore", invalid="ignore"):
             prob_np = np.where(post_std > 0.0, norm.cdf(-post_mean / np.where(post_std > 0.0, post_std, 1.0)), (post_mean <= 0.0) * 1.0)
@@ -328,13 +344,14 @@ def empirical_bayes_shrinkage(
         dens = w[None, :] * norm.pdf(t[:, None], means[None, :], np.sqrt(var_marg)[None, :])
         resp = dens / np.maximum(dens.sum(axis=1, keepdims=True), 1e-300)
         comp_mean = means[None, :] + (s2 / var_marg)[None, :] * (t[:, None] - means[None, :])
-        comp_var = s2 / var_marg
+        # Posterior variance within a component, plus the error of its fitted mean: the mean has weight
+        # 1 / var_marg in the posterior mean and variance var_marg / (trials in the component), so a
+        # component at the variance floor is not a point at a mean that is only estimated.
+        comp_var = s2 / var_marg + 1.0 / (var_marg * np.maximum(n * w, 1.0))
         post_mean = (resp * comp_mean).sum(axis=1)
         post_var = (resp * (comp_var[None, :] + comp_mean ** 2)).sum(axis=1) - post_mean ** 2
         post_std = np.sqrt(np.maximum(post_var, 0.0))
-        comp_sd = np.sqrt(comp_var)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            comp_prob = np.where(comp_sd[None, :] > 0.0, norm.cdf(-comp_mean / np.where(comp_sd > 0.0, comp_sd, 1.0)[None, :]), (comp_mean <= 0.0) * 1.0)
+        comp_prob = norm.cdf(-comp_mean / np.sqrt(comp_var)[None, :])
         prob_np = (resp * comp_prob).sum(axis=1)
         prior_mean_fit = float((w * means).sum())
         centred = t - prior_mean_fit

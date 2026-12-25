@@ -555,6 +555,65 @@ def test_functions_reject_bad_input():
         epo_covariance(pd.DataFrame(cov, index=list("abcd"), columns=list("abdc")), 0.5)
 
 
+def test_selection_runs_when_exactly_one_asset_is_live():
+    """One stock with a longer history than the others: its covariance is a 1 x 1 matrix, not a number."""
+    idx = pd.bdate_range("2020-01-01", periods=120)
+    rng = np.random.default_rng(0)
+    r = pd.DataFrame(0.01 * rng.normal(size=(120, 3)), index=idx, columns=["old", "ipo1", "ipo2"])
+    s = pd.DataFrame(0.001 * rng.normal(size=(120, 3)), index=idx, columns=r.columns)
+    r.iloc[:30, 1:] = np.nan                                   # two of three stocks list on row 30
+    for kwargs in (dict(), dict(cov_window=20)):
+        res = select_epo_shrinkage(s, r, min_periods=20, **kwargs)
+        assert res.returns.notna().sum() >= 75
+    # while it is alone, the one stock is held in the direction of its signal: signal / (gamma * variance)
+    alone = select_epo_shrinkage(s, r, min_periods=5, initial_shrinkage=0.0, grid=(0.0, 0.5))
+    row = 10
+    expected = s["old"].iloc[row] / r["old"].iloc[: row + 1].var(ddof=1)
+    assert alone.weights["old"].iloc[row] == pytest.approx(expected, rel=1e-9)
+    assert (alone.weights[["ipo1", "ipo2"]].iloc[:30].fillna(0.0) == 0.0).all().all()
+    only = select_epo_shrinkage(s[["old"]], r[["old"]], min_periods=20)
+    assert only.returns.notna().sum() >= 75 and only.grid_returns.shape == (120, len(only.grid_returns.columns))
+
+
+def test_selection_skips_dates_on_which_the_anchor_has_no_live_asset():
+    idx = pd.bdate_range("2020-01-01", periods=120)
+    rng = np.random.default_rng(0)
+    cols = list("abcde")
+    r = pd.DataFrame(0.01 * rng.normal(size=(120, 5)), index=idx, columns=cols)
+    s = pd.DataFrame(0.001 * rng.normal(size=(120, 5)), index=idx, columns=cols)
+    bench = pd.Series({"a": 0.6, "b": 0.4})
+    full = select_epo_shrinkage(s, r, min_periods=20, anchor=bench, risk_aversion="anchor")
+    gap = s.copy()
+    gap.iloc[[50, 51], :2] = np.nan                            # two dates on which the benchmark stocks have no signal
+    with pytest.warns(RuntimeWarning, match="on 2 date") as caught:
+        res = select_epo_shrinkage(gap, r, min_periods=20, anchor=bench, risk_aversion="anchor")
+    assert len([w for w in caught if "anchor had no risk" in str(w.message)]) == 1
+    # no position on those dates, so no return on the next bars; the dates before are as without the gap
+    assert res.weights.iloc[[50, 51]].isna().all().all() and res.weights.iloc[[49, 52]].notna().all().all()
+    assert res.grid_returns.iloc[[51, 52]].isna().all().all()
+    pd.testing.assert_frame_equal(res.weights.iloc[:50], full.weights.iloc[:50])
+    assert res.weights.iloc[52:].notna().all().all() and res.returns.iloc[53:].notna().all()
+    # a numeric risk aversion needs no anchor risk and is not affected
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        select_epo_shrinkage(gap, r, min_periods=20, anchor=bench, risk_aversion=2.0)
+
+
+def test_selection_ties_go_to_the_smaller_shrinkage_whatever_the_order_of_the_grid():
+    idx = pd.bdate_range("2020-01-01", periods=90)
+    rng = np.random.default_rng(3)
+    r = pd.DataFrame(0.01 * rng.normal(size=(90, 4)), index=idx, columns=list("abcd"))
+    s = pd.DataFrame(0.001 * rng.normal(size=(90, 4)), index=idx, columns=list("abcd"))
+
+    def diagonal(window):                                      # no correlations to shrink: every value gives the same portfolio
+        return np.diag(window.var().to_numpy())
+
+    for grid in ((0.0, 0.5, 0.9), (0.9, 0.5, 0.0), (0.5, 0.9, 0.0)):
+        res = select_epo_shrinkage(s, r, cov_fn=diagonal, grid=grid, min_periods=20)
+        assert np.allclose(res.grid_returns.dropna().to_numpy().std(axis=1), 0.0, atol=1e-12)
+        assert set(res.shrinkage.dropna().unique()) == {0.0}
+
+
 def test_selection_rejects_bad_input():
     sig, ret = _signal_panel(seed=31, n_dates=30, n_assets=4)
     with pytest.raises(TypeError, match="DataFrames"):

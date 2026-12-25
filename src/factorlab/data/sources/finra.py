@@ -124,6 +124,7 @@ import os
 import threading
 import time
 import warnings
+import zlib
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 
@@ -651,12 +652,15 @@ class FinraClient:
     """
     Reader of FINRA's daily short-sale volume and short interest files (no API key).
 
-    One request is made per file. A file is stored gzip-compressed under ``<cache_dir>/finra`` and read from
-    there afterwards, so a research run downloads each day once. A file is treated as final, and never
+    A file is downloaded once, stored gzip-compressed under ``<cache_dir>/finra`` and read from there
+    afterwards, so a research run downloads each day once. A file is treated as final, and never
     requested again, three days after its trade date (FINRA may post an updated daily file the next day) or
     45 days after its settlement date (short interest files are restamped after publication); a younger
-    file is reused for ``recent_max_age_hours``. Weekends, exchange holidays, days before the first file and
-    days after today are skipped without a request. Nothing is printed.
+    file is reused for ``recent_max_age_hours`` and then asked for again. When that request is refused or
+    fails, the stored copy is used (``stale_`` lists such files, and one warning says so): a blocked host
+    does not take away what is on disk. A date FINRA had no file for is not asked again by the same client
+    for ``recent_max_age_hours``. Weekends, exchange holidays, days before the first file and days after
+    today are skipped without a request. Nothing is printed.
 
     Read the module docstring for what the two files measure and for FINRA's terms of use.
 
@@ -666,6 +670,8 @@ class FinraClient:
         Where files are kept. ``None`` uses ``$FACTORLAB_CACHE_DIR`` or ``~/.cache/factorlab``; ``False``
         keeps nothing. A file placed by hand at ``<cache_dir>/finra/regsho/CNMSshvolYYYYMMDD.txt`` or
         ``<cache_dir>/finra/short_interest/shrtYYYYMMDD.csv`` (plain or with ``.gz`` added) is used as is.
+        A plain file that cannot be read as that date's file raises :class:`DataSourceError` and is left
+        where it is; only the ``.gz`` copies, which the client writes itself, are replaced when damaged.
     http : HttpClient, optional
         Pre-configured transport (its own cache is not used).
     fetch : callable, optional
@@ -683,7 +689,9 @@ class FinraClient:
     n_requests : int
         Files asked from the network (or from ``fetch``) so far.
     missing_ : list of (str, pd.Timestamp)
-        ``("short_volume" or "short_interest", date)`` of the requests FINRA had no file for.
+        ``("short_volume" or "short_interest", date)`` of the requests FINRA had no file for, each once.
+    stale_ : list of (str, pd.Timestamp)
+        Files that are not yet final and whose refresh was refused or failed: the stored copy was used.
     """
 
     _FINAL_AFTER_DAYS = {"short_volume": 3, "short_interest": 45}
@@ -719,6 +727,9 @@ class FinraClient:
             raise ValueError(f"today is not a date: {today!r}.")
         self.n_requests = 0
         self.missing_: List[Tuple[str, pd.Timestamp]] = []
+        self.stale_: List[Tuple[str, pd.Timestamp]] = []
+        self._no_answer: Dict[Tuple[str, pd.Timestamp], float] = {}     # when a request last came back empty
+        self._report_rows: Dict[pd.Timestamp, int] = {}                 # rows of the short interest files read
 
     # ------------------------------------------------------------------ helpers
     def today(self) -> pd.Timestamp:
@@ -749,7 +760,8 @@ class FinraClient:
         name = self.file_url(kind, date).rsplit("/", 1)[1]
         return self.cache_dir / self._FOLDER[kind] / f"{name}.gz"
 
-    def _stored(self, kind: str, stamp: pd.Timestamp) -> Optional[Tuple[Path, str]]:
+    def _stored(self, kind: str, stamp: pd.Timestamp) -> Optional[Tuple[Path, str, bool]]:
+        """``(file, text, fresh)`` of the stored copy; ``fresh`` is False for a copy that is due for a refresh."""
         path = self.cache_path(kind, stamp)
         if path is None:
             return None
@@ -757,16 +769,15 @@ class FinraClient:
         for candidate in (path, path.with_name(path.name[:-3])):
             if not candidate.is_file():
                 continue
-            if not final and (time.time() - candidate.stat().st_mtime) > self.recent_max_age:
-                continue
+            fresh = final or (time.time() - candidate.stat().st_mtime) <= self.recent_max_age
             raw = candidate.read_bytes()
             try:
                 if candidate.suffix == ".gz":
                     raw = gzip.decompress(raw)
-            except (OSError, EOFError):
+            except (OSError, EOFError, zlib.error):       # zlib.error: a valid header and a damaged body
                 candidate.unlink()
                 continue
-            return candidate, raw.decode("utf-8", errors="replace")
+            return candidate, raw.decode("utf-8", errors="replace"), fresh
         return None
 
     def _store(self, kind: str, stamp: pd.Timestamp, text: str) -> None:
@@ -807,20 +818,77 @@ class FinraClient:
                 raise DataSourceError(f"FINRA {kind} file of {stamp.date()} holds rows dated {found}.")
             return table
 
+        key = (kind, stamp)
         stored = self._stored(kind, stamp)
+        fallback: Optional[pd.DataFrame] = None
         if stored is not None:
-            path, text = stored
+            path, text, fresh = stored
             try:
-                return parse(text)
-            except DataSourceError:
-                path.unlink()  # do not keep serving a damaged file; fall through to a download
-        text = self._download(kind, stamp)
+                table = parse(text)
+            except DataSourceError as exc:
+                if path.suffix != ".gz":
+                    raise DataSourceError(
+                        f"The file placed by hand at {path} cannot be read as FINRA's {kind} file of {stamp.date()} "
+                        f"({exc}). It was left as it is: correct it or remove it."
+                    ) from exc
+                path.unlink()  # do not keep serving a damaged copy of our own; fall through to a download
+            else:
+                if kind == "short_interest":
+                    self._report_rows[stamp] = len(table)
+                if fresh:
+                    return table
+                fallback = table  # due for a refresh, and still the best there is if the refresh fails
+        asked_at = self._no_answer.get(key)
+        if asked_at is not None and (time.time() - asked_at) <= self.recent_max_age:
+            return fallback
+        try:
+            text = self._download(kind, stamp)
+        except DataSourceError:
+            if fallback is None:
+                raise
+            text = None
         if text is None:
-            self.missing_.append((kind, stamp))
+            first_time = key not in self._no_answer
+            self._no_answer[key] = time.time()
+            if fallback is not None:
+                if key not in self.stale_:
+                    self.stale_.append(key)
+                if len(self.stale_) == 1 and first_time:
+                    warnings.warn(
+                        f"FINRA did not answer the refresh of the {kind} file of {stamp.date()}, which is not final "
+                        "yet (its server answers HTTP 403 for a missing file and for a blocked host alike). The stored "
+                        "copy is used, here and for any other such file of this client; `stale_` lists them.",
+                        RuntimeWarning, stacklevel=3,
+                    )
+                return fallback
+            if first_time:
+                self.missing_.append(key)
             return None
+        self._no_answer.pop(key, None)
         table = parse(text)
+        if kind == "short_interest":
+            self._check_complete(stamp, text, len(table))
+            self._report_rows[stamp] = len(table)
         self._store(kind, stamp, text)
         return table
+
+    def _check_complete(self, stamp: pd.Timestamp, text: str, n_rows: int) -> None:
+        """
+        Refuse a short interest download that looks cut. The file has no record count (the daily file
+        has one), so two signs are used: FINRA's files end with a line break, and a report has about as
+        many rows as the reports around it.
+        """
+        if not text.endswith("\n"):
+            raise DataSourceError(
+                f"The short interest file of {stamp.date()} ends in the middle of a line: the download was cut. "
+                "Nothing was stored; ask again."
+            )
+        near = [rows for date, rows in self._report_rows.items() if date != stamp and abs((date - stamp).days) <= 100]
+        if near and n_rows < 0.5 * float(np.median(near)):
+            raise DataSourceError(
+                f"The short interest file of {stamp.date()} has {n_rows} rows where the reports around it have "
+                f"about {int(np.median(near))}: the download looks cut. Nothing was stored; ask again."
+            )
 
     def _check_refused(self, kind: str, asked: int, found: int, first: pd.Timestamp, last: pd.Timestamp) -> None:
         if asked >= 5 and found == 0:
@@ -1129,7 +1197,9 @@ def finra_short_panel(
     Returns
     -------
     pd.DataFrame
-        On ``index``, the columns :data:`FINRA_SHORT_PANEL_COLUMNS`:
+        On the rows of ``index`` and, when a MultiIndex or a panel was given, with that very index (dates
+        with a time zone or a time of day are matched by their calendar date, tickers by their text),
+        the columns :data:`FINRA_SHORT_PANEL_COLUMNS`:
 
         ``short_volume``, ``short_total_volume``
             Shares sold short and all shares in the trades reported to FINRA's facilities that day. The
@@ -1146,6 +1216,7 @@ def finra_short_panel(
         All NaN (NaT) where nothing is known. No value is filled backwards.
     """
     target = _panel_index(index)
+    given = index.index if isinstance(index, (pd.DataFrame, pd.Series)) else index
     for name, value in (("max_stale_days", max_stale_days), ("short_volume_lag", short_volume_lag)):
         if isinstance(value, bool) or int(value) != value:
             raise TypeError(f"{name} must be an integer, got {value!r}.")
@@ -1228,4 +1299,9 @@ def finra_short_panel(
         "lag_business_days": int(lag_business_days), "wait_for_file": bool(wait_for_file),
         "max_stale_days": int(max_stale_days), "short_volume_lag": int(short_volume_lag),
     }
-    return out[list(FINRA_SHORT_PANEL_COLUMNS)]
+    out = out[list(FINRA_SHORT_PANEL_COLUMNS)]
+    if isinstance(given, pd.MultiIndex):
+        # Rows are matched by calendar date and ticker text; the caller's own index goes back on, so
+        # that `panel.join(result)` finds every row also when its dates carry a time zone or a time of day.
+        out.index = given
+    return out

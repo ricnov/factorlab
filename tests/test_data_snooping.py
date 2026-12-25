@@ -15,7 +15,7 @@ from factorlab.research.data_snooping import (
     rademacher_complexity,
     storey_qvalues,
 )
-from factorlab.research.sharpe_inference import max_normal_moments
+from factorlab.research.sharpe_statistics import max_normal_moments
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -174,6 +174,52 @@ def test_normal_prior_with_estimated_mean():
     assert est.attrs["shrinkage_factor"] == pytest.approx(0.5, abs=0.04)
     np.testing.assert_allclose(est["posterior_mean"], est.attrs["prior_mean"] + est.attrs["shrinkage_factor"] * (t - est.attrs["prior_mean"]))
     assert np.mean((est["posterior_mean"] - mu) ** 2) < np.mean((zero["posterior_mean"] - mu) ** 2)
+
+
+def test_an_estimated_prior_mean_keeps_its_standard_error():
+    """No dispersion beyond noise: every trial gets the average, known to its standard error, not a certainty."""
+    rng = np.random.default_rng(15)
+    n_trials = 200
+    for kw, n_sets in ((dict(prior_mean="estimate"), 300), (dict(prior="mixture"), 80)):
+        sure_positive, degenerate = 0, 0
+        for _ in range(n_sets):
+            out = empirical_bayes_shrinkage(rng.standard_normal(n_trials), **kw)
+            prob = out["prob_nonpositive"].to_numpy()
+            degenerate += bool(((prob == 0.0) | (prob == 1.0)).any()) or bool((out["posterior_std"] <= 0.0).any())
+            sure_positive += bool((prob < 0.05).all())
+        assert degenerate == 0
+        # all trials called positive at the 5% level about once in twenty sets of pure noise, not once in four
+        assert sure_positive / n_sets < 0.10
+    # collapsed case in closed form: posterior = average t-statistic with standard error 1 / sqrt(n)
+    out = empirical_bayes_shrinkage(0.9 * rng.standard_normal(100) + 0.1, prior_mean="estimate")
+    assert out.attrs["shrinkage_factor"] == 0.0
+    np.testing.assert_allclose(out["posterior_mean"], out.attrs["prior_mean"])
+    np.testing.assert_allclose(out["posterior_std"], 0.1)
+    np.testing.assert_allclose(out["prob_nonpositive"], norm.cdf(-out.attrs["prior_mean"] / 0.1))
+    flat = empirical_bayes_shrinkage([1.2] * 6, prior_mean="estimate")
+    assert flat["posterior_std"].iloc[0] == pytest.approx(1.0 / np.sqrt(6.0)) and 0.0 < flat["prob_nonpositive"].iloc[0] < 0.01
+    # with real dispersion the extra term is 1 / (Var[t] n): small, and the zero-mean prior has none
+    wide = rng.normal(2.0, 1.0, 400) + rng.standard_normal(400)
+    est = empirical_bayes_shrinkage(wide, prior_mean="estimate")
+    factor, var_t = est.attrs["shrinkage_factor"], est.attrs["var_t"]
+    assert est["posterior_std"].iloc[0] == pytest.approx(np.sqrt(factor + 1.0 / (var_t * 400)))
+    zero = empirical_bayes_shrinkage(wide)
+    assert zero["posterior_std"].iloc[0] == pytest.approx(np.sqrt(zero.attrs["shrinkage_factor"]))
+
+
+def test_signed_noise_is_shrunk_to_nothing_by_the_zero_mean_prior():
+    """Trials signed to a positive in-sample mean: the default removes the luck, an estimated mean cannot."""
+    rng = np.random.default_rng(16)
+    r = pd.DataFrame(0.01 * rng.standard_normal((1000, 200)), index=pd.bdate_range("2018-01-01", periods=1000))
+    signed = r * np.sign(r.mean())
+    in_sample = signed.mean() / signed.std() * np.sqrt(252)
+    out = empirical_bayes_sharpe(signed)
+    assert in_sample.min() > 0.0 and in_sample.max() > 1.0
+    assert out.attrs["shrinkage_factor"] < 0.2 and out["shrunk_sharpe"].max() < 0.25 * in_sample.max()
+    assert (out["prob_nonpositive"] > 0.2).all()
+    # the documented trap: a fitted prior mean hands the average of |t| to every trial
+    trap = empirical_bayes_sharpe(signed, prior_mean="estimate")
+    assert trap["shrunk_sharpe"].min() > 0.25
 
 
 def test_mixture_prior_recovers_a_minority_of_true_strategies():
@@ -353,11 +399,20 @@ def test_trial_registry_shortcuts():
 
     report = reg.sharpe_inference(alternative_sr=1.0, prior_h1=0.1)
     assert len(report) == 12 and {"std_error", "psr", "dsr", "critical_sharpe", "observed_fdr"} <= set(report.columns)
-    # deflated for the registry's effective number of trials: stricter than one trial alone
+    # deflated as the best of the trials logged: stricter than one trial alone
     alone = reg.sharpe_inference(deflate=False)
     assert (report["dsr"] < alone["dsr"]).all() and (report["critical_sharpe"] > alone["critical_sharpe"]).all()
     np.testing.assert_allclose(report["psr"], alone["psr"])
     np.testing.assert_allclose(reg.sharpe_inference(n_trials=1)["dsr"], alone["dsr"])
+    # the registry passes its trial count with the average correlation of the trials, not an effective count
+    from factorlab.research.sharpe_statistics import sharpe_inference_table
+
+    mat = reg.returns_matrix()
+    corr = mat.corr().to_numpy()
+    avg = max(float((corr.sum() - 12) / (12 * 11)), 0.0)
+    direct = sharpe_inference_table(mat, ann_factor=reg.ann_factor, n_trials=12, avg_correlation=avg)
+    np.testing.assert_allclose(reg.sharpe_inference()["p_value"], direct["p_value"], rtol=1e-9)
+    np.testing.assert_allclose(reg.sharpe_inference(avg_correlation=0.5)["dsr"], alone["dsr"])   # own inputs are kept
     best = report["sharpe"].idxmax()
     assert best == reg.best()
 
@@ -368,3 +423,21 @@ def test_trial_registry_shortcuts():
     assert bounds.attrs["n_obs"] == 750
     with pytest.raises(ValueError):
         TrialRegistry().sharpe_inference()
+
+
+
+def test_registry_deflation_keeps_its_size_for_correlated_trials():
+    """The best of 30 unskilled trials with a correlation of 0.7 passes the deflated test about 5% of the time."""
+    from factorlab.research import TrialRegistry
+
+    rng = np.random.default_rng(41)
+    idx = pd.bdate_range("2021-01-01", periods=250)
+    n_sims, passed = 300, 0
+    for _ in range(n_sims):
+        common = rng.standard_normal((250, 1))
+        mat = 0.01 * (np.sqrt(0.7) * common + np.sqrt(0.3) * rng.standard_normal((250, 30)))
+        reg = TrialRegistry()
+        for i in range(30):
+            reg.log(pd.Series(mat[:, i], index=idx), name=f"t{i}")
+        passed += float(reg.sharpe_inference()["p_value"].min()) < 0.05
+    assert passed / n_sims == pytest.approx(0.05, abs=0.035)

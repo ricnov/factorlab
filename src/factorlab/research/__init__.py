@@ -37,9 +37,11 @@ from factorlab.research.portfolio_shrinkage import (
     walk_forward_portfolios,
 )
 from factorlab.research.regime import StatisticalJumpModel
-from factorlab.research.sharpe_inference import (
+from factorlab.research.sharpe_statistics import (
     fdr_critical_sharpe,
+    max_normal_cdf,
     max_normal_moments,
+    max_normal_quantile,
     observed_fdr,
     planned_fdr,
     sharpe_critical_value,
@@ -125,7 +127,9 @@ __all__ = [
     "cost_aware_sdf_combination",
     "nonlinear_rff_sdf_combination",
     "sharpe_variance",
+    "max_normal_cdf",
     "max_normal_moments",
+    "max_normal_quantile",
     "sharpe_moments",
     "sharpe_psr",
     "sharpe_critical_value",

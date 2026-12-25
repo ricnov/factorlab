@@ -198,6 +198,36 @@ def test_shrunk_eigenvalues_reproduce_the_portfolio_and_keep_the_trace():
     assert np.allclose(scaled.weights, res.weights / 100.0) and np.allclose(scaled.mixture.to_numpy(), res.mixture.to_numpy())
 
 
+def _simplex_shortfall(loo, a):
+    """Upper bound on the squared-error shortfall of a mixture on the simplex, relative to its squared error."""
+    residual = loo @ a - 1.0
+    gradient = loo.T @ residual
+    return float(a @ gradient - gradient.min()) / (0.5 * float(residual @ residual))
+
+
+def test_sum_to_one_mixture_is_optimal_when_a_penalty_lies_far_above_the_eigenvalues():
+    """Grids whose largest penalty dwarfs the sample's eigenvalues: one column of tiny leave-one-out returns."""
+    f = 0.02 * np.random.default_rng(0).normal(size=(30, 5)) + 0.004
+    grid = np.array([1e-6, 1e-4, 1e-3, 1e-2, 1.0])
+    assert grid[-1] > 1000 * np.linalg.eigvalsh(f.T @ f / 30).max()
+    a = upsa_weights(f, grid, sum_to_one=True).mixture.to_numpy()
+    assert a.sum() == pytest.approx(1.0, abs=1e-12) and np.all(a >= 0.0)
+    np.testing.assert_allclose(a, [0.0, 0.4465, 0.5535, 0.0, 0.0], atol=5e-5)     # the QP optimum (SLSQP, CVXPY)
+    loo = ridge_loo_returns(f, grid).to_numpy()
+    assert _simplex_shortfall(loo, a) < 1e-10
+    assert _simplex_shortfall(loo, np.array([0.0, 0.0, 1.0, 0.0, 0.0])) > 0.05   # what a rescaled iterate gave
+    # many shapes, scales and grids: the optimality certificate holds everywhere
+    rng = np.random.default_rng(1)
+    for _ in range(40):
+        t, n = int(rng.integers(20, 200)), int(rng.integers(3, 40))
+        scale = 10.0 ** rng.uniform(-3.0, -1.0)
+        panel = scale * rng.normal(size=(t, n)) + scale * rng.uniform(0.0, 0.3)
+        for wide in (10.0 ** np.arange(-8, 1), np.logspace(-10, 2, 13)):
+            mix = upsa_weights(panel, wide, sum_to_one=True).mixture.to_numpy()
+            assert mix.sum() == pytest.approx(1.0, abs=1e-12) and np.all(mix >= 0.0)
+            assert _simplex_shortfall(ridge_loo_returns(panel, wide).to_numpy(), mix) < 1e-9
+
+
 def test_sum_to_one_mixture_lies_on_the_simplex_and_is_optimal_there():
     rng = np.random.default_rng(6)
     for seed, (t, n) in enumerate(((60, 20), (40, 70))):

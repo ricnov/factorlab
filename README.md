@@ -995,9 +995,9 @@ Guide: `docs/selection_shrinkage_adaptive_risk.md`, with formulas, what each add
 
 | Module | What it adds | Reference |
 | :--- | :--- | :--- |
-| `factorlab.research.sharpe_inference` | `sharpe_inference(returns)`: standard error of a Sharpe ratio with skewness, kurtosis and serial correlation, PSR, deflated PSR from the exact moments of the best of `K` correlated trials, critical Sharpe ratio, minimum track record, power, planned and observed false discovery rate. `sharpe_inference_table` for a matrix of trials. | **López de Prado, Lipton & Zoonekynd (2026, *JPM*)** |
+| `factorlab.research.sharpe_statistics` | `sharpe_inference(returns)`: standard error of a Sharpe ratio with skewness, kurtosis and serial correlation, PSR, deflated PSR from the exact distribution of the best of `K` correlated trials, critical Sharpe ratio, minimum track record, power, planned and observed false discovery rate. `sharpe_inference_table` for a matrix of trials. | **López de Prado, Lipton & Zoonekynd (2026, *JPM*)** |
 | `factorlab.research.data_snooping` | `rademacher_antiserum` (lower bounds on every trial at once, selection haircut apart from estimation error), `empirical_bayes_sharpe` (expected true Sharpe ratio of each trial from the dispersion of all), `storey_qvalues`, `easy_fdr_bound`. | **Paleologo (2025)**; **Chen & Zimmermann (2020, *RAPS*)**; **Storey (2002)**; **Chen (2022)** |
-| `factorlab.risk.minimum_variance_test` | `minimum_variance_test(models, returns)`: realised risk of the minimum-variance portfolio of each covariance model, unconstrained, long-only, and long-only with a weight cap and trading costs, with a test of equal variances corrected for the chain of comparisons. | **Dom, Howard, Jansen & Lohre (2025, *QF*)**; **Ledoit & Wolf (2011)** |
+| `factorlab.risk.minimum_variance` | `minimum_variance_test(models, returns)`: realised risk of the minimum-variance portfolio of each covariance model, unconstrained, long-only, and long-only with a weight cap and trading costs, with a block-bootstrap test of equal variances that keeps its size when volatility clusters, corrected for the chain of comparisons. | **Dom, Howard, Jansen & Lohre (2025, *QF*)**; **Ledoit & Wolf (2011)** |
 | `factorlab.risk.dynamic` | `IteratedEWMA`, `CombinedIEWMA` (several half-lives weighted every day by recent likelihood), `FactorCovarianceOverlay` (the same forecast for the factor covariance of a fitted `FactorRiskModel`), `log_likelihood_regret`. | **Johansson, Ogut, Pelger, Schmelzer & Boyd (2023, *FnT Econometrics*)** |
 | `factorlab.portfolio.optimization.epo` | `EnhancedPortfolioOptimizer` (`"epo"`), `epo_weights`, `select_epo_shrinkage`. | **Pedersen, Babu & Levine (2021, *FAJ*)** |
 | `factorlab.research.portfolio_shrinkage` | `upsa_weights` (mixture of ridge portfolios by leave-one-out utility), `avg_upsa_mixture`, `three_fund_rule`, `walk_forward_portfolios` (six rules on one causal schedule). | **Kelly, Malamud, Pourmohammadi & Trojani (2026, *RFS*)**; **Ruelloux, Bongiorno & Challet (2025)**; **Lassance, Vanderveken & Vrins (2024, *JBES*)** |
@@ -1007,7 +1007,7 @@ Guide: `docs/selection_shrinkage_adaptive_risk.md`, with formulas, what each add
 from factorlab.research import sharpe_inference, rademacher_antiserum, empirical_bayes_sharpe, walk_forward_portfolios
 from factorlab.risk import FactorCovarianceOverlay, RollingCovariance, minimum_variance_test
 
-sharpe_inference(strategy_returns, n_trials=54, avg_correlation=0.04)      # one Sharpe ratio, fully qualified
+sharpe_inference(strategy_returns, n_trials=120, avg_correlation=0.04)      # one Sharpe ratio, fully qualified
 empirical_bayes_sharpe(returns_matrix).attrs["shrinkage_factor"]            # share of a t-statistic expected to survive
 models = {"ledoit_wolf": RollingCovariance(returns, "ledoit_wolf", window=504), "factor_model": model,
           "factor_model_adaptive": FactorCovarianceOverlay(model)}
@@ -1015,7 +1015,7 @@ result = minimum_variance_test(models, returns, start="2016-01-01", step=21, cos
 result["summary"], result["tests"]
 ```
 
-On the point-in-time S&P 500 from 2016 to December 2026: fat tails and serial correlation move the standard error of the 120 factors' Sharpe ratios by 2% at the median, and the binding problem is power (eleven years detect a true annual Sharpe ratio of 0.5 about half of the time). The dispersion of the 120 t-statistics is below what noise alone gives, so the empirical-Bayes shrinkage is total and no factor passes the Rademacher bound. Six portfolio rules on the factor returns before costs are within one standard error of each other (Sharpe ratio 0.07 for equal weights, 0.45 for the three-fund rule), and combining returns net of costs is a trap that the guide explains. In the minimum-variance test of eight risk models, shrinkage is worth 70 points of volatility in the unconstrained portfolio and nothing once it is long-only, while the adaptive factor covariance lowers the variance of the long-only portfolio by 8% and of the capped portfolio by 4% against the plain factor model (both p < 0.001, and both hold without the 2020 crash).
+On the point-in-time S&P 500 from 2016 to December 2026: fat tails and serial correlation move the standard error of the 120 factors' Sharpe ratios by 2% at the median, and the binding problem is power (eleven years detect a true annual Sharpe ratio of 0.5 about half of the time). The dispersion of the 120 t-statistics is below what noise alone gives, so the empirical-Bayes shrinkage is total and no factor passes the Rademacher bound. Six portfolio rules on the factor returns before costs are within one standard error of each other (Sharpe ratio 0.07 for equal weights, 0.45 for the three-fund rule), and combining returns net of costs is a trap that the guide explains. In the minimum-variance test of eight risk models, shrinkage is worth 70 points of volatility in the unconstrained portfolio and nothing once it is long-only, while a covariance that adapts to the market helps: a plain exponentially weighted covariance lowers the variance of the long-only portfolio by 13% and of the capped one by 4% against the sample covariance (Holm-adjusted p 0.048 and 0.021). The adaptive factor covariance lowers them by 8% and 4% against the plain factor model, which a test that keeps its size under volatility clustering does not yet tell from noise long-only (p 0.21) and finds at p 0.03 before and 0.14 after the adjustment for seven comparisons in the capped portfolio.
 
 ---
 
@@ -1558,9 +1558,9 @@ factorlab/
 │   ├── test_no_lookahead_factor_library.py   # Generic future-data perturbation test across the whole factor library
 │   ├── test_net_of_cost_factor_analysis.py   # IC decay, net-of-cost factor portfolios, cost sensitivity
 │   ├── test_overfitting_controls.py          # Effective trials, Deflated Sharpe, Sharpe difference test, TrialRegistry
-│   ├── test_sharpe_inference.py              # Sharpe variance with serial correlation against simulation, deflation, minimum track record, power, false discovery rates
+│   ├── test_sharpe_statistics.py             # Sharpe variance with serial correlation against simulation, deflation, minimum track record, power, false discovery rates
 │   ├── test_data_snooping.py                 # Rademacher bounds, empirical-Bayes shrinkage and q-values on populations with a known truth
-│   ├── test_minimum_variance_test.py         # Minimum-variance weights against closed forms and KKT conditions, variance test size and power, walk-forward accounting
+│   ├── test_minimum_variance.py              # Minimum-variance weights against closed forms and KKT conditions, variance test size and power, walk-forward accounting
 │   ├── test_risk_dynamic_covariance.py       # Iterated EWMA against explicit sums, combination weights against CVXPY, missing values, the factor covariance overlay, no later data
 │   ├── test_epo_optimizer.py                 # EPO closed forms, equality with mean-variance at zero shrinkage, causal choice of the shrinkage, engine run
 │   ├── test_portfolio_shrinkage.py           # Leave-one-out ridge returns against refits, UPSA first-order conditions, three-fund utility against theory, walk-forward causality

@@ -95,10 +95,6 @@ _FREE_SCALE = ("markowitz", "ridge", "upsa", "avg_upsa")
 # Eigenvalues below this fraction of the largest one are treated as zero.
 _RCOND = 1e-12
 
-# Iterations and tolerance of the multiplier method that imposes sum(mixture) = 1.
-_SUM_TO_ONE_ITER = 100
-_SUM_TO_ONE_TOL = 1e-12
-
 ArrayOrFrame = Union[np.ndarray, pd.DataFrame]
 
 
@@ -329,23 +325,20 @@ def _mixture(loo: np.ndarray, sum_to_one: bool) -> np.ndarray:
     if not sum_to_one:
         alpha[usable] = _nnls(a, ones) / norms[usable]
         return alpha
-    # sum(alpha) = c'x = 1 with x = alpha * norms, by the method of multipliers: each step is a
-    # non-negative least-squares problem with one extra row.
-    c = 1.0 / norms[usable]
-    rho = np.sqrt(100.0 * a.shape[1]) / float(np.linalg.norm(c))
-    stacked = np.vstack([a, rho * c[None, :]])
-    shift = 0.0
-    x = np.zeros(a.shape[1])
-    for _ in range(_SUM_TO_ONE_ITER):
-        x = _nnls(stacked, np.concatenate([ones, [rho * (1.0 + shift)]]))
-        gap = float(c @ x) - 1.0
-        if abs(gap) < _SUM_TO_ONE_TOL:
-            break
-        shift -= gap
-    total = float(c @ x)
-    if total > 0.0:
-        alpha[usable] = x * c / total
-    else:                                            # cannot happen for a feasible problem; stay on the simplex
+    # On the simplex the target is 1 = 1 * sum(alpha), so |loo @ alpha - 1|^2 = |(loo - 1) @ alpha|^2: the
+    # point nearest to the origin in the convex hull of the columns of D = loo - 1. One non-negative
+    # least-squares problem solves it exactly (Lawson & Hanson 1974, ch. 23): minimise
+    # |D y|^2 + (sum(y) - 1)^2 over y >= 0 and rescale. Its optimality conditions are
+    # D_i'D y >= 1 - sum(y), with equality where y_i > 0, which are those of the constrained problem for
+    # alpha = y / sum(y) with multiplier (1 - sum(y)) / sum(y); and sum(y) > 0, because at y = 0 every
+    # coordinate lowers the objective.
+    stacked = np.vstack([loo[:, usable] - 1.0, np.ones((1, a.shape[1]))])
+    scale = np.sqrt(np.sum(stacked ** 2, axis=0))
+    y = _nnls(stacked / scale, np.concatenate([np.zeros(n_obs), [1.0]])) / scale
+    total = float(y.sum())
+    if total > 0.0 and np.isfinite(total):
+        alpha[usable] = y / total
+    else:                                            # cannot happen for a finite problem; stay on the simplex
         alpha[np.flatnonzero(usable)[np.argmax(norms[usable])]] = 1.0
     return alpha
 

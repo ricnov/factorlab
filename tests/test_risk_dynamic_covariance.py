@@ -474,6 +474,70 @@ def test_weight_solver_equals_a_scalar_search_for_two_predictors_and_slsqp_for_m
 PAIRS = [(5, 10), (10, 21), (21, 63), (63, 125)]
 
 
+def _weight_kkt_violation(A, P, w):
+    """Largest violation of the optimality conditions of the weight problem, relative to the multiplier."""
+    gradient = P @ w - A.T @ (1.0 / (A @ w))
+    nu = float(w @ gradient)                                   # the gradient is nu on the support, >= nu elsewhere
+    return max(float(np.max(nu - gradient)), float(np.max(np.abs(gradient[w > 0.0] - nu)))) / (1.0 + abs(nu))
+
+
+def test_weight_solver_brings_in_a_predictor_that_is_nearly_a_mixture_of_two_in_use():
+    """The half-life between two in use: almost no curvature along the direction in which they make room for it."""
+    rng = np.random.default_rng(106)
+    rows = 60
+    a1 = 80.0 + 10.0 * rng.random(rows)
+    a3 = a1 * (1.15 + 0.05 * rng.random(rows))
+    b1 = 0.9 * rng.normal(size=rows)
+    b3 = 1.2 * b1 + 0.05 * rng.normal(size=rows)
+    a2 = 0.5 * (a1 + a3) * (1.0 + 2e-4 * rng.normal(size=rows))
+    b2 = 0.5 * (b1 + b3) + 2e-4 * rng.normal(size=rows)
+    A, B = np.column_stack([a1, a2, a3]), np.column_stack([b1, b2, b3])
+    P = B.T @ B
+    w, done = dynamic._likelihood_weights(A, P, np.array([0.5, 0.0, 0.5]))
+    assert done and w.sum() == pytest.approx(1.0, abs=1e-12)
+    assert np.allclose(w, [0.0, 0.7821, 0.2179], atol=2e-3)       # the optimum (CVXPY); it used to stay at [0.39, 0, 0.61]
+    assert _weight_kkt_violation(A, P, w) < 1e-9
+    assert _weight_kkt_violation(A, P, np.array([0.391, 0.0, 0.609])) > 1e-7
+    other = dynamic._likelihood_weights_slsqp(A, P, np.full(3, 1.0 / 3.0))
+    assert dynamic._objective(A, P, w) <= dynamic._objective(A, P, other) + 1e-9
+    # many problems with near-mixtures, sparse starts and dust in the start: the conditions hold whenever it says so
+    for _ in range(600):
+        k, rows = int(rng.integers(2, 7)), int(rng.integers(5, 40))
+        base = 50.0 + 50.0 * rng.random(rows)
+        A = np.column_stack([base * (1.0 + 0.3 * rng.random()) * (1.0 + 10.0 ** rng.uniform(-5, -1) * rng.normal(size=rows)) for _ in range(k)])
+        core = rng.normal(size=rows)
+        B = np.column_stack([core * (0.8 + 0.6 * rng.random()) + 10.0 ** rng.uniform(-4, -0.5) * rng.normal(size=rows) for _ in range(k)])
+        if k >= 3 and rng.random() < 0.5:
+            A[:, 1] = 0.5 * (A[:, 0] + A[:, 2]) * (1.0 + 1e-4 * rng.normal(size=rows))
+            B[:, 1] = 0.5 * (B[:, 0] + B[:, 2]) + 1e-4 * rng.normal(size=rows)
+        P = B.T @ B
+        start = rng.dirichlet(np.ones(k)) * (rng.random(k) < 0.6)
+        start[rng.random(k) < 0.2] = 1e-13                       # below the size at which a weight counts as zero
+        w, done = dynamic._likelihood_weights(A, P, start if start.sum() > 1e-6 else None)
+        assert done and w.sum() == pytest.approx(1.0, abs=1e-12)
+        assert not np.any((w > 0.0) & (w <= dynamic._WEIGHT_ZERO))
+        assert _weight_kkt_violation(A, P, w) < 1e-8
+
+
+def test_a_missing_date_is_an_error_and_not_the_last_row(model):
+    idx = pd.bdate_range("2020-01-01", periods=120)
+    x = pd.DataFrame(0.01 * np.random.default_rng(0).normal(size=(120, 3)), index=idx, columns=list("abc"))
+    numbered = x.reset_index(drop=True)
+    for forecaster in (IteratedEWMA(x, 10, 21), CombinedIEWMA(x, half_lives=[(5, 10), (21, 63)])):
+        for missing in (None, pd.NaT, np.datetime64("NaT", "ns"), float("nan")):
+            with pytest.raises(ValueError, match="date is missing"):
+                forecaster.covariance(missing)
+        assert forecaster.covariance(idx[-1]).shape == (3, 3)
+    with pytest.raises(ValueError, match="date is missing"):
+        IteratedEWMA(numbered, 10, 21).covariance(float("nan"))
+    overlay = FactorCovarianceOverlay(model)
+    for missing in (None, pd.NaT):
+        with pytest.raises(ValueError, match="date is missing"):
+            overlay.covariance(missing)
+        with pytest.raises(ValueError, match="date is missing"):
+            overlay.factor_covariance(missing)
+
+
 @pytest.fixture(scope="module")
 def combined_case():
     returns, _ = simulated_returns(420, 6, breaks=[(300, 2.5)])

@@ -5,7 +5,7 @@ import pandas as pd
 import pytest
 
 from factorlab.risk import RollingCovariance
-from factorlab.risk.minimum_variance_test import (
+from factorlab.risk.minimum_variance import (
     holm_adjust,
     minimum_variance_test,
     minimum_variance_weights,
@@ -113,10 +113,64 @@ def test_variance_test_size_and_power_with_fat_tails_and_correlation():
         common = rng.standard_t(5, n_obs)
         a = common + 0.6 * rng.standard_t(5, n_obs)
         b = common + 0.6 * rng.standard_t(5, n_obs)
-        reject_null += variance_difference_test(a, b)["p_value"] < 0.05
-        reject_alt += variance_difference_test(a, 1.15 * b)["p_value"] < 0.05
+        reject_null += variance_difference_test(a, b, method="hac")["p_value"] < 0.05
+        reject_alt += variance_difference_test(a, 1.15 * b, method="hac")["p_value"] < 0.05
     assert reject_null / n_sims == pytest.approx(0.05, abs=0.03)
     assert reject_alt / n_sims > 0.6
+
+
+def _garch_factor(rng, n_obs, alpha=0.08, beta=0.90, burn=300):
+    """Unit-variance GARCH(1,1) series with the persistence of daily equity returns."""
+    e = rng.standard_normal(n_obs + burn)
+    x, h = np.empty(n_obs + burn), 1.0
+    for i in range(n_obs + burn):
+        x[i] = np.sqrt(h) * e[i]
+        h = (1.0 - alpha - beta) + alpha * x[i] ** 2 + beta * h
+    return x[burn:]
+
+
+def test_variance_test_keeps_its_size_when_volatility_clusters():
+    """Two portfolios with equal variance and different betas on a factor with clustered volatility."""
+    rng = np.random.default_rng(12)
+    n_obs, n_sims = 1000, 240
+    boot, hac, boot_alt = 0, 0, 0
+    for i in range(n_sims):
+        f = _garch_factor(rng, n_obs)
+        a = 0.6 * f + np.sqrt(1.0 - 0.6 ** 2) * rng.standard_normal(n_obs)
+        b = 0.8 * f + np.sqrt(1.0 - 0.8 ** 2) * rng.standard_normal(n_obs)
+        boot += variance_difference_test(a, b, n_boot=399, random_state=i)["p_value"] < 0.05
+        hac += variance_difference_test(a, b, method="hac")["p_value"] < 0.05
+        boot_alt += variance_difference_test(a, 1.2 * b, n_boot=399, random_state=i)["p_value"] < 0.05
+    # the plain test rejects a true null about three times too often; the bootstrap stays near 5%
+    assert hac / n_sims > 0.12
+    assert boot / n_sims < 0.10
+    assert boot / n_sims < 0.6 * hac / n_sims
+    assert boot_alt / n_sims > 0.5            # and it still sees a variance 44% higher
+
+
+def test_variance_test_bootstrap_options():
+    rng = np.random.default_rng(3)
+    a, b = rng.standard_normal(600), 1.1 * rng.standard_normal(600)
+    out = variance_difference_test(a, b)
+    assert out["method"] == "bootstrap" and out["block_length"] == min(int(np.ceil(3 * np.sqrt(600))), 600 // 8)
+    assert 1.0 / 1000 <= out["p_value"] <= 1.0
+    # same seed, same answer; the seed and the block matter
+    assert variance_difference_test(a, b)["p_value"] == out["p_value"]
+    short = variance_difference_test(a, b, block_length=5, n_boot=499, random_state=1)
+    assert short["block_length"] == 5 and 1.0 / 500 <= short["p_value"] <= 1.0
+    assert short["z_stat"] != out["z_stat"]            # the standard error follows the block
+    hac = variance_difference_test(a, b, method="hac", lags=4)
+    assert hac["method"] == "hac" and hac["lags"] == 4 and "block_length" not in hac
+    with pytest.raises(ValueError, match="method"):
+        variance_difference_test(a, b, method="normal")
+    with pytest.raises(ValueError, match="lags"):
+        variance_difference_test(a, b, lags=5)
+    with pytest.raises(ValueError, match="block_length"):
+        variance_difference_test(a, b, method="hac", block_length=20)
+    with pytest.raises(ValueError, match="block_length"):
+        variance_difference_test(a, b, block_length=400)
+    with pytest.raises(ValueError, match="n_boot"):
+        variance_difference_test(a, b, n_boot=10)
 
 
 def test_variance_test_output_and_degenerate_cases():
@@ -127,7 +181,8 @@ def test_variance_test_output_and_degenerate_cases():
     out = variance_difference_test(a, b)
     assert out["vol_a"] == pytest.approx(a.std(ddof=1)) and out["vol_b"] == pytest.approx(b.std(ddof=1))
     assert out["log_variance_ratio"] == pytest.approx(np.log(a.var(ddof=0) / b.var(ddof=0)))
-    assert out["z_stat"] < -8.0 and out["p_value"] < 1e-10 and out["n_obs"] == 500
+    assert out["z_stat"] < -8.0 and out["p_value"] == pytest.approx(1.0 / 1000) and out["n_obs"] == 500
+    assert variance_difference_test(a, b, method="hac")["p_value"] < 1e-10
     flipped = variance_difference_test(b, a)
     assert flipped["log_variance_ratio"] == pytest.approx(-out["log_variance_ratio"])
     assert flipped["z_stat"] == pytest.approx(-out["z_stat"])
@@ -306,3 +361,23 @@ def test_exponential_covariance_equals_the_pandas_definition():
         assert list(got.index) == list(x.columns)
     with pytest.raises(ValueError):
         RiskMetrics.exponential_covariance(x, span=0)
+
+
+def test_turnover_is_one_way_and_costs_are_charged_on_everything_traded():
+    """A complete switch from one asset to the other is a turnover of 100%, and both legs pay the cost."""
+    idx = pd.bdate_range("2024-01-01", periods=9)
+    rets = pd.DataFrame(0.0, index=idx, columns=["a", "b"])
+    calls = {"n": 0}
+
+    def flip(date, assets):
+        calls["n"] += 1
+        safe = "a" if calls["n"] == 1 else "b"
+        return pd.DataFrame(np.diag([1e-8 if x == safe else 1.0 for x in assets]), index=assets, columns=assets)
+
+    out = minimum_variance_test({"m": flip}, rets, step=3, portfolios=["lo"], costs=0.001, cost_aversion=0.0, min_assets=2)
+    weights = out["weights"][("lo", "m")]
+    assert weights.iloc[0]["a"] == pytest.approx(1.0, abs=1e-3) and weights.iloc[1]["b"] == pytest.approx(1.0, abs=1e-3)
+    traded = out["gross_returns"] - out["returns"]
+    assert float(traded.to_numpy().max()) == pytest.approx(0.002, rel=1e-3)       # sells 100% and buys 100% at 10 basis points
+    # two rebalances after the first purchase: one complete switch and one with nothing to trade
+    assert out["summary"].loc[("lo", "m"), "turnover"] == pytest.approx(0.5, rel=1e-3)

@@ -69,7 +69,7 @@ def make_panel(n_dates: int = 700, n_assets: int = 40, seed: int = 0) -> pd.Data
     panel["short_total_volume"] = off_exchange.reshape(-1)
     panel["short_volume"] = (off_exchange * short_rng.uniform(0.2, 0.7, shape)).reshape(-1)
     panel["short_interest"] = np.where((known >= 0)[:, None], reports[np.clip(known, 0, None)], np.nan).reshape(-1)
-    panel["short_interest_settlement"] = np.repeat(np.where(known >= 0, dates.to_numpy()[np.clip(known, 0, None) * 10], np.datetime64("NaT")), n_assets)
+    panel["short_interest_settlement"] = np.repeat(np.where(known >= 0, dates.to_numpy()[np.clip(known, 0, None) * 10], np.datetime64("NaT", "ns")), n_assets)
     return panel
 
 

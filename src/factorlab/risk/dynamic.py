@@ -220,8 +220,19 @@ def _check_shrinkage(value: Any, name: str = "shrinkage") -> float:
     return out
 
 
+def _check_date(date: Any) -> None:
+    """A missing date (None, NaT, NaN) sorts after every row, so a lookup would return the last one: refuse it."""
+    try:
+        missing = date is None or bool(pd.isna(date))
+    except (TypeError, ValueError):                           # not a scalar: left to the lookup
+        missing = False
+    if missing:
+        raise ValueError(f"date is missing ({date!r}); pass the date the forecast is wanted for.")
+
+
 def _as_of(index: pd.Index, date: Any) -> int:
     """Position of the last row of ``index`` at or before ``date``; -1 when there is none."""
+    _check_date(date)
     key = pd.Timestamp(date) if isinstance(index, pd.DatetimeIndex) else date
     return int(index.searchsorted(key, side="right")) - 1
 
@@ -374,6 +385,13 @@ def _likelihood_weights_slsqp(a: np.ndarray, p: np.ndarray, start: np.ndarray) -
     return w / w.sum()
 
 
+def _drop_dust(w: np.ndarray) -> np.ndarray:
+    """Weights at or below ``_WEIGHT_ZERO`` set to exactly zero, the rest rescaled to sum to one."""
+    out = np.where(w > _WEIGHT_ZERO, w, 0.0)
+    total = float(out.sum())
+    return out / total if total > 0.0 else w
+
+
 def _likelihood_weights(a: np.ndarray, p: np.ndarray, start: Optional[np.ndarray] = None) -> Tuple[np.ndarray, bool]:
     """
     Weights ``w >= 0``, ``sum(w) = 1`` that maximise ``sum(log(a w)) - 0.5 w' p w``.
@@ -388,7 +406,11 @@ def _likelihood_weights(a: np.ndarray, p: np.ndarray, start: Optional[np.ndarray
     stops there and the weight leaves the face. When the face is solved (Newton decrement below
     ``_NEWTON_TOL``), a weight at zero whose multiplier says that the likelihood would gain more
     than that tolerance from it comes back, until none does (the Karush-Kuhn-Tucker conditions).
-    Started from the weights of the day before, a few steps are enough.
+    The gain is measured along the direction in which the weights in use make room for the new one
+    (the curvature is the Schur complement of the face's system bordered by the candidate): a
+    predictor that is nearly a mixture of two in use, such as the half-life between theirs, enters
+    at almost no cost in curvature, and its own curvature alone would understate the gain by orders
+    of magnitude. Started from the weights of the day before, a few steps are enough.
 
     Returns
     -------
@@ -401,7 +423,7 @@ def _likelihood_weights(a: np.ndarray, p: np.ndarray, start: Optional[np.ndarray
     w = np.full(k, 1.0 / k) if start is None else np.clip(np.asarray(start, dtype=float), 0.0, None)
     if not np.isfinite(w).all() or w.sum() <= 0.0:
         w = np.full(k, 1.0 / k)
-    w = w / w.sum()
+    w = _drop_dust(w)
     free = w > 0.0
     stuck = np.zeros(k, dtype=bool)                           # released, and pushed straight back to zero
     value = _objective(a, p, w)
@@ -443,6 +465,7 @@ def _likelihood_weights(a: np.ndarray, p: np.ndarray, start: Optional[np.ndarray
                 length *= 0.5
             if accepted:
                 w, value = trial, trial_value
+                stuck[:] = False                              # the face moved: a weight sent back may now belong
                 blocked = idx[w[idx] <= _WEIGHT_ZERO]
                 if len(blocked):                              # these weights reached zero and leave the face
                     w[blocked] = 0.0
@@ -461,14 +484,25 @@ def _likelihood_weights(a: np.ndarray, p: np.ndarray, start: Optional[np.ndarray
             w = w + step                                      # the last Newton step, for free
             value = _objective(a, p, w)
         # On a solved face the gradient is -nu on every weight in use. A weight at zero with a gradient
-        # below -nu would raise the likelihood, by about mult^2 / (2 * curvature).
+        # below -nu would raise the likelihood, by about mult^2 / (2 * curvature), where the curvature is
+        # taken along the direction in which the weights in use give way to it at a constant sum.
         mult = grad + hess @ step + nu
-        gain = np.where(~free & ~stuck & (mult < 0.0), mult * mult / (2.0 * np.diagonal(hess)), 0.0)
-        worst = int(np.argmax(gain))
-        if gain[worst] <= _NEWTON_TOL:
-            return w, True
-        free[worst] = True
-    return w, False
+        candidates = np.flatnonzero(~free & ~stuck & (mult < 0.0))
+        if not len(candidates):
+            return _drop_dust(w), True
+        border = np.vstack([hess[np.ix_(idx, candidates)], np.ones((1, len(candidates)))])
+        try:
+            solved = np.linalg.solve(kkt, border)
+        except np.linalg.LinAlgError:
+            solved = np.linalg.lstsq(kkt, border, rcond=None)[0]
+        own = np.diagonal(hess)[candidates]
+        curvature = np.maximum(own - np.einsum("ij,ij->j", border, solved), 1e-13 * (1.0 + own))
+        gain = mult[candidates] ** 2 / (2.0 * curvature)
+        best = int(np.argmax(gain))
+        if gain[best] <= _NEWTON_TOL:
+            return _drop_dust(w), True
+        free[candidates[best]] = True
+    return _drop_dust(w), False
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -1137,8 +1171,9 @@ class FactorCovarianceOverlay:
 
         A factor the forecaster does not cover keeps the model's variance and has no correlation
         with the others. With ``sampling_error`` the sampling error of the next bar's factor
-        returns is taken out of the forecaster's part.
+        returns is taken out of the forecaster's part. A missing date (None, NaT) raises ValueError.
         """
+        _check_date(date)
         key = pd.Timestamp(date) if isinstance(self.model.dates_, pd.DatetimeIndex) else date
         if self._last is not None and self._last[0] == key:
             return self._last[1].copy()
@@ -1168,6 +1203,7 @@ class FactorCovarianceOverlay:
         self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise"
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
         """``(B, F_new, d)`` as of ``date``: the model's exposures, the new factor covariance, the model's specific variances."""
+        _check_date(date)
         B, _, dvar = self.model.factor_structure(date, assets, on_missing)
         return B, self.factor_covariance(date), dvar
 

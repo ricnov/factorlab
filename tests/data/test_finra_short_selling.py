@@ -10,8 +10,11 @@ interest files were stamped on FINRA's server.
 from __future__ import annotations
 
 import gzip
+import os
+import time
 import urllib.error
 import warnings
+import zlib
 from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -305,12 +308,16 @@ def test_a_lag_shorter_than_finras_dissemination_is_refused_and_the_file_stamp_r
 
 
 def test_exchange_holidays_follow_the_exchange_rules():
-    days = us_exchange_holidays("2021-12-01", "2027-12-31")
-    for holiday in ("2022-06-20", "2023-04-07", "2024-03-29", "2025-01-09", "2026-07-03", "2026-11-26", "2027-06-18", "2027-12-24"):
+    days = us_exchange_holidays("2018-01-01", "2027-12-31")
+    # Juneteenth from 2022; the days of mourning for Presidents Bush (2018) and Carter (2025) were closures too
+    for holiday in ("2018-12-05", "2022-06-20", "2023-04-07", "2024-03-29", "2025-01-09", "2026-07-03", "2026-11-26",
+                    "2027-06-18", "2027-12-24"):
         assert pd.Timestamp(holiday) in days
-    # New Year's Day on a Saturday is not kept on the Friday; Columbus Day and Veterans Day are trading days
-    for open_day in ("2021-12-31", "2027-10-11", "2026-11-11", "2021-06-18"):
+    # New Year's Day on a Saturday is not kept on the Friday; Columbus Day and Veterans Day are trading days;
+    # 18 June 2021, the Friday before the first Juneteenth holiday, was an ordinary session
+    for open_day in ("2021-12-31", "2027-10-11", "2026-11-11", "2021-06-18", "2019-06-19", "2018-12-04"):
         assert pd.Timestamp(open_day) not in days
+    assert short_interest_available_date("2021-06-15", 7) == pd.Timestamp("2021-06-24")
     assert (days.day_of_week < 5).all()
     with pytest.raises(ValueError, match="before start"):
         us_exchange_holidays("2026-01-01", "2025-01-01")
@@ -488,6 +495,122 @@ def test_short_interest_panel_asks_only_for_published_settlement_dates_and_maps_
         later.short_volume_panel("2026-11-16", "2026-11-17", symbols=[])
 
 
+def _age(tmp_path, hours: float) -> None:
+    """Make every stored file look `hours` old."""
+    then = time.time() - 3600.0 * hours
+    for path in (tmp_path / "finra").rglob("*.gz"):
+        os.utime(path, (then, then))
+
+
+def test_a_refused_refresh_uses_the_stored_copy_and_says_so_once(tmp_path):
+    """A warm cache and a blocked host: files that are not final yet stay available."""
+    fake = november_world()
+    first = FinraClient(cache_dir=tmp_path, fetch=fake, today="2026-11-26")
+    volume = first.short_volume("2026-11-25")
+    report = first.short_interest("2026-11-13")
+    assert len(volume) == 3 and len(report) == 6
+    _age(tmp_path, 12.0)                                        # older than the 6 hours a young file is reused
+    blocked = FakeFinra()                                       # answers nothing, as a refused host does
+    client = FinraClient(cache_dir=tmp_path, fetch=blocked, today="2026-11-26")
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        again = client.short_volume("2026-11-25")
+        report_again = client.short_interest("2026-11-13")
+        client.short_volume("2026-11-25")
+    pd.testing.assert_frame_equal(again, volume)
+    pd.testing.assert_frame_equal(report_again, report)
+    assert [str(w.message) for w in caught if "did not answer the refresh" in str(w.message)].__len__() == 1
+    assert client.stale_ == [("short_volume", pd.Timestamp("2026-11-25")), ("short_interest", pd.Timestamp("2026-11-13"))]
+    assert client.missing_ == [] and len(blocked.calls) == 2    # the third read did not ask again
+    # a refresh that fails outright is treated the same way; without a stored copy the error is raised
+    def broken(url):
+        raise DataSourceError("connection reset")
+
+    failing = FinraClient(cache_dir=tmp_path, fetch=broken, today="2026-11-26")
+    with pytest.warns(RuntimeWarning, match="did not answer the refresh"):
+        pd.testing.assert_frame_equal(failing.short_volume("2026-11-25"), volume)
+    with pytest.raises(DataSourceError, match="connection reset"):
+        failing.short_volume("2026-11-24")
+    # the panel keeps its newest rows
+    days = pd.bdate_range("2026-11-16", "2026-11-25")
+    warm = FinraClient(cache_dir=tmp_path, fetch=fake, today="2026-11-26")
+    before = warm.short_volume_panel(days[0], days[-1], symbols=["AAA"])
+    _age(tmp_path, 12.0)
+    with pytest.warns(RuntimeWarning, match="did not answer the refresh"):
+        after = FinraClient(cache_dir=tmp_path, fetch=FakeFinra(), today="2026-11-26").short_volume_panel(days[0], days[-1], symbols=["AAA"])
+    pd.testing.assert_frame_equal(after, before)
+
+
+def test_a_date_without_a_file_is_asked_once_and_a_file_placed_by_hand_is_never_deleted(tmp_path):
+    fake = november_world()
+    del fake.files[FinraClient.file_url("short_volume", "2026-11-18")]
+    client = FinraClient(cache_dir=tmp_path, fetch=fake, today="2026-12-23")
+    for _ in range(3):
+        assert client.short_volume("2026-11-18").empty
+    with pytest.warns(RuntimeWarning, match="no short volume file"):
+        client.short_volume_panel("2026-11-16", "2026-11-18")
+    url = FinraClient.file_url("short_volume", "2026-11-18")
+    assert fake.calls.count(url) == 1 and client.missing_ == [("short_volume", pd.Timestamp("2026-11-18"))]
+    # once the file is posted, a client that allows no waiting finds it
+    fake.add("short_volume", "2026-11-18", daily_text("2026-11-18", {"AAA": (5.0, 9.0)}))
+    assert client.short_volume("2026-11-18").empty                      # this client asked less than 6 hours ago
+    eager = FinraClient(cache_dir=tmp_path, fetch=fake, today="2026-12-23", recent_max_age_hours=0.0)
+    assert eager.short_volume("2026-11-18")["short_volume"].tolist() == [5.0]
+    # an answer that is an error page, not a file, is a missing file
+    fake.add("short_volume", "2026-11-19", '<?xml version="1.0"?><Error><Code>AccessDenied</Code></Error>')
+    assert client.short_volume("2026-11-19").empty and ("short_volume", pd.Timestamp("2026-11-19")) in client.missing_
+    assert not (tmp_path / "finra" / "regsho" / "CNMSshvol20261119.txt.gz").exists()
+    # a plain file placed by hand that is not that day's complete file: an error that names it, and the file stays
+    mine = tmp_path / "finra" / "regsho" / "CNMSshvol20261120.txt"
+    mine.write_text("Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\r\n20261120|AAA|1|0|2|Q\r\n", newline="")
+    calls = len(fake.calls)
+    with pytest.raises(DataSourceError, match="placed by hand"):
+        client.short_volume("2026-11-20")
+    assert mine.exists() and len(fake.calls) == calls
+
+
+def test_a_cached_file_with_a_damaged_body_is_downloaded_again(tmp_path):
+    fake = FakeFinra()
+    rows = {f"S{i:03d}": (1000.0 + 7.0 * i, 5000.0 + 11.0 * i) for i in range(400)}
+    fake.add("short_volume", "2026-11-16", daily_text("2026-11-16", rows))
+    client = FinraClient(cache_dir=tmp_path, fetch=fake, today="2026-12-23")
+    assert len(client.short_volume("2026-11-16")) == 400
+    path = tmp_path / "finra" / "regsho" / "CNMSshvol20261116.txt.gz"
+    raw = bytearray(path.read_bytes())
+    middle = len(raw) // 2
+    for i in range(middle, middle + 40):
+        raw[i] ^= 0xFF
+    path.write_bytes(bytes(raw))
+    with pytest.raises((zlib.error, OSError, EOFError)):
+        gzip.decompress(bytes(raw))
+    assert len(client.short_volume("2026-11-16")) == 400 and len(fake.calls) == 2
+    assert len(client.short_volume("2026-11-16")) == 400 and len(fake.calls) == 2      # the new copy is good
+
+
+def test_a_short_interest_download_that_was_cut_is_not_stored(tmp_path):
+    """The file has no record count: a missing last line break, or far fewer rows than the reports around it."""
+    fake = november_world()
+    full = fake.files[FinraClient.file_url("short_interest", "2026-11-13")]
+    client = FinraClient(cache_dir=tmp_path, fetch=fake, today="2026-12-23")
+    stored = tmp_path / "finra" / "short_interest" / "shrt20261113.csv.gz"
+    fake.add("short_interest", "2026-11-13", full.rstrip("\n"))                         # cut after the last field
+    with pytest.raises(DataSourceError, match="middle of a line"):
+        client.short_interest("2026-11-13")
+    assert not stored.exists()
+    assert len(client.short_interest("2026-10-15")) == 6 and len(client.short_interest("2026-10-30")) == 6
+    fake.add("short_interest", "2026-11-13", "\n".join(full.split("\n")[:3]) + "\n")     # cut after the second row
+    with pytest.raises(DataSourceError, match="looks cut"):
+        client.short_interest("2026-11-13")
+    assert not stored.exists()
+    fake.add("short_interest", "2026-11-13", full)
+    assert len(client.short_interest("2026-11-13")) == 6 and stored.exists()
+    # rows that carry another settlement date are refused as well
+    fake.add("short_interest", "2026-11-30", interest_text("2026-11-13", quoted=True))
+    with pytest.raises(DataSourceError, match="holds rows dated"):
+        client.short_interest("2026-11-30")
+    assert not (tmp_path / "finra" / "short_interest" / "shrt20261130.csv.gz").exists()
+
+
 # ------------------------------------------------------------------------------------------------ point-in-time panel
 def _reports(values: Mapping[str, Mapping[str, float]], cover: float = 2.5) -> pd.DataFrame:
     """A short interest table: settlement date -> ticker -> shares."""
@@ -639,3 +762,48 @@ def test_the_whole_chain_from_files_to_panel_runs_offline_and_bad_arguments_are_
     finra_short_panel((days, ["AAA"]), short_volume=volumes, short_interest=reports)
     pd.testing.assert_frame_equal(volumes, before[0])
     pd.testing.assert_frame_equal(reports, before[1])
+
+
+def test_the_panel_comes_back_on_the_index_it_was_given(tmp_path):
+    """Dates with a time zone or a time of day: `panel.join(result)` must find every row."""
+    days = pd.bdate_range("2026-11-02", "2026-12-18").difference(us_exchange_holidays("2026-11-01", "2026-12-31"))
+    reports = _reports({"2026-10-15": {"AAA": 100.0}, "2026-10-30": {"AAA": 200.0}, "2026-11-13": {"AAA": 300.0}})
+    volumes = _volumes(days, ["AAA"])
+    plain = finra_short_panel(pd.MultiIndex.from_product([days, ["AAA"]], names=["date", "ticker"]), short_volume=volumes, short_interest=reports)
+    assert plain["short_volume"].notna().all() and plain["short_interest"].notna().sum() > 20
+    for stamped in (days.tz_localize("America/New_York"), days + pd.Timedelta(hours=16)):
+        index = pd.MultiIndex.from_product([stamped, ["AAA"]], names=["date", "ticker"])
+        prices = pd.DataFrame({"close": np.arange(len(index), dtype=float)}, index=index)
+        short = finra_short_panel(prices, short_volume=volumes, short_interest=reports)
+        assert short.index.equals(index)
+        joined = prices.join(short)
+        np.testing.assert_array_equal(joined["short_volume"].to_numpy(), plain["short_volume"].to_numpy())
+        np.testing.assert_array_equal(joined["short_interest"].to_numpy(), plain["short_interest"].to_numpy())
+    # tickers that are not text are matched by their text and come back as given
+    numbered = pd.MultiIndex.from_product([days, [7]], names=["date", "ticker"])
+    as_number = finra_short_panel(numbered, short_volume=_volumes(days, ["7"]), short_interest=_reports({"2026-10-30": {"7": 5.0}}))
+    assert as_number.index.equals(numbered) and as_number["short_volume"].notna().all()
+    # a tuple of dates and tickers has no index to give back: the panel is on calendar dates
+    assert finra_short_panel((days + pd.Timedelta(hours=16), ["AAA"]), short_volume=volumes, short_interest=reports).index.equals(plain.index)
+
+
+def test_the_first_row_carries_the_report_in_force_and_the_holidays_argument_is_used(tmp_path):
+    fake = november_world()
+    client = FinraClient(cache_dir=tmp_path, fetch=fake, today="2026-12-23")
+    days = pd.bdate_range("2026-11-09", "2026-11-20")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)    # the fake holds daily files from 16 November and three reports
+        panel = finra_short_panel((days, ["AAA"]), client=client)
+    interest = panel["short_interest"].xs("AAA", level=1)
+    # 9 November: the report of 15 October (known since 27 October) is in force, although it settled 25 days before
+    assert interest[pd.Timestamp("2026-11-09")] == 4600000.0
+    assert panel["short_interest_settlement"].xs("AAA", level=1)[pd.Timestamp("2026-11-09")] == pd.Timestamp("2026-10-15")
+    assert interest[pd.Timestamp("2026-11-10")] == 4600000.0 and interest[pd.Timestamp("2026-11-11")] == 9200000.0
+    # with 10 and 11 November declared holidays the report of 30 October is known two sessions later
+    reports = _reports({"2026-10-15": {"AAA": 100.0}, "2026-10-30": {"AAA": 200.0}})
+    volumes = _volumes(days, ["AAA"])
+    usual = finra_short_panel((days, ["AAA"]), short_volume=volumes, short_interest=reports)["short_interest"].xs("AAA", level=1)
+    closed = us_exchange_holidays("2026-10-01", "2026-12-31").union(pd.DatetimeIndex(["2026-11-10", "2026-11-11"]))
+    shifted = finra_short_panel((days, ["AAA"]), short_volume=volumes, short_interest=reports, holidays=closed)["short_interest"].xs("AAA", level=1)
+    assert usual[pd.Timestamp("2026-11-11")] == 200.0
+    assert shifted[pd.Timestamp("2026-11-12")] == 100.0 and shifted[pd.Timestamp("2026-11-13")] == 200.0

@@ -137,7 +137,7 @@ def simulate_equity_panel(
     reports = shares[None, :] * 0.03 * np.exp(np.cumsum(short_rng.normal(0.0, 0.08, (n_dates // cycle + 1, n_assets)), axis=0))
     known = (days[:, 0] - lag) // cycle                             # number of the latest report that is public
     public = known >= 0
-    settled = np.where(public, dates.to_numpy()[np.clip(known, 0, None) * cycle], np.datetime64("NaT"))
+    settled = np.where(public, dates.to_numpy()[np.clip(known, 0, None) * cycle], np.datetime64("NaT", "ns"))
     panel["short_total_volume"] = off_exchange.reshape(-1)
     panel["short_volume"] = (off_exchange * short_share).reshape(-1)
     panel["short_interest"] = np.where(public[:, None], reports[np.clip(known, 0, None)], np.nan).reshape(-1)

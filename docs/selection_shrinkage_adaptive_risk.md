@@ -2,9 +2,9 @@
 
 Seven additions of December 2026, each built from a recent paper or practitioner reference, with what they show on real S&P 500 data. They answer four questions that the library could not answer before:
 
-1. How sure can I be of one Sharpe ratio when returns are skewed, fat-tailed and serially correlated, and when it was the best of many trials? (`factorlab.research.sharpe_inference`)
+1. How sure can I be of one Sharpe ratio when returns are skewed, fat-tailed and serially correlated, and when it was the best of many trials? (`factorlab.research.sharpe_statistics`)
 2. Of the many factors I tried, how much of what I see is selection? (`factorlab.research.data_snooping`)
-3. Which covariance estimator gives the portfolio with the least realised risk once the portfolio is long-only, capped and pays costs? (`factorlab.risk.minimum_variance_test`, `factorlab.risk.dynamic`)
+3. Which covariance estimator gives the portfolio with the least realised risk once the portfolio is long-only, capped and pays costs? (`factorlab.risk.minimum_variance`, `factorlab.risk.dynamic`)
 4. Does shrinking the portfolio, and not only the covariance matrix, help out of sample? (`factorlab.portfolio.optimization.epo`, `factorlab.research.portfolio_shrinkage`)
 
 A fifth addition is a new free data source with five factors that have not been tested on real data yet (`factorlab.data.sources.finra`, `factorlab.factors.library.equity.shorting`).
@@ -26,10 +26,10 @@ with `rho` the first-order autocorrelation of the returns. With `rho = 0` it is 
 from factorlab.research import sharpe_inference, sharpe_inference_table, TrialRegistry
 
 report = sharpe_inference(strategy_returns, benchmark_sr=0.0, alternative_sr=0.5, prior_h1=0.1,
-                          n_trials=54, avg_correlation=0.04, ann_factor=252)
+                          n_trials=120, avg_correlation=0.04, ann_factor=252)
 report[["sharpe", "std_error", "psr", "dsr", "critical_sharpe", "min_track_record", "power", "planned_fdr", "observed_fdr"]]
 
-# every trial of a registry, deflated by the effective number of trials
+# every trial of a registry, each as the best of all trials logged, with their average correlation
 registry.sharpe_inference()
 ```
 
@@ -37,20 +37,25 @@ registry.sharpe_inference()
 | :--- | :--- |
 | `std_error`, `std_error_iid_normal` | Standard error of the annualized Sharpe ratio with and without the three corrections |
 | `psr` | Probability that the true Sharpe ratio is above `benchmark_sr` |
-| `dsr` | The same after deflation: the benchmark becomes the Sharpe ratio expected from the best of `n_trials` trials without skill, and its standard deviation is added (exact moments of the maximum of correlated normals, no extreme-value approximation) |
+| `dsr` | The same for the best of `n_trials` trials with average correlation `avg_correlation`: the probability that the best of that many trials without skill would have shown less, read from the exact distribution of the maximum of correlated normals |
 | `critical_sharpe` | Smallest Sharpe ratio that passes the test at level `alpha` |
 | `min_track_record` | Observations needed for the observed Sharpe ratio to pass, with deflation |
 | `power` | Probability of passing when the true Sharpe ratio is `alternative_sr` |
 | `planned_fdr` | Share of passes that are false when a share `prior_h1` of ideas is real |
 | `observed_fdr` | The same given the Sharpe ratio actually observed |
 
-The scalar functions (`sharpe_variance`, `sharpe_psr`, `sharpe_critical_value`, `sharpe_min_track_record`, `sharpe_power`, `planned_fdr`, `observed_fdr`, `fdr_critical_sharpe`, `max_normal_moments`) take per-period Sharpe ratios and the raw kurtosis (3 for a normal).
+The scalar functions (`sharpe_variance`, `sharpe_psr`, `sharpe_critical_value`, `sharpe_min_track_record`, `sharpe_power`, `planned_fdr`, `observed_fdr`, `fdr_critical_sharpe`, `max_normal_cdf`, `max_normal_quantile`, `max_normal_moments`) take per-period Sharpe ratios and the raw kurtosis (3 for a normal).
+
+Two points about the deflation, both found by testing the test on simulated trials without skill:
+
+- **The distribution of the maximum, not its first two moments.** The Deflated Sharpe Ratio of Bailey and López de Prado (2014) treats the best of `K` trials as a normal variable with the mean and variance of the maximum. The maximum is skewed to the right, so that approximation understates the upper tail: for 100 independent trials a p-value it reports as 0.010 is 0.022, and its 5% test rejects 6.3% of the time. `sharpe_psr` integrates the exact distribution (`max_normal_cdf`), and the critical value and the minimum track record use its exact quantile.
+- **The number of trials and their correlation, not an "effective number".** Correlated trials have a lower expected maximum than independent ones, and a more variable one, because the factor they share moves all of them together. An effective number of independent trials reproduces the first and not the second: for 50 trials with a pairwise correlation of 0.7 a test at 5% built that way rejects 12% of the time. Pass `n_trials` as the count of trials run and `avg_correlation` as their average pairwise correlation, which is what `TrialRegistry.sharpe_inference()` does.
 
 **On 120 catalogue factors of the S&P 500** (long-short returns net of costs, 2,752 days):
 
 - The corrections are small for daily factor returns. The median first-order autocorrelation is 0.018 and the median kurtosis 10.4; the corrected standard error is 1.8% above the textbook one at the median and 18% above it at most. Skewness and kurtosis matter little because the Sharpe ratios themselves are small.
-- Power is the binding problem. With eleven years of daily data a factor needs an annual Sharpe ratio of 0.51 to pass a 5% test on its own and 0.93 after deflation by 54 effective trials. A factor with a true Sharpe ratio of 0.5 passes the single test 49% of the time. If one idea in ten is real, 48% of single-test passes are false.
-- Two factors pass the single test net of costs (five before costs). None passes after deflation.
+- Power is the binding problem. With eleven years of daily data a factor needs an annual Sharpe ratio of 0.51 to pass a 5% test on its own and 1.03 as the best of the 120 (average pairwise correlation 0.04). A factor with a true Sharpe ratio of 0.5 passes the single test 49% of the time. If one idea in ten is real, 48% of single-test passes are false.
+- Two factors pass the single test net of costs (five before costs). None passes after deflation: the best of 120 such factors without any skill is expected to show a Sharpe ratio of 0.76, the best one here (`rd_to_market`) shows 0.77, and its deflated p-value is 0.39.
 
 ## 2. Selection controls
 
@@ -63,6 +68,8 @@ Three views of the same question, all in `factorlab.research.data_snooping`, wit
 (`kind="sharpe"`), and a version for bounded quantities such as information coefficients (`kind="bounded"`: `estimate - 2 R - 3 a sqrt(2 log(2 / delta) / T)` for values in `[-a, a]`, the standard uniform bound of Mohri, Rostamizadeh and Talwalkar 2018, theorem 3.3, rescaled). The table separates the data-snooping haircut `2 R` from the estimation error, because the first is informative even when the full bound is not.
 
 **Empirical-Bayes shrinkage** (`empirical_bayes_shrinkage`, `empirical_bayes_sharpe`, after Chen and Zimmermann 2020). If the true t-statistics of the trials are drawn from a normal distribution, the expected true value given the observed one is `m + (1 - 1 / Var[t]) (t - m)`. The shrinkage factor `1 - 1 / Var[t]` is the share of an observed t-statistic expected to survive out of sample, read from the dispersion of all trials: when the t-statistics are no more dispersed than noise (`Var[t] <= 1`) it is zero. `prior="mixture"` fits two normal components by EM for a zoo with a mass of nulls and a tail of real effects.
+
+Three cautions. The default prior has mean zero, and it is the one to use also when every trial was signed to have a positive in-sample mean: signing leaves the mean of `t^2` as it is, while the average of `|t|` is 0.8 for pure noise, and a prior mean fitted to signed t-statistics (`prior_mean="estimate"`, or the mixture) hands that 0.8 to every trial as if it were an edge. `prior_mean="estimate"` is for trials in their natural direction that share a premium; the posterior then carries the standard error of the estimated mean, so that a set without dispersion gives every trial the average with its standard error and not a certainty. And the shrinkage factor is cut off at zero, so a noisy estimate of the dispersion is on average a high one: for 200 trials without any edge it averages 0.03 when they are independent and 0.15 at a pairwise correlation of 0.9. For a ledger of close variants read it as an upper estimate.
 
 **False discovery estimates** (`storey_qvalues`, `easy_fdr_bound`). Storey's q-values estimate the share of true nulls from the p-values instead of assuming it is one. `easy_fdr_bound(t, 2.0)` is the bound of Chen (2022): the false discovery rate among `|t| > 2` is at most `0.05 / share of |t| > 2`.
 
@@ -85,7 +92,7 @@ All three agree with the Romano-Wolf and Benjamini-Yekutieli results of `evaluat
 
 ## 3. The minimum-variance test of covariance estimators
 
-The usual contest between covariance estimators is the unconstrained minimum-variance portfolio. It rewards an estimator for the leverage it allows (hundreds of long and short positions that cancel almost exactly), which no real portfolio uses. Dom, Howard, Jansen and Lohre (2025) show that once the portfolio is long-only, capped and charged for trading, most of the difference between static estimators disappears, while estimators that follow changes in volatility and correlation keep an advantage. `factorlab.risk.minimum_variance_test` runs that test on any set of risk models:
+The usual contest between covariance estimators is the unconstrained minimum-variance portfolio. It rewards an estimator for the leverage it allows (hundreds of long and short positions that cancel almost exactly), which no real portfolio uses. Dom, Howard, Jansen and Lohre (2025) show that once the portfolio is long-only, capped and charged for trading, most of the difference between static estimators disappears, while estimators that follow changes in volatility and correlation keep an advantage. `factorlab.risk.minimum_variance_test` (module `factorlab.risk.minimum_variance`) runs that test on any set of risk models:
 
 ```python
 from factorlab.risk import FactorRiskModel, RollingCovariance, FactorCovarianceOverlay, minimum_variance_test
@@ -102,44 +109,46 @@ out = minimum_variance_test(
 out["summary"], out["tests"], out["spread"]
 ```
 
-Three portfolios are built from every model on every rebalance date and held with drifting weights until the next one: `"unc"` (fully invested, no other constraint), `"lo"` (long-only) and `"con"` (long-only, weights capped at `max(1%, 5 / N)`, with the trading cost of the rebalance in the objective). `variance_difference_test` is the test of Ledoit and Wolf (2011) for the difference of two variances, robust to fat tails and serial correlation, and the p-values are Holm-adjusted across the comparisons of one portfolio. `comparisons` names the pairs to test, each estimator against the simpler one it extends, as in the paper.
+Three portfolios are built from every model on every rebalance date and held with drifting weights until the next one: `"unc"` (fully invested, no other constraint), `"lo"` (long-only) and `"con"` (long-only, weights capped at `max(1%, 5 / N)`, with the trading cost of the rebalance in the objective). `variance_difference_test` is the test of Ledoit and Wolf (2011) for the difference of two variances, and the p-values are Holm-adjusted across the comparisons of one portfolio. `comparisons` names the pairs to test, each estimator against the simpler one it extends, as in the paper.
+
+**The test and volatility clustering.** The statistic is the difference of the two log variances, and its standard error comes from the long-run covariance of the returns and their squares. Squared daily returns are autocorrelated for months, not days: a Newey-West estimate with a handful of lags sees a small part of that, and when the two portfolios load differently on the factor whose volatility clusters the standard error is too small. Measured on simulated portfolios with equal variances, betas of 0.60 and 0.80 on a GARCH market factor and 1,500 days, the delta-method test at 5% rejects 17% of the time, and 49% of the time for two independent GARCH series. The default is therefore the studentized circular block bootstrap of the same paper with a long block, `3 sqrt(T)` days (117 days for 1,500 observations, 158 for the sample below), which rejects 3% to 8% of the time across those cases. The price is power: a variance 10% higher is detected in 40% of the cases against 51%. A block length chosen from the correlogram (Politis and White 2004) was tried and rejected: it picks a block of one day for portfolio pairs like these and is as liberal as the plain test. `method="hac"` gives the delta-method version.
 
 ### Result on the S&P 500
 
-Point-in-time members with two years of prices (about 490 stocks per date), 132 monthly rebalances from 31 December 2015 to 11 December 2026 (2,752 daily returns), a 504-day window for the rolling estimators, one-way costs per stock from the cost model of the factor zoo example (median 2.75 basis points), cost aversion 0.001. Volatility is annual and after costs; turnover is one-way per rebalance.
+Point-in-time members with two years of prices (about 490 stocks per date), 132 monthly rebalances from 31 December 2015 to 11 December 2026 (2,752 daily returns), a 504-day window for the rolling estimators, one-way costs per stock from the cost model of the factor zoo example (median 2.75 basis points), cost aversion 0.001. Volatility is annual and after costs; turnover is one-way per rebalance (half the sum of the absolute weight changes).
 
 | Model | Unconstrained: volatility | turnover | Long-only: volatility | turnover | positions | Capped with costs: volatility | turnover |
 |---|---|---|---|---|---|---|---|
-| Sample covariance | 84.2% | 9527% | 12.96% | 30% | 39 | 13.71% | 16% |
-| Ledoit-Wolf linear shrinkage | 13.49% | 324% | 12.94% | 28% | 44 | 13.71% | 16% |
-| Non-linear shrinkage | 12.34% | 375% | 12.89% | 26% | 50 | 13.71% | 16% |
-| Exponentially weighted, half-life 126 days | 86.9% | 9716% | 12.08% | 41% | 39 | 13.44% | 23% |
-| Factor model (plain, `market_vol=None`) | 12.76% | 151% | 13.05% | 73% | 76 | 13.71% | 47% |
-| Factor model, GARCH market factor, one-month horizon | 12.44% | 147% | 13.01% | 75% | 87 | 13.85% | 49% |
-| Factor model with `FactorCovarianceOverlay` (default predictors) | 12.04% | 182% | 12.50% | 73% | 78 | 13.42% | 46% |
-| Factor model with `FactorCovarianceOverlay(half_lives="stocks")` | 12.16% | 200% | 12.49% | 78% | 78 | 13.38% | 49% |
+| Sample covariance | 84.2% | 4763% | 12.96% | 15% | 39 | 13.71% | 8% |
+| Ledoit-Wolf linear shrinkage | 13.49% | 162% | 12.94% | 14% | 44 | 13.71% | 8% |
+| Non-linear shrinkage | 12.34% | 187% | 12.89% | 13% | 50 | 13.71% | 8% |
+| Exponentially weighted, half-life 126 days | 86.9% | 4858% | 12.08% | 21% | 39 | 13.44% | 11% |
+| Factor model (plain, `market_vol=None`) | 12.76% | 76% | 13.05% | 36% | 76 | 13.71% | 23% |
+| Factor model, GARCH market factor, one-month horizon | 12.44% | 73% | 13.01% | 38% | 87 | 13.85% | 25% |
+| Factor model with `FactorCovarianceOverlay` (default predictors) | 12.04% | 91% | 12.50% | 37% | 78 | 13.42% | 23% |
+| Factor model with `FactorCovarianceOverlay(half_lives="stocks")` | 12.16% | 100% | 12.49% | 39% | 78 | 13.38% | 24% |
 
 The spread between the best and the worst model is 74 points of volatility in the unconstrained portfolio, 1.0 point long-only and 0.5 points in the capped portfolio.
 
 | Comparison | Unconstrained | Long-only | Capped with costs |
 |---|---|---|---|
-| Ledoit-Wolf against sample | -97.4% (p < 0.001) | -0.4% (p 0.53) | 0.0% (p 0.38) |
-| Non-linear against Ledoit-Wolf | -16.4% (p < 0.001) | -0.8% (p 0.53) | 0.0% (p 1.00) |
-| Exponentially weighted against sample | +6.6% (p 0.29) | -13.1% (p < 0.001) | -4.0% (p < 0.001) |
-| Factor model against Ledoit-Wolf | -10.5% (p 0.29) | +1.7% (p 1.00) | 0.0% (p 1.00) |
-| GARCH market factor against plain factor model | -4.8% (p 0.29) | -0.6% (p 1.00) | +2.0% (p 0.38) |
-| Overlay against plain factor model | -10.9% (p 0.06) | -8.3% (p < 0.001) | -4.2% (p < 0.001) |
-| Overlay with fast predictors against plain factor model | -9.1% (p 0.23) | -8.3% (p < 0.001) | -4.7% (p < 0.001) |
+| Ledoit-Wolf against sample | -97.4% (0.0002; 0.001) | -0.4% (0.25; 1.00) | 0.0% (0.07; 0.28) |
+| Non-linear against Ledoit-Wolf | -16.4% (0.03; 0.15) | -0.8% (0.47; 1.00) | 0.0% (0.99; 1.00) |
+| Exponentially weighted against sample | +6.6% (0.48; 1.00) | -13.1% (0.007; 0.048) | -4.0% (0.003; 0.021) |
+| Factor model against Ledoit-Wolf | -10.5% (0.40; 1.00) | +1.7% (0.75; 1.00) | 0.0% (0.98; 1.00) |
+| GARCH market factor against plain factor model | -4.8% (0.32; 1.00) | -0.6% (0.81; 1.00) | +2.0% (0.22; 0.67) |
+| Overlay against plain factor model | -10.9% (0.29; 1.00) | -8.3% (0.21; 1.00) | -4.2% (0.028; 0.14) |
+| Overlay with fast predictors against plain factor model | -9.1% (0.26; 1.00) | -8.3% (0.16; 0.98) | -4.7% (0.009; 0.052) |
 
-Each cell is the change of realised variance against the reference, with the Holm-adjusted p-value.
+Each cell is the change of realised variance against the reference, with the bootstrap p-value (4,999 draws, block of 158 days) before and after Holm's adjustment over the seven comparisons of the column.
 
 What this says:
 
 - The paper's result holds on this universe. Shrinkage is worth everything in the unconstrained portfolio (with 490 stocks and 504 days the sample covariance is almost singular and its portfolio is 75 times levered) and nothing once the portfolio is long-only: the three static estimators are within 0.07 points of volatility of each other, and the plain factor model is no better than the sample covariance.
-- What helps a real portfolio is adapting to the market. A plain exponentially weighted covariance lowers the variance of the long-only portfolio by 13%, and the adaptive factor covariance of section 4 lowers that of the factor model's portfolio by 8% (long-only) and 4% (capped). Both remain significant when February to June 2020 is left out (-4.5% and -2.8% for the overlay, z -5.0 and -4.2), so the gain is not one crisis.
-- Among the adaptive estimators, long-only, the exponentially weighted covariance of the stocks is at least as good as the overlay (12.08% against 12.50%, difference not significant, p 0.16) and both are equal in the capped portfolio (p 0.85). It is useless without constraints (87% volatility), where the overlay is the best of the eight. The overlay is the one that works in all three portfolios, and the one that also gives a factor decomposition.
+- What helps a real portfolio is adapting to the market, and the evidence is firm for one estimator and suggestive for the other. A plain exponentially weighted covariance lowers the variance of the long-only portfolio by 13% and of the capped one by 4%, significant after Holm's adjustment (0.048 and 0.021) and without February to June 2020 (-10.0%, p 0.0002; -3.1%, p 0.015). The adaptive factor covariance of section 4 lowers the variance of the factor model's portfolio by 8% long-only and by 4% capped, but only the capped result stands out from noise, and only before the adjustment (p 0.21 and 0.028; Holm 1.00 and 0.14). Without February to June 2020 the overlay's reductions are 4.5% (p 0.050) and 2.8% (p 0.012): the gain is not one crisis, and it is not established at the 5% level either once seven comparisons are allowed for. An earlier version of this table showed p < 0.001 for both; those came from the delta-method test, which the simulations above show to be liberal for exactly this kind of pair.
+- Among the adaptive estimators, long-only, the exponentially weighted covariance of the stocks is at least as good as the overlay (12.08% against 12.50%, p 0.36) and both are equal in the capped portfolio (p 0.87). It is useless without constraints (87% volatility), where the overlay has the lowest volatility of the eight. The overlay is the one that works in all three portfolios, and the one that also gives a factor decomposition.
 - The GARCH forecast of the market factor, the default of the risk model, does not change the risk of minimum-variance portfolios in either direction. That is expected: it moves the level of every stock's risk together and leaves the ranking of stocks almost unchanged. Its gain is in the level of the forecast (section 4, and the factor risk model section of the README).
-- The factor model's portfolios trade two to three times more than those of the rolling estimators (47% against 16% a month in the capped portfolio), because its volatilities follow the market with a short memory. At these costs the drag is 0.17% a year against 0.06%, small next to the differences in risk, but it grows with the cost per trade: for a small account the cost aversion deserves a grid of its own.
+- The factor model's portfolios trade two to three times more than those of the rolling estimators (23% against 8% a month, one way, in the capped portfolio), because its volatilities follow the market with a short memory. At these costs the drag is 0.17% a year against 0.06%, small next to the differences in risk, but it grows with the cost per trade: for a small account the cost aversion deserves a grid of its own.
 
 ## 4. Adaptive covariance forecasts
 
@@ -165,11 +174,11 @@ Missing returns are not zeros: a column without a return keeps its estimates, an
 
 The overlay on the plain factor model (market, industries and eight styles), same panel and dates as in section 3:
 
-- **What the weights do.** On average 42% of the weight is on the fastest predictor (half-lives of 21 and 63 days) and 20% on the slowest (500 and 1000 days). The effective half-life of the mixture has a median of 262 days, lies between 86 and 676 days on 80% of the days, and fell to 63 days in the crash of early 2020.
-- **Composition of portfolios (section 3).** The minimum-variance portfolios built with the overlay had 8% less variance long-only and 4% less with the cap and costs than those built with the model's own factor covariance, both significant, with the same turnover.
+- **What the weights do.** On average 41% of the weight is on the fastest predictor (half-lives of 21 and 63 days) and 20% on the slowest (500 and 1000 days). The effective half-life of the mixture has a median of 262 days, lies between 86 and 676 days on 80% of the days, and fell to 63 days in the crash of early 2020.
+- **Composition of portfolios (section 3).** The minimum-variance portfolios built with the overlay had 8% less variance long-only and 4% less with the cap and costs than those built with the model's own factor covariance, with the same turnover. With a test that keeps its size under volatility clustering the first is not distinguishable from noise (p 0.21) and the second is at the 5% level on its own (p 0.028) and not after allowing for the seven comparisons (0.14).
 - **Level of the forecast.** `compare_risk_models` at a one-day horizon on 551 weekly forecast dates, QLIKE loss against the plain model with its Diebold-Mariano t-statistic: the overlay is not significantly better for the equal-weight portfolio (-0.034, t -1.4) or the cap-weight portfolio (-0.049, t -1.7). The GARCH forecast of the market factor is (-0.112, t -2.1; -0.147, t -2.0; -0.190, t -2.4 for the minimum-variance portfolio). The two do different things: the GARCH forecast gets the level of market risk right, the overlay the relative risks and correlations. The overlay replaces the factor covariance whole, so the model's GARCH forecast is not in it; combining the two is an open item.
-- **The correction for sampling error.** With `sampling_error=True` (the default when the model's own correction is on) the overlay under-predicts the risk of the eigenfactors of lowest risk by 17% (bias statistic 1.18) and that of its minimum-variance portfolio by 12%; with `sampling_error=False` the figures are 0.94 and 1.03, and the eigenfactors of highest risk go from 1.04 to 0.94. The realised risk of the portfolios is the same either way (variance ratio of the two long-only portfolios 1.006, p 0.05; capped 0.998, p 0.24; unconstrained 0.992, p 0.65). So the choice does not matter for building a portfolio, and `sampling_error=False` is the safer one when the forecast itself is used, for example as a risk limit on a hedged portfolio.
-- **Fast predictors.** `half_lives="stocks"` (10/21 to 250/500 days) gives portfolios with the same risk as the default set (long-only p 0.92).
+- **The correction for sampling error.** With `sampling_error=True` (the default when the model's own correction is on) the overlay under-predicts the risk of the eigenfactors of lowest risk by 17% (bias statistic 1.18) and that of its minimum-variance portfolio by 12%; with `sampling_error=False` the figures are 0.94 and 1.03, and the eigenfactors of highest risk go from 1.04 to 0.94. The realised risk of the portfolios is the same either way (variance ratio of the two long-only portfolios 1.006, p 0.33; capped 0.998, p 0.10; unconstrained 0.992, p 0.64). So the choice does not matter for building a portfolio, and `sampling_error=False` is the safer one when the forecast itself is used, for example as a risk limit on a hedged portfolio.
+- **Fast predictors.** `half_lives="stocks"` (10/21 to 250/500 days) gives portfolios with the same risk as the default set (long-only p 0.96).
 
 ## 5. Shrinking the portfolio
 

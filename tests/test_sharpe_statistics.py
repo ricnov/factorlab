@@ -5,9 +5,11 @@ import pandas as pd
 import pytest
 from scipy.stats import norm
 
-from factorlab.research.sharpe_inference import (
+from factorlab.research.sharpe_statistics import (
     fdr_critical_sharpe,
+    max_normal_cdf,
     max_normal_moments,
+    max_normal_quantile,
     observed_fdr,
     planned_fdr,
     sharpe_critical_value,
@@ -138,9 +140,73 @@ def test_deflated_test_has_the_stated_size_for_the_best_of_many_trials():
     r = rng.standard_normal((n_sims, n_obs, k))
     best = (r.mean(axis=1) / r.std(axis=1, ddof=1)).max(axis=1)
     crit = sharpe_critical_value(n_obs, n_trials=k)
-    # the normal approximation to the maximum is slightly liberal in the right tail
-    assert 0.03 < float(np.mean(best > crit)) < 0.085
+    assert float(np.mean(best > crit)) == pytest.approx(0.05, abs=0.012)
     assert float(np.mean(best > sharpe_critical_value(n_obs))) > 0.5
+
+
+def test_distribution_of_the_maximum_is_exact():
+    # independent trials: Phi(z)^n, also for a fractional count
+    for n in (2, 7.5, 100):
+        for z in (-1.0, 0.5, 2.0, 3.5):
+            assert max_normal_cdf(z, n) == pytest.approx(norm.cdf(z) ** n, rel=1e-12)
+    assert max_normal_cdf(1.3, 1) == pytest.approx(norm.cdf(1.3))
+    assert max_normal_cdf(1.3, 40, 1.0) == pytest.approx(norm.cdf(1.3))      # perfectly correlated: one trial
+    assert max_normal_quantile(0.95, 1) == pytest.approx(norm.ppf(0.95))
+    # the quantile inverts the distribution, and both follow simulated equicorrelated normals
+    rng = np.random.default_rng(21)
+    for n, c in ((50, 0.7), (20, 0.3), (10, 0.99)):
+        common = rng.standard_normal((200_000, 1))
+        best = (np.sqrt(c) * common + np.sqrt(1.0 - c) * rng.standard_normal((200_000, n))).max(axis=1)
+        for prob in (0.5, 0.95, 0.99):
+            z = max_normal_quantile(prob, n, c)
+            assert max_normal_cdf(z, n, c) == pytest.approx(prob, abs=1e-6)
+            assert float(np.mean(best <= z)) == pytest.approx(prob, abs=0.004)
+    # correlation narrows the gap to one trial and the distribution agrees with its own moments
+    assert norm.ppf(0.95) < max_normal_quantile(0.95, 50, 0.7) < max_normal_quantile(0.95, 50, 0.0)
+    grid = np.linspace(-6.0, 8.0, 2801)
+    cdf = np.array([max_normal_cdf(z, 30, 0.4) for z in grid])
+    mean = float(np.sum(0.5 * (grid[1:] + grid[:-1]) * np.diff(cdf)))
+    assert mean == pytest.approx(max_normal_moments(30, 0.4)[0], abs=1e-4)
+    # the far tail keeps its precision: the union bound is exact to first order there
+    tail = 1.0 - max_normal_cdf(6.0, 100, 0.3)
+    report_tail = sharpe_inference(pd.Series(np.r_[np.full(50, 0.011), np.full(50, 0.009)]), n_trials=100, avg_correlation=0.3)
+    assert tail == pytest.approx(100 * norm.sf(6.0), rel=0.02)
+    assert 0.0 < report_tail["p_value"] < 1e-12 and report_tail["dsr"] == pytest.approx(1.0, abs=1e-9)
+    for bad in ((0.5, 0.5, 0.0), (0.5, 3, 1.5), (0.5, 3, -0.1)):
+        with pytest.raises(ValueError):
+            max_normal_quantile(*bad)
+    with pytest.raises(ValueError):
+        max_normal_quantile(1.0, 3)
+
+
+def test_the_normal_approximation_of_the_maximum_understates_its_tail():
+    """Why the deflated p-value reads the exact distribution: matching two moments is liberal."""
+    mean, var = max_normal_moments(100)
+    for nominal, true in ((0.01, 0.0224), (0.05, 0.0634)):
+        z = mean + norm.ppf(1.0 - nominal) * np.sqrt(var)
+        assert 1.0 - max_normal_cdf(z, 100) == pytest.approx(true, abs=5e-4)
+        # the corrected test rejects at the stated level by construction
+        assert 1.0 - max_normal_cdf(max_normal_quantile(1.0 - nominal, 100), 100) == pytest.approx(nominal, abs=1e-9)
+    # report, critical value and track record all use the same distribution
+    crit = sharpe_critical_value(500, alpha=0.01, n_trials=100)
+    assert sharpe_psr(crit, 500, n_trials=100) == pytest.approx(0.99, abs=1e-9)
+    assert sharpe_min_track_record(crit, alpha=0.01, n_trials=100) == pytest.approx(500, rel=1e-6)
+
+
+def test_deflating_correlated_trials_needs_the_trial_count_and_the_correlation():
+    rng = np.random.default_rng(31)
+    n_obs, k, corr, n_sims = 250, 50, 0.7, 3000
+    common = rng.standard_normal((n_sims, n_obs, 1))
+    r = np.sqrt(corr) * common + np.sqrt(1.0 - corr) * rng.standard_normal((n_sims, n_obs, k))
+    best = (r.mean(axis=1) / r.std(axis=1, ddof=1)).max(axis=1)
+    right = sharpe_critical_value(n_obs, n_trials=k, avg_correlation=corr)
+    assert float(np.mean(best > right)) == pytest.approx(0.05, abs=0.015)
+    # an "effective number of independent trials" that reproduces the mean of the maximum rejects too often
+    from scipy.optimize import brentq
+    target = max_normal_moments(k, corr)[0]
+    n_eff = brentq(lambda n: max_normal_moments(n)[0] - target, 1.0, k)
+    liberal = sharpe_critical_value(n_obs, n_trials=n_eff)
+    assert 1.0 < n_eff < 10.0 and float(np.mean(best > liberal)) > 0.09
 
 
 def test_min_track_record_and_power_are_consistent():
@@ -183,6 +249,23 @@ def test_false_discovery_rates():
     assert fdr_critical_sharpe(0.05, t, sr1, prior, skew=-1.0, kurtosis=7.0)["critical_sharpe"] > crit
     # a rate above the share of false strategies is met by any threshold
     assert fdr_critical_sharpe(0.95, t, sr1, prior)["critical_sharpe"] == float("-inf")
+
+
+def test_fdr_threshold_exists_when_the_rate_falls_and_rises_again():
+    """With positive skew the estimate is noisier under the null, and very large estimates point back to it."""
+    kw = dict(n_obs=60, alternative=1.0 / np.sqrt(12.0), prior_h1=0.2, skew=1.5, kurtosis=6.0)
+    out = fdr_critical_sharpe(0.10, **kw)
+    crit = out["critical_sharpe"]
+    assert crit == pytest.approx(0.2813, abs=5e-4)
+    rate = lambda c: observed_fdr(c, kw["n_obs"], kw["alternative"], kw["prior_h1"], skew=1.5, kurtosis=6.0)
+    assert rate(crit) == pytest.approx(0.10, abs=1e-9)
+    assert rate(crit - 0.02) > 0.10 > rate(crit + 0.02)          # the smallest threshold with that rate
+    assert rate(1.0) < 0.10 < rate(2.0)                          # the rate comes back up further out
+    assert 0.0 < out["alpha"] < 0.05 and 0.4 < out["power"] < 0.7
+    # a rate below the minimum of the curve is still reported as not reachable
+    floor = min(rate(c) for c in np.linspace(0.2, 1.6, 281))
+    assert np.isnan(fdr_critical_sharpe(0.5 * floor, **kw)["critical_sharpe"])
+    assert np.isfinite(fdr_critical_sharpe(1.05 * floor, **kw)["critical_sharpe"])
 
 
 def test_fdr_matches_a_simulated_population_of_strategies():

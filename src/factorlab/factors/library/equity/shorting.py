@@ -285,7 +285,7 @@ def short_interest_change(v: PanelView, max_gap_days: int = 20) -> np.ndarray:
     issue out of the change. The two reports are told apart by ``short_interest_settlement``, so the factor
     needs that column and the history of the panel: the value is NaN until a stock's second report, and
     when the two settlement dates are more than ``max_gap_days`` calendar days apart (a report is missing in
-    between; consecutive settlement dates are 12 to 18 days apart).
+    between; consecutive settlement dates are 13 to 19 days apart).
     """
     max_gap_days = _positive_int(max_gap_days, "max_gap_days")
     settlement = v.optional("short_interest_settlement")

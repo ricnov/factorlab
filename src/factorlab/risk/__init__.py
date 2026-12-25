@@ -20,7 +20,7 @@ from factorlab.risk.dynamic import (
     log_likelihood_regret,
 )
 from factorlab.risk.groups import fold_thin_groups
-from factorlab.risk.minimum_variance_test import (
+from factorlab.risk.minimum_variance import (
     holm_adjust,
     minimum_variance_test,
     minimum_variance_weights,

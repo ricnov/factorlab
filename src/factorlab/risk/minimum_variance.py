@@ -1,6 +1,6 @@
 """
 Minimum-variance test portfolios for covariance estimators in FactorLab:
-    src/factorlab/risk/minimum_variance_test.py
+    src/factorlab/risk/minimum_variance.py
 
 The usual horse race between covariance estimators is the unconstrained global minimum-variance
 portfolio. It rewards an estimator for the long-short leverage it makes possible, which most
@@ -16,8 +16,8 @@ volatility and correlation still help (Dom, Howard, Jansen & Lohre 2025). This m
     holds each portfolio between rebalances with drifting weights, charges trading costs, and reports
     realised volatility, turnover, costs and concentration per model and portfolio.
   - `variance_difference_test`: is the realised variance of one portfolio really lower than another's?
-    Robust to fat tails and serial correlation (Ledoit & Wolf 2011), with a Holm correction across
-    models (`holm_adjust`).
+    The studentized block bootstrap of Ledoit & Wolf (2011), which holds its size with fat tails and
+    volatility clustering, with a Holm correction across models (`holm_adjust`).
 
 A risk model is any object with `covariance(date, assets, on_missing="drop")` (`FactorRiskModel`,
 `RollingCovariance`, the estimators of `factorlab.risk.dynamic`) or a callable `(date, assets)`.
@@ -28,6 +28,9 @@ References
   Matrix Estimation for Risk-Based Portfolio Construction. Quantitative Finance 25(3), 403-419.
 - Ledoit, O., & Wolf, M. (2011). Robust Performance Hypothesis Testing with the Variance. Wilmott
   Magazine 55, 86-89.
+- Politis, D. N., & White, H. (2004). Automatic Block-Length Selection for the Dependent Bootstrap.
+  Econometric Reviews 23(1), 53-70. (Tried for the block length and not used; see
+  `variance_difference_test`.)
 - Jagannathan, R., & Ma, T. (2003). Risk Reduction in Large Portfolios: Why Imposing the Wrong
   Constraints Helps. Journal of Finance 58(4).
 - Holm, S. (1979). A Simple Sequentially Rejective Multiple Test Procedure. Scandinavian Journal of
@@ -166,25 +169,74 @@ def minimum_variance_weights(
 # ---------------------------------------------------------------------------------------------------
 # Variance difference test
 # ---------------------------------------------------------------------------------------------------
+def _bartlett_long_run(y: np.ndarray, n_lags: int) -> np.ndarray:
+    """Bartlett-kernel long-run covariance of the columns of a centred array."""
+    t_obs = y.shape[0]
+    psi = (y.T @ y) / t_obs
+    for j in range(1, n_lags + 1):
+        gamma_j = (y[j:].T @ y[:-j]) / t_obs
+        psi += (1.0 - j / (n_lags + 1.0)) * (gamma_j + gamma_j.T)
+    return psi
+
+
 def variance_difference_test(
     returns_a: Union[pd.Series, np.ndarray],
     returns_b: Union[pd.Series, np.ndarray],
     lags: Optional[int] = None,
-) -> Dict[str, float]:
+    method: str = "bootstrap",
+    block_length: Optional[int] = None,
+    n_boot: int = 999,
+    random_state: int = 0,
+) -> Dict[str, Any]:
     """
     Tests H0: the two return series have the same variance (Ledoit & Wolf 2011), allowing for fat
-    tails, serial correlation and correlation between the two series.
+    tails, serial correlation, volatility clustering and correlation between the two series.
 
-    The statistic is the difference of log variances; its standard error comes from the delta method
-    on a heteroskedasticity- and autocorrelation-consistent covariance of the first and second moments
-    (Bartlett kernel; `lags` defaults to floor(4 * (T / 100) ** (2 / 9))). The paper's studentized
-    bootstrap is the alternative for very small samples and is not implemented here.
+    The statistic is the difference of log variances, with a standard error from the delta method on
+    the long-run covariance of the first and second moments. What matters is how its p-value is found,
+    because squared returns stay correlated for months when volatility clusters:
+
+    - ``method="bootstrap"`` (default): the studentized circular block bootstrap of the paper. Blocks of
+      `block_length` bars are drawn with replacement, the statistic is recomputed and studentized with
+      the block standard error, and the p-value is the share of draws at least as extreme. The default
+      block is long, ``ceil(3 * sqrt(T))`` bars (117 for 1,500, 158 for 2,750) with at least 8 blocks,
+      because the choice was made by measured size: a block chosen from the correlogram (Politis &
+      White 2004) picked a length of 1 for the portfolio pairs below and rejected as often as the
+      plain test.
+    - ``method="hac"``: normal p-value with a Bartlett kernel of `lags` lags (default
+      ``floor(4 * (T / 100) ** (2 / 9))``, 7 for 1,500). Fast, and right when the two series share their
+      volatility dynamics, but it rejects a true null too often when they do not.
+
+    Measured share of rejections at the 5% level under the null (T = 1,500, 500 simulated pairs each;
+    GARCH(1,1) market factor with persistence 0.98, the two series being portfolios with different
+    market betas and equal total variance): independent fat-tailed returns 4% (bootstrap) against 7%
+    (hac); betas 0.60 and 0.65: 3% against 6%; betas 0.60 and 0.80: 6% against 17%; two independent
+    GARCH series: 8% against 49%. The price is power: against a variance 10% higher the bootstrap
+    rejects in 40% of the cases where the plain test rejects in 51% (equal betas).
+
+    Parameters
+    ----------
+    returns_a, returns_b : the two return series; aligned on their index when both are Series.
+    lags : Bartlett lags, for ``method="hac"`` only.
+    method : {"bootstrap", "hac"}.
+    block_length : bars per block, for ``method="bootstrap"``.
+    n_boot : bootstrap draws. The smallest p-value is ``1 / (n_boot + 1)``.
+    random_state : seed of the draws.
 
     Returns
     -------
     dict with `vol_a`, `vol_b` (per period), `log_variance_ratio` (log var_a - log var_b, negative when
-    a is less volatile), `std_error`, `z_stat`, `p_value` (two-sided), `n_obs`.
+    a is less volatile), `std_error`, `z_stat`, `p_value` (two-sided), `n_obs`, `method` and
+    `block_length` (bootstrap) or `lags` (hac). With the bootstrap, `std_error` and `z_stat` use a
+    Bartlett kernel of ``block_length - 1`` lags, and the p-value comes from the draws, not from the
+    normal distribution.
     """
+    if method not in {"bootstrap", "hac"}:
+        raise ValueError("method must be 'bootstrap' or 'hac'.")
+    if method == "bootstrap" and lags is not None:
+        raise ValueError("lags belongs to method='hac'; the bootstrap takes block_length.")
+    if method == "hac" and block_length is not None:
+        raise ValueError("block_length belongs to method='bootstrap'; method='hac' takes lags.")
     pair = pd.concat([pd.Series(returns_a).rename("a"), pd.Series(returns_b).rename("b")], axis=1)
     pair = pair.astype(float).replace([np.inf, -np.inf], np.nan).dropna()
     t_obs = len(pair)
@@ -199,30 +251,67 @@ def variance_difference_test(
     diff = float(np.log(var_a) - np.log(var_b))
     grad = np.array([-2.0 * mu_a / var_a, 2.0 * mu_b / var_b, 1.0 / var_a, -1.0 / var_b])
     y = np.column_stack([a - mu_a, b - mu_b, a * a - g_a, b * b - g_b])
-    n_lags = int(lags) if lags is not None else int(np.floor(4.0 * (t_obs / 100.0) ** (2.0 / 9.0)))
-    n_lags = max(0, min(n_lags, t_obs - 2))
-    psi = (y.T @ y) / t_obs
-    for j in range(1, n_lags + 1):
-        gamma_j = (y[j:].T @ y[:-j]) / t_obs
-        psi += (1.0 - j / (n_lags + 1.0)) * (gamma_j + gamma_j.T)
-    psi *= t_obs / (t_obs - 4.0)
-    se = float(np.sqrt(max(float(grad @ psi @ grad), 0.0) / t_obs))
-    if se <= 1e-12 * (1.0 + abs(diff)):
-        z, p_val = 0.0, 1.0  # identical or proportional series
-        if abs(diff) > 1e-10:
-            z, p_val = float(np.sign(diff) * np.inf), 0.0
+
+    if method == "hac":
+        n_lags = int(lags) if lags is not None else int(np.floor(4.0 * (t_obs / 100.0) ** (2.0 / 9.0)))
+        if n_lags < 0:
+            raise ValueError("lags must be non-negative.")
+        block = 0
     else:
-        z = diff / se
-        p_val = float(2.0 * norm.sf(abs(z)))
-    return {
+        if int(n_boot) < 99:
+            raise ValueError("n_boot must be at least 99.")
+        block = int(block_length) if block_length is not None else min(int(np.ceil(3.0 * np.sqrt(t_obs))), max(1, t_obs // 8))
+        if block < 1 or block > t_obs // 2:
+            raise ValueError(f"block_length must be between 1 and {t_obs // 2} (half the sample), got {block}.")
+        n_lags = block - 1
+    n_lags = max(0, min(n_lags, t_obs - 2))
+    psi = _bartlett_long_run(y, n_lags) * t_obs / (t_obs - 4.0)
+    se = float(np.sqrt(max(float(grad @ psi @ grad), 0.0) / t_obs))
+    out: Dict[str, Any] = {
         "vol_a": float(np.sqrt(var_a * t_obs / (t_obs - 1.0))),
         "vol_b": float(np.sqrt(var_b * t_obs / (t_obs - 1.0))),
         "log_variance_ratio": diff,
         "std_error": se,
-        "z_stat": float(z),
-        "p_value": p_val,
         "n_obs": int(t_obs),
+        "method": method,
     }
+    out["lags" if method == "hac" else "block_length"] = int(n_lags if method == "hac" else block)
+    if se <= 1e-12 * (1.0 + abs(diff)):
+        z, p_val = 0.0, 1.0  # identical or proportional series
+        if abs(diff) > 1e-10:
+            z, p_val = float(np.sign(diff) * np.inf), 0.0
+        out.update(z_stat=float(z), p_value=p_val)
+        return out
+    z = diff / se
+    if method == "hac":
+        out.update(z_stat=float(z), p_value=float(2.0 * norm.sf(abs(z))))
+        return out
+
+    # Studentized circular block bootstrap: block sums of (a, b, a^2, b^2) from one cumulative sum
+    raw = np.column_stack([a, b, a * a, b * b])
+    cum = np.vstack([np.zeros(4), np.cumsum(np.vstack([raw, raw[:block]]), axis=0)])
+    n_blocks = int(np.ceil(t_obs / block))
+    n_used = n_blocks * block
+    rng = np.random.default_rng(random_state)
+    starts = rng.integers(0, t_obs, size=(int(n_boot), n_blocks))
+    sums = cum[starts + block] - cum[starts]                        # draws x blocks x 4
+    mean = sums.sum(axis=1) / n_used
+    m_a, m_b, s_a, s_b = mean.T
+    v_a, v_b = s_a - m_a ** 2, s_b - m_b ** 2
+    ok = (v_a > 0.0) & (v_b > 0.0)
+    v_a, v_b = np.where(ok, v_a, 1.0), np.where(ok, v_b, 1.0)
+    d_star = np.log(v_a) - np.log(v_b)
+    g_star = np.column_stack([-2.0 * m_a / v_a, 2.0 * m_b / v_b, 1.0 / v_a, -1.0 / v_b])
+    zeta = (sums - block * mean[:, None, :]) / np.sqrt(block)       # centred block sums
+    proj = np.einsum("dbk,dk->db", zeta, g_star)
+    se_star = np.sqrt((proj ** 2).mean(axis=1) / n_used)
+    ok &= se_star > 0.0
+    if not ok.any():
+        out.update(z_stat=float(z), p_value=np.nan)
+        return out
+    extreme = np.abs(d_star[ok] - diff) / se_star[ok] >= abs(z)
+    out.update(z_stat=float(z), p_value=float((extreme.sum() + 1.0) / (ok.sum() + 1.0)))
+    return out
 
 
 def holm_adjust(p_values: Union[pd.Series, Sequence[float]]) -> pd.Series:
@@ -287,6 +376,10 @@ def minimum_variance_test(
     comparisons: Optional[Sequence[Tuple[str, str]]] = None,
     lags: Optional[int] = None,
     solver: Optional[str] = None,
+    test_method: str = "bootstrap",
+    block_length: Optional[int] = None,
+    n_boot: int = 999,
+    random_state: int = 0,
 ) -> Dict[str, Any]:
     """
     Walk-forward minimum-variance test of several covariance estimators.
@@ -319,13 +412,16 @@ def minimum_variance_test(
     comparisons : optional list of (model, reference) pairs to test instead of "every model against
         the benchmark", for example [("lw", "sample"), ("ewma", "sample"), ("dcc", "ewma")] as in the
         paper, where each estimator is tested against the simpler one it extends.
-    lags : HAC lags of the variance test.
+    lags : Bartlett lags of the variance test, with ``test_method="hac"`` only.
+    test_method, block_length, n_boot, random_state : how the p-values are found; see
+        `variance_difference_test`. The default is the studentized block bootstrap, which keeps its
+        size when volatility clusters. Every comparison uses the same seed.
 
     Returns
     -------
     dict with
       `summary`: DataFrame indexed by (portfolio, model): `volatility` and `volatility_net`
-          (annualized, of gross and net returns), `turnover` (average one-way per rebalance), `cost`
+          (annualized, of gross and net returns), `turnover` (average one-way per rebalance: half the sum of absolute weight changes), `cost`
           (annualized drag), `n_positions` (weights above 0.01%), `effective_n` (1 / sum of squared
           weights), `gross_exposure`, `max_weight`, `mean_return_net` (annualized).
       `tests`: DataFrame indexed by (portfolio, model, reference), one row per comparison:
@@ -415,7 +511,7 @@ def minimum_variance_test(
                 trade = (target.reindex(union).fillna(0.0) - prev.reindex(union).fillna(0.0)).abs()
                 # the first purchase of the portfolio is not counted as turnover
                 first = len(prev) == 0
-                turnover = 0.0 if first else float(trade.sum())
+                turnover = 0.0 if first else 0.5 * float(trade.sum())      # one-way: buys equal sells when fully invested
                 cost_paid = 0.0 if first else float((trade * cost_row.reindex(union).fillna(float(cost_row.max()))).sum())
                 # buy and hold between rebalances: position values drift with the assets' growth
                 values = growth.mul(target, axis=1)
@@ -472,7 +568,10 @@ def minimum_variance_test(
     for k in kinds:
         p_raw = {}
         for m, ref in pairs:
-            res = variance_difference_test(gross_df[(k, m)], gross_df[(k, ref)], lags=lags)
+            res = variance_difference_test(
+                gross_df[(k, m)], gross_df[(k, ref)], lags=lags, method=test_method,
+                block_length=block_length, n_boot=n_boot, random_state=random_state,
+            )
             test_rows[(k, m, ref)] = {"log_variance_ratio": res["log_variance_ratio"], "z_stat": res["z_stat"], "p_value": res["p_value"]}
             p_raw[(m, ref)] = res["p_value"]
         if p_raw:

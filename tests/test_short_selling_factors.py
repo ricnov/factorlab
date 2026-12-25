@@ -282,6 +282,74 @@ def test_a_split_leaves_every_factor_equal_to_its_value_in_constant_shares():
     assert not same(compute(traded, "days_to_cover"), truth["days_to_cover"], rtol=1e-3)
 
 
+@pytest.mark.parametrize("row", [153, 11, 3, 161])
+def test_a_split_on_a_settlement_row_or_on_the_row_that_first_shows_a_report_is_handled(row):
+    """Row 153 and row 3 are settlement dates; rows 11 and 161 are the first rows on which a report is on the panel."""
+    market = make_market(seed=6, split={"asset": 2, "row": row, "ratio": 4.0})
+    panel, common, name = market.panel, market.common, market.tickers[2]
+    assert row in market.settle_rows or row - market.lag in market.settle_rows
+    truth = {
+        "short_interest_ratio": market.frame(common.known_position / common.shares),
+        "days_to_cover": market.frame(common.known_position) / market.frame(common.volume).rolling(21, min_periods=14).mean(),
+        "short_interest_change": market.frame((common.known_position - common.previous_position) / common.shares),
+    }
+    for factor, expected in truth.items():
+        got = compute(panel, factor)
+        assert same(got, expected, rtol=1e-7), factor
+        assert got[name].iloc[max(row - 2, 25): row + 12].notna().all(), factor
+    # a position settled on the day of the split is already in new shares: the factor of that row applies, not the one before
+    plain = make_market(seed=6).panel
+    for factor in truth:
+        assert same(compute(panel, factor), compute(plain, factor), rtol=1e-7), factor
+
+
+def test_the_split_factor_is_carried_over_the_rows_a_stock_lacks():
+    """A stock without rows around a settlement date: the report is restated with the factor of its last row before it."""
+    market = make_market(seed=7, split={"asset": 2, "row": 100, "ratio": 2.0})
+    panel, common, name = market.panel, market.common, market.tickers[2]
+    assert 153 in market.settle_rows
+    gone = panel.index.get_level_values(0).isin(market.dates[150:157]) & (panel.index.get_level_values(1) == name)
+    holed = panel[~gone]
+    expected = market.frame(common.known_position / common.shares)
+    got = compute(holed, "short_interest_ratio")
+    # rows 161 to 170 show the report settled on row 153, on which the stock has no row
+    assert got[name].iloc[161:171].notna().all()
+    assert same(got[name].iloc[161:171], expected[name].iloc[161:171], rtol=1e-7)
+    assert same(got.drop(columns=name), expected.drop(columns=name), rtol=1e-7)
+    change = compute(holed, "short_interest_change")
+    assert same(change[name].iloc[161:181], market.frame((common.known_position - common.previous_position) / common.shares)[name].iloc[161:181], rtol=1e-7)
+
+
+def test_the_gap_rule_blanks_no_change_on_finras_own_calendar():
+    """Consecutive settlement dates are 13 to 19 days apart from 2018 to 2029: the default gap of 20 keeps them all."""
+    settlements = finra_settlement_dates("2018-01-01", "2029-12-31")
+    gaps = np.diff(settlements.values).astype("timedelta64[D]").astype(int)
+    assert gaps.min() == 13 and gaps.max() == 19 and len(settlements) == 288
+    days = pd.bdate_range("2018-01-02", "2029-12-31")
+    reports = pd.DataFrame(
+        {"short_interest": 1e6 + 1e4 * np.arange(len(settlements)), "days_to_cover": 2.0},
+        index=pd.MultiIndex.from_product([settlements, ["AAA"]], names=["settlement_date", "ticker"]),
+    )
+    volumes = pd.DataFrame({"short_volume": 1.0, "short_total_volume": 2.0},
+                           index=pd.MultiIndex.from_product([days, ["AAA"]], names=["date", "ticker"]))
+    panel = finra_short_panel((days, ["AAA"]), short_volume=volumes, short_interest=reports)
+    panel["close"], panel["mkt_cap"], panel["volume"], panel["in_universe"] = 10.0, 1e9, 1e6, True
+    change = compute(panel, "short_interest_change")["AAA"]
+    second = short_interest_available_date(settlements[1])
+    assert change[:second].iloc[:-1].isna().all()
+    assert change[second:].notna().all() and np.allclose(change[second:], 1e4 / 1e8)
+    # a missing report is a gap of 26 days or more, which the rule does blank
+    thinned = reports.drop(index=settlements[10], level=0)
+    holed = finra_short_panel((days, ["AAA"]), short_volume=volumes, short_interest=thinned)
+    holed["close"], holed["mkt_cap"], holed["volume"], holed["in_universe"] = 10.0, 1e9, 1e6, True
+    blanked = compute(holed, "short_interest_change")["AAA"]
+    first_after = short_interest_available_date(settlements[11])
+    assert blanked[first_after: short_interest_available_date(settlements[12]) - pd.Timedelta(days=1)].isna().all()
+    assert blanked[second:].isna().sum() < 25
+    with pytest.raises(AssertionError):
+        assert compute(panel, "short_interest_change", max_gap_days=15)["AAA"][second:].notna().all()
+
+
 def test_a_split_that_happens_later_does_not_change_the_values_before_it():
     market = make_market(seed=5, split={"asset": 1, "row": 90, "ratio": 2.0})
     panel = market.panel

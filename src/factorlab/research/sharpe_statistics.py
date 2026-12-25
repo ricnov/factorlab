@@ -1,6 +1,6 @@
 """
 Sharpe ratio inference for non-normal, serially correlated returns in FactorLab:
-    src/factorlab/research/sharpe_inference.py
+    src/factorlab/research/sharpe_statistics.py
 
 The textbook standard error of a Sharpe ratio, sqrt((1 + SR^2 / 2) / T), assumes independent normal
 returns. Strategy returns are neither: negative skewness and fat tails widen the sampling distribution,
@@ -11,8 +11,8 @@ handles the three effects with one variance formula, and builds the tests practi
   - `sharpe_variance`: sampling variance of the Sharpe ratio with skewness, kurtosis and first-order
     autocorrelation.
   - `sharpe_psr`: Probabilistic Sharpe Ratio with the variance evaluated under the null hypothesis, and,
-    for the best of several trials, the Deflated Sharpe Ratio built from the exact mean and variance of
-    the maximum of the trials.
+    for the best of several trials, the Deflated Sharpe Ratio read from the exact distribution of the
+    maximum of the trials (`max_normal_cdf`, `max_normal_quantile`).
   - `sharpe_critical_value`, `sharpe_min_track_record`, `sharpe_power`: the Sharpe ratio a backtest has
     to exceed, how long a track record has to be, and the probability of detecting a true Sharpe ratio.
   - `planned_fdr`, `observed_fdr`, `fdr_critical_sharpe`: the probability that a "significant" strategy
@@ -47,21 +47,29 @@ References
   Management 8(5).
 
 The formulas were checked against the MIT-licensed `jsharpe` package (Jebel Quant Research), a Python
-port of the paper's companion code. One deliberate difference: for equicorrelated trials the mean of
+port of the paper's companion code. Two deliberate differences. For equicorrelated trials the mean of
 the maximum is scaled here by sqrt(1 - correlation), which is what the one-factor representation of
 equicorrelated normals implies (and what simulation confirms); the port scales it by (1 - correlation).
+And the deflated test reads its p-value from the exact distribution of the maximum, where the Deflated
+Sharpe Ratio of Bailey and Lopez de Prado (2014) and the port treat the maximum as a normal variable
+with the right mean and variance. The maximum of many trials is skewed to the right, so the normal
+approximation understates the upper tail: for 100 independent trials a p-value it reports as 0.010 is
+really 0.022, and a test at its 5% level rejects a true null 6.3% of the time.
 """
 
+from functools import lru_cache
 from typing import Any, Dict, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from scipy.optimize import brentq
+from scipy.optimize import brentq, minimize_scalar
 from scipy.stats import norm
 
 __all__ = [
     "sharpe_variance",
     "max_normal_moments",
+    "max_normal_cdf",
+    "max_normal_quantile",
     "sharpe_moments",
     "sharpe_psr",
     "sharpe_critical_value",
@@ -114,6 +122,72 @@ def sharpe_variance(
     return float(max(numerator, 1e-12) / t)
 
 
+def _check_trials(n_trials: float, avg_correlation: float) -> Tuple[float, float]:
+    n, c = float(n_trials), float(avg_correlation)
+    if not np.isfinite(n) or n < 1.0:
+        raise ValueError(f"n_trials must be >= 1, got {n_trials}.")
+    if not np.isfinite(c) or not (0.0 <= c <= 1.0):
+        raise ValueError(f"avg_correlation must lie in [0, 1], got {avg_correlation}.")
+    return n, c
+
+
+def _max_normal_prob(z: float, n: float, c: float, upper: bool) -> float:
+    """P[max > z] (`upper`) or P[max <= z] for `n` standard normals with common correlation `c`, inputs checked."""
+    z = float(z)
+    if n == 1.0 or c >= 1.0:
+        return float(norm.sf(z) if upper else norm.cdf(z))
+
+    def given_common(v: np.ndarray) -> np.ndarray:
+        # all n idiosyncratic parts below v: Phi(v)^n, and its complement without cancellation
+        log_p = n * norm.logcdf(v)
+        return -np.expm1(log_p) if upper else np.exp(log_p)
+
+    if c <= 0.0:
+        return float(given_common(np.asarray(z)))
+    # Z_i = sqrt(c) * U + sqrt(1 - c) * E_i. Given the common part U = u all trials stay below z when
+    # every E_i is below v = (z - sqrt(c) u) / sqrt(1 - c). As a function of u that probability changes
+    # over a width of sqrt((1 - c) / c), so for low correlations the integral is taken over u, and for
+    # high ones over v, where the density of v is the wide one (standard deviation sqrt(c / (1 - c))).
+    root_c, root_1c = float(np.sqrt(c)), float(np.sqrt(1.0 - c))
+    if c < 0.5:
+        u = np.linspace(-9.5, 9.5, 1901)
+        return float(np.sum(norm.pdf(u) * given_common((z - root_c * u) / root_1c)) * (u[1] - u[0]))
+    v_lo, v_hi = -10.0, max(8.0, float(np.sqrt(2.0 * np.log(n))) + 7.0)
+    v = np.linspace(v_lo, v_hi, 2001)
+    f = given_common(v) * (root_1c / root_c) * norm.pdf((z - root_1c * v) / root_c)
+    inner = float((f[0] + f[-1] + 4.0 * np.sum(f[1:-1:2]) + 2.0 * np.sum(f[2:-1:2])) * (v[1] - v[0]) / 3.0)   # Simpson
+    # outside the grid Phi(v)^n is 0 (below) or 1 (above): the rest is a normal tail in u
+    outer = norm.sf((z - root_1c * v_lo) / root_c) if upper else norm.cdf((z - root_1c * v_hi) / root_c)
+    return inner + float(outer)
+
+
+def max_normal_cdf(z: float, n_trials: float, avg_correlation: float = 0.0) -> float:
+    """
+    P[max <= z] for the maximum of `n_trials` standard normal variables with common pairwise correlation
+    `avg_correlation`: Phi(z)^n for independent variables, and for equicorrelated ones the integral of
+    Phi((z - sqrt(c) u) / sqrt(1 - c))^n over the common factor u. `n_trials` may be fractional.
+    """
+    n, c = _check_trials(n_trials, avg_correlation)
+    return _max_normal_prob(z, n, c, upper=False)
+
+
+@lru_cache(maxsize=512)
+def _max_normal_isf(alpha: float, n: float, c: float) -> float:
+    """z with P[max > z] = alpha (inputs checked)."""
+    if n == 1.0 or c >= 1.0:
+        return float(norm.isf(alpha))
+    lo, hi = -40.0, max(40.0, float(np.sqrt(2.0 * np.log(n))) + 40.0)
+    return float(brentq(lambda z: _max_normal_prob(z, n, c, True) - alpha, lo, hi, xtol=1e-12, rtol=1e-12))
+
+
+def max_normal_quantile(prob: float, n_trials: float, avg_correlation: float = 0.0) -> float:
+    """The value the maximum of `n_trials` equicorrelated standard normals stays below with probability `prob`."""
+    n, c = _check_trials(n_trials, avg_correlation)
+    if not (0.0 < float(prob) < 1.0):
+        raise ValueError(f"prob must lie in (0, 1), got {prob}.")
+    return _max_normal_isf(1.0 - float(prob), n, c)
+
+
 def max_normal_moments(n_trials: float, avg_correlation: float = 0.0) -> Tuple[float, float]:
     """
     Mean and variance of the maximum of `n_trials` standard normal variables with common pairwise
@@ -124,12 +198,7 @@ def max_normal_moments(n_trials: float, avg_correlation: float = 0.0) -> Tuple[f
     sqrt(c) * Z0 + sqrt(1 - c) * Z_i, so their maximum has mean sqrt(1 - c) * E[max] and variance
     c + (1 - c) * Var[max].
     """
-    n = float(n_trials)
-    c = float(avg_correlation)
-    if not np.isfinite(n) or n < 1.0:
-        raise ValueError(f"n_trials must be >= 1, got {n_trials}.")
-    if not np.isfinite(c) or not (0.0 <= c <= 1.0):
-        raise ValueError(f"avg_correlation must lie in [0, 1], got {avg_correlation}.")
+    n, c = _check_trials(n_trials, avg_correlation)
     if n == 1.0:
         return 0.0, 1.0
     upper = max(8.0, float(np.sqrt(2.0 * np.log(n))) + 7.0)
@@ -168,13 +237,14 @@ def sharpe_moments(returns: Union[pd.Series, np.ndarray]) -> Dict[str, float]:
 # ---------------------------------------------------------------------------------------------------
 # Tests of one Sharpe ratio, alone or as the best of several trials
 # ---------------------------------------------------------------------------------------------------
-def _null_location_scale(
-    benchmark: float, n_obs: float, skew: float, kurtosis: float, autocorr: float, n_trials: float, avg_correlation: float
-) -> Tuple[float, float]:
-    """Mean and standard deviation of the (best) estimated Sharpe ratio when every trial's true Sharpe is `benchmark`."""
+def _deflated_tail(
+    sharpe: float, n_obs: float, benchmark: float, skew: float, kurtosis: float, autocorr: float,
+    n_trials: float, avg_correlation: float, upper: bool,
+) -> float:
+    """P[best estimate > sharpe] (`upper`) or its complement when every trial's true Sharpe ratio is `benchmark`."""
+    n, c = _check_trials(n_trials, avg_correlation)
     sigma0 = float(np.sqrt(sharpe_variance(benchmark, n_obs, skew, kurtosis, autocorr)))
-    m_mean, m_var = max_normal_moments(n_trials, avg_correlation)
-    return float(benchmark + sigma0 * m_mean), float(sigma0 * np.sqrt(m_var))
+    return _max_normal_prob((float(sharpe) - float(benchmark)) / sigma0, n, c, upper)
 
 
 def sharpe_psr(
@@ -192,12 +262,16 @@ def sharpe_psr(
     `benchmark`", with the standard error evaluated under the null.
 
     With `n_trials` > 1 the estimate is treated as the best of that many trials whose estimates have
-    pairwise correlation `avg_correlation`: the null distribution becomes that of the maximum (mean
-    shifted up by the expected maximum, variance scaled by the variance of the maximum), which is the
-    Deflated Sharpe Ratio.
+    pairwise correlation `avg_correlation`: the null distribution becomes that of the maximum of the
+    trials' estimates (`max_normal_cdf`). This is the question the Deflated Sharpe Ratio asks, answered
+    with the exact distribution of the maximum where the original uses a normal approximation.
+
+    Pass the number of trials actually run together with their average correlation. An "effective
+    number of independent trials" with a correlation of zero reproduces the mean of the maximum and not
+    its spread, which the common factor widens, and such a test rejects too often: 12% at the 5% level
+    for 50 trials with a correlation of 0.7.
     """
-    loc, scale = _null_location_scale(benchmark, n_obs, skew, kurtosis, autocorr, n_trials, avg_correlation)
-    return float(norm.cdf((float(sharpe) - loc) / scale))
+    return _deflated_tail(sharpe, n_obs, benchmark, skew, kurtosis, autocorr, n_trials, avg_correlation, upper=False)
 
 
 def sharpe_critical_value(
@@ -210,11 +284,15 @@ def sharpe_critical_value(
     n_trials: float = 1.0,
     avg_correlation: float = 0.0,
 ) -> float:
-    """Smallest estimated per-period Sharpe ratio that rejects H0 "true Sharpe <= benchmark" at level `alpha` (one-sided)."""
+    """
+    Smallest estimated per-period Sharpe ratio that rejects H0 "true Sharpe <= benchmark" at level `alpha`
+    (one-sided); with `n_trials` > 1, as the best of that many trials (see `sharpe_psr`).
+    """
     if not (0.0 < float(alpha) < 1.0):
         raise ValueError(f"alpha must lie in (0, 1), got {alpha}.")
-    loc, scale = _null_location_scale(benchmark, n_obs, skew, kurtosis, autocorr, n_trials, avg_correlation)
-    return float(loc + norm.ppf(1.0 - float(alpha)) * scale)
+    n, c = _check_trials(n_trials, avg_correlation)
+    sigma0 = float(np.sqrt(sharpe_variance(benchmark, n_obs, skew, kurtosis, autocorr)))
+    return float(float(benchmark) + sigma0 * _max_normal_isf(float(alpha), n, c))
 
 
 def sharpe_min_track_record(
@@ -237,10 +315,10 @@ def sharpe_min_track_record(
     gap = float(sharpe) - float(benchmark)
     if not np.isfinite(gap) or gap <= 0.0:
         return float("inf")
+    n, c = _check_trials(n_trials, avg_correlation)
     unit_var = sharpe_variance(benchmark, 1.0, skew, kurtosis, autocorr)
-    m_mean, m_var = max_normal_moments(n_trials, avg_correlation)
-    # critical value at length T: benchmark + sqrt(unit_var / T) * (E[max] + z * sd[max])
-    hurdle = m_mean + norm.ppf(1.0 - float(alpha)) * np.sqrt(m_var)
+    # critical value at length T: benchmark + sqrt(unit_var / T) * (the 1 - alpha quantile of the maximum)
+    hurdle = _max_normal_isf(float(alpha), n, c)
     if hurdle <= 0.0:
         return 0.0
     return float(unit_var * (hurdle / gap) ** 2)
@@ -330,12 +408,15 @@ def fdr_critical_sharpe(
     autocorr: float = 0.0,
 ) -> Dict[str, float]:
     """
-    Critical per-period Sharpe ratio c such that P[H0 | SR_hat > c] = q, for a two-point prior
+    Smallest critical per-period Sharpe ratio c such that P[H0 | SR_hat > c] = q, for a two-point prior
     (true Sharpe is `benchmark` with probability 1 - prior_h1 and `alternative` otherwise).
 
-    Returns a dict with `critical_sharpe`, the implied test size `alpha` and `power`. The critical value
-    is NaN when no threshold reaches the requested rate (possible when the estimate is much noisier
-    under the null than under the alternative) and -inf when every threshold does.
+    Returns a dict with `critical_sharpe`, the implied test size `alpha` and `power`. The rate need not
+    fall all the way as the threshold rises: when the estimate is noisier under the null than under the
+    alternative (positive skewness with a positive alternative), very large estimates point back to the
+    null, and the rate turns up again beyond some threshold. The smallest threshold that reaches `q` is
+    returned, which is the one with the most power. The critical value is NaN when no threshold reaches
+    the requested rate and -inf when every threshold does.
     """
     p1_prior = _check_prior(prior_h1)
     if not (0.0 < float(q) < 1.0):
@@ -346,19 +427,28 @@ def fdr_critical_sharpe(
     s0 = float(np.sqrt(sharpe_variance(sr0, n_obs, skew, kurtosis, autocorr)))
     s1 = float(np.sqrt(sharpe_variance(sr1, n_obs, skew, kurtosis, autocorr)))
 
-    def gap(c: float) -> float:
+    def gap(c: Any) -> Any:
         log_a = norm.logsf((c - sr0) / s0) + np.log(1.0 - p1_prior)
         log_b = norm.logsf((c - sr1) / s1) + np.log(p1_prior)
-        return float(1.0 / (1.0 + np.exp(np.clip(log_b - log_a, -700.0, 700.0))) - float(q))
+        return 1.0 / (1.0 + np.exp(np.clip(log_b - log_a, -700.0, 700.0))) - float(q)
 
+    # The rate can fall and rise again, so the ends of the range do not bracket the first crossing:
+    # scan a grid for the first threshold at or below q and solve between it and its left neighbour.
     lo, hi = sr0 - 12.0 * max(s0, s1), sr1 + 12.0 * max(s0, s1)
-    g_lo, g_hi = gap(lo), gap(hi)
-    if g_lo < 0.0:
+    grid = np.linspace(lo, hi, 4001)
+    values = gap(grid)
+    below = np.flatnonzero(values <= 0.0)
+    if values[0] < 0.0:
         crit = float("-inf")
-    elif g_lo * g_hi > 0.0:
-        crit = float("nan")
+    elif below.size:
+        first = int(below[0])
+        crit = float(grid[first]) if values[first] == 0.0 else float(brentq(gap, grid[first - 1], grid[first], xtol=1e-12))
     else:
-        crit = float(brentq(gap, lo, hi, xtol=1e-12))
+        # no grid point reaches the rate: look between the neighbours of the lowest one
+        i = int(np.argmin(values))
+        left, right = float(grid[max(i - 1, 0)]), float(grid[min(i + 1, grid.size - 1)])
+        best = minimize_scalar(gap, bounds=(left, right), method="bounded", options={"xatol": 1e-12})
+        crit = float(brentq(gap, left, float(best.x), xtol=1e-12)) if float(best.fun) <= 0.0 else float("nan")
     if np.isfinite(crit):
         alpha = float(norm.sf((crit - sr0) / s0))
         power = float(norm.sf((crit - sr1) / s1))
@@ -392,8 +482,8 @@ def sharpe_inference(
         and the false discovery rates.
     prior_h1 : share of tried strategies believed to be true, in (0, 1). Needed for the false discovery rates.
     alpha : one-sided test size.
-    n_trials, avg_correlation : number of (effective) trials the series was selected from and the
-        average correlation between them; see `sharpe_psr`.
+    n_trials, avg_correlation : number of trials the series was selected from and the average
+        correlation between their returns; see `sharpe_psr`.
     ann_factor : periods per year.
     autocorr : "estimate" (sample first-order autocorrelation) or a number (0.0 to ignore serial correlation).
 
@@ -427,7 +517,7 @@ def sharpe_inference(
         "psr": sharpe_psr(sr, t, sr0, g3, g4, rho),
     }
     out["dsr"] = sharpe_psr(sr, t, sr0, g3, g4, rho, n_trials, avg_correlation)
-    out["p_value"] = 1.0 - out["dsr"]
+    out["p_value"] = _deflated_tail(sr, t, sr0, g3, g4, rho, n_trials, avg_correlation, upper=True)
     out["critical_sharpe"] = sharpe_critical_value(t, sr0, alpha, g3, g4, rho, n_trials, avg_correlation) * ann
     out["min_track_record"] = sharpe_min_track_record(sr, sr0, alpha, g3, g4, rho, n_trials, avg_correlation)
     if alternative_sr is not None:
@@ -443,8 +533,9 @@ def sharpe_inference_table(returns_matrix: pd.DataFrame, **kwargs: Any) -> pd.Da
     """
     `sharpe_inference` for every column of a wide DataFrame of return series (one row per column).
     Columns with fewer than 4 observations or no variance give a row of NaN. Keyword arguments are
-    passed to `sharpe_inference`; pass `n_trials` (for example the effective number of trials of the
-    matrix) to deflate every row for the selection among the columns.
+    passed to `sharpe_inference`; pass `n_trials` (the number of columns) and `avg_correlation` (their
+    average pairwise correlation, floored at zero) to deflate every row for the selection among the
+    columns, as `TrialRegistry.sharpe_inference` does.
     """
     if not isinstance(returns_matrix, pd.DataFrame) or returns_matrix.shape[1] < 1:
         raise ValueError("returns_matrix must be a wide DataFrame with one column per series.")

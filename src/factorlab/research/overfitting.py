@@ -955,22 +955,26 @@ class TrialRegistry:
             return romano_wolf_stepdown(inner, ann_factor=self.ann_factor, **kwargs)
         return romano_wolf_stepdown(outer, ann_factor=self.ann_factor, allow_missing=True, **kwargs)
 
-    def sharpe_inference(self, deflate: bool = True, method: str = "mc", **kwargs: Any) -> pd.DataFrame:
+    def sharpe_inference(self, deflate: bool = True, **kwargs: Any) -> pd.DataFrame:
         """
         Sharpe ratio report of every trial allowing for skewness, fat tails and serial correlation
         (standard error, PSR, critical Sharpe ratio, minimum track record, and with `alternative_sr` and
-        `prior_h1` the power and false discovery rates). See `factorlab.research.sharpe_inference`.
+        `prior_h1` the power and false discovery rates). See `factorlab.research.sharpe_statistics`.
 
-        With `deflate` (default) the `dsr`, `p_value` and `critical_sharpe` columns treat each trial as the
-        best of the registry's effective number of independent trials (`effective_n_trials(method=...)`),
-        unless `n_trials` is passed.
+        With `deflate` (default) the `dsr`, `p_value`, `critical_sharpe` and `min_track_record` columns
+        treat each trial as the best of all the trials logged, with the average pairwise correlation of
+        their returns (floored at zero), unless `n_trials` or `avg_correlation` is passed. The count is
+        the number of trials and not an effective number of independent ones: correlated trials have a
+        lower expected maximum but a wider one, and a test that only lowers the count rejects too often.
         """
-        from factorlab.research.sharpe_inference import sharpe_inference_table
+        from factorlab.research.sharpe_statistics import sharpe_inference_table
 
         self._require(1)
         mat = self.returns_matrix()
-        if deflate and "n_trials" not in kwargs and mat.shape[1] > 1:
-            kwargs["n_trials"] = max(float(effective_n_trials(mat, method=method)["n_effective"]), 1.0)
+        if deflate and "n_trials" not in kwargs and "avg_correlation" not in kwargs and mat.shape[1] > 1:
+            avg_rho = float(effective_n_trials(mat, method="raw")["avg_correlation"])
+            kwargs["n_trials"] = float(mat.shape[1])
+            kwargs["avg_correlation"] = float(np.clip(avg_rho, 0.0, 1.0)) if np.isfinite(avg_rho) else 0.0
         return sharpe_inference_table(mat, ann_factor=self.ann_factor, **kwargs)
 
     def shrunk_sharpe(self, **kwargs: Any) -> pd.DataFrame:

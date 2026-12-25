@@ -376,7 +376,8 @@ class EPOSelection(NamedTuple):
 
 
 def _sample_covariance(window: pd.DataFrame) -> np.ndarray:
-    return np.cov(window.to_numpy(dtype=float), rowvar=False, ddof=1)
+    # np.cov of one column is a number, not a 1 x 1 matrix
+    return np.atleast_2d(np.cov(window.to_numpy(dtype=float), rowvar=False, ddof=1))
 
 
 def select_epo_shrinkage(
@@ -456,10 +457,12 @@ def select_epo_shrinkage(
     -----
     Assets without a finite signal at ``t``, with a missing return in the covariance window (``cov_fn``
     only) or with a zero variance are left out of the position of ``t``. A date whose covariance has
-    missing values gets no position. A position whose next return is missing for a held asset has an
-    unknown return (NaN), which the Sharpe ratios skip.
-    Ties go to the smaller ``w``. Every grid value is a trial: log all columns of ``grid_returns``,
-    and the selected series, when computing deflated Sharpe ratios.
+    missing values gets no position. With ``risk_aversion="anchor"`` a date on which the anchor has
+    no risk among the assets that can be held (none of its assets has a signal, say) gets no
+    position either, and one warning after the run gives the number of such dates. A position whose
+    next return is missing for a held asset has an unknown return (NaN), which the Sharpe ratios skip.
+    Ties (Sharpe ratios equal within rounding) go to the smaller ``w``, whatever the order of the grid. Every grid value is a trial: log
+    all columns of ``grid_returns``, and the selected series, when computing deflated Sharpe ratios.
     """
     if not isinstance(signals, pd.DataFrame) or not isinstance(returns, pd.DataFrame):
         raise TypeError("signals and returns must be DataFrames of dates x assets.")
@@ -518,6 +521,8 @@ def select_epo_shrinkage(
     min_cov_periods = int(min_cov_periods)
     if min_cov_periods < 2:
         raise ValueError(f"min_cov_periods must be at least 2, got {min_cov_periods}.")
+    grid_array = np.asarray(grid_values, dtype=float)
+    no_anchor_risk = 0
     anchor_series = anchor if isinstance(anchor, pd.Series) else None
     if anchor is not None and not isinstance(anchor, (str, pd.Series)):
         anchor_series = pd.Series(_check_vector(anchor, None, n_assets, "anchor"), index=columns)
@@ -567,7 +572,10 @@ def select_epo_shrinkage(
             variance = (total_sq - count * mean * mean) / (count - 1.0)
             sharpe = np.where((count >= min_periods) & (variance > 0.0), mean / np.sqrt(variance), np.nan)
         if np.isfinite(sharpe).any():
-            choice = int(np.nanargmax(sharpe))
+            best = float(np.nanmax(sharpe))
+            with np.errstate(invalid="ignore"):                # equal within rounding is a tie: the smaller shrinkage
+                tied = np.flatnonzero(sharpe >= best - 1e-12 * abs(best))
+            choice = int(tied[np.argmin(grid_array[tied])])
         elif initial_shrinkage is not None:
             choice = grid_values.index(initial_shrinkage)
         if choice >= 0:
@@ -622,6 +630,9 @@ def select_epo_shrinkage(
         anchor_now: Any = anchor
         if anchor_series is not None:
             anchor_now = anchor_series.reindex(live_cols).fillna(0.0).to_numpy(dtype=float)
+            if risk_aversion == "anchor" and float(anchor_now @ cov_now @ anchor_now) <= 0.0:
+                no_anchor_risk += 1                     # nothing to match the risk of: no position
+                continue
         block = np.zeros((n_grid, n_assets))
         for g, w in enumerate(grid_values):
             x = np.asarray(epo_weights(sig[i, live], cov_now, w, risk_aversion=risk_aversion, anchor=anchor_now))
@@ -634,6 +645,12 @@ def select_epo_shrinkage(
         if choice >= 0:
             held[i] = block[choice]
 
+    if no_anchor_risk:
+        warn(
+            f"select_epo_shrinkage: on {no_anchor_risk} date(s) the anchor had no risk among the assets with a "
+            "signal and a covariance, so risk_aversion='anchor' had nothing to match; those dates have no position.",
+            RuntimeWarning, stacklevel=2,
+        )
     return EPOSelection(
         shrinkage=pd.Series(chosen, index=dates, name="shrinkage"),
         returns=pd.Series(selected, index=dates, name="epo_selected"),
