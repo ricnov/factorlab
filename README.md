@@ -1427,7 +1427,7 @@ Run of 23 December 2026 on the whole 132-factor catalogue with the 8 combination
 | positive, not significant | 44 |
 | net return at or below zero | 94 |
 
-The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 1.0% a year net (Sharpe ratio 0.08); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.6% and 3.5% a year (ranks 104 and 103 of 140), next to the ridge regression they extend (-2.6%); boosted trees fall from a Sharpe ratio of 0.26 on 59 factors to 0.11 on 132. The tables are in `docs/equity_factor_zoo.md`, section 4.
+The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.7% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.8% a year (ranks 103 and 108 of 140), below the ridge regression they extend (-1.7%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.22 on 132. These figures are those of the repeat of 25 December, made after `trend_factor` was redefined; the verdict counts are the same in both runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
 
 ### 7.7 Finer Industries & Country Factors on Simulated Markets
 
