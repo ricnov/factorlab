@@ -73,16 +73,17 @@ flowchart LR
 git clone https://github.com/ricnov/factorlab.git
 cd factorlab
 pip install -e .
+pip install -e ".[openap]"   # optional: adds pyarrow, needed only to read the Open Source Asset Pricing files
 ```
 
 ### Development & Testing Environment (with `uv` or `pip`)
 
 ```bash
 # Using uv (recommended)
-uv pip install --system -e . pytest
+uv pip install --system -e ".[openap]" pytest
 
 # Or using standard pip
-pip install -e . pytest jupyter
+pip install -e ".[openap]" pytest jupyter
 ```
 
 ### Core Dependencies (`pyproject.toml`)
@@ -91,7 +92,7 @@ pip install -e . pytest jupyter
 - **Convex & Conic Optimization:** `cvxpy >= 1.4.3`, `clarabel >= 0.9.0`, `cvxopt >= 1.3.2`
 - **Machine Learning:** `scikit-learn >= 1.4.1`, `xgboost == 2.0.3`, `joblib >= 1.2.0`
 - **Live Market Data & Visualization:** `yfinance >= 0.2.40`, `matplotlib >= 3.6.0`, `seaborn >= 0.12.1`, `plotly >= 5.11.0`, `pillow >= 9.0.0`
-- **Optional:** `lxml` (only to read the Wikipedia S&P 500 tables in `fetch_sp500_universe`)
+- **Optional:** `lxml` (only to read the Wikipedia S&P 500 tables in `fetch_sp500_universe`); `pyarrow >= 14` (extra `openap`, only to read the Parquet files of `OpenAssetPricingClient`)
 
 ---
 
@@ -371,7 +372,7 @@ model = FactorRiskModel(**chosen, weight_col="mkt_cap").fit(risk_panel)
 
 - **Budget.** One free regression parameter per three stocks (`names_per_factor`). The stocks are those a day's regression can use, the median of the last year: a return, membership of `universe_col` and, when capitalizations are known for at least half of them, a capitalization. The market comes first.
 - **Groups.** An industry or a country with five stocks (`min_group_names`) is a factor and the others are pooled, point in time (`fold_thin_groups`). A column in which a single label is left gives no factor, because it would repeat the market, and when the labels need more parameters than there is room for, countries go before industries.
-- **Styles.** What is left goes to the style characteristics in the order of `STYLE_PRIORITY`: how often the return of each was significant on S&P 500 stocks from 2016 to 2026 with all fifteen in the model. A style has to be known for four stocks in five on the dates that are checked (by default the middle of the history and the latest date), and its values a month apart have to correlate at least 0.80 across stocks (`style_stability`; the Barra USE4 notes call a factor below 0.80 too unstable to use). The second rule leaves out the 21-day reversal, whose exposures turn over within the month.
+- **Styles.** What is left goes to the style characteristics in the order of `STYLE_PRIORITY`: how often the return of each was significant on S&P 500 stocks from 2016 to 2026 with all of them in the model. A style has to be known for four stocks in five on the dates that are checked (by default the middle of the history and the latest date), and its values a month apart have to correlate at least 0.80 across stocks (`style_stability`; the Barra USE4 notes call a factor below 0.80 too unstable to use). The second rule leaves out the 21-day reversal, whose exposures turn over within the month.
 - **What comes out.** 20 stocks carry the market and five styles, 50 stocks sixteen parameters, and the S&P 500 everything it is offered but the reversal. `min_assets` is 2.5 stocks per parameter. Fewer than six stocks leave room for the market alone; the caller decides whether that is a model worth fitting.
 - **What it returns.** A `FactorStructure`: the styles, the pooled labels by date, the counts behind the budget, the coverage and stability of every characteristic, and `left_out`, one sentence for every group and characteristic that is not a factor. `use_styles` takes a list of styles as given and `check_dates` and `stability_until` let a backtest choose with the data it had at the time.
 
@@ -597,7 +598,7 @@ earlier = FactorRiskModel(**settings, specific_structural=False).fit(panel)   # 
 
 #### Style Characteristics (`style_characteristics`, `exposure_diagnostics`)
 
-`factorlab.risk.characteristics.style_characteristics(panel)` computes the raw characteristics a fundamental risk model is given, from a `(date, ticker)` panel of the free data layer. Each value uses data up to its own date only; `FactorRiskModel` standardizes and lags them. The first thirteen styles are the twelve of the Barra US equity model (**Menchero, Orr & Wang 2011**) plus short-term reversal, as far as free data go: there is no analyst forecast. The last two, long-term reversal and profitability, are carried by later commercial models. Each definition was chosen on the S&P 500 panel of section 7.5.
+`factorlab.risk.characteristics.style_characteristics(panel)` computes the raw characteristics a fundamental risk model is given, from a `(date, ticker)` panel of the free data layer. Each value uses data up to its own date only; `FactorRiskModel` standardizes and lags them. The first thirteen styles are the twelve of the Barra US equity model (**Menchero, Orr & Wang 2011**) plus short-term reversal, as far as free data go: there is no analyst forecast. Long-term reversal and profitability are carried by later commercial models, and so are the last three, read from the cash-flow statement, from five years of accounts and from the growth of the balance sheet and of the share count (the "earnings quality", "earnings variability" and "investment quality" of the Barra models after USE4). Each definition was chosen on the S&P 500 panel of section 7.5.
 
 | Style | Definition | Panel columns |
 | :--- | :--- | :--- |
@@ -616,14 +617,17 @@ earlier = FactorRiskModel(**settings, specific_structural=False).fit(panel)   # 
 | `dividend_yield` | cash dividends per share of the last 252 bars over the price | `dividends`, `close_unadj`, `split_factor` |
 | `long_term_reversal` | log return from 1,260 to 252 bars ago: five years without the last one | `close` |
 | `profitability` | trailing net income over total assets, and trailing sales over total assets, each standardized, then averaged | `total_assets`, `net_income`, `revenue` (one of the two is enough) |
+| `earnings_quality` | the part of trailing earnings that came in as cash: operating cash flow less net income, over total assets (the accruals of **Sloan 1996** with the sign turned) | `operating_cash_flow`, `net_income`, `total_assets` |
+| `earnings_variability` | standard deviation of trailing sales, of trailing net income and of the trailing operating cash flow over five annual points, each over its mean absolute level, standardized, then averaged | `revenue`, `net_income`, `operating_cash_flow` (one is enough) |
+| `investment_quality` | minus the log growth of total assets over a year (**Cooper, Gulen & Schill 2008**) and minus the log growth of the share count (**Pontiff & Woodgate 2008**), each standardized, then averaged: a company that expands its balance sheet or issues shares scores low | `total_assets`; `mkt_cap`, `close_unadj`, `split_factor` for the share count |
 
-Without `styles`, every style whose columns the panel has is returned (`CORE_STYLES` names the first eight, the set before the seven new ones). `descriptors=True` adds the raw descriptors of the three composites (`market_leverage`, `book_leverage`, `sales_growth`, `earnings_growth`, `return_on_assets`, `asset_turnover`) and `descriptor_weights` changes their weights; a stock that lacks one descriptor gets the other. A style needs history before it has a value (with the default `min_coverage` of one half): about half a year of prices for beta and momentum, two years of accounts for growth, three years of prices for long-term reversal. Until then the model gives the stock the neutral exposure, and it phases a factor in when its first values arrive.
+Without `styles`, every style whose columns the panel has is returned (`CORE_STYLES` names the first eight, the set before the ten later ones). `descriptors=True` adds the raw descriptors of the five composites (`market_leverage`, `book_leverage`, `sales_growth`, `earnings_growth`, `return_on_assets`, `asset_turnover`, `variability_of_sales`, `variability_of_earnings`, `variability_of_cash_flow`, `asset_growth`, `net_issuance`) and `descriptor_weights` changes their weights; a stock that lacks one descriptor gets the others. The share count is the capitalization over the price on today's split basis, so a split is not read as an issue. A style needs history before it has a value (with the default `min_coverage` of one half): about half a year of prices for beta and momentum, two years of accounts for growth, three years of prices for long-term reversal. Until then the model gives the stock the neutral exposure, and it phases a factor in when its first values arrive.
 
 ```python
 from factorlab.risk import FactorRiskModel
 from factorlab.risk.characteristics import CORE_STYLES, style_characteristics
 
-styles = style_characteristics(panel, universe_col="in_universe")           # up to 15 columns
+styles = style_characteristics(panel, universe_col="in_universe")           # up to 18 columns
 panel = panel.join(styles)
 model = FactorRiskModel(style_factors=list(styles.columns), industry_col="industry",
                         weight_col="mkt_cap", universe_col="in_universe").fit(panel)
@@ -662,7 +666,7 @@ diag[["coverage", "stability", "stability_min", "vif", "vif_max"]]
 diag.attrs["stability"]                                      # dates x styles
 ```
 
-What the seven new styles change on real prices: the S&P 500 panel of section 7.5, one-day forecasts on 2,752 days from 2016 to December 2026, each model with three years of history at the start. A "tilt" is the fifth of the index with the highest value of a characteristic, equally weighted, less the fifth with the lowest, rebalanced monthly: the bet a portfolio with a style exposure makes. A bias statistic of 1.00 is calibrated, above 1 the risk was under-predicted. The first four columns come from the model with 12 sectors and all fifteen styles.
+What the seven styles added after the core eight change on real prices (the three read from the accounts in December 2026 are measured in the next section): the S&P 500 panel of section 7.5, one-day forecasts on 2,752 days from 2016 to December 2026, each model with three years of history at the start. A "tilt" is the fifth of the index with the highest value of a characteristic, equally weighted, less the fifth with the lowest, rebalanced monthly: the bet a portfolio with a style exposure makes. A bias statistic of 1.00 is calibrated, above 1 the risk was under-predicted. The first four columns come from the model with 12 sectors and all fifteen styles.
 
 | Style | Days with \|t\| above 2 | Factor volatility | Stability, mean (lowest month) | VIF, mean (highest) | Tilt bias, 12 sectors: 8 styles | 15 styles | 49 industries folded: 8 styles | 15 styles |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -696,6 +700,71 @@ What the seven new styles change on real prices: the S&P 500 panel of section 7.
 - **Collinearity.** No style has a mean VIF above 4. The three highest are `liquidity` (3.7), `residual_volatility` (3.3) and `beta` (3.1), which describe the same volatile, heavily traded stocks; liquidity exceeded 5 in 5 of 132 months, beta in 2 and residual volatility in 1. Of the new styles `profitability` is the highest (2.9; it shares its numerator with earnings yield), the others stay at or below 2.3 with 12 sectors.
 
 These figures come from one index of large companies and one eleven-year period, and each definition was chosen on that same panel: the comparison with and without a factor is out of sample in time, the choice between definitions is not. The filings data cover 97.6% of the stocks for growth and 99% for leverage and profitability, so on a universe with thinner fundamentals check `coverage` first.
+
+#### Factors a Model Lacks: the Tilt Test, Account Styles, Macro Sensitivities & the Placebo (`tilt_portfolios`, `macro_sensitivities`, `macro_shocks`)
+
+**The test.** A characteristic belongs in a risk model when stocks that share it move together more than the model knows. Random portfolios average over every direction and hide that; the portfolio long the fifth of the stocks with the highest values and short the lowest fifth is exposed to nothing else as much. `tilt_portfolios(characteristic)` builds it, rebuilt every `step` bars, and the scorecard holds each row until the next. Scored under the model without the characteristic and under the model with it, on the same days (`compare_risk_models(baseline=...)`), it answers two questions: is risk missed, and does the factor bring it back.
+
+```python
+from factorlab.risk import FactorRiskModel, compare_risk_models, tilt_portfolios
+
+tilt = tilt_portfolios(panel["earnings_quality"], universe=eligible, start="2015-12-31")     # weights, monthly
+models = {"before": FactorRiskModel(style_factors=styles, **settings).fit(panel),
+          "with":   FactorRiskModel(style_factors=styles + ["earnings_quality"], **settings).fit(panel)}
+card = compare_risk_models(models, returns, baseline="before", start="2015-12-31", universe=eligible, caps=caps,
+                           portfolios={"tilt": tilt}, by_date=True)
+card.loc[(slice(None), "tilt"), ["bias", "qlike_diff", "qlike_t"]]     # 1.12 before, 1.04 with, t -2.3
+```
+
+**Macro sensitivities.** `macro_sensitivities(panel, shocks)` adds a different kind of style: for each series, the slope of a stock's return on the shock of the series over the last 252 bars, with the market's return held in the regression, so that the characteristic is what the stock does on a day rates rise that the market does not do. Returns and shocks are summed over five bars first, because the series of different markets are not read at the same hour (the dollar index is a noon rate, Treasury yields a mid-afternoon one). `macro_shocks(levels, calendar)` turns levels into shocks on the dates of the panel: a yield's change, a price's log return, a series quoted on another calendar carried for five bars at most, and no shock after the last quote of a series (the oil price comes a week late). `FredClient().macro_levels()` reads the three series used below (ten-year Treasury yield, West Texas Intermediate, the broad dollar index) and `EcbClient().macro_levels()` the euro area's (ten-year AAA yield, dollars per euro); section 5.13 has the key FRED's API takes.
+
+```python
+from factorlab.data.sources import FredClient
+from factorlab.risk.characteristics import macro_sensitivities, macro_shocks
+
+dates = panel.index.get_level_values(0).unique()
+shocks = macro_shocks(FredClient().macro_levels(start=dates[0]), dates)                 # rate, oil, dollar
+panel = panel.join(macro_sensitivities(panel, shocks, universe_col="in_universe"))    # rate_sensitivity, ...
+model = FactorRiskModel(style_factors=styles + ["rate_sensitivity", "oil_sensitivity", "dollar_sensitivity"],
+                        **settings).fit(panel)
+```
+
+**The placebo.** A sensitivity is estimated from past returns, and any sort on past co-movement gathers stocks that move together for a reason the model lacks. Sensitivities to series of random numbers, built the same way, show it: on the S&P 500 their tilts carry a quarter to a third more risk than the model predicts (bias 1.25 to 1.32 over the series tried, random numbers and macro series shifted in time), and as styles they are significant on 21% to 26% of the days, where a factor without effect should be on 5%. The fifteen-style model leaves common structure in its residuals, and whatever is estimated from returns finds some of it. So a sensitivity has to be judged against the placebo, not against zero: pass random numbers as `shocks`. On a simulated market that the model describes fully the placebo tilt reads 0.94 to 1.12 over 20 seeds; with one macro series moving the stocks it reads 1.05 to 1.36, the tilt on the true sensitivity 2.3 to 2.6, and both come back to 0.92 to 1.05 once the true sensitivity is a style (`tests/test_macro_sensitivities.py`; `simulate_factor_panel(n_macro=...)` simulates such series).
+
+**On real prices.** The S&P 500 panel of section 7.5, one-day forecasts on 2,752 days from 2016 to December 2026, the library's defaults (the market factor's GARCH forecast among them, which is why the minimum-variance figures differ from the table above, measured before that default). The model before has the fifteen styles of the previous section. "With it" is the model that adds the candidate's group: the three account styles, the three sensitivities, or the three placebo sensitivities. The t-statistic compares the QLIKE of the tilt under the two models day by day (negative: better with it). Section 7 of `examples/factor_risk_model_real_prices.py` (`--new-factors`) prints these tables.
+
+| Candidate | Tilt bias, 12 sectors: before | with it (t) | 49 industries folded: before | with it (t) | Days with \|t\| above 2 (first half, second half) | Factor volatility | Stability | VIF | Coverage |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `earnings_quality` | 1.12 | 1.04 (-2.3) | 1.10 | 1.04 (-2.0) | 20% (14%, 26%) | 2.0% | 0.95 | 1.7 | 98.9% |
+| `earnings_variability` | 1.12 | 1.06 (-3.5) | 1.12 | 1.06 (-3.1) | 17% (14%, 21%) | 2.3% | 0.99 | 2.4 | 97.6% |
+| `investment_quality` | 1.25 | 1.14 (-6.6) | 1.26 | 1.16 (-6.6) | 14% (13%, 16%) | 1.6% | 0.95 | 1.5 | 99.3% |
+| `rate_sensitivity` | 1.37 | 1.04 (-6.7) | 1.33 | 1.04 (-5.8) | 35% (35%, 34%) | 4.2% | 0.96 | 4.0 | 99.7% |
+| `oil_sensitivity` | 1.36 | 1.03 (-4.6) | 1.33 | 1.02 (-4.6) | 28% (24%, 32%) | 3.6% | 0.95 | 3.1 | 99.7% |
+| `dollar_sensitivity` | 1.35 | 1.05 (-6.8) | 1.30 | 1.04 (-6.1) | 28% (26%, 30%) | 3.2% | 0.94 | 2.7 | 99.7% |
+| placebo, three series | 1.29 to 1.32 | 1.11 to 1.13 (-5.5 to -6.6) | 1.25 to 1.28 | 1.11 to 1.13 (-5.5 to -6.0) | 23% to 26% | 2.1% to 2.3% | 0.91 | 1.5 to 1.6 | 99.7% |
+
+| Model, 12 sectors | Style factors | Random long-short bias (QLIKE t) | Optimized on random alphas | Least risky eigenfactors | Min-variance bias | Realised volatility | Its variance against the model before (t) | Mahalanobis |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| before | 15 | 1.06 | 1.02 | 1.11 | 1.01 | 11.83% | | 1.086 |
+| + account styles | 18 | 1.06 (-1.8) | 1.02 | 1.11 | 1.01 | 11.83% | -0.0% (-0.1) | 1.082 |
+| + macro sensitivities | 18 | 1.06 (-6.1) | 1.02 | 1.13 | 1.02 | 11.47% | -6.0% (-2.1) | 1.083 |
+| + both | 21 | 1.05 (-6.5) | 1.02 | 1.12 | 1.01 | 11.49% | -5.7% (-2.1) | 1.080 |
+| + placebo, 11 draws of three series | 18 | 1.06 (-0.4 to +2.7) | 1.02 | 1.11 to 1.12 | 1.01 to 1.02 | 11.59% to 11.87% | -4.1% to +0.6%, mean -1.9% (-1.5 to +0.2) | 1.083 to 1.084 |
+| **49 industries folded at 10** | | | | | | | | |
+| before | 15 | 1.06 | 1.01 | 1.12 | 1.03 | 11.56% | | 1.079 |
+| + account styles | 18 | 1.06 (-0.8) | 1.01 | 1.12 | 1.03 | 11.55% | -0.1% (-0.1) | 1.075 |
+| + macro sensitivities | 18 | 1.05 (-5.6) | 1.01 | 1.13 | 1.04 | 11.34% | -3.8% (-1.6) | 1.076 |
+| + both | 21 | 1.05 (-5.7) | 1.01 | 1.13 | 1.03 | 11.34% | -3.7% (-1.8) | 1.072 |
+| + placebo, one draw | 18 | 1.06 (+0.5) | 1.01 | 1.12 | 1.04 | 11.43% | -2.1% (-1.3) | 1.076 |
+
+- **The account styles repair their own tilts and change nothing else.** The risk of a portfolio sorted on asset growth and share issuance was under-predicted by 25%, on accruals and on the variability of earnings by 12%; with the three styles the figures are 14%, 4% and 6%, each a significant gain. They are weaker factors than the earlier ones (significant on 14% to 20% of the days, the earlier styles on 15% to 62%), more present since mid-2021 than before, and neither random nor optimized nor minimum-variance portfolios move. They take from `growth`, which they overlap with (significant on 24% of the days before, 18% with them). They are in the default set of `style_characteristics`; the end-to-end example puts them last in its order of priority, so a small universe does not get them.
+- **Rates, oil and the dollar carry risk the model lacked, beyond what the placebo shows.** Their tilts were under-predicted by 35% to 37% and come back to within 5%. Three things separate them from the placebo. As styles they take part of the placebo tilts' excess (1.29 to 1.32 becomes 1.18 to 1.22, t -5.4 to -6.8), and the placebo styles take nothing of theirs (1.34 to 1.39). They improve the forecasts of 100 random long-short portfolios (t -6.1 with 12 sectors, -5.6 with finer industries), which no placebo does (t -0.4 to +2.7 over the 11 draws of the run, and a placebo model forecasts the tilts on the account styles slightly worse, t +1.8 to +3.5). And their factor returns are larger (3.2% to 4.2% a year against 2.1% to 2.3%) and significant more often (28% to 35% of the days against 23% to 26%), in both halves of the test. They overlap with what was there: next to them `beta` is significant on 56% of the days instead of 62%, `leverage` on 27% instead of 32% and `book_to_price` on 21% instead of 25%, and the rate sensitivity has the highest variance inflation factor of the model (4.0).
+- **The minimum-variance portfolio gains more than with any placebo, by a margin eleven years do not settle.** With the sensitivities it realised 6.0% less variance with 12 sectors (t -2.1; 9.2% less to mid-2021, 1.5% less since) and 3.8% less with finer industries (t -1.6). Placebo sensitivities gain too, because estimated exposures of any kind absorb a little of the hidden structure: over the 11 draws of the run a placebo trio changes that variance by -4.1% to +0.6% (mean -1.9%), and over ten more draws with other random numbers by -4.5% to +2.0%. None of the 21 reaches the 6.0% of the macro series, which would happen one time in 22 if the macro series were a placebo themselves; four come within two points of it, and with finer industries the one placebo draw scored there gave -2.1% against -3.8%. Portfolios optimized on random alphas keep their bias, and the least risky eigenfactors are under-predicted by two points more (1.13 against 1.11; 1.11 to 1.12 with a placebo), as with every factor added so far.
+- **Why three series, a year and a week.** The breakeven inflation rate, the slope of the yield curve and the real yield were each significant as often as the three kept (34% to 37% of the days) but say what the ten-year yield says: with inflation the variance inflation factor of the rate sensitivity goes from 4.0 to 6.1 and the minimum-variance portfolio does not move (11.49%); next to the slope of the yield curve it reaches 22. The credit spread (Baa less ten-year, 27% of the days, tilt 1.32) and the VIX (29%, 1.28) are at the level of the placebo. Estimated on daily returns the three give 11.55% for the minimum-variance portfolio instead of 11.47%, on windows of 126 or 504 bars 11.51%, on monthly returns 11.68%: no setting is clearly better than a year of weekly returns, which was the choice made before looking.
+- **What was tested and left out.** Balance-sheet accruals (the filings give them for 85% of the stocks, and a composite with the cash-flow measure was significant on 16% to 17% of the days against 20% for the cash-flow measure alone); five-year trends of assets, issuance and capital expenditure in place of the one-year changes (the tilt on the one-year measures is the one the model missed, 1.25 against 1.15, and capital expenditure is filed by five companies in six); return seasonality (**Heston & Sadka 2008**: significant on 24% of the days, but the exposure of one month says nothing about the next, stability -0.02); skewness (its tilt was already predicted, 1.08) and the highest daily return of the month (**Bali, Cakici & Whitelaw 2011**: stability 0.49, VIF 4.1); downside beta (**Ang, Chen & Xing 2006**) and coskewness (**Harvey & Siddique 2000**), both at the level of the placebo (tilts 1.27 and 1.25, significant on 26% and 22% of the days).
+- **Statistical factors are the general remedy, and here the weaker one.** The placebo says the residuals hold common structure. Principal components of the standardized specific returns (252 days, half-life 126, eigenvalues shrunk by the spiked-model formula, the approach of **Hentschel 2025**) confirm it, the largest eigenvalue being 24 against a noise edge of 7. Ten such factors added to the covariance moved the placebo tilt from 1.28 to 1.22 only, left the minimum-variance portfolio where it was (11.83%) and worsened the portfolios optimized on random alphas (bias 1.015 to 1.034; 1.095 without shrinkage). They are not in the library; factors fitted by expectation-maximization, as **Tzikas et al. 2026** add them to a commercial model, and the mosaic permutation test of **Spector et al. 2024** as the test of whether anything is left, are the leads.
+
+These figures have the limits of the previous section: one index of large companies, one period, and candidates chosen on the panel that scores them. The placebo is the control for the sensitivities. The account styles were not picked here (commercial models carry all three), but their definitions were: the cash-flow measure of accruals over a composite, one-year changes over five-year trends. There is no real-price evidence for Europe yet, and the sensitivities are not wired into the daily examples: they need a macro series fetched every day, and a stock needs half a year of returns before it has one.
 
 ---
 
@@ -932,8 +1001,8 @@ Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything he
 | `EdgarClient.filer_universe` | SEC EDGAR `full-index` | Point-in-time universe of every company filing 10-K/10-Q reports, **including those that later failed, were acquired or deregistered**. |
 | `fetch_sp500_universe` | Wikipedia | S&P 500 membership through time, removed companies put back. |
 | `KenFrenchLibrary` | Ken French data library | Fama-French 3/5 factors, momentum, reversal, industry portfolios and industry definitions. CRSP-based, so free of survivorship bias: the natural benchmark. |
-| `FredClient` | FRED | Treasury yields and a per-period risk-free rate. |
-| `EcbClient` | ECB Data Portal (no key) | The euro short-term rate as the euro risk-free rate, published-next-morning lag applied, EONIA minus 8.5 basis points before October 2019, negative values kept; any other series of the portal. |
+| `FredClient` | FRED (CSV endpoint without a key, or the API with a free `FRED_API_KEY`, which is the host that answers from a cloud machine) | Treasury yields and a per-period risk-free rate; `macro_levels()` reads the ten-year yield, the oil price and the broad dollar index (`US_MACRO_SERIES`) for the macro sensitivities of section 5.7. The key is sent as a query parameter only and is kept out of cache file names and error messages. |
+| `EcbClient` | ECB Data Portal (no key) | The euro short-term rate as the euro risk-free rate, published-next-morning lag applied, EONIA minus 8.5 basis points before October 2019, negative values kept; any other series of the portal; `macro_levels()` reads the ten-year AAA euro-area yield and the dollars a euro buys (`EURO_MACRO_SERIES`). |
 | `EquityMarket`, `US_LARGE_CAP`, `US_SECTOR_LEADERS_50`, `EUROZONE_LARGE_CAP` (`factorlab.data`) | Library | What a pipeline needs to know about one market (`"us"`, `"us_50"`, `"eurozone"`): stocks with sector and country, benchmark fund, style funds, risk-free source, reporting lags, currencies, trading-calendar rule, purchase taxes. |
 | `fetch_yahoo_pit_fundamentals` | Yahoo Finance statements + FX | 35 balance-sheet, income-statement, and cash-flow concepts plus earnings dates, with EU/US publication lags, 4-quarter and 2-period semi-annual IFRS TTM aggregation, positive cash-outflow normalization, split-aligned share counts, and IAS 21 FX translation into the share-price currency. |
 | `fetch_yfinance_prices` | Yahoo Finance | Daily OHLCV, dividends, splits and a `split_factor` that recovers the traded price. **Survivors only.** |
@@ -976,7 +1045,7 @@ book_to_market = investable["book_equity"] / investable["mkt_cap"]
 - The SEC's ticker list covers currently listed companies only, so dead companies are identified by CIK.
 - SIC codes are the codes on file today, not a history. XBRL fundamentals start in 2009-2011.
 - The Wikipedia change log is reliable from about 2000 and uses the tickers of the time.
-- FRED's CSV endpoint serves the latest vintage: fine for market rates, not for revised macro series.
+- FRED serves the latest vintage, by CSV or by API: fine for market rates and prices, which are not revised, not for revised macro series. Its oil price comes about a week late, and the dollar index is a noon rate, so the macro sensitivities use returns of five bars.
 
 ---
 
@@ -1019,7 +1088,7 @@ filings = sec_filing_panel(EdgarClient(), {"AAPL": "0000320193"}, sessions)     
 
 **`factorlab.research.evaluate_factor_zoo`**: trades every factor net of per-stock costs and a borrow fee, one bar after it is observed, logs each trial to the `TrialRegistry` and judges it against all trials: Benjamini-Yekutieli q-value, Romano-Wolf p-value, deflated Sharpe ratio, alpha against control factors, Sharpe ratio by market period, and a verdict (`holds`, `holds, explained by the controls`, `significant alone, not after correction`, `positive, not significant`, `fails`). The bootstrap is sized from the number of trials (`bootstrap_draws`).
 
-**`factorlab.research.factor_combination`**: `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (ridge in closed form or any scikit-learn regressor, refitted on days whose outcome was known before the refit, supporting multi-exchange `allow_closed_bars`), `cost_aware_sdf_combination` (closed-form trade-canceling, PC-shrunk cross-sectional characteristic SDF combining Kozak-Nagel-Santosh Gram shrinkage, DeMiguel et al. stock-level lagged-cost trade-cancellation matrix $\Omega_{\Delta Z, t}$, and Ehsani-Linnainmaa top-PC factor momentum), `nonlinear_rff_sdf_combination` (Didisheim, Ke, Kelly & Malamud 2024 / Jensen, Kelly, Malamud & Pedersen 2024 *RFS* cost-aware nonlinear Random Fourier Feature characteristic-managed SDF), and `principal_portfolios` (Kelly, Malamud and Pedersen 2023, with optional Frobenius singular-value shrinkage `singular_value_weighted=True`). A combination is a factor like any other and goes through the same test.
+**`factorlab.research.factor_combination`**: `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (ridge in closed form or any scikit-learn regressor, refitted on days whose outcome was known before the refit, supporting multi-exchange `allow_closed_bars`), `cost_aware_ridge_combination` (pooled ridge regression of return ranks on factor ranks with a trade penalty weighted by the cost, shrinkage towards the published signs and a tilt towards the principal components that did well; called `cost_aware_sdf_combination` until December 2026, a name that still works), `random_feature_ridge_combination` (the same regression on random Fourier features of the ranks, after Didisheim, Ke, Kelly & Malamud 2024, with `n_draws` to average several draws of features; formerly `nonlinear_rff_sdf_combination`), and `principal_portfolios` (Kelly, Malamud and Pedersen 2023, with optional Frobenius singular-value shrinkage `singular_value_weighted=True`). A combination is a factor like any other and goes through the same test.
 
 ```python
 from factorlab.research import TrialRegistry, evaluate_factor_zoo, walk_forward_combination
@@ -1277,13 +1346,14 @@ In a calm market every forecast is calibrated on random portfolios, and only the
 ```bash
 python3 examples/factor_risk_model_real_prices.py              # about 30 minutes the first time, 15 with a warm cache
 python3 examples/factor_risk_model_real_prices.py --offline    # the same code on a simulated market, 1 minute
-python3 examples/factor_risk_model_real_prices.py --industries ff49 --styles wide   # finer industries, fifteen styles
+python3 examples/factor_risk_model_real_prices.py --industries ff49 --styles wide   # finer industries, eighteen styles
 python3 examples/factor_risk_model_real_prices.py --horizon 21 --skip-backtest      # one-month forecasts, windows of 12 as in the USE4 notes
 python3 examples/factor_risk_model_real_prices.py --parameters --skip-backtest --skip-use4   # section 5: the parameter values of USE4 against the defaults
 python3 examples/factor_risk_model_real_prices.py --short-histories --skip-backtest --skip-use4   # section 6: every stock listed late, about 8 minutes more
+python3 examples/factor_risk_model_real_prices.py --new-factors --styles wide --placebo-draws 11 --skip-backtest --skip-use4   # section 7: account styles, macro sensitivities and placebos (FRED_API_KEY)
 ```
 
-`--industries ff17`, `ff30`, `ff38`, `ff48` or `ff49` replaces the 12 sectors by a finer Fama-French scheme and folds the industries with fewer than `--min-names` stocks (10) into the rest of their sector with `fold_thin_groups`; `--styles wide` gives the model all fifteen styles instead of the first eight (a panel cached before the seven new ones existed needs `--refresh` once). The backtest's industry limits stay on the 12 sectors. The tables below are the default run, 12 sectors and eight styles; what the two options change on the same panel is measured in section 5.7 (with both, an industry bet inside its sector moves from a bias of 1.35 to 1.03 and a tilt on leverage from 1.54 to 1.08).
+`--industries ff17`, `ff30`, `ff38`, `ff48` or `ff49` replaces the 12 sectors by a finer Fama-French scheme and folds the industries with fewer than `--min-names` stocks (10) into the rest of their sector with `fold_thin_groups`; `--styles wide` gives the model every style of the library instead of the first eight: eighteen since the three read from the accounts joined in December 2026, fifteen in the runs recorded here before that (a panel cached before a style existed needs `--refresh` once). The backtest's industry limits stay on the 12 sectors. The tables below are the default run, 12 sectors and eight styles; what the two options change on the same panel is measured in section 5.7 (with both, an industry bet inside its sector moves from a bias of 1.35 to 1.03 and a tilt on leverage from 1.54 to 1.08).
 
 Bias statistic by period, about 490 stocks per date (run of 18 December 2026, with the two defaults of that month: the market factor's GARCH forecast and the structural specific risk for short histories; the rows `market_vol=None` are the model without that forecast). 1.00 is calibrated; above 1 the risk was under-predicted:
 
@@ -1442,6 +1512,30 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 - **The rest of this section hardly depends on the rule.** With the rule of earlier versions (`specific_structural=False`) sections 2 and 4 print the figures of the tables above but for three cells that differ by 0.01, eight statistics that differ by 0.001 (seven of them the lowest or the highest rolling window of a row), and the young stocks of the specific risk test: those with fewer than 60 returns read 1.16 instead of 1.07, those with 60 to 251 returns 1.01 instead of 1.02. The tracking errors of the backtests of section 3 are the same to the printed 0.01%.
 - **What this does not show.** A stock listed late in the test is a seasoned company with its history hidden, which a new company is not, and this index takes in spin-offs, not IPOs. The first column moves from draw to draw (the old rule reads 1.11 in the first of the four draws and 1.23 over all), which is why four are pooled. The weight of a stock's own history was chosen on this panel.
 
+**Factors the model does not have yet** (`--new-factors --styles wide --placebo-draws 11`, section 7 of the example; run of 25 December 2026 on the same panel with the library's defaults, about 12 minutes on four cores for the fifteen models). The model before has the fifteen styles that are not candidates. Each candidate is scored on its own tilt, the portfolio long the fifth of the stocks highest on it and short the lowest fifth, under the model before and under the model that adds its group; the sensitivities to three series of random numbers are the placebo, drawn eleven times. Section 5.7 has the tables for 12 sectors and for 49 industries folded at 10, the candidates that were left out and the limits.
+
+| Candidate | Tilt bias before | With its group (QLIKE t) | Days with \|t\| above 2 |
+| :--- | ---: | ---: | ---: |
+| `earnings_quality` | 1.12 | 1.04 (-2.3) | 20% |
+| `earnings_variability` | 1.12 | 1.06 (-3.5) | 17% |
+| `investment_quality` | 1.25 | 1.14 (-6.6) | 14% |
+| `rate_sensitivity` | 1.37 | 1.04 (-6.7) | 35% |
+| `oil_sensitivity` | 1.36 | 1.03 (-4.6) | 28% |
+| `dollar_sensitivity` | 1.35 | 1.05 (-6.8) | 28% |
+| placebo, three series | 1.29 to 1.32 | 1.11 to 1.13 (-5.5 to -6.6) | 23% to 26% |
+
+| Model | Random long-short, QLIKE t | Min-variance volatility | Its variance against before (t) |
+| :--- | ---: | ---: | ---: |
+| before, 15 styles | | 11.83% | |
+| + account styles | -1.8 | 11.83% | -0.0% (-0.1) |
+| + macro sensitivities | -6.1 | 11.47% | -6.0% (-2.1) |
+| + both | -6.5 | 11.49% | -5.7% (-2.1) |
+| + placebo, 11 draws | -0.4 to +2.7 | 11.59% to 11.87% | -4.1% to +0.6%, mean -1.9% (-1.5 to +0.2) |
+
+- **The three account styles repair their own tilts and leave the rest alone.** They are in the default set of `style_characteristics` since this run.
+- **A sort on any sensitivity estimated from returns finds risk the model lacks**, random numbers included (tilts 1.29 to 1.32), so the placebo is the yardstick. Rates, oil and the dollar pass it on their tilts (back to within 5%, and they take a third of the placebo tilts' excess where the placebo takes none of theirs) and on random long-short portfolios (t -6.1 against -0.4 to +2.7).
+- **The minimum-variance portfolio realises 6.0% less variance with the macro sensitivities**, more than any of the 11 placebo draws here and of ten more with other random numbers (-4.5% to +2.0%), by a margin eleven years do not settle. The sensitivities are a function to call, not a default, and no example trades on them.
+
 ### 7.6 Which Equity Factors Survive Costs and Multiple Testing
 
 `examples/equity_factor_zoo_real_prices.py` runs the **132 catalogue factors** (including **36 novel FactorLab hypotheses**) and eight combinations of them (equal-weight composites, factor momentum, a walk-forward ridge, walk-forward trade-canceling `cost_aware_sdf_combination`, cost-aware `nonlinear_rff_sdf_combination`, walk-forward boosted trees, principal portfolios of industry momentum) through `evaluate_factor_zoo` on the point-in-time S&P 500 of section 7.5, extended with 45 fundamentals as known on each date and with the SEC filing columns. Top fifth minus bottom fifth, traded one bar after the signal, with a per-stock cost of 1 bp commission plus half a spread (median 2.7 bp one way) and a 30 bp borrow fee.
@@ -1471,7 +1565,7 @@ Run of 23 December 2026 on the whole 132-factor catalogue with the 8 combination
 | positive, not significant | 44 |
 | net return at or below zero | 94 |
 
-The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 1.0% a year net (Sharpe ratio 0.08); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.6% and 3.5% a year (ranks 104 and 103 of 140), next to the ridge regression they extend (-2.6%); boosted trees fall from a Sharpe ratio of 0.26 on 59 factors to 0.11 on 132. The tables are in `docs/equity_factor_zoo.md`, section 4.
+The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.7% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.8% a year (ranks 103 and 108 of 140), below the ridge regression they extend (-1.7%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.22 on 132. These figures are those of the repeat of 25 December, made after `trend_factor` was redefined; the verdict counts are the same in both runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
 
 ### 7.7 Finer Industries & Country Factors on Simulated Markets
 
@@ -1498,10 +1592,10 @@ A model without the factor under-predicts the risk of the bet on it (an industry
 
 ```bash
 # Live US 50-stock 11-sector daily forecast & $100,000 benchmark-relative portfolio + order blotter
-python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 --capital 100000 --jkp-prior --openap-prior
+python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 --capital 100000
 
 # Live Eurozone EURO STOXX 50 daily forecast, €250,000 FTT-aware portfolio & walk-forward backtest
-python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000 --jkp-prior --backtest
+python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000 --backtest
 
 # Rebalance a personal small-capital Eurozone long-only account from holdings CSV (incl. CASH row)
 python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone \
@@ -1514,6 +1608,8 @@ python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 --portfoli
 # Offline deterministic smoke test (no network required)
 python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offline
 ```
+
+The theme tilts `--jkp-prior` and `--openap-prior` are not in these commands. Both sources publish their whole history once a year, while the example counts a month as known 70 business days after it ends, so the history of the tilt uses months that were not public; the tilted blend is 0.99 correlated with the equal-weight one; and the JKP data is licensed for non-commercial use (CC BY-NC 4.0). The flags remain for research.
 
 - **End-to-End Stages Executed per Run:** (1) live OHLCV/dividends/splits/FX (with automatic `TIINGO_API_KEY` / `MASSIVE_API_KEY` delisting-aware US price recovery via `--price-source`) + ECB €STR or `^IRX` + 35-field PIT accounting (`EdgarClient` + `sec_filing_panel` or `fetch_yahoo_pit_fundamentals` with IAS 21 FX translation) + optional US `FINNHUB_API_KEY` consensus EPS surprises, analyst consensus/revisions/dispersion/breadth & Form 4 insider MSPR (`--finnhub`); (2) full 132-factor `EQUITY_FACTORS` catalogue (+ active Finnhub PIT signals) with closed-exchange holiday carry; (3) wide Barra `style_characteristics` + `fold_thin_groups` + `FactorRiskModel` + online `StatisticalJumpModel` & `turbulence_index` regime risk scalar; (4) out-of-sample walk-forward combinations (`5d`, `21d`, `63d`) trained on strictly date-by-date causal macro-residual returns (**Paleologo 2025**) across equal-weight, factor momentum, trade-canceling `cost_aware_sdf_combination` (**Kozak, Nagel & Santosh 2020; DeMiguel et al. 2020; Ehsani & Linnainmaa 2022**), `nonlinear_rff_sdf_combination` (**Didisheim et al. 2024; Jensen et al. 2024**), Ridge, `HistGradientBoostingRegressor`, `horizon=23`-purged `IPCA` (**Kelly, Pruitt & Su 2019**), `horizon=23`-purged `RandomFourierFeaturesRidge` (**Kelly, Malamud & Zhou 2024**), `principal_portfolios` (**Kelly, Malamud & Pedersen 2023**), and optional causal `--jkp-prior` (**Jensen, Kelly & Pedersen 2023**) and `--openap-prior` (**Chen & Zimmermann 2022/2026**) theme tilts; (5) calibrated `%` active/total return forecasts via Empirical-Bayes shrunk OOS IC $\times$ stock specific volatility $\hat{\sigma}_{\text{spec},i}\sqrt{h}$, cross-model epistemic disagreement `alpha_se_1d_bps`, round-trip spread + FTT breakeven hurdles, and `evaluate_factor_zoo` multiple-testing scorecard; (6) side-by-side `ConstrainedMeanVarianceOptimizer` and `GarleanuPedersenOptimizer` portfolio construction (with Ceria & Stubbs 2006 / Boyd et al. 2024 net-zero ellipsoidal `alpha_uncertainty` SOCP regularization and causal Empirical-Bayes AR(1) `estimate_sleeve_decays`) across `benchmark_relative`, `long_only`, or `market_neutral` mandates with exact `FactorRiskModel.decompose` Euler asset & factor/specific variance attribution (`100.0%` sum) and Ledoit-Wolf `qis_covariance` cross-check; (7) whole-share or `--fractional` `BUY`/`SELL` order blotter (`latest_orders.csv`, `orders_<as_of>.md`) with `--max-names`, `--no-trade-band`, cross-source `REVIEW` tick sanity checks (Massive / Tiingo / Finnhub), and optional `--backtest` / `--cpcv` historical `BacktestEngine` + `PSR`/`DSR`/`MinTRL`/`CPCV` validation; and (8) self-contained `latest.html`, `latest_forecasts.csv`, `whats_new.md`, `latest.json`, and persistent `signal_state.json`.
 - **Risk model sized to the universe.** Stage 3 gives the `FactorRiskModel` the factors its universe can carry (`size_factor_structure`, section 5.7): one free parameter per three stocks, spent on the market, then on the industries and Eurozone countries that have five stocks, then on the styles that are known and last a month. The 20 US stocks get the market and five styles (6 parameters; 13 until December 2026, which forecast worse on real prices for the long-only portfolios the run builds), `us_50` and the Eurozone about sixteen, and `sp500_pit` every industry and every style but the 21-day reversal. The run prints the choice: `[3]   Risk Model: market, 5 styles (6 free factors for 20 stocks)`.
@@ -1583,6 +1679,8 @@ factorlab/
 │   ├── test_factor_risk_model_real_prices_example.py # Real-price example offline, and its data repairs on known cases
 │   ├── test_style_characteristics.py         # Style characteristics against per-asset references, causality
 │   ├── test_style_characteristics_wide.py    # The seven further styles (non-linear size and beta to profitability), the two exposure helpers
+│   ├── test_later_styles.py                  # Earnings quality, earnings variability and investment quality against references on known accounts; filing dates respected
+│   ├── test_macro_sensitivities.py           # Macro shocks and sensitivities against a reference regression, a simulated market with macro factors, the tilt test and its placebo
 │   ├── test_factor_risk_diagnostics.py       # Stability, variance inflation and coverage of the style exposures
 │   ├── test_risk_model_periods.py            # Scorecard by period
 │   ├── test_risk_bias_tests.py               # Tests of the USE4 notes on known answers: rolling bias and MRAD, optimized portfolios, every factor, specific risk by decile, predicted betas
@@ -1653,7 +1751,9 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Bollerslev, T., & Wooldridge, J. M. (1992).** *Quasi-Maximum Likelihood Estimation and Inference in Dynamic Models with Time-Varying Covariances (normal likelihood under fat tails, `fit_garch`).* Econometric Reviews, 11(2), 143–172.
 - **Brown, S. J., Goetzmann, W., Ibbotson, R. G., & Ross, S. A. (1992).** *Survivorship Bias in Performance Studies (`audit_survivorship`).* Review of Financial Studies, 5(4), 553–580.
 - **Chekhlov, A., Uryasev, S., & Zabarankin, M. (2005).** *Drawdown Measure in Portfolio Optimization (`CDaROptimizer`).* International Journal of Theoretical and Applied Finance, 8(1), 13–58.
+- **Chen, N.-F., Roll, R., & Ross, S. A. (1986).** *Economic Forces and the Stock Market (`macro_sensitivities`).* Journal of Business, 59(3), 383–403.
 - **Choueifaty, Y., & Coignard, Y. (2008).** *Toward Maximum Diversification.* Journal of Portfolio Management, 35(1), 40–51.
+- **Cooper, M. J., Gulen, H., & Schill, M. J. (2008).** *Asset Growth and the Cross-Section of Stock Returns (`investment_quality`).* Journal of Finance, 63(4), 1609–1651.
 - **Corwin, S. A., & Schultz, P. (2012).** *A Simple Way to Estimate Bid-Ask Spreads from Daily High and Low Prices.* Journal of Finance, 67(2), 719–760.
 - **Cosemans, M., & Frehen, R. (2021).** *Salience theory and stock prices (`Salience`, `salience_theory`).* Journal of Financial Economics, 140(2), 460–483.
 - **Da, Z., Gurun, U. G., & Warachka, M. (2014).** *Frog in the Pan: Continuous Information and Momentum (`InformationDiscreteness`, `frog_in_the_pan`).* Review of Financial Studies, 27(7), 2171–2218.
@@ -1671,6 +1771,8 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Hansen, P. R., & Lunde, A. (2005).** *A Forecast Comparison of Volatility Models: Does Anything Beat a GARCH(1,1)? (`GarchVolatility`).* Journal of Applied Econometrics, 20(7), 873–889.
 - **Harvey, C. R., Liu, Y., & Zhu, H. (2016).** *... and the Cross-Section of Expected Returns (Multiple Testing & BHY FDR).* Review of Financial Studies, 29(1), 5–68.
 - **Harvey, C. R., & Siddique, A. (2000).** *Conditional Skewness in Asset Pricing Tests (`Coskewness`, `coskewness`).* Journal of Finance, 55(3), 1263–1295.
+- **Hentschel, L. (2025).** *The Best of Both: Hybrid Fundamental and Statistical Risk Models (statistical factors on a fundamental model's residuals, section 5.7).* Working paper, November 2025.
+- **Heston, S. L., & Sadka, R. (2008).** *Seasonality in the Cross-Section of Stock Returns (tested as a risk style, section 5.7).* Journal of Financial Economics, 87(2), 418–445.
 - **Huang, D., Jiang, F., Tong, G., Tu, J., & Zhou, G. (2022).** *Scaled PCA: A New Approach to Dimension Reduction (`SPCA`).* Management Science, 68(3), 1678–1695.
 - **Idzorek, T. M. (2005).** *A Step-by-Step Guide to the Black-Litterman Model: Incorporating User-Specified Confidence Levels.* Zephyr Associates.
 - **Jagannathan, R., & Ma, T. (2003).** *Risk Reduction in Large Portfolios: Why Imposing the Wrong Constraints Helps (`ConstrainedMeanVarianceOptimizer`).* Journal of Finance, 58(4), 1651–1683.
@@ -1701,6 +1803,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Paleologo, G. A. (2025).** *The Elements of Quantitative Investing (`FactorRiskModel`, `evaluate_risk_model`).* Wiley.
 - **Pástor, L., & Stambaugh, R. F. (2003).** *Liquidity Risk and Expected Stock Returns (`PastorStambaughLiquidity`).* Journal of Political Economy, 111(3), 642–685.
 - **Patton, A. J. (2011).** *Volatility Forecast Comparison Using Imperfect Volatility Proxies (`qlike`).* Journal of Econometrics, 160(1), 246–256.
+- **Pontiff, J., & Woodgate, A. (2008).** *Share Issuance and Cross-Sectional Returns (`investment_quality`).* Journal of Finance, 63(2), 921–945.
 - **Qian, E. E., Hua, R. H., & Sorensen, E. H. (2007).** *Quantitative Equity Portfolio Management: Modern Techniques and Applications* (`OptimalICFactorCombiner`). Chapman & Hall/CRC.
 - **Raffinot, T. (2018).** *The Hierarchical Equal Risk Contribution Portfolio (`HERC`).* SSRN Working Paper 3237540.
 - **Rockafellar, R. T., & Uryasev, S. (2000).** *Optimization of Conditional Value-at-Risk (`CVaR`).* Journal of Risk, 2(3), 21–41.
@@ -1710,10 +1813,13 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Sheikh, A. (1996).** *BARRA's Risk Models (predicted against historical betas, `evaluate_predicted_beta`).* BARRA Research Insights.
 - **Shumway, T. (1997).** *The Delisting Bias in CRSP Data (`BacktestEngine(delisting_return=...)`).* Journal of Finance, 52(1), 327–340.
 - **Shu, Y., Yu, C., & Mulvey, J. M. (2024).** *Downside Risk Reduction Using Regime-Switching Signals: A Statistical Jump Model Approach (`StatisticalJumpModel`).* Journal of Asset Management, 25, 493–507.
+- **Sloan, R. G. (1996).** *Do Stock Prices Fully Reflect Information in Accruals and Cash Flows about Future Earnings? (`earnings_quality`).* The Accounting Review, 71(3), 289–315.
+- **Spector, A., Barber, R. F., Hastie, T., Kahn, R. N., & Candès, E. J. (2024).** *The Mosaic Permutation Test: An Exact and Nonparametric Goodness-of-Fit Test for Factor Models (the test of what a model's residuals still share, section 5.7).* arXiv:2404.15017.
 - **Spinu, F. (2013).** *An Algorithm for Computing Risk Parity Weights.* SSRN Working Paper 2297383.
 - **Tipping, M. E., & Bishop, C. M. (1999).** *Probabilistic Principal Component Analysis (`PPCA`).* Journal of the Royal Statistical Society: Series B, 61(3), 611–622.
 - **Titman, S., Wei, K. C. J., & Xie, F. (2004).** *Capital Investments and Stock Returns (`capex_growth`).* Journal of Financial and Quantitative Analysis, 39(4), 677–700.
 - **Treynor, J. L., & Black, F. (1973).** *How to Use Security Analysis to Improve Portfolio Selection (Appraisal Ratio).* Journal of Business, 46(1), 66–86.
+- **Tzikas, A. E., Candès, E. J., Hastie, T., Boyd, S. P., Kochenderfer, M. J., & Kahn, R. N. (2026).** *Enhancing a Risk Model by Adding Transient Statistical Factors (section 5.7).* arXiv:2605.12977.
 - **Yang, D., & Zhang, Q. (2000).** *Drift-Independent Volatility Estimation Based on High, Low, Open, and Close Prices.* Journal of Business, 73(3), 477–492.
 
 ---

@@ -1864,7 +1864,7 @@ def run_risk_and_turbulence_stage(
 
 #: Style factors of the risk model in the order in which they are given a place while the universe has
 #: room for one more factor (`factorlab.risk.STYLE_PRIORITY`): how often the return of each was significant
-#: on S&P 500 stocks from 2016 to 2026 with all fifteen in the model (README, section 5.7).
+#: on S&P 500 stocks from 2016 to 2026 with all of them in the model (README, section 5.7).
 #: `run_factor_risk_model_stage` skips those the data do not cover and those whose exposures do not last a
 #: month (the 21-day reversal).
 RISK_STYLE_PRIORITY: Tuple[str, ...] = STYLE_PRIORITY

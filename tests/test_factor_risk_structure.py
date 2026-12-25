@@ -393,9 +393,9 @@ def test_inputs_are_checked():
         structure.apply(panel)
 
 
-def test_the_default_priority_is_the_fifteen_library_styles():
+def test_the_default_priority_is_the_library_styles():
     from factorlab.risk.characteristics import STYLE_CHARACTERISTICS
 
-    assert len(STYLE_PRIORITY) == 15 and len(set(STYLE_PRIORITY)) == 15
+    assert len(STYLE_PRIORITY) == 18 and len(set(STYLE_PRIORITY)) == 18
     assert set(STYLE_PRIORITY) == set(STYLE_CHARACTERISTICS)
     assert STYLE_PRIORITY[:3] == ("beta", "momentum", "size")

@@ -136,7 +136,7 @@ def test_fred_csv_is_parsed_under_both_header_spellings(payload):
 
 def test_fred_client_builds_the_query_and_aligns_the_risk_free_rate():
     url = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS3MO&cosd=2024-01-01&coed=2024-01-31"
-    client = FredClient(http=make_http({url: FRED_CSV_NEW.encode()}))
+    client = FredClient(http=make_http({url: FRED_CSV_NEW.encode()}), api_key="")
     series = client.series("DGS3MO", "2024-01-01", "2024-01-31")
     assert len(series) == 4
     calendar = pd.bdate_range("2023-12-29", "2024-01-08")

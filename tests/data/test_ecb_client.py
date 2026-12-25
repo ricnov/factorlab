@@ -16,8 +16,10 @@ from factorlab.data.sources.ecb import (
     ESTR_EONIA_SPREAD,
     ESTR_SERIES,
     ESTR_START,
+    EURO_MACRO_SERIES,
     _parse_ecb_csv,
 )
+from factorlab.risk.characteristics import macro_shocks
 
 # The first days of the euro short-term rate and the last days of EONIA before it, as the portal serves them.
 ESTR_ROWS = [
@@ -31,7 +33,15 @@ EONIA_ROWS = [
 HEADERS = {
     "EST/B.EU000A2X2A25.WT": ("KEY,FREQ,BENCHMARK_ITEM,DATA_TYPE_EST,TIME_PERIOD,OBS_VALUE", "EST.B.EU000A2X2A25.WT,B,EU000A2X2A25,WT"),
     "EON/D.EONIA_TO.RATE": ("KEY,FREQ,EONIA_BANK,EONIA_ITEM,TIME_PERIOD,OBS_VALUE", "EON.D.EONIA_TO.RATE,D,EONIA_TO,RATE"),
+    "YC/B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y": (
+        "KEY,FREQ,REF_AREA,CURRENCY,PROVIDER_FM,INSTRUMENT_FM,PROVIDER_FM_ID,DATA_TYPE_FM,TIME_PERIOD,OBS_VALUE",
+        "YC.B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y,B,U2,EUR,4F,G_N_A,SV_C_YM,SR_10Y"),
+    "EXR/D.USD.EUR.SP00.A": ("KEY,FREQ,CURRENCY,CURRENCY_DENOM,EXR_TYPE,EXR_SUFFIX,TIME_PERIOD,OBS_VALUE",
+                             "EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A"),
 }
+# The 10-year yield of the euro area's AAA governments and the dollars one euro buys; no reference rate on 1 May.
+YIELD_ROWS = [("2024-04-29", 2.61), ("2024-04-30", 2.64), ("2024-05-01", 2.63), ("2024-05-02", 2.58), ("2024-05-03", 2.55)]
+EURO_ROWS = [("2024-04-29", 1.0720), ("2024-04-30", 1.0718), ("2024-05-02", 1.0698), ("2024-05-03", 1.0744)]
 ROWS = {"EST/B.EU000A2X2A25.WT": ESTR_ROWS, "EON/D.EONIA_TO.RATE": EONIA_ROWS}
 
 
@@ -166,6 +176,28 @@ def test_days_before_the_first_published_rate_stay_unknown():
     no_calendar = client.risk_free_rate(start="2019-10-03", end="2019-10-08", annual=True)
     assert no_calendar.index.min() == pd.Timestamp("2019-10-03")                # 2 October's rate, visible on the 3rd
     assert no_calendar.iloc[0] == pytest.approx(-0.551 / 100)
+
+
+def test_macro_levels_are_the_yield_and_the_euro_of_the_risk_model():
+    assert EURO_MACRO_SERIES == {"rate": ("YC", "B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y"), "euro": ("EXR", "D.USD.EUR.SP00.A")}
+    portal = FakePortal({"YC/B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y": YIELD_ROWS, "EXR/D.USD.EUR.SP00.A": EURO_ROWS})
+    client, _ = _client(portal)
+    levels = client.macro_levels("2024-04-29", "2024-05-03")
+    assert list(levels.columns) == ["rate", "euro"] and levels.index.name == "date"
+    assert [series for series, _ in portal.calls] == ["YC/B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y", "EXR/D.USD.EUR.SP00.A"]
+    assert all(query["startPeriod"] == "2024-04-29" and query["endPeriod"] == "2024-05-03" for _, query in portal.calls)
+    assert levels.index.tolist() == [pd.Timestamp(day) for day, _ in YIELD_ROWS]
+    # as published, dated on the day each value is for: nothing is carried over the day without a reference rate
+    assert levels["rate"].tolist() == [2.61, 2.64, 2.63, 2.58, 2.55]
+    assert np.isnan(levels.loc["2024-05-01", "euro"]) and levels["euro"].notna().sum() == 4
+    only_euro = client.macro_levels(series={"eurusd": EURO_MACRO_SERIES["euro"]})
+    assert list(only_euro.columns) == ["eurusd"] and len(only_euro) == 4
+    with pytest.raises(ValueError, match="empty"):
+        client.macro_levels(series={})
+    # the shocks of a panel's bars: the yield changes, the euro returns ("euro" is read as a price)
+    shocks = macro_shocks(levels, pd.bdate_range("2024-04-29", "2024-05-03"))
+    assert shocks["rate"].iloc[1:].tolist() == pytest.approx([0.03, -0.01, -0.05, -0.03])
+    assert shocks["euro"].iloc[1:].tolist() == pytest.approx([np.log(1.0718 / 1.0720), 0.0, np.log(1.0698 / 1.0718), np.log(1.0744 / 1.0698)])
 
 
 def test_http_ssl_context_merges_certifi_and_fast_fails_unverified_certs(monkeypatch):

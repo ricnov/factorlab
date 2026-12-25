@@ -127,11 +127,14 @@ def test_the_short_term_reversal_is_left_out_because_it_does_not_last_a_month(ex
     assert info["left_out"]["reversal"].startswith("unstable: its values a month apart correlate")
     assert abs(info["style_stability"]["reversal"]) < 0.30
     # five years of prices and of accounts are not there yet in a panel that starts in 2022
-    for name in ("long_term_reversal", "growth"):
+    for name in ("long_term_reversal", "growth", "earnings_variability"):
         assert info["left_out"][name] == f"known for 0% of the stocks on {info['split_date']:%Y-%m-%d}"
+    # the accounts of this panel have no cash-flow statement, which the earnings quality is read from
+    assert info["left_out"]["earnings_quality"] == "the panel lacks the columns it is built from"
     # everything else waits for room
     waiting = [name for name, reason in info["left_out"].items() if reason == "no room: 20 stocks carry 6 free factors"]
-    assert len(waiting) == len(STYLE_CHARACTERISTICS) - 5 - 3
+    assert len(waiting) == len(STYLE_CHARACTERISTICS) - 5 - 3 - 2
+    assert "investment_quality" in waiting
     assert set(info["left_out"]) == {"sectors"} | (set(STYLE_CHARACTERISTICS) - set(info["styles"]))
 
     # the rule, on a table: a characteristic that never moves, one that moves slowly, one redrawn every day

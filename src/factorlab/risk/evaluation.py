@@ -68,6 +68,7 @@ __all__ = [
     "bias_statistic",
     "calibrated_bias",
     "rolling_bias_statistics",
+    "tilt_portfolios",
     "evaluate_risk_model",
     "compare_risk_models",
     "evaluate_factor_forecasts",
@@ -364,6 +365,95 @@ def _period_windows(periods: Optional[Mapping[str, Any]]) -> Optional[Dict[str, 
             clean.append((first, last))
         out[str(name)] = clean
     return out
+
+
+def tilt_portfolios(
+    characteristic: Union[pd.Series, pd.DataFrame],
+    universe: Optional[pd.DataFrame] = None,
+    start: Any = None,
+    end: Any = None,
+    step: int = 21,
+    share: float = 0.2,
+    min_assets: int = 20,
+) -> pd.DataFrame:
+    """
+    Portfolio long the stocks with the highest values of a characteristic and short those with the lowest.
+
+    It is the test of whether a characteristic carries risk a model lacks.
+    Random portfolios average over every direction and hide a common factor
+    that a tenth of the stocks load on; a portfolio sorted on the
+    characteristic is exposed to nothing else as much. Give the weights to
+    :func:`evaluate_risk_model` (``portfolios={"name": weights}``): a bias
+    statistic well above the one of random long-short portfolios says that
+    stocks which share the characteristic move together more than the model
+    knows, and adding it as a style factor should bring the statistic back.
+
+    A characteristic estimated from past returns (a beta, a sensitivity to a
+    macro series) passes this test more easily than one read from accounts:
+    sorting on any past co-movement selects stocks that share whatever the
+    model lacks. Compare such a characteristic with a placebo built the same
+    way on random numbers (see
+    :func:`~factorlab.risk.characteristics.macro_sensitivities`).
+
+    Parameters
+    ----------
+    characteristic : pd.Series or pd.DataFrame
+        Raw values: a Series indexed by ``(date, asset)`` or a wide frame
+        (dates x assets). Only the order of the values on a date is used.
+    universe : pd.DataFrame, optional
+        Wide boolean mask (dates x assets) of the stocks that may be held,
+        for example the mask given to :func:`evaluate_risk_model`. Default:
+        every stock with a value.
+    start, end : date-like, optional
+        First and last date a portfolio is formed on.
+    step : int
+        Bars between two portfolios: 21 rebuilds it every month. The
+        scorecard holds each row until the next one.
+    share : float
+        Share of the stocks on each side, 0.2 for the top and bottom fifth.
+    min_assets : int
+        Dates with fewer stocks that have a value are skipped.
+
+    Returns
+    -------
+    pd.DataFrame
+        Weights (formation dates x assets): ``1 / k`` for the ``k`` highest
+        values, ``-1 / k`` for the ``k`` lowest, 0 elsewhere. Each row uses
+        the values of its own date only.
+    """
+    if isinstance(characteristic, pd.Series):
+        if not isinstance(characteristic.index, pd.MultiIndex) or characteristic.index.nlevels != 2:
+            raise TypeError("A Series of characteristics must be indexed by (date, asset).")
+        wide = characteristic.unstack()
+    elif isinstance(characteristic, pd.DataFrame) and not isinstance(characteristic.index, pd.MultiIndex):
+        wide = characteristic
+    else:
+        raise TypeError("characteristic must be a Series indexed by (date, asset) or a wide DataFrame (dates x assets).")
+    if int(step) < 1:
+        raise ValueError("step must be >= 1.")
+    if not 0.0 < float(share) <= 0.5:
+        raise ValueError("share must be in (0, 0.5].")
+    wide = wide.sort_index()
+    values = wide.to_numpy(dtype=float)
+    ok = np.isfinite(values)
+    if universe is not None:
+        ok &= universe.reindex(index=wide.index, columns=wide.columns).fillna(False).to_numpy(dtype=bool)
+    dates = wide.index
+    lo = 0 if start is None else int(dates.searchsorted(pd.Timestamp(start), side="left"))
+    hi = len(dates) - 1 if end is None else int(dates.searchsorted(pd.Timestamp(end), side="right")) - 1
+    rows, kept = [], []
+    for t in range(lo, hi + 1, int(step)):
+        idx = np.flatnonzero(ok[t])
+        k = int(len(idx) * float(share))
+        if len(idx) < int(min_assets) or k < 1:
+            continue
+        order = idx[np.argsort(values[t, idx], kind="stable")]
+        w = np.zeros(values.shape[1])
+        w[order[-k:]] = 1.0 / k
+        w[order[:k]] = -1.0 / k
+        rows.append(w)
+        kept.append(dates[t])
+    return pd.DataFrame(np.array(rows).reshape(len(rows), values.shape[1]), index=pd.Index(kept, name=dates.name), columns=wide.columns)
 
 
 def evaluate_risk_model(

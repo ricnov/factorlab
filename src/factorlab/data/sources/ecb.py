@@ -33,7 +33,7 @@ from __future__ import annotations
 import io
 import urllib.parse
 from pathlib import Path
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Dict, Iterable, Mapping, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -48,6 +48,7 @@ __all__ = [
     "EONIA_SERIES",
     "ESTR_EONIA_SPREAD",
     "ESTR_START",
+    "EURO_MACRO_SERIES",
     "EcbClient",
 ]
 
@@ -61,6 +62,13 @@ EONIA_SERIES = ("EON", "D.EONIA_TO.RATE")
 ESTR_EONIA_SPREAD = 0.085
 #: First day the euro short-term rate was published for.
 ESTR_START = pd.Timestamp("2019-10-01")
+#: (dataset, series key) of the daily series behind the macro sensitivities of the risk model for euro-area
+#: equities (:func:`~factorlab.risk.characteristics.macro_sensitivities`): the 10-year AAA government spot yield
+#: in percent, and the dollars one euro buys (the ECB's reference rate).
+EURO_MACRO_SERIES: Dict[str, Tuple[str, str]] = {
+    "rate": ("YC", "B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y"),
+    "euro": ("EXR", "D.USD.EUR.SP00.A"),
+}
 
 
 class EcbClient:
@@ -122,6 +130,47 @@ class EcbClient:
         url = f"{ECB_DATA_URL}/{urllib.parse.quote(dataset)}/{urllib.parse.quote(key)}?{urllib.parse.urlencode(query)}"
         text = self.http.get_text(url, max_age=self.max_age)
         return _parse_ecb_csv(text, f"{dataset}.{key}", publication_lag)
+
+    def macro_levels(
+        self,
+        start: Optional[Any] = None,
+        end: Optional[Any] = None,
+        series: Optional[Mapping[str, Tuple[str, str]]] = None,
+    ) -> pd.DataFrame:
+        """
+        Levels of the euro-area series the risk model's macro sensitivities are measured on.
+
+        Parameters
+        ----------
+        start, end : date-like, optional
+            Observation window. Start a year before the first date the sensitivities are needed
+            for: they are estimated on a year of returns.
+        series : mapping, optional
+            Column name to ``(dataset, key)``. Default :data:`EURO_MACRO_SERIES`: ``rate`` (10-year
+            AAA government spot yield, percent) and ``euro`` (dollars per euro).
+
+        Returns
+        -------
+        pd.DataFrame
+            Indexed by the day each value is for, one column per name, as published (no filling).
+            Give it to :func:`~factorlab.risk.characteristics.macro_shocks` with the dates of the
+            panel; ``euro`` is one of the names that function reads as a price. The price of oil
+            is not an ECB series: join ``FredClient().macro_levels(series={"oil": "DCOILBRENTEU"})``
+            (Brent, in dollars) for it.
+
+        Notes
+        -----
+        The yield of a day is published the next morning. The frame dates it on the day it is
+        for, so that it lines up with that day's stock returns; used live, the latest bar has no
+        yield yet and :func:`~factorlab.risk.characteristics.macro_shocks` leaves its shock out.
+        """
+        chosen = dict(EURO_MACRO_SERIES if series is None else series)
+        if not chosen:
+            raise ValueError("series is empty.")
+        columns = [self.series(dataset, key, start, end).rename(name) for name, (dataset, key) in chosen.items()]
+        frame = pd.concat(columns, axis=1).sort_index()
+        frame.index.name = "date"
+        return frame
 
     def euro_short_term_rate(
         self,

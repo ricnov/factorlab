@@ -48,6 +48,24 @@ Two more are carried by later commercial models and passed the same tests:
                      over total assets, each standardized, then averaged
 ==================== =========================================================
 
+Three more come from the generation of commercial models that followed
+(the Barra US Total Market and global models), built from the cash-flow
+statement and the balance sheet:
+
+==================== =========================================================
+``earnings_quality`` the part of trailing earnings that came in as cash:
+                     operating cash flow less net income, over total assets
+                     (the accruals of Sloan 1996 with the sign turned)
+``earnings_variability`` standard deviation of trailing sales, of trailing
+                     earnings and of the trailing operating cash flow over
+                     ``growth_years`` annual points, each over the mean
+                     absolute level, standardized and averaged
+``investment_quality`` growth of total assets and of the share count over the
+                     last year, each with the sign turned (a company that
+                     expands its balance sheet or issues shares scores low),
+                     standardized and averaged
+==================== =========================================================
+
 The first thirteen are the style set of commercial equity risk models
 (Menchero, Orr & Wang 2011, "The Barra US Equity Model (USE4)") plus
 short-term reversal, within what free data give: there is no analyst
@@ -57,6 +75,14 @@ explained most on the S&P 500 (see the notes of
 of that row's date only, so the frame can be joined to the panel and given to
 the risk model with its default ``exposure_lag=1``.
 
+:func:`macro_sensitivities` builds a different kind of style: the slope of
+each stock's return on the change of an interest rate, of the oil price or of
+an exchange rate, the market's return being held fixed. :func:`macro_shocks`
+turns the levels of such series into the changes it takes. On the S&P 500
+these sensitivities are the largest source of common risk the eighteen
+characteristics above leave out (see the notes of
+:func:`macro_sensitivities`).
+
 :func:`standardize_exposures` and :func:`orthogonalize_exposures` are the two
 cross-sectional steps the composite and non-linear styles are built with; use
 them to assemble a style of your own from several descriptors.
@@ -65,7 +91,7 @@ The work is done on dense ``dates x assets`` arrays, with no loop over assets.
 """
 from __future__ import annotations
 
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -76,7 +102,10 @@ __all__ = [
     "STYLE_CHARACTERISTICS",
     "CORE_STYLES",
     "STYLE_DESCRIPTORS",
+    "MACRO_LOG_SERIES",
     "style_characteristics",
+    "macro_shocks",
+    "macro_sensitivities",
     "standardize_exposures",
     "orthogonalize_exposures",
 ]
@@ -102,6 +131,9 @@ STYLE_CHARACTERISTICS: Tuple[str, ...] = CORE_STYLES + (
     "dividend_yield",
     "long_term_reversal",
     "profitability",
+    "earnings_quality",
+    "earnings_variability",
+    "investment_quality",
 )
 
 #: Descriptors of the composite styles and their weights. A stock that lacks some of the
@@ -110,7 +142,13 @@ STYLE_DESCRIPTORS: Dict[str, Dict[str, float]] = {
     "leverage": {"market_leverage": 0.5, "book_leverage": 0.5},
     "growth": {"sales_growth": 0.5, "earnings_growth": 0.5},
     "profitability": {"return_on_assets": 0.5, "asset_turnover": 0.5},
+    "earnings_variability": {"variability_of_sales": 1.0, "variability_of_earnings": 1.0, "variability_of_cash_flow": 1.0},
+    "investment_quality": {"asset_growth": 0.5, "net_issuance": 0.5},
 }
+
+#: Series :func:`macro_shocks` reads as prices (their shock is a log return) when it is not told which
+#: ones are; every other series is a rate or a spread, whose shock is its change.
+MACRO_LOG_SERIES: Tuple[str, ...] = ("oil", "dollar", "euro", "gold", "commodity")
 
 _NEEDS_RETURNS = {"beta", "residual_volatility", "momentum", "reversal", "nonlinear_beta", "long_term_reversal"}
 _CLIP = 3.0                 # winsorization of the descriptors, as FactorRiskModel's default exposure_clip
@@ -222,6 +260,47 @@ def _trend(x: np.ndarray, points: int, step: int, min_points: int) -> np.ndarray
     level = np.abs(values).sum(axis=0) / n_safe
     good = ok[0] & (n >= min_points) & (sxx > 0.0) & (level > 0.0)
     return np.where(good, sxy / np.where(good, sxx * level, 1.0), np.nan)
+
+
+def _variability(x: np.ndarray, points: int, step: int, min_points: int) -> np.ndarray:
+    """
+    Standard deviation of ``x`` over its values ``0, step, 2 * step, ...`` rows back, over their mean absolute value.
+
+    The newest value must exist, with at least ``min_points`` of the ``points`` values.
+    """
+    stack = np.stack([_shifted(x, k * step) for k in range(points)])
+    ok = np.isfinite(stack)
+    n = ok.sum(axis=0)
+    n_safe = np.where(n > 0, n, 1)
+    values = np.where(ok, stack, 0.0)
+    mean = values.sum(axis=0) / n_safe
+    dev = np.where(ok, values - mean, 0.0)
+    var = (dev * dev).sum(axis=0) / np.where(n > 1, n - 1, 1)
+    level = np.abs(values).sum(axis=0) / n_safe
+    good = ok[0] & (n >= max(2, min_points)) & (level > 0.0)
+    return np.where(good, np.sqrt(var) / np.where(good, level, 1.0), np.nan)
+
+
+def _market_return(ret: np.ndarray, seen: np.ndarray, univ: Optional[np.ndarray], cap: Optional[np.ndarray]) -> np.ndarray:
+    """
+    Return of the estimation universe by date, weighted by the capitalization of the day before.
+
+    Equal weights without a capitalization, and on a date on which no member has one.
+    """
+    T, N = ret.shape
+    member = seen.copy()
+    if univ is not None:
+        member &= univ
+    if cap is not None:
+        weight = np.zeros((T, N))
+        weight[1:] = np.where(np.isfinite(cap[:-1]), cap[:-1], 0.0)
+        weight = np.where(member, weight, 0.0)
+        # a date on which no member has a capitalization falls back to equal weights
+        weight = np.where(weight.sum(axis=1, keepdims=True) > 0.0, weight, member.astype(float))
+    else:
+        weight = member.astype(float)
+    total_w = weight.sum(axis=1)
+    return (weight * np.where(seen, ret, 0.0)).sum(axis=1) / np.where(total_w > 0.0, total_w, np.nan)
 
 
 def _as_series(values: Optional[pd.Series], index: pd.MultiIndex, name: str) -> Optional[pd.Series]:
@@ -379,6 +458,7 @@ def style_characteristics(
     ann_factor: int = 252,
     assets_col: str = "total_assets",
     sales_col: str = "revenue",
+    cash_flow_col: str = "operating_cash_flow",
     dividend_col: str = "dividends",
     raw_price_col: str = "close_unadj",
     split_factor_col: str = "split_factor",
@@ -437,7 +517,13 @@ def style_characteristics(
         ``profitability``.
     sales_col : str
         Trailing sales, point in time, for ``growth`` and ``profitability``
-        (each with ``earnings_col``; one of the two columns is enough).
+        (each with ``earnings_col``; one of the two columns is enough) and
+        for ``earnings_variability``.
+    cash_flow_col : str
+        Trailing cash flow from operations, point in time, for
+        ``earnings_quality`` (with ``earnings_col`` and ``assets_col``) and
+        ``earnings_variability`` (with ``sales_col`` and ``earnings_col``;
+        one of the three columns is enough).
     dividend_col, raw_price_col, split_factor_col : str
         Cash dividend per share on its ex-date (0 or NaN on other days), the
         price as traded, and the product of the split ratios after each date,
@@ -447,7 +533,8 @@ def style_characteristics(
         one basis already. A stock needs rows on 95% of the last year for a
         dividend yield.
     growth_years : int
-        Number of annual points of the growth trend (at least 3).
+        Number of annual points of the growth trend and of
+        ``earnings_variability`` (at least 3).
     dividend_smooth : int
         The dividends of the last year are averaged over this many bars, so
         that a payment a few days early or late does not count twice or drop
@@ -462,8 +549,10 @@ def style_characteristics(
     descriptors : bool
         Also return the raw descriptors of the composite styles asked for
         (``market_leverage``, ``book_leverage``, ``sales_growth``,
-        ``earnings_growth``, ``return_on_assets``, ``asset_turnover``), after
-        the styles.
+        ``earnings_growth``, ``return_on_assets``, ``asset_turnover``,
+        ``variability_of_sales``, ``variability_of_earnings``,
+        ``variability_of_cash_flow``, ``asset_growth``, ``net_issuance``),
+        after the styles.
 
     Returns
     -------
@@ -508,6 +597,30 @@ def style_characteristics(
     almost every company, return on assets and asset turnover. Gross profit,
     which commercial models add, is usable there for two S&P 500 companies
     in five.
+
+    ``earnings_quality`` is the cash-flow measure of accruals with the sign
+    turned: of two companies with the same earnings, the one whose earnings
+    came in as cash scores higher. The balance-sheet measure commercial models
+    add (the change in net operating assets) needs the debt and the cash of
+    the filings, which give it for 85% of the S&P 500; a composite of the two
+    was significant on 16 to 17% of the days there against 20% for the
+    cash-flow measure alone, so it is left out.
+
+    ``earnings_variability`` divides the standard deviation of the trailing
+    figure today and ``1, 2, ...`` years of bars ago by the mean of their
+    absolute values, for sales, earnings and the operating cash flow. A stock
+    needs the newest value and three of the points.
+
+    ``investment_quality`` is minus the log growth of total assets over the
+    last year (Cooper, Gulen & Schill 2008) and minus the log growth of the
+    share count (Pontiff & Woodgate 2008). The share count is the
+    capitalization over the price on the split basis of today
+    (``raw_price_col`` over ``split_factor_col``), so a split is not an
+    issue; without those columns the style is the asset growth alone.
+    Commercial models use trends over five years and add the growth of
+    capital expenditure, which free filings give for five companies in six:
+    on the S&P 500 the portfolio sorted on the one-year measures was the one
+    whose risk the model missed most (25% too low against 15%).
 
     Examples
     --------
@@ -567,8 +680,12 @@ def style_characteristics(
         "growth": [],
         "dividend_yield": [dividend_col, raw_price_col],
         "profitability": [assets_col],
+        "earnings_quality": [assets_col, earnings_col, cash_flow_col],
+        "earnings_variability": [],
+        "investment_quality": [assets_col],
     }
-    one_of: Dict[str, List[str]] = {"growth": [sales_col, earnings_col], "profitability": [earnings_col, sales_col]}
+    one_of: Dict[str, List[str]] = {"growth": [sales_col, earnings_col], "profitability": [earnings_col, sales_col],
+                                    "earnings_variability": [sales_col, earnings_col, cash_flow_col]}
 
     def available(style: str) -> bool:
         if style in _NEEDS_RETURNS:
@@ -647,19 +764,7 @@ def style_characteristics(
                     mkt.index = pd.DatetimeIndex(mkt.index) if not isinstance(mkt.index, pd.DatetimeIndex) else mkt.index
                     mkt = mkt[~mkt.index.duplicated(keep="last")].reindex(dates).to_numpy(dtype=float)
                 else:
-                    member = seen.copy()
-                    if universe_col is not None:
-                        member &= univ
-                    if cap is not None:
-                        weight = np.zeros((T, N))
-                        weight[1:] = np.where(np.isfinite(cap[:-1]), cap[:-1], 0.0)
-                        weight = np.where(member, weight, 0.0)
-                        # a date on which no member has a capitalization falls back to equal weights
-                        weight = np.where(weight.sum(axis=1, keepdims=True) > 0.0, weight, member.astype(float))
-                    else:
-                        weight = member.astype(float)
-                    total_w = weight.sum(axis=1)
-                    mkt = (weight * np.where(seen, ret, 0.0)).sum(axis=1) / np.where(total_w > 0.0, total_w, np.nan)
+                    mkt = _market_return(ret, seen, univ if universe_col is not None else None, cap)
                 # a bar counts for an asset only when both its return and the market return exist
                 both = seen & np.isfinite(mkt)[:, None]
                 both_f = both.astype(float)
@@ -730,6 +835,35 @@ def style_characteristics(
             result["profitability"] = _composite([(v, weights_of["profitability"][k]) for k, v in parts.items()], univ, cap)
             extra.update(parts)
 
+        if "earnings_quality" in chosen:
+            # accruals are the part of earnings that is not cash; the sign is turned so that more cash scores higher
+            result["earnings_quality"] = (wide(cash_flow_col) - wide(earnings_col)) / positive(assets_col)
+
+        if "earnings_variability" in chosen:
+            min_points = max(3, int(np.ceil(min_coverage * int(growth_years))))
+            parts = {}
+            for name, column in (("variability_of_sales", sales_col), ("variability_of_earnings", earnings_col),
+                                 ("variability_of_cash_flow", cash_flow_col)):
+                if has(column):
+                    parts[name] = _variability(wide(column), int(growth_years), year, min_points)
+            result["earnings_variability"] = _composite(
+                [(v, weights_of["earnings_variability"][k]) for k, v in parts.items()], univ, cap)
+            extra.update(parts)
+
+        if "investment_quality" in chosen:
+            assets = positive(assets_col)
+            parts = {"asset_growth": -np.log(assets / _shifted(assets, year))}
+            if cap is not None and has(raw_price_col):
+                # shares on the split basis of today, so that a split is not read as an issue
+                split_price = positive(raw_price_col)
+                if has(split_factor_col):
+                    split_price = split_price / positive(split_factor_col)
+                shares = cap / split_price
+                parts["net_issuance"] = -np.log(shares / _shifted(shares, year))
+            result["investment_quality"] = _composite(
+                [(v, weights_of["investment_quality"][k]) for k, v in parts.items()], univ, cap)
+            extra.update(parts)
+
         if "dividend_yield" in chosen:
             # the price on the split basis of the dividends
             split_price = positive(raw_price_col)
@@ -749,4 +883,280 @@ def style_characteristics(
     if descriptors:
         columns.update({name: values[di, ai] for name, values in extra.items()})
     out = pd.DataFrame(columns, index=panel.index)
+    return out.where(np.isfinite(out))
+
+
+def macro_shocks(
+    levels: pd.DataFrame,
+    calendar: Optional[Sequence[Any]] = None,
+    log: Optional[Sequence[str]] = None,
+    max_stale: int = 5,
+) -> pd.DataFrame:
+    """
+    Shock of each bar from the levels of macroeconomic series.
+
+    The levels are first carried onto the dates of the panel: a series quoted
+    on another calendar (Treasury yields are not published on bond-market
+    holidays) keeps its last value for at most ``max_stale`` bars, so the
+    change after a gap falls on the first bar that sees the new level. The
+    shock of a rate or of a spread is its change, that of a price its log
+    return. Bars after the last quote of a series have no shock: the oil
+    price comes a week late, and its last days are unknown, not unchanged.
+
+    Parameters
+    ----------
+    levels : pd.DataFrame
+        Indexed by date, one column per series: a yield or a spread in
+        percent, a price or an index level.
+    calendar : sequence of dates, optional
+        The dates of the panel. Default: the dates of ``levels``.
+    log : sequence of str, optional
+        Columns that are prices. Default: the columns named in
+        :data:`MACRO_LOG_SERIES` (``"oil"``, ``"dollar"``, ``"euro"``,
+        ``"gold"``, ``"commodity"``), the names the data layer gives them. A
+        price that is not positive (the oil price of 20 April 2020) is
+        skipped: the move across it falls on the next bar.
+    max_stale : int
+        Bars a level is carried forward. A level older than that is missing,
+        and so are the shocks around the gap.
+
+    Returns
+    -------
+    pd.DataFrame
+        Indexed by the dates of the calendar, the columns of ``levels``. The
+        first bar of every series is NaN, and so are the bars after its last
+        quote.
+    """
+    if not isinstance(levels, pd.DataFrame) or isinstance(levels.index, pd.MultiIndex):
+        raise TypeError("levels must be a DataFrame indexed by date, one column per series.")
+    if levels.shape[1] == 0:
+        raise ValueError("levels has no column.")
+    if int(max_stale) < 0:
+        raise ValueError("max_stale must be >= 0.")
+    frame = levels.apply(pd.to_numeric, errors="coerce")
+    frame.index = pd.DatetimeIndex(frame.index)
+    frame = frame[~frame.index.duplicated(keep="last")].sort_index()
+    if calendar is None:
+        dates = frame.index
+    else:
+        dates = pd.DatetimeIndex(pd.Index(calendar).unique()).sort_values()
+    if log is None:
+        prices = [c for c in frame.columns if c in MACRO_LOG_SERIES]
+    else:
+        prices = [str(c) for c in log]
+        unknown = [c for c in prices if c not in frame.columns]
+        if unknown:
+            raise ValueError(f"log names column(s) {unknown} that levels does not have.")
+    out = {}
+    bar = np.arange(len(dates))
+    for column in frame.columns:
+        series = frame[column].dropna()
+        if column in prices:
+            series = np.log(series[series > 0.0])
+        if series.empty:
+            out[column] = pd.Series(np.nan, index=dates)
+            continue
+        carried = series.reindex(dates, method="ffill")
+        quoted = pd.Series(series.index, index=series.index).reindex(dates, method="ffill")
+        # the first bar that saw the quote in hand: later bars carry it, for max_stale bars at most
+        first_bar = np.searchsorted(dates.to_numpy(), quoted.to_numpy(), side="left")
+        stale = quoted.isna().to_numpy() | (bar - first_bar > int(max_stale))
+        # after the last quote nothing is known yet: no shock, where a carried level would say "no change"
+        stale |= dates.to_numpy() > series.index[-1].to_datetime64()
+        out[column] = carried.where(~stale).diff()
+    result = pd.DataFrame(out, index=dates, columns=frame.columns)
+    result.index.name = "date"
+    return result
+
+
+def macro_sensitivities(
+    panel: pd.DataFrame,
+    shocks: pd.DataFrame,
+    price_col: str = "close",
+    return_col: Optional[str] = None,
+    cap_col: str = "mkt_cap",
+    universe_col: Optional[str] = None,
+    market_return: Optional[pd.Series] = None,
+    window: int = 252,
+    return_bars: int = 5,
+    min_coverage: float = 0.5,
+    control_market: bool = True,
+) -> pd.DataFrame:
+    """
+    Sensitivity of every stock to macroeconomic shocks, as raw style characteristics.
+
+    For each column of ``shocks`` the characteristic is the slope of the
+    stock's return on the shock in a regression that also holds the market's
+    return, over the last ``window`` bars: what the stock does on a day rates
+    rise that the market does not do. The returns and the shocks are summed
+    over ``return_bars`` bars first.
+
+    Parameters
+    ----------
+    panel : pd.DataFrame
+        Indexed by ``(date, asset)``.
+    shocks : pd.DataFrame
+        Indexed by date, one column per series, the shock of each bar
+        (:func:`macro_shocks`): the change of a yield in percentage points,
+        the log return of a price. Dates the panel does not have are ignored;
+        a missing shock leaves the bars it touches out of the regression.
+    price_col, return_col : str
+        Total-return price, or a column of simple returns to use instead, as
+        in :func:`style_characteristics`.
+    cap_col, universe_col : str, optional
+        Capitalization and estimation universe, for the market return:
+        the return of the universe weighted by the capitalization of the day
+        before, or equally weighted without ``cap_col``.
+    market_return : pd.Series, optional
+        Market return by date to use instead.
+    window : int
+        Bars of the regression.
+    return_bars : int
+        Bars over which returns and shocks are summed, 5 by default: series
+        of different markets are not quoted at the same hour (the Federal
+        Reserve's dollar index is a noon rate, Treasury yields are read in
+        mid-afternoon, European markets close before American ones), and
+        over a week the mismatch is a fifth of what it is over a day. The
+        regression uses every bar, so its observations overlap, which leaves
+        the slope unbiased.
+    min_coverage : float
+        Share of the window's bars a stock needs for a value.
+    control_market : bool
+        Hold the market's return in the regression. Without it a
+        sensitivity mostly repeats the stock's beta, because every macro
+        series moves with the equity market.
+
+    Returns
+    -------
+    pd.DataFrame
+        One column ``"<series>_sensitivity"`` per column of ``shocks``, same
+        index as ``panel``: the return of the stock per unit of the shock,
+        with the market unchanged. Each value uses data up to the close of
+        its row's date only.
+
+    Notes
+    -----
+    Join the columns to the panel and name them in ``style_factors``: the
+    risk model standardizes them like any other characteristic.
+
+    These are estimates from one year of returns, and any characteristic
+    estimated from past returns picks up common movements the model lacks,
+    whatever series it is estimated on. On the S&P 500 from 2016 to 2026,
+    with twelve sectors and the fifteen styles of the time, the portfolio
+    long the fifth of the stocks most sensitive to a series of random numbers
+    and short the least sensitive fifth had 25 to 32% more risk than the
+    model predicted, and such a sensitivity, added as a style, was
+    significant on 23 to 26% of the days. That placebo is the yardstick. The
+    same test for the ten-year Treasury yield, the oil price and the dollar
+    gave 35 to 37% more risk than predicted and styles significant on 28 to
+    35% of the days. With the three as styles their tilts came back to
+    within 5% of their predicted risk, a third of the placebo tilts' excess
+    went too (placebo styles took none of theirs), and random long-short
+    portfolios were forecast better (paired QLIKE t -6.1, against -1.6 to
+    +2.7 for 21 placebo trios). The minimum-variance portfolio realised 6%
+    less variance (t -2.1); the placebo trios gave between 4.5% less and 2%
+    more, so the macro series did more than each of them, by a margin eleven
+    years do not settle. Sensitivities to the credit spread and to the VIX
+    were at the level of the placebo, and adding the breakeven inflation rate
+    made the rate sensitivity collinear (variance inflation factor 6) for no
+    further gain.
+    Run that placebo before trusting a new series: pass random numbers as
+    ``shocks``.
+
+    Examples
+    --------
+    >>> levels = FredClient().macro_levels(start="2012-01-01")                    # doctest: +SKIP
+    >>> shocks = macro_shocks(levels, panel.index.get_level_values(0).unique())   # doctest: +SKIP
+    >>> panel = panel.join(macro_sensitivities(panel, shocks, universe_col="in_universe"))   # doctest: +SKIP
+    """
+    if not isinstance(panel, pd.DataFrame) or not isinstance(panel.index, pd.MultiIndex) or panel.index.nlevels != 2:
+        raise TypeError("panel must be a DataFrame indexed by (date, asset).")
+    if panel.index.has_duplicates:
+        raise ValueError("panel has duplicate (date, asset) rows.")
+    if not isinstance(shocks, pd.DataFrame) or isinstance(shocks.index, pd.MultiIndex):
+        raise TypeError("shocks must be a DataFrame indexed by date, one column per series.")
+    if shocks.shape[1] == 0:
+        raise ValueError("shocks has no column.")
+    if shocks.index.has_duplicates:
+        raise ValueError("shocks has duplicate dates.")
+    if int(window) < 3:
+        raise ValueError("window must be >= 3.")
+    if not 1 <= int(return_bars) < int(window):
+        raise ValueError("return_bars must be >= 1 and below window.")
+    if not 0.0 < float(min_coverage) <= 1.0:
+        raise ValueError("min_coverage must be in (0, 1].")
+    column = return_col if return_col is not None else price_col
+    if column not in panel.columns:
+        raise ValueError(f"panel has no '{column}' column.")
+    if universe_col is not None and universe_col not in panel.columns:
+        raise ValueError(f"panel has no '{universe_col}' column.")
+
+    grid = _Grid(panel.index)
+    T, N = grid.shape
+    with np.errstate(divide="ignore", invalid="ignore"):
+        if return_col is not None:
+            ret = grid.wide(panel[return_col])
+        else:
+            px = grid.wide(panel[price_col])
+            px = np.where(np.isfinite(px) & (px > 0.0), px, np.nan)
+            ret = np.full((T, N), np.nan)
+            ret[1:] = px[1:] / px[:-1] - 1.0
+        ret = np.where(np.isfinite(ret) & (ret > -1.0), ret, np.nan)
+        seen = np.isfinite(ret)
+        log_ret = np.where(seen, np.log1p(np.where(seen, ret, 0.0)), 0.0)
+        if market_return is not None:
+            mkt = pd.Series(market_return).astype(float)
+            mkt.index = pd.DatetimeIndex(mkt.index)
+            mkt = mkt[~mkt.index.duplicated(keep="last")].reindex(grid.dates).to_numpy(dtype=float)
+        else:
+            cap = None
+            if cap_col in panel.columns:
+                cap = grid.wide(panel[cap_col])
+                cap = np.where(np.isfinite(cap) & (cap > 0.0), cap, np.nan)
+            mkt = _market_return(ret, seen, grid.flag(panel[universe_col]) if universe_col is not None else None, cap)
+        mkt_ok = np.isfinite(mkt) & (mkt > -1.0)
+        log_mkt = np.where(mkt_ok, np.log1p(np.where(mkt_ok, mkt, 0.0)), 0.0)
+
+        bars, w = int(return_bars), int(window)
+        # sums over `bars` bars; a bar counts when the stock, the market and the shock have all of them
+        y = _window_sum(log_ret, bars)
+        m = _window_sum(log_mkt[:, None], bars)[:, 0]
+        full = _window_sum(seen.astype(float), bars) >= bars
+        if control_market:
+            full &= (_window_sum(mkt_ok.astype(float)[:, None], bars)[:, 0] >= bars)[:, None]
+        shock_frame = shocks.apply(pd.to_numeric, errors="coerce")
+        shock_frame.index = pd.DatetimeIndex(shock_frame.index)
+        shock_frame = shock_frame.reindex(grid.dates)
+        need = max(3.0, float(min_coverage) * w)
+        result: Dict[str, np.ndarray] = {}
+        for name in shock_frame.columns:
+            raw = shock_frame[name].to_numpy(dtype=float)
+            has_shock = np.isfinite(raw)
+            x = _window_sum(np.where(has_shock, raw, 0.0)[:, None], bars)[:, 0]
+            valid = full & (_window_sum(has_shock.astype(float)[:, None], bars)[:, 0] >= bars)[:, None]
+            v = valid.astype(float)
+            n = _window_sum(v, w)
+            n_safe = np.where(n > 0.0, n, 1.0)
+
+            def mean(values: np.ndarray) -> np.ndarray:
+                return _window_sum(values * v, w) / n_safe
+
+            yv = np.where(valid, y, 0.0)
+            mean_x, mean_y = mean(x[:, None]), mean(yv)
+            var_x = mean((x * x)[:, None]) - mean_x ** 2
+            cov_xy = mean(x[:, None] * yv) - mean_x * mean_y
+            if control_market:
+                mean_m = mean(m[:, None])
+                var_m = mean((m * m)[:, None]) - mean_m ** 2
+                cov_mx = mean((m * x)[:, None]) - mean_m * mean_x
+                cov_my = mean(m[:, None] * yv) - mean_m * mean_y
+                det = var_x * var_m - cov_mx ** 2
+                # the shock must move apart from the market: at least a millionth of its variance left
+                good = (n >= need) & (var_m > 1e-16) & (det > 1e-6 * var_x * var_m) & (var_x > 0.0)
+                slope = (cov_xy * var_m - cov_my * cov_mx) / np.where(good, det, 1.0)
+            else:
+                good = (n >= need) & (var_x > 0.0)
+                slope = cov_xy / np.where(good, var_x, 1.0)
+            result[f"{name}_sensitivity"] = np.where(good, slope, np.nan)
+    out = pd.DataFrame({name: values[grid.di, grid.ai] for name, values in result.items()}, index=panel.index)
     return out.where(np.isfinite(out))
