@@ -2124,6 +2124,7 @@ THEME_GROUPS: Dict[str, Tuple[str, ...]] = {
     "volume": ("volume",),
     "reversal": ("reversal",),
     "events_peers": ("peers", "earnings", "seasonality", "filings"),
+    "shorting": ("shorting",),  # FINRA short-selling factors: a sleeve only when the panel has their columns
 }
 
 

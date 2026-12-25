@@ -20,6 +20,14 @@ from factorlab.research.factor_combination import (
     rank_factor_returns,
     walk_forward_combination,
 )
+from factorlab.research.data_snooping import (
+    easy_fdr_bound,
+    empirical_bayes_sharpe,
+    empirical_bayes_shrinkage,
+    rademacher_antiserum,
+    rademacher_complexity,
+    storey_qvalues,
+)
 from factorlab.research.factor_zoo import FactorZooResult, bootstrap_draws, evaluate_factor_zoo, spanning_alpha
 from factorlab.research.overfitting import (
     TrialRegistry,
@@ -29,7 +37,34 @@ from factorlab.research.overfitting import (
     expected_max_sharpe,
     sharpe_difference_test,
 )
+from factorlab.research.portfolio_shrinkage import (
+    WALK_FORWARD_METHODS,
+    ThreeFundResult,
+    UPSAResult,
+    avg_upsa_mixture,
+    default_ridge_grid,
+    ridge_loo_returns,
+    three_fund_rule,
+    upsa_weights,
+    walk_forward_portfolios,
+)
 from factorlab.research.regime import StatisticalJumpModel
+from factorlab.research.sharpe_statistics import (
+    fdr_critical_sharpe,
+    max_normal_cdf,
+    max_normal_moments,
+    max_normal_quantile,
+    observed_fdr,
+    planned_fdr,
+    sharpe_critical_value,
+    sharpe_inference,
+    sharpe_inference_table,
+    sharpe_min_track_record,
+    sharpe_moments,
+    sharpe_power,
+    sharpe_psr,
+    sharpe_variance,
+)
 from factorlab.research.signal_monitor import (
     SignalReport,
     benjamini_yekutieli,
@@ -113,4 +148,33 @@ __all__ = [
     "random_feature_ridge_combination",
     "cost_aware_sdf_combination",
     "nonlinear_rff_sdf_combination",
+    "sharpe_variance",
+    "max_normal_cdf",
+    "max_normal_moments",
+    "max_normal_quantile",
+    "sharpe_moments",
+    "sharpe_psr",
+    "sharpe_critical_value",
+    "sharpe_min_track_record",
+    "sharpe_power",
+    "planned_fdr",
+    "observed_fdr",
+    "fdr_critical_sharpe",
+    "sharpe_inference",
+    "sharpe_inference_table",
+    "rademacher_complexity",
+    "rademacher_antiserum",
+    "empirical_bayes_shrinkage",
+    "empirical_bayes_sharpe",
+    "storey_qvalues",
+    "easy_fdr_bound",
+    "WALK_FORWARD_METHODS",
+    "ThreeFundResult",
+    "UPSAResult",
+    "avg_upsa_mixture",
+    "default_ridge_grid",
+    "ridge_loo_returns",
+    "three_fund_rule",
+    "upsa_weights",
+    "walk_forward_portfolios",
 ]

@@ -14,7 +14,7 @@ from typing import Callable, Dict, Tuple
 import numpy as np
 import pandas as pd
 
-from factorlab.factors.library.equity import events, fundamental, price
+from factorlab.factors.library.equity import events, fundamental, price, shorting
 from factorlab.factors.library.equity._wide import PanelView
 
 __all__ = ["EquityFactorSpec", "EQUITY_FACTORS", "HOLDING_BARS", "equity_factor_table"]
@@ -87,7 +87,7 @@ _ANN = ("earnings_announcement",)
 
 def _specs() -> Dict[str, EquityFactorSpec]:
     s = EquityFactorSpec
-    f, p, e = fundamental, price, events
+    f, p, e, sh = fundamental, price, events, shorting
     items = [
         # ---- the usual styles: the controls every other factor is measured against
         s("size", p.size, "size", "style", -1, "slow", _CAP, "Banz (1981)"),
@@ -338,6 +338,17 @@ def _specs() -> Dict[str, EquityFactorSpec]:
           ("dollar_volume", "high", "low"), "factorlab (2026), after Bhootra and Hur (2013) and Abdi and Ranaldo (2017)"),
         s("elastic_inventory_momentum", f.elastic_inventory_momentum, "profitability", "new", +1, "slow",
           ("revenue", "inventory"), "factorlab (2026), after Alan, Gao and Gaur (2014)"),
+        # ---- short selling (FINRA files, from 2018: see factorlab.data.sources.finra)
+        s("short_volume_ratio", sh.short_volume_ratio, "shorting", "published", -1, "fast",
+          ("short_volume", "short_total_volume"), "Diether, Lee and Werner (2009); Boehmer, Jones and Zhang (2008)"),
+        s("abnormal_short_volume", sh.abnormal_short_volume, "shorting", "new", -1, "fast",
+          ("short_volume", "short_total_volume"), "factorlab (2026), after Diether, Lee and Werner (2009)"),
+        s("short_interest_ratio", sh.short_interest_ratio, "shorting", "published", -1, "medium",
+          ("short_interest", "mkt_cap"), "Asquith, Pathak and Ritter (2005)"),
+        s("days_to_cover", sh.days_to_cover, "shorting", "published", -1, "medium",
+          ("short_interest", "volume"), "Hong, Li, Ni, Scheinkman and Yan (2015)"),
+        s("short_interest_change", sh.short_interest_change, "shorting", "new", -1, "medium",
+          ("short_interest", "short_interest_settlement", "mkt_cap"), "factorlab (2026)"),
     ]
     return {item.name: item for item in items}
 

@@ -287,10 +287,25 @@ class RiskMetrics:
 
     @staticmethod
     def exponential_covariance(returns: pd.DataFrame, span: int = 60) -> pd.DataFrame:
+        """
+        Exponentially weighted covariance as of the last row: what ``returns.ewm(span=span).cov()`` gives
+        for the last date (weights ``(1 - alpha)^k`` with ``alpha = 2 / (span + 1)``, weighted means removed,
+        unbiased scaling), computed directly. pandas builds the matrix of every date, pair by pair, which
+        takes about half a minute for 500 assets; this is one matrix product.
+        """
         returns = RiskMetrics._clean_complete_panel(returns).sort_index()
-        cov_matrix = returns.ewm(span=span).cov()
-        n_assets = returns.shape[1]
-        return pd.DataFrame(cov_matrix.iloc[-n_assets:, :].to_numpy(dtype=float), index=returns.columns, columns=returns.columns)
+        x = returns.to_numpy(dtype=float)
+        t_obs = x.shape[0]
+        if not float(span) >= 1.0:
+            raise ValueError(f"span must be >= 1, got {span}.")
+        alpha = 2.0 / (float(span) + 1.0)
+        w = (1.0 - alpha) ** np.arange(t_obs - 1, -1, -1, dtype=float)
+        total = float(w.sum())
+        demeaned = x - (w @ x) / total
+        cov = (demeaned * w[:, None]).T @ demeaned / total
+        denom = total ** 2 - float(w @ w)
+        cov = cov * (total ** 2 / denom) if denom > 0.0 else np.full_like(cov, np.nan)   # one observation: undefined
+        return pd.DataFrame(0.5 * (cov + cov.T), index=returns.columns, columns=returns.columns)
 
     @staticmethod
     def cov_to_corr(cov_matrix: Union[pd.DataFrame, np.ndarray]) -> np.ndarray:
