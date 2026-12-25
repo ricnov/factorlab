@@ -82,7 +82,11 @@ question: is the model calibrated on real stocks, with factors that only approxi
    sensitivities to `N_PLACEBO` series of random numbers, built in the same way, as candidates and as a model
    of their own. `--placebo-draws N` scores N such models, which gives the range a gain has to leave before it
    says anything about the macro series. `--styles wide` is the setting to run it with: the model before is
-   then the one with the fifteen styles that are not candidates.
+   then the one with the fifteen styles that are not candidates. Every model is also asked what its residuals
+   still share, with the mosaic permutation test of Spector, Barber, Hastie, Kahn & Candès (2024)
+   (`mosaic_residuals`, `mosaic_permutation_test`; `--shuffles N` sets the number of shuffled copies and 0
+   leaves the test out): an exact test of the model's claim that what the factors leave is specific to each
+   stock, on all the dates and year by year.
 
 Run:  python examples/factor_risk_model_real_prices.py              (sections 1 to 4; about 30 minutes the first time)
       python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
@@ -444,7 +448,7 @@ Section 6 (`--short-histories`), same run:
        size-decile median 1.040, library defaults 1.040 (QLIKE -0.00000, t -0.0), fitted exposures 1.040 (QLIKE -0.00013, t -2.4)
 
 Section 7 (`--new-factors --styles wide --placebo-draws 11`), run of 25 December 2026 on the same panel and the
-same defaults (about 12 minutes on four cores for its fifteen models):
+same defaults (about 20 minutes on four cores for its fifteen models):
 
     7. New factors: 2,752 forecast dates (first half 1,376, second half 1,376).
        The model 'styles before' has 15 style factors. The others add:
@@ -490,6 +494,19 @@ same defaults (about 12 minutes on four cores for its fifteen models):
        and the t-statistic of the QLIKE of the long-short portfolios from -0.4 to +2.7.
        '+ macro': -6.0% and -6.1.
        '+ accounts, macro': -5.7% and -6.5.
+
+       What the specific returns still share: the mosaic permutation test (3 groups of stocks, tiles of 2
+       days, the exposures of the close before a tile held through it). The share of the variance of each model's
+       residuals on their first principal component, and its mean over 200 copies with the dates of every tile
+       shuffled. Excess: the first over the second, less one; p: the share of the copies that reach the model's
+       figure, which is exact if the specific returns are independent across stocks.
+                                 styles before      + accounts         + macro            + accounts, macro  + placebo
+       first component           1.82%              1.76%              1.36%              1.34%              1.64%
+       shuffled copies           1.36%              1.31%              1.19%              1.17%              1.24%
+       excess                    +33.8% (p 0.005)   +33.9% (p 0.005)   +15.0% (p 0.005)   +14.9% (p 0.005)   +32.0% (p 0.005)
+       by year                   +25.1%, 10 of 10   +24.5%, 9 of 10    +17.5%, 9 of 10    +16.8%, 9 of 10    +23.1%, 9 of 10
+       (by year: mean excess over windows of 252 days that do not overlap, and the windows with p of 0.05 or less)
+       The placebo's excess over its 11 draws: +27.6% to +32.8% (mean +30.8%). '+ macro' is below every draw in 6 of 10 years.
 
        The added factors, each in the first model that has it: share of the days its return is significant (|t| > 2),
        in the whole test and in each half; annual volatility of the factor; correlation of the exposures a month apart;
@@ -572,7 +589,11 @@ What it shows, in short (the full reading is in README section 7.5):
   eleven placebo models). The minimum-variance portfolio realises 6.0% less variance with them (t -2.1),
   nearly all of it before mid-2021; a placebo model gives -4.1% to +0.6%, so the macro series do more than
   every draw by a margin that eleven years do not settle. They are a function of the library
-  (`macro_sensitivities`), not a default.
+  (`macro_sensitivities`), not a default. The mosaic permutation test refuses every model (p = 0.005, the
+  lowest 200 copies give, and in nine or ten years of ten): the specific returns are not independent. The
+  first component of the residuals stands 34% above its shuffled copies before, 15% with the three
+  sensitivities, 28% to 33% with a placebo and 34% with the account styles, so the sensitivities take away
+  more than half of what the test sees and a placebo a tenth.
 - Specific risk is 6% too low on average and a fifth too high on an ordinary day (robust statistic 0.78): the
   few days with company news make up the difference.
 - The model's betas are right where the variance is (weighted slope 1.01) and too close together in a typical
