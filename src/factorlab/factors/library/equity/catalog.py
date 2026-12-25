@@ -234,7 +234,7 @@ def _specs() -> Dict[str, EquityFactorSpec]:
         s("tangibility", f.tangibility, "quality", "published", +1, "slow", ("cash", "total_assets"), "Hahn and Lee (2009)"),
         s("organizational_capital", f.organizational_capital, "intangibles", "published", +1, "slow",
           ("sga_expense", "total_assets"), "Eisfeldt and Papanikolaou (2013)"),
-        s("dividend_yield", f.dividend_yield, "value", "published", +1, "slow", ("dividends",),
+        s("dividend_yield", f.dividend_yield, "value", "published", +1, "slow", ("dividends", "close_unadj"),
           "Litzenberger and Ramaswamy (1979); Naranjo, Nimalendran and Ryngaert (1998)"),
         s("cash_to_assets", f.cash_to_assets, "quality", "published", +1, "slow", ("cash", "total_assets"), "Palazzo (2012)"),
         # ---- financial statements, published (wave 4)

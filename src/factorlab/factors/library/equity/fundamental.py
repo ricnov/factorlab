@@ -137,15 +137,23 @@ def asset_growth(v: PanelView) -> np.ndarray:
     return ratio(assets, lagged(assets, YEAR)) - 1.0
 
 
+def _traded_price(v: PanelView) -> Optional[np.ndarray]:
+    """
+    The price paid on the day, on today's split basis: ``close_unadj / split_factor``. None when the panel has
+    no unadjusted close. The total-return price is no substitute where a LEVEL is needed: it is scaled down by
+    every dividend paid after the date, so a yield over it knows the dividends of the following years.
+    """
+    if v.has("close_unadj", "split_factor"):
+        return ratio(v.wide("close_unadj"), v.wide("split_factor"))
+    if v.has("close_unadj") and not v.has("splits"):
+        return v.wide("close_unadj")
+    return None
+
+
 def _shares(v: PanelView) -> np.ndarray:
     """Shares outstanding on today's split basis: capitalization over the split-adjusted price."""
-    if v.has("close_unadj", "split_factor"):
-        price = ratio(v.wide("close_unadj"), v.wide("split_factor"))
-    elif v.has("close_unadj") and not v.has("splits"):
-        price = v.wide("close_unadj")
-    else:
-        price = v.price
-    return ratio(v.cap, price)
+    traded = _traded_price(v)
+    return ratio(v.cap, v.price if traded is None else traded)
 
 
 def net_stock_issuance(v: PanelView) -> np.ndarray:
@@ -415,12 +423,9 @@ def stakeholder_payout_yield(v: PanelView) -> np.ndarray:
     avoiding statement publication lag, else ``dividends_paid / mkt_cap``) minus 1-year split-adjusted log
     share issuance minus 1-year net debt expansion ``Delta(Debt - Cash) / mkt_cap``.
     """
-    if v.has("dividends"):
+    split_px = _traded_price(v)
+    if v.has("dividends") and split_px is not None:
         raw_div = np.where(v.present, np.nan_to_num(v.wide("dividends"), nan=0.0), np.nan)
-        if v.has("close_unadj", "split_factor"):
-            split_px = ratio(v.wide("close_unadj"), v.wide("split_factor"))
-        else:
-            split_px = v.price
         div_sum, div_cnt = window_sum(raw_div, YEAR)
         div_yield = np.where(div_cnt >= int(0.7 * YEAR), ratio(div_sum, split_px), np.nan)
     else:
@@ -740,15 +745,15 @@ def dividend_yield(v: PanelView, min_coverage: float = 0.90) -> np.ndarray:
     """
     Trailing one-year cash dividends per share over the split-basis share price (Litzenberger and Ramaswamy
     1979, *JFE*; Naranjo, Nimalendran and Ryngaert 1998, *JF*): high-yield stocks earn more. Read from the
-    daily ``dividends`` corporate-action column (no statement publication lag); non-payers are zero.
+    daily ``dividends`` corporate-action column (no statement publication lag); non-payers are zero. The price
+    is the unadjusted close ``close_unadj`` (over ``split_factor`` where the panel has splits), never the
+    total-return price, which is scaled by the dividends paid after the date.
     """
     raw = np.where(v.present, np.maximum(_zero(v.wide("dividends")), 0.0), np.nan)
-    if v.has("close_unadj", "split_factor"):
-        price = ratio(v.wide("close_unadj"), v.wide("split_factor"))
-    elif v.has("close_unadj") and not v.has("splits"):
-        price = v.wide("close_unadj")
-    else:
-        price = v.price
+    price = _traded_price(v)
+    if price is None:
+        raise KeyError("dividend_yield needs the unadjusted close 'close_unadj' (and 'split_factor' where the "
+                       "panel has a 'splits' column).")
     total, count = window_sum(raw, YEAR)
     return np.where(count >= min_coverage * YEAR, ratio(total, price), np.nan)
 
@@ -809,6 +814,9 @@ def _industry_or_universe_median(v: PanelView, values: np.ndarray) -> np.ndarray
         warnings.simplefilter("ignore", RuntimeWarning)
         univ_med = np.nanmedian(np.where(valid, values, np.nan), axis=1, keepdims=True)
     out[:] = np.broadcast_to(univ_med, v.shape)
+    if not v.has(v.industry_col):
+        # no industry column at all: every stock is compared with the universe, as for an unknown industry
+        return np.where(v.member, out, np.nan)
     ind = v.industry
     has_ind = valid & (ind >= 0)
     if has_ind.any():
@@ -884,7 +892,7 @@ def expected_investment_growth(
 ) -> np.ndarray:
     """
     Expected one-year investment-to-assets growth ``E_t[Delta(I/A)]`` of the Hou, Mo, Xue and Zhang (2021,
-    *RFS*, "An Augmented q-Factor Model with Expected Growth") ``q^5`` model. Every ``step`` bars, realized
+    *Review of Finance*, "An Augmented q-Factor Model with Expected Growth") ``q^5`` model. Every ``step`` bars, realized
     one-year change in investment-to-assets ``Delta(I/A)_f = ag_f - ag_{f-252}`` is regressed cross-sectionally
     on predictors known 252 bars earlier — Tobin's log ``q``, operating cash profitability
     (``cash_operating_profitability``, or ``operating_cash_flow / total_assets`` before a full year of
