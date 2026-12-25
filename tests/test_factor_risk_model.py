@@ -286,11 +286,12 @@ def test_regime_adjustment_follows_a_volatility_shock():
         fitted = FactorRiskModel(regime_half_life=half_life, **MODEL).fit(panel)
         card = evaluate_risk_model(fitted, wide, start=wide.index[250], end=wide.index[300], n_random=50)
         bias[label] = card.loc["random_long_short", "bias"]
+        regime = fitted.regime_multiplier_[["factor", "specific"]]    # "market" is the market factor's own forecast
         if half_life is None:
-            assert (fitted.regime_multiplier_ == 1.0).all().all()
+            assert (regime == 1.0).all().all()
         else:
-            assert fitted.regime_multiplier_.iloc[:240].max().max() < 1.5
-            assert (fitted.regime_multiplier_.iloc[250:350].max() > 1.5).all()
+            assert regime.iloc[:240].max().max() < 1.5
+            assert (regime.iloc[250:350].max() > 1.5).all()
     # in the first 50 bars of the crisis both under-predict, the adjusted model clearly less
     assert bias["adjusted"] < bias["plain"] - 0.2
 
@@ -361,8 +362,10 @@ def test_the_noise_correction_leaves_no_combination_of_factors_without_risk(monk
 
 
 def test_eigenfactor_adjustment_changes_correlations_not_volatilities(market, model):
-    plain = FactorRiskModel(eigen_adjust=False, **MODEL).fit(market[0])
-    assert plain.eigen_bias_ is None
+    # the property is one of the covariance before it is scaled to the market factor's own forecast
+    own = FactorRiskModel(market_vol=None, **MODEL).fit(market[0])
+    plain = FactorRiskModel(eigen_adjust=False, market_vol=None, **MODEL).fit(market[0])
+    assert plain.eigen_bias_ is None and own.eigen_bias_.equals(model.eigen_bias_)
     bias = model.eigen_bias_
     first, last = model.first_date(), model.dates_[-1]
     assert bias.shape == (len(model.dates_), len(model.factors_)) and bias.columns.name == "rank"
@@ -374,14 +377,23 @@ def test_eigenfactor_adjustment_changes_correlations_not_volatilities(market, mo
     assert bias.loc[first].iloc[-1] < 0.97 and bias.loc[last].iloc[-1] < 1.0
     assert bias.loc[first:].min().min() > 1.0 / 3.0 - 1e-12 and bias.loc[first:].max().max() < 3.0 + 1e-12
     for date in (first, model.dates_[250], last):
-        adjusted, raw = model.factor_covariance(date).to_numpy(), plain.factor_covariance(date).to_numpy()
+        adjusted, raw = own.factor_covariance(date).to_numpy(), plain.factor_covariance(date).to_numpy()
         assert np.allclose(np.diag(adjusted), np.diag(raw), rtol=1e-12, atol=0.0)   # every factor keeps its volatility
         assert np.linalg.eigvalsh(adjusted).min() > 0.0
         sd = np.sqrt(np.diag(raw))
         spread = [np.linalg.eigvalsh(m / np.outer(sd, sd))[1:].std() for m in (adjusted, raw)]
         assert spread[0] < 0.97 * spread[1]
-    # the regime adjustment is measured on single factors, so it is the same for both
-    assert model.regime_multiplier_.equals(plain.regime_multiplier_)
+    # The scaling to the market factor's forecast (the default) comes afterwards. The market factor then has the
+    # variance of the forecast with or without the adjustment, and every other factor keeps its sensitivity to
+    # the market factor, which the adjusted correlations changed a little: its volatility moves by a fraction of 1%.
+    scaled = model.factor_covariance(last).to_numpy()
+    unadjusted = FactorRiskModel(eigen_adjust=False, **MODEL).fit(market[0]).factor_covariance(last).to_numpy()
+    assert model.market_vol == "garch" and scaled[0, 0] == pytest.approx(unadjusted[0, 0], rel=1e-12)
+    assert np.allclose(np.diag(scaled), np.diag(unadjusted), rtol=0.01) and not np.array_equal(np.diag(scaled), np.diag(unadjusted))
+    assert np.linalg.eigvalsh(scaled).min() > 0.0
+    # the regime adjustment is measured on single factors, so it is the same for both, and with the market forecast
+    assert own.regime_multiplier_.equals(plain.regime_multiplier_)
+    assert model.regime_multiplier_[["factor", "specific"]].equals(plain.regime_multiplier_)
 
 
 def test_eigenfactor_adjustment_options(market, model):
@@ -632,7 +644,7 @@ def test_summary_reports_every_factor(model):
     assert 0.0 < table.attrs["mean_r2"] < 1.0 and table.attrs["mean_n_assets"] == 120
     assert model.t_stats_.shape == model.factor_returns_.shape
     assert model.specific_returns_.shape == (420, 120)
-    assert model.regime_multiplier_.columns.tolist() == ["factor", "specific"]
+    assert model.regime_multiplier_.columns.tolist() == ["factor", "specific", "market"]
 
 
 def test_input_validation(market):
