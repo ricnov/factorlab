@@ -478,11 +478,14 @@ class RiskMetrics:
             diff = arr[t, col_mask] - mu
             cov_h = np.atleast_2d(np.cov(hist, rowvar=False, ddof=1))
             diag_h = np.diag(np.diag(cov_h))
-            if n_active >= max(6, len(hist) // 3):
-                alpha_reg = min(0.50, max(0.05, float(n_active) / (2.0 * float(len(hist)))))
-                cov_reg = (1.0 - alpha_reg) * cov_h + alpha_reg * diag_h
-            else:
-                cov_reg = cov_h
+            # With many assets for the length of the window the sample covariance is shrunk towards its diagonal,
+            # or its inverse blows up. The weight depends on the assets per day of history alone: zero up to one
+            # asset for three days, then in a straight line to one half at as many assets as days. The reading
+            # then has no step, in the number of assets or of days: one asset without a return on a holiday
+            # moves it by a hair, where a weight that began at 1/6 took a third off a reading on 126 days when
+            # the 42nd asset came in.
+            alpha_reg = min(0.50, max(0.0, 0.75 * (n_active / float(len(hist)) - 1.0 / 3.0)))
+            cov_reg = (1.0 - alpha_reg) * cov_h + alpha_reg * diag_h if alpha_reg > 0.0 else cov_h
             turb_t = float(diff @ np.linalg.pinv(cov_reg) @ diff) / float(n_active)
             if component == "turbulence":
                 out[t] = turb_t
