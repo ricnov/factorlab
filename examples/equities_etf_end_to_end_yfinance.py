@@ -223,7 +223,15 @@ from factorlab.research import (
     tail_dependence_matrix,
     write_signal_report,
 )
-from factorlab.risk import FactorRiskModel, RiskMetrics, RollingCovariance, compare_risk_models, fold_thin_groups
+from factorlab.risk import (
+    STYLE_PRIORITY,
+    FactorRiskModel,
+    RiskMetrics,
+    RollingCovariance,
+    compare_risk_models,
+    size_factor_structure,
+    style_stability,  # noqa: F401  (the stage's stability test, also read from this module by its users)
+)
 from factorlab.risk.characteristics import style_characteristics
 from factorlab.strategy import Strategy
 
@@ -628,8 +636,10 @@ def _risk_free_annual_rate(
 
     US: the 13-week Treasury bill yield from Yahoo (`^IRX`, quoted in percent). Eurozone: the euro
     short-term rate from the ECB Data Portal, each day showing the latest rate published by then. If
-    the ECB cannot be reached the rate is read off the return of a fund that accrues the overnight rate,
-    and if that fails too a flat rate is assumed; both cases warn. The rate is clipped at
+    the ECB cannot be reached the rate is read off the return of a fund that accrues the overnight rate
+    (its mean daily return over the last three months, and over at least one month: the first month of the
+    history shows the fund's accrual over that month), and if that fails too a flat rate is assumed; both
+    cases warn. The rate is clipped at
     `market.risk_free_floor` only when the market sets one: euro rates were negative from 2014 to 2022.
     """
     ticker, default = market.risk_free_ticker, float(market.risk_free_default)
@@ -652,9 +662,14 @@ def _risk_free_annual_rate(
                 raise RuntimeError("the ECB Data Portal returned no observation for the window")
         except Exception as exc:  # a daily job must not die because one host is down
             fund = market.risk_free_fallback_fund
+            accrual = None
             if fund and fund in adj_close_all.columns and adj_close_all[fund].notna().sum() > 63:
-                accrual = adj_close_all[fund].reindex(trading_dates).ffill().pct_change().rolling(63, min_periods=1).mean()
-                rate = ((1.0 + accrual) ** 252.0 - 1.0).ffill().fillna(default)
+                # The fund trades a basis point or two around its value, which is more than a day's interest: a
+                # mean over fewer than 21 returns is that noise and not a rate (4.7% for January 2023, when the
+                # rate was 1.9%). The first month therefore shows what the fund accrued over that month.
+                accrual = adj_close_all[fund].reindex(trading_dates).ffill().pct_change().rolling(63, min_periods=21).mean()
+            if accrual is not None and accrual.notna().any():
+                rate = ((1.0 + accrual) ** 252.0 - 1.0).bfill().ffill()
                 source = f"return of {fund} over the last three months (the ECB could not be reached)"
                 warnings.warn(
                     f"The {market.risk_free_label} could not be read ({exc}). The risk-free rate is taken from the "
@@ -1848,14 +1863,11 @@ def run_risk_and_turbulence_stage(
 # ---------------------------------------------------------------------------
 
 #: Style factors of the risk model in the order in which they are given a place while the universe has
-#: room for one more factor: how often the return of each was significant on S&P 500 stocks from 2016 to
-#: 2026 with all of them in the model (README, section 5.7). `run_factor_risk_model_stage` skips those the
-#: data do not cover and those whose exposures do not last a month (the 21-day reversal).
-RISK_STYLE_PRIORITY: Tuple[str, ...] = (
-    "beta", "momentum", "size", "reversal", "leverage", "long_term_reversal", "residual_volatility", "liquidity",
-    "dividend_yield", "book_to_price", "nonlinear_beta", "growth", "profitability", "earnings_yield", "earnings_quality",
-    "earnings_variability", "nonlinear_size", "investment_quality",
-)
+#: room for one more factor (`factorlab.risk.STYLE_PRIORITY`): how often the return of each was significant
+#: on S&P 500 stocks from 2016 to 2026 with all of them in the model (README, section 5.7).
+#: `run_factor_risk_model_stage` skips those the data do not cover and those whose exposures do not last a
+#: month (the 21-day reversal).
+RISK_STYLE_PRIORITY: Tuple[str, ...] = STYLE_PRIORITY
 
 #: The groups of factors of the risk model, as they are named in the tables and in the daily report.
 RISK_GROUP_LABELS: Dict[str, str] = {
@@ -1866,24 +1878,6 @@ _RISK_PANEL_COLUMNS = (
     "close", "ret", "mkt_cap", "raw_close", "volume", "dividends", "pit_book_equity", "pit_earnings", "pit_revenue",
     "pit_total_assets", "sector", "country",
 )
-
-
-def style_stability(styles: pd.DataFrame, step: int = 21, until: Optional[pd.Timestamp] = None) -> pd.Series:
-    """
-    How long a style characteristic lasts: the rank correlation across stocks between its values and its
-    values `step` bars earlier, averaged over the dates up to `until`. The Barra USE4 notes (section 2.1)
-    want a factor's exposures a month apart to correlate above 0.90 and call a factor below 0.80 too
-    unstable to be used; a 21-day reversal is close to zero by construction.
-    """
-    out: Dict[str, float] = {}
-    for name in styles.columns:
-        wide = styles[name].unstack()
-        if until is not None:
-            wide = wide.loc[:until]
-        ranks = wide.rank(axis=1)
-        lasting = ranks.corrwith(ranks.shift(int(step)), axis=1)
-        out[name] = float(lasting.mean()) if lasting.notna().any() else np.nan
-    return pd.Series(out, dtype=float)
 
 
 def run_factor_risk_model_stage(
@@ -1961,54 +1955,20 @@ def run_factor_risk_model_stage(
     if len(dates) == 0:
         return {"skipped": "The panel has no return yet."}
     last_day = dates[-1]
-    recent = work.index.get_level_values(0) >= dates[-min(len(dates), 252)]
 
     def latest_bar(frame: pd.DataFrame) -> pd.DataFrame:
         # Today's row of each stock, or its latest one while its exchange is closed (at most `holiday_bars` bars back)
         lately = frame.loc[frame.index.get_level_values(0) >= dates[-min(len(dates), int(holiday_bars) + 1)]]
         return lately.groupby(level=1).tail(1).droplevel(0)
 
-    # The stocks a day's regression can use: those with a return and, when capitalizations are known, a capitalization
-    has_cap = work["mkt_cap"] > 0.0 if "mkt_cap" in work.columns else pd.Series(False, index=work.index)
-    use_cap = bool((priced & has_cap)[recent].sum() >= 0.5 * priced[recent].sum())
-    estimated = (priced & has_cap) if use_cap else priced
-    per_day = estimated[recent].groupby(level=0).sum()
-    n_names = int(per_day.median()) if len(per_day) else 0
-    max_params = int(n_names // float(names_per_factor))
+    # The stocks a day's regression can use, and the free parameters they leave room for
+    cap_col = "mkt_cap" if "mkt_cap" in work.columns else None
+    sizing = dict(weight_col=cap_col, names_per_factor=float(names_per_factor), lookback_bars=int(holiday_bars) + 1)
+    budget = size_factor_structure(work, **sizing)
+    n_names, max_params, use_cap = budget.n_names, budget.max_free_factors, budget.weights_known
     if max_params < 2:
         return {"skipped": f"{n_names} stocks are too few for a factor risk model: at {names_per_factor:g} stocks per "
                            f"factor they carry no factor besides the market."}
-
-    # Sectors and countries with enough stocks become factors; thin ones are pooled, point in time
-    group_cols: Dict[str, str] = {}
-    groups: Dict[str, Dict[str, Any]] = {}
-    left_out: Dict[str, str] = {}
-    for kind, col, rest in (("industry", "sector", "Other sectors"), ("country", "country", "Other countries")):
-        if col not in work.columns or work[col].nunique(dropna=True) < 2:
-            continue
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)      # a single label left over is handled just below
-            folded = fold_thin_groups(work, col, min_names=int(min_group_names), other=rest, lookback_bars=int(holiday_bars) + 1)
-        labels = sorted(str(v) for v in folded.dropna().unique())
-        if len(labels) < 2:
-            left_out[RISK_GROUP_LABELS[kind].lower()] = f"no {col} has {int(min_group_names)} stocks"
-            continue
-        today = latest_bar(pd.DataFrame({"own": work[col], "factor": folded}).dropna())
-        counts = today["factor"].value_counts()
-        pooled = sorted(str(v) for v in today.loc[today["own"].astype(str) != today["factor"].astype(str), "own"].unique())
-        work[f"risk_{col}"] = folded
-        group_cols[kind] = f"risk_{col}"
-        groups[kind] = {"labels": labels, "names": {str(k): int(v) for k, v in counts.items()}, "pooled": pooled}
-
-    def group_params() -> int:
-        # the factor returns of a group sum to zero against the market, so a group of n labels has n - 1 free ones
-        return 1 + sum(len(g["labels"]) - 1 for g in groups.values())
-
-    for kind in ("country", "industry"):
-        if kind in groups and group_params() > max_params:
-            left_out[RISK_GROUP_LABELS[kind].lower()] = f"{n_names} stocks leave no room for {len(groups[kind]['labels'])} more factors"
-            work = work.drop(columns=group_cols.pop(kind))
-            del groups[kind]
 
     # Style characteristics from the panel's own columns; only those the data covers are candidates
     available = style_characteristics(
@@ -2018,38 +1978,29 @@ def run_factor_risk_model_stage(
     )
     ret_wide, train_ret, test_ret = _train_test_returns(df, eval_start)
     split_day = train_ret.index[-1] if len(train_ret) else dates[len(dates) // 2]
-    cover = available.notna().groupby(level=0).mean()
-    known = cover.loc[[split_day, last_day]].min()
-    lasting = style_stability(available, until=split_day)
-    stable = lasting >= float(min_stability)
-    room = max(0, max_params - group_params())
-    if styles is not None:
-        chosen = [str(name) for name in styles]
-        unknown = [name for name in chosen if name not in available.columns]
-        if unknown:
-            raise ValueError(f"The panel cannot give the style(s) {unknown}. Available: {list(available.columns)}.")
-    else:
-        chosen = [name for name in RISK_STYLE_PRIORITY if name in available.columns and known[name] >= 0.8 and stable[name]][:room]
+
+    # Sectors and countries with enough stocks become factors and thin ones are pooled, point in time; the
+    # styles that are known and last a month fill what is left of the budget (`size_factor_structure`)
+    group_columns = {"industry": "sector", "country": "country"}
+    structure = size_factor_structure(
+        work, available,
+        industry_col="sector" if "sector" in work.columns else None,
+        country_col="country" if "country" in work.columns else None,
+        min_group_names=int(min_group_names), min_stability=float(min_stability), priority=RISK_STYLE_PRIORITY,
+        use_styles=styles, check_dates=(split_day, last_day), stability_until=split_day,
+        pool_labels={"industry": "Other sectors", "country": "Other countries"}, **sizing,
+    )
+    chosen, lasting, groups = list(structure.style_factors), structure.stability, structure.group_info
+    group_cols: Dict[str, str] = {}
+    for kind, labels in structure.groups.items():
+        group_cols[kind] = f"risk_{group_columns[kind]}"
+        work[group_cols[kind]] = labels
+    left_out = {(RISK_GROUP_LABELS[key].lower() if key in group_columns else key): reason
+                for key, reason in structure.left_out.items()}
     for name in RISK_STYLE_PRIORITY:
-        if name in chosen:
-            continue
         if name not in available.columns:
             left_out[name] = "the panel lacks the columns it is built from"
-        elif styles is not None:
-            left_out[name] = "not among the styles asked for"
-        elif known[name] < 0.8:
-            when = split_day if cover.loc[split_day, name] < 0.8 else last_day
-            left_out[name] = f"known for {cover.loc[when, name]:.0%} of the stocks on {when:%Y-%m-%d}"
-        elif not np.isfinite(lasting[name]):
-            left_out[name] = f"too little history before {split_day:%Y-%m-%d} to tell whether its values last a month"
-        elif not stable[name]:
-            left_out[name] = (f"unstable: its values a month apart correlate {round(float(lasting[name]), 2) + 0.0:.2f} "
-                              f"across stocks, below {float(min_stability):.2f}")
-        else:
-            left_out[name] = f"no room: {n_names} stocks carry {max_params} free factors"
-
-    n_params = group_params() + len(chosen)
-    min_assets = max(2, min(n_names, int(np.ceil(2.5 * n_params))))
+    n_params, min_assets = structure.n_free_factors, structure.min_assets
     panel = work.join(available[chosen])
     try:
         with warnings.catch_warnings(record=True) as caught:
