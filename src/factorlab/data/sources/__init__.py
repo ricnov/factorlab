@@ -17,6 +17,9 @@ Source                      What it provides
 ``FinnhubClient``           Finnhub free-tier consensus EPS surprises, analyst
                             recommendation trends, Form 4 insider MSPR, and
                             live quotes (free API key, 60 requests a minute)
+``FinraClient``             FINRA daily short-sale volume (off-exchange trades,
+                            from August 2018) and twice-monthly short interest,
+                            point in time (no key; read FINRA's terms of use)
 ``FredClient``              Treasury yields and other FRED series
 ``EcbClient``               ECB Data Portal: the euro short-term rate (the euro
                             risk-free rate), euro yield curve and exchange rates
@@ -64,6 +67,23 @@ from factorlab.data.sources.finnhub import (
     parse_finnhub_earnings,
     parse_finnhub_insider_sentiment,
     parse_finnhub_recommendations,
+)
+from factorlab.data.sources.finra import (
+    DEFAULT_SHORT_INTEREST_LAG,
+    FINRA_CDN_URL,
+    FINRA_DISSEMINATION_LAG,
+    FINRA_SHORT_INTEREST_START,
+    FINRA_SHORT_PANEL_COLUMNS,
+    FINRA_SHORT_VOLUME_START,
+    FinraClient,
+    finra_settlement_dates,
+    finra_short_panel,
+    finra_symbol_to_ticker,
+    parse_finra_short_interest,
+    parse_finra_short_volume,
+    short_interest_available_date,
+    ticker_to_finra_symbol,
+    us_exchange_holidays,
 )
 from factorlab.data.sources.fred import FredClient, yield_to_period_return
 from factorlab.data.sources.french import KenFrenchLibrary, parse_french_csv
@@ -136,6 +156,21 @@ __all__ = [
     "parse_finnhub_earnings",
     "parse_finnhub_insider_sentiment",
     "parse_finnhub_recommendations",
+    "DEFAULT_SHORT_INTEREST_LAG",
+    "FINRA_CDN_URL",
+    "FINRA_DISSEMINATION_LAG",
+    "FINRA_SHORT_INTEREST_START",
+    "FINRA_SHORT_PANEL_COLUMNS",
+    "FINRA_SHORT_VOLUME_START",
+    "FinraClient",
+    "finra_settlement_dates",
+    "finra_short_panel",
+    "finra_symbol_to_ticker",
+    "parse_finra_short_interest",
+    "parse_finra_short_volume",
+    "short_interest_available_date",
+    "ticker_to_finra_symbol",
+    "us_exchange_holidays",
     "MASSIVE_API_KEY_ENV",
     "MassiveClient",
     "fetch_massive_prices",

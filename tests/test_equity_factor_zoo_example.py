@@ -50,7 +50,7 @@ def test_every_candidate_is_traded_logged_and_judged(example, run):
     table = run["table"]
     names = list(EQUITY_FACTORS) + list(example.COMBINATIONS)
     n_expected = len(names)
-    assert set(table.index) == set(names) and len(table) == n_expected and n_expected == 140
+    assert set(table.index) == set(names) and len(table) == n_expected and n_expected == 145
     assert set(table["verdict"]) <= set(VERDICTS)
     assert (table.loc[list(example.COMBINATIONS), "origin"] == "new").all()
     assert (table.loc[list(example.COMBINATIONS), "holding_bars"] == example.COMBINATION_HOLDING).all()

@@ -1,0 +1,1231 @@
+"""
+FINRA short selling data: the daily short-sale volume file and the twice-monthly short interest file.
+
+FINRA publishes two files per symbol, free and without an API key. They measure different things:
+
+* **Daily short-sale volume** (``CNMSshvolYYYYMMDD.txt``, from 1 August 2018). For every exchange-listed
+  symbol: the shares sold short, the short-exempt part of them, and the total shares, in trades reported to a
+  FINRA facility (the Nasdaq and NYSE trade reporting facilities and the alternative display facility) during
+  regular hours. These are the OFF-EXCHANGE trades only. The file's total is therefore NOT the consolidated
+  volume of the day (for Apple on 1 August 2018 it is 27.0 million of about 67.9 million shares; for the
+  median S&P 500 stock it was 25% of the day's volume on 1 August 2018 and 37% on 25 November 2026), and
+  exchange trades are in neither column. Short volume is a flow, not a position: a market maker that sells
+  short to fill a customer's buy order is counted, which is why short volume is close to half of the total
+  (0.46 over the whole file of 1 August 2018, 0.49 on 18 December 2026).
+* **Short interest** (``shrtYYYYMMDD.csv``, from the settlement date 29 December 2017). For every listed and
+  over-the-counter symbol: the shares held short on the books of FINRA members on the settlement date in the
+  middle and at the end of each month (FINRA Rule 4560), the previous value, FINRA's average daily volume
+  between the two dates and its days to cover.
+
+What this module does:
+
+* :func:`parse_finra_short_volume` and :func:`parse_finra_short_interest` turn the text of one file into a
+  table. They are pure functions and know both layouts of the short interest file (see "File layouts").
+* :class:`FinraClient` downloads the files politely (one request per file, half a second apart by default,
+  each file kept on disk so it is requested once) and assembles ``(date, ticker)`` tables.
+* :func:`finra_short_panel` aligns both sources to the rows of an equity panel, point in time.
+* :func:`finra_settlement_dates` and :func:`short_interest_available_date` implement FINRA's calendar: which
+  days are settlement dates and when the short interest of a settlement date became public.
+* :func:`ticker_to_finra_symbol` and :func:`finra_symbol_to_ticker` translate share-class symbols.
+
+Point in time
+-------------
+The library's convention is that a value dated ``t`` is known at the close of ``t`` and is traded on ``t + 1``.
+
+* FINRA says it posts the daily file by 6:00 p.m. Eastern Time on the trade date (the two recent files that
+  were checked are stamped 5:18 p.m.). The file of day ``d`` is put on the row dated ``d``. This is right
+  for a signal computed in the evening of ``d`` and traded on ``d + 1``; it is NOT right for a strategy that
+  trades at the close of ``d`` itself (the file comes more than an hour later). Use ``short_volume_lag=1``
+  for that.
+* FINRA says short interest is published on the 7th business day after the settlement date, and Nasdaq
+  says it is released after 4:00 p.m. on that day. :func:`short_interest_available_date` counts business
+  days with the holidays of the US stock exchanges, which reproduces the 28 publication dates of FINRA's
+  schedule for November 2026 to December 2027. The default lag is **8** business days, one more than
+  FINRA's rule, because the release is after the close. A lag below 7 is refused. The rule was checked
+  against FINRA's schedule for 2026 and 2027; one older case agrees (Nasdaq released the short interest of
+  31 December 2020 on 12 January 2021). The schedules of 2018 to 2025 were not read.
+* The bulk file itself may arrive later than the dissemination date. Of 22 files of 2023 to 2026 whose
+  ``Last-Modified`` stamp on FINRA's server was read on 23 December 2026, 19 are stamped 6:00 a.m. Eastern
+  on the first Monday after the dissemination date (8 to 12 business days after settlement) and the other
+  three 1, 2 and 10 business days after it. Whether a file was first posted then or only rewritten then
+  cannot be told from the stamp. ``wait_for_file=True`` takes the cautious reading. FINRA and the exchanges
+  publish the figures on the dissemination date, so the default follows that date.
+* Short interest files can be corrected after publication (a revision flag marks the rows, and FINRA keeps
+  only the latest version). A corrected value is therefore not what was first published. On 30 November 2026
+  two of 22,555 rows carried the flag; on 15 June 2021 many did.
+
+File layouts (checked on files downloaded on 23 December 2026)
+---------------------------------------------------------------
+Daily file: pipe-delimited, ``Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market``, CRLF line ends,
+a last line with the number of records. ``ShortVolume`` includes the short-exempt volume. Volumes were whole
+numbers in 2018 and carry six decimals in 2026 (fractional-share trades). ``Market`` lists the facilities that
+reported the symbol: ``Q`` Nasdaq TRF Carteret, ``N`` NYSE TRF, ``B`` Nasdaq TRF Chicago, ``D`` the alternative
+display facility. Share classes are written ``BRK/B``, preferred shares ``BFHpA``, warrants ``AMPX/WS``.
+
+Short interest file: pipe-delimited in spite of its ``.csv`` name, LF line ends, no record count, columns
+``accountingYearMonthNumber|symbolCode|issueName|issuerServicesGroupExchangeCode|marketClassCode|
+currentShortPositionQuantity|previousShortPositionQuantity|stockSplitFlag|averageDailyVolumeQuantity|
+daysToCoverQuantity|revisionFlag|changePercent|changePreviousNumber|settlementDate``. Files up to at least
+31 August 2026 have bare fields; the files of 30 October and 30 November 2026 put every field in double
+quotes and escape a slash as ``\\/``. Symbols have no separator at all: ``BRKB``, ``BFHPRA``, ``AMPXWS``.
+``daysToCoverQuantity`` is floored at 1.00 and is 999.99 when the average volume is zero (read here as
+missing). The file of 30 November 2026 has no row with a zero position: a symbol without a reported
+position is absent, so an absent symbol is read as unknown.
+
+Splits: both files count shares as they traded on their own date. Around Nvidia's 10-for-1 split of 10 June
+2024 the daily file shows 22.6 million shares on 7 June and 169.8 million on 10 June, and the short interest
+is 29.2 million shares on 31 May and 315.0 million on 14 June; the later file carries the split flag and
+repeats the earlier position unadjusted. Anything that compares FINRA's numbers with a split-adjusted volume
+or share count must first put the two on one basis; the factors in
+:mod:`factorlab.factors.library.equity.shorting` do.
+
+Ticker changes: both files name a security by the symbol it traded under on the file's own date, and this
+module matches by that symbol alone. A panel that labels the whole history of a company with its latest
+ticker gets no FINRA data before a ticker change, and where the ticker belonged to another security at the
+time it gets that security's numbers. On a panel of S&P 500 members labelled with the tickers of 2026, 31 of
+the 497 members of 1 August 2018 had no row in the file of that day (Meta Platforms traded as ``FB``), and for
+two more the file's total was below 1% of the panel's volume where the tenth percentile was 17%, which is what
+a ticker that named another security looks like. Give such a panel the tickers of the day, or blank the rows
+before a ticker change, before using the columns.
+
+Terms of use
+------------
+The files are served from ``cdn.finra.org`` and linked from FINRA's website. Its terms of use
+(https://www.finra.org/terms-of-use, last modified 9 November 2023, read on 22 December 2026 through a tool
+that summarises the page, so the wording here is a paraphrase) allow use only for one's own non-commercial
+personal or professional purposes. Among the things they forbid are copying or
+redistributing the content, developing a database from it, bulk copying and the use of robots, repetitive
+requests for data, and use in conjunction with machine learning or predictive analytics. Read them before
+using this client: whether a given use is compatible with them is for its user to decide, and nothing here
+is advice on that. FINRA also has an API platform with terms of its own. Never commit downloaded files to a
+repository and never redistribute them.
+
+References
+----------
+* FINRA, "Daily Short Sale Volume Files",
+  https://www.finra.org/finra-data/browse-catalog/short-sale-volume-data/daily-short-sale-volume-files
+* FINRA, "Daily Short Sale Volume File Layout" (2021),
+  https://www.finra.org/sites/default/files/2021-07/DailyShortSaleVolumeFileLayout.pdf
+* FINRA, Information Notice of 10 May 2019, "Understanding Short Sale Volume Data on FINRA's Website",
+  https://www.finra.org/rules-guidance/notices/information-notice-051019
+* FINRA, "Equity Short Interest" and its data glossary,
+  https://www.finra.org/finra-data/browse-catalog/equity-short-interest
+* FINRA, "Short Interest Reporting Dates",
+  https://www.finra.org/filing-reporting/short-interest/short-interest-reporting-due-dates
+* Nasdaq Trader, "Short Interest", https://nasdaqtrader.com/asp/short_interest.asp
+"""
+from __future__ import annotations
+
+import csv
+import functools
+import gzip
+import io
+import os
+import threading
+import time
+import warnings
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import pandas as pd
+
+from factorlab.data.sources._http import DataNotFoundError, DataSourceError, HttpClient, default_cache_dir
+from factorlab.data.universe.point_in_time import _ns_index, _ts
+
+__all__ = [
+    "FINRA_CDN_URL",
+    "FINRA_SHORT_VOLUME_START",
+    "FINRA_SHORT_INTEREST_START",
+    "FINRA_DISSEMINATION_LAG",
+    "DEFAULT_SHORT_INTEREST_LAG",
+    "FINRA_SHORT_PANEL_COLUMNS",
+    "FinraClient",
+    "finra_short_panel",
+    "parse_finra_short_volume",
+    "parse_finra_short_interest",
+    "finra_settlement_dates",
+    "short_interest_available_date",
+    "us_exchange_holidays",
+    "ticker_to_finra_symbol",
+    "finra_symbol_to_ticker",
+]
+
+FINRA_CDN_URL = "https://cdn.finra.org/equity"
+#: First trade date with a consolidated daily short-sale volume file (earlier dates answer HTTP 403).
+FINRA_SHORT_VOLUME_START = pd.Timestamp("2018-08-01")
+#: First settlement date with a short interest file at this address (15 December 2017 answers HTTP 403).
+FINRA_SHORT_INTEREST_START = pd.Timestamp("2017-12-29")
+#: FINRA publishes short interest on this business day after the settlement date.
+FINRA_DISSEMINATION_LAG = 7
+#: Default lag used here: one business day more, because the release is after the close.
+DEFAULT_SHORT_INTEREST_LAG = 8
+#: Columns of :func:`finra_short_panel`.
+FINRA_SHORT_PANEL_COLUMNS: Tuple[str, ...] = (
+    "short_volume", "short_total_volume", "short_interest", "short_interest_settlement", "short_days_to_cover",
+)
+
+_VOLUME_COLUMNS = ["date", "symbol", "short_volume", "short_exempt_volume", "total_volume", "market"]
+_INTEREST_COLUMNS = [
+    "settlement_date", "symbol", "issue_name", "market", "short_interest", "previous_short_interest",
+    "average_daily_volume", "days_to_cover", "split_flag", "revision_flag", "change_percent",
+]
+#: Days the US exchanges closed outside the yearly rules (days of mourning), since the files start.
+_SPECIAL_CLOSURES = ("2018-12-05", "2025-01-09")
+_DAYS_TO_COVER_NO_VOLUME = 999.99
+
+
+# ---------------------------------------------------------------------------------------------- symbols
+def _parse_ticker(ticker: Any) -> Tuple[str, str, str]:
+    """
+    Root, kind and series of a ticker.
+
+    ``kind`` is ``""`` (no suffix), ``"class"``, ``"preferred"``, ``"warrant"``, ``"unit"`` or ``"right"``;
+    ``series`` is the class or preferred series letter(s). Read are the library's spelling (``BRK-B``,
+    ``BFH-PA``), the same with a dot, slash or space, the exchange spelling of preferred shares
+    (``BFH PRA``) and FINRA's daily-file spelling (``BRK/B``, ``BFHpA``, ``AMPX/WS``, ``OTAIr``).
+    """
+    if not isinstance(ticker, str):
+        raise TypeError(f"A ticker must be a string, got {type(ticker).__name__}: {ticker!r}.")
+    text = ticker.strip()
+    if not text:
+        raise ValueError("A ticker must not be empty.")
+    for separator in ("/", "-", ".", " "):
+        if separator in text:
+            root, _, suffix = text.partition(separator)
+            root, suffix = root.strip().upper(), suffix.strip().upper()
+            if not root:
+                raise ValueError(f"Ticker {ticker!r} has no root before the separator.")
+            if not suffix:
+                return root, "", ""
+            if suffix in ("WS", "WT"):
+                return root, "warrant", ""
+            if suffix in ("U", "UN"):
+                return root, "unit", ""
+            if suffix in ("RI", "RT"):
+                return root, "right", ""
+            if suffix == "P":
+                return root, "preferred", ""
+            if len(suffix) == 2 and suffix[0] == "P":
+                return root, "preferred", suffix[1]          # BFH-PA; BFH-PR is series R
+            if len(suffix) == 3 and suffix.startswith("PR"):
+                return root, "preferred", suffix[2]          # BFH PRA, the exchange spelling
+            return root, "class", suffix
+    # FINRA's daily file marks preferred shares and rights with a lower-case letter after an upper-case root.
+    for position in range(1, len(text)):
+        if text[position].islower() and text[:position].isupper():
+            tail = text[position:]
+            if tail[0] == "p" and (len(tail) == 1 or tail[1:].isupper()):
+                return text[:position], "preferred", tail[1:]
+            if tail == "r":
+                return text[:position], "right", ""
+            break
+    return text.upper(), "", ""
+
+
+def ticker_to_finra_symbol(ticker: str, file: str = "daily") -> str:
+    """
+    The symbol FINRA uses for a ticker of the library.
+
+    The library writes share classes with a dash (``BRK-B``, as Yahoo and the SEC do); a dot, a slash or a
+    space is read the same way. FINRA's two files differ from that and from each other:
+
+    =========================  ============  ======================
+    library ticker             daily file    short interest file
+    =========================  ============  ======================
+    ``BRK-B`` (share class)    ``BRK/B``     ``BRKB``
+    ``BFH-PA`` (preferred A)   ``BFHpA``     ``BFHPRA``
+    ``AMPX-WS`` or ``-WT``     ``AMPX/WS``   ``AMPXWS``
+    ``AAPL``                   ``AAPL``      ``AAPL``
+    =========================  ============  ======================
+
+    The share-class, preferred and warrant rows were checked against the files of November 2026. Units
+    (``/U``) and rights (``r``) follow the same mechanical rule and were not checked in the short interest
+    file. A symbol already in FINRA's spelling is returned unchanged.
+
+    Parameters
+    ----------
+    ticker : str
+        Ticker in any of the spellings above.
+    file : {"daily", "short_interest"}
+        Which FINRA file the symbol is for.
+    """
+    if file not in ("daily", "short_interest"):
+        raise ValueError(f"file must be 'daily' or 'short_interest', got {file!r}.")
+    root, kind, series = _parse_ticker(ticker)
+    daily = file == "daily"
+    if kind == "":
+        return root
+    if kind == "preferred":
+        return f"{root}p{series}" if daily else f"{root}PR{series}"
+    if kind == "warrant":
+        return f"{root}/WS" if daily else f"{root}WS"
+    if kind == "unit":
+        return f"{root}/U" if daily else f"{root}U"
+    if kind == "right":
+        return f"{root}r" if daily else f"{root}R"
+    return f"{root}/{series}" if daily else f"{root}{series}"
+
+
+def finra_symbol_to_ticker(symbol: str) -> str:
+    """
+    A symbol of the DAILY file in the library's spelling: ``BRK/B`` becomes ``BRK-B``, ``BFHpA`` ``BFH-PA``.
+
+    Warrants become ``-WS``, units ``-U`` and rights ``-RI``. The short interest file cannot be translated
+    back: its ``BRKB`` has no separator, so the share class cannot be told from a four-letter ticker. Go
+    from your tickers to FINRA's symbols instead (:func:`ticker_to_finra_symbol`), which is what
+    :class:`FinraClient` does when ``symbols`` is given.
+    """
+    root, kind, series = _parse_ticker(symbol)
+    suffix = {"": "", "class": series, "preferred": "P" + series, "warrant": "WS", "unit": "U", "right": "RI"}[kind]
+    return f"{root}-{suffix}" if suffix else root
+
+
+def _symbol_map(symbols: Optional[Iterable[str]], file: str) -> Optional[Dict[str, str]]:
+    """FINRA symbol -> the caller's ticker; ``None`` when every symbol is wanted."""
+    if symbols is None:
+        return None
+    if isinstance(symbols, str):
+        symbols = [symbols]
+    wanted: Dict[str, str] = {}
+    for ticker in symbols:
+        code = ticker_to_finra_symbol(ticker, file)
+        if code in wanted and wanted[code] != ticker:
+            raise ValueError(f"Tickers {wanted[code]!r} and {ticker!r} are the same FINRA symbol {code!r}; give one of them.")
+        wanted[code] = ticker
+    if not wanted:
+        raise ValueError("symbols is empty; pass None for every symbol of the file.")
+    return wanted
+
+
+# --------------------------------------------------------------------------------------------- calendar
+def _easter_sunday(year: int) -> pd.Timestamp:
+    """Gregorian Easter (anonymous algorithm of Meeus, Jones and Butcher)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = b // 4, b % 4
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = c // 4, c % 4
+    m = (a + 11 * h) // 319
+    r = (2 * e + 2 * i - h - k + m + 32) % 7
+    month = (h - m + r + 90) // 25
+    day = (h - m + r + month + 19) % 32
+    return pd.Timestamp(year=year, month=month, day=day)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> pd.Timestamp:
+    """The ``n``-th (1-based; -1 for the last) ``weekday`` (Monday 0) of a month."""
+    if n > 0:
+        first = pd.Timestamp(year=year, month=month, day=1)
+        return first + pd.Timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    last = pd.Timestamp(year=year, month=month, day=1) + pd.offsets.MonthEnd(0)
+    return last - pd.Timedelta(days=(last.weekday() - weekday) % 7)
+
+
+@functools.lru_cache(maxsize=32)
+def _exchange_holidays(first_year: int, last_year: int) -> Tuple[np.datetime64, ...]:
+    days: List[pd.Timestamp] = []
+    for year in range(first_year, last_year + 1):
+        fixed = [pd.Timestamp(year=year, month=7, day=4), pd.Timestamp(year=year, month=12, day=25)]
+        if year >= 2022:
+            fixed.append(pd.Timestamp(year=year, month=6, day=19))  # Juneteenth, an exchange holiday from 2022
+        for day in fixed:
+            if day.weekday() == 5:
+                day = day - pd.Timedelta(days=1)
+            elif day.weekday() == 6:
+                day = day + pd.Timedelta(days=1)
+            days.append(day)
+        new_year = pd.Timestamp(year=year, month=1, day=1)
+        if new_year.weekday() == 6:
+            days.append(new_year + pd.Timedelta(days=1))
+        elif new_year.weekday() < 5:
+            days.append(new_year)  # on a Saturday the exchanges do not close the Friday before
+        days += [
+            _nth_weekday(year, 1, 0, 3),            # Martin Luther King Jr. Day
+            _nth_weekday(year, 2, 0, 3),            # Washington's Birthday
+            _easter_sunday(year) - pd.Timedelta(days=2),  # Good Friday
+            _nth_weekday(year, 5, 0, -1),           # Memorial Day
+            _nth_weekday(year, 9, 0, 1),            # Labor Day
+            _nth_weekday(year, 11, 3, 4),           # Thanksgiving
+        ]
+    days += [pd.Timestamp(d) for d in _SPECIAL_CLOSURES if first_year <= pd.Timestamp(d).year <= last_year]
+    return tuple(sorted({np.datetime64(d.strftime("%Y-%m-%d"), "D") for d in days}))
+
+
+def us_exchange_holidays(start: Any, end: Any) -> pd.DatetimeIndex:
+    """
+    Weekdays on which the US stock exchanges are closed, from ``start`` to ``end`` (both included).
+
+    The yearly rules of the New York Stock Exchange (New Year's Day, Martin Luther King Jr. Day, Washington's
+    Birthday, Good Friday, Memorial Day, Juneteenth from 2022, Independence Day, Labor Day, Thanksgiving,
+    Christmas; a holiday on a Saturday is kept the Friday before, except New Year's Day, and one on a Sunday
+    the Monday after), plus the two days of mourning since 2018 (5 December 2018, 9 January 2025). Early
+    closes are ordinary business days. Closures decided in the future cannot be known by a rule: pass your
+    own ``holidays`` to the functions that take them when one occurs.
+    """
+    first, last = _ts(start), _ts(end)
+    if first is pd.NaT or last is pd.NaT:
+        raise ValueError("start and end must be dates.")
+    if last < first:
+        raise ValueError(f"end ({last.date()}) is before start ({first.date()}).")
+    days = pd.DatetimeIndex(np.array(_exchange_holidays(first.year, last.year), dtype="datetime64[ns]"))
+    return days[(days >= first) & (days <= last)]
+
+
+def _holiday_days(holidays: Optional[Iterable[Any]], first_year: int, last_year: int) -> np.ndarray:
+    if holidays is None:
+        return np.array(_exchange_holidays(first_year, last_year), dtype="datetime64[D]")
+    return np.unique(_ns_index(list(holidays)).to_numpy().astype("datetime64[D]"))
+
+
+def finra_settlement_dates(start: Any, end: Any, holidays: Optional[Iterable[Any]] = None) -> pd.DatetimeIndex:
+    """
+    The short interest settlement dates from ``start`` to ``end`` (both included).
+
+    FINRA's rule: the 15th of the month, or the business day before it when the 15th is not one, and the
+    last business day of the month. Checked against FINRA's schedule for November 2026 to December 2027 and
+    against the files of 15 February 2019, 31 December 2021, 14 April 2022 and 28 March 2024 (the last two
+    precede a Good Friday).
+
+    Parameters
+    ----------
+    start, end : date-like
+    holidays : iterable of dates, optional
+        Exchange holidays to use instead of :func:`us_exchange_holidays`.
+    """
+    first, last = _ts(start), _ts(end)
+    if first is pd.NaT or last is pd.NaT:
+        raise ValueError("start and end must be dates.")
+    if last < first:
+        return pd.DatetimeIndex([], name="settlement_date")
+    closed = _holiday_days(holidays, first.year - 1, last.year + 1)
+    months = pd.period_range(first.to_period("M"), last.to_period("M"), freq="M")
+    middle = np.array([f"{p.year:04d}-{p.month:02d}-15" for p in months], dtype="datetime64[D]")
+    month_end = np.array([p.end_time.strftime("%Y-%m-%d") for p in months], dtype="datetime64[D]")
+    candidates = np.concatenate([middle, month_end])
+    settled = np.busday_offset(candidates, 0, roll="backward", holidays=closed)
+    out = pd.DatetimeIndex(np.unique(settled).astype("datetime64[ns]"), name="settlement_date")
+    return out[(out >= first) & (out <= last)]
+
+
+def short_interest_available_date(
+    settlement: Any,
+    lag_business_days: int = DEFAULT_SHORT_INTEREST_LAG,
+    holidays: Optional[Iterable[Any]] = None,
+    wait_for_file: bool = False,
+) -> Any:
+    """
+    First date on which the short interest of a settlement date may be used.
+
+    Parameters
+    ----------
+    settlement : date-like or array of them
+        Settlement date(s) of the report.
+    lag_business_days : int
+        Business days after the settlement date. FINRA disseminates on the 7th
+        (:data:`FINRA_DISSEMINATION_LAG`); the default 8 allows for the release being after the close.
+        Fewer than 7 is refused: the value was not public.
+    holidays : iterable of dates, optional
+        Exchange holidays to use instead of :func:`us_exchange_holidays`.
+    wait_for_file : bool
+        Also wait for the first Monday after FINRA's dissemination date, which is when the bulk file is
+        stamped on FINRA's server for 19 of the 22 files of 2023 to 2026 that were checked (see the module
+        docstring).
+        The result is the later of the two dates.
+
+    Returns
+    -------
+    pd.Timestamp or pd.DatetimeIndex
+        Same shape as ``settlement``. A value with this date is on the panel row of that date and later.
+    """
+    if isinstance(lag_business_days, bool) or int(lag_business_days) != lag_business_days:
+        raise TypeError(f"lag_business_days must be an integer, got {lag_business_days!r}.")
+    if lag_business_days < FINRA_DISSEMINATION_LAG:
+        raise ValueError(
+            f"lag_business_days={lag_business_days} is earlier than FINRA's dissemination "
+            f"({FINRA_DISSEMINATION_LAG} business days after settlement); that would use a value before it was public."
+        )
+    scalar = np.ndim(settlement) == 0
+    stamps = _ns_index([settlement] if scalar else list(settlement))
+    if stamps.isna().any():
+        raise ValueError("settlement contains a missing date.")
+    if len(stamps) == 0:
+        return pd.DatetimeIndex([])
+    closed = _holiday_days(holidays, int(stamps.year.min()) - 1, int(stamps.year.max()) + 2)
+    days = stamps.to_numpy().astype("datetime64[D]")
+    available = np.busday_offset(days, int(lag_business_days), roll="backward", holidays=closed)
+    if wait_for_file:
+        published = np.busday_offset(days, FINRA_DISSEMINATION_LAG, roll="backward", holidays=closed)
+        weekday = (published.astype("int64") + 3) % 7                      # 1 January 1970 was a Thursday
+        monday = published + ((7 - weekday - 1) % 7 + 1).astype("timedelta64[D]")
+        available = np.maximum(available, monday)
+    out = pd.DatetimeIndex(available.astype("datetime64[ns]"))
+    return out[0] if scalar else out
+
+
+# ---------------------------------------------------------------------------------------------- parsers
+def _clean_lines(text: Any, what: str) -> List[str]:
+    if isinstance(text, bytes):
+        text = text.decode("utf-8", errors="replace")
+    if not isinstance(text, str):
+        raise TypeError(f"{what}: expected the text of the file, got {type(text).__name__}.")
+    lines = [line for line in text.lstrip("\ufeff").splitlines() if line.strip()]
+    if not lines:
+        raise DataSourceError(f"{what}: the file is empty.")
+    if lines[0].lstrip().startswith("<"):
+        raise DataSourceError(f"{what}: got an XML or HTML page instead of the file "
+                              "(FINRA answers so when a file does not exist).")
+    return lines
+
+
+def _to_number(values: Sequence[str]) -> np.ndarray:
+    return pd.to_numeric(pd.Series(list(values), dtype=object), errors="coerce").to_numpy(dtype="float64")
+
+
+def parse_finra_short_volume(text: str, require_trailer: bool = False) -> pd.DataFrame:
+    """
+    Parse one daily short-sale volume file.
+
+    Parameters
+    ----------
+    text : str
+        Content of a ``CNMSshvolYYYYMMDD.txt`` file (or of one facility's file, which has the same layout).
+    require_trailer : bool
+        Raise when the last line is not the record count. The client asks for it, so that a download cut
+        short is never stored.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per symbol, in file order: ``date``, ``symbol`` (as FINRA writes it, e.g. ``BRK/B``),
+        ``short_volume`` (short-exempt included), ``short_exempt_volume``, ``total_volume`` (all trades
+        reported to FINRA's facilities: not the consolidated volume) and ``market`` (the facilities, e.g.
+        ``"B,Q,N"``). Volumes are floats: recent files carry fractional shares. A file from before the
+        short-exempt column existed (February 2011) gives NaN in it.
+
+    Raises
+    ------
+    DataSourceError
+        Not a short volume file, or the record count of the last line does not match the rows.
+    """
+    lines = _clean_lines(text, "FINRA short volume")
+    names = [name.replace(" ", "").strip().lower() for name in lines[0].split("|")]
+    needed = {"date", "symbol", "shortvolume", "totalvolume"}
+    if not needed <= set(names):
+        raise DataSourceError(f"FINRA short volume: unexpected header {lines[0]!r}; "
+                              "expected Date|Symbol|ShortVolume|...|TotalVolume|Market.")
+    body = lines[1:]
+    count: Optional[int] = None
+    if body and "|" not in body[-1] and body[-1].strip().isdigit():
+        count = int(body.pop().strip())
+    elif require_trailer:
+        raise DataSourceError("FINRA short volume: the last line is not the record count; the file is incomplete.")
+    if count is not None and count != len(body):
+        raise DataSourceError(f"FINRA short volume: the file announces {count} records and has {len(body)}; "
+                              "the download is incomplete.")
+    width = len(names)
+    rows = [line.split("|") for line in body]
+    bad = next((line for line, row in zip(body, rows) if len(row) != width), None)
+    if bad is not None:
+        raise DataSourceError(f"FINRA short volume: a line has not {width} fields: {bad!r}.")
+    column = {name: [row[i].strip() for row in rows] for i, name in enumerate(names)}
+    dates = pd.to_datetime(pd.Series(column["date"], dtype=object), format="%Y%m%d", errors="coerce")
+    out = pd.DataFrame({
+        "date": dates.to_numpy().astype("datetime64[ns]") if len(rows) else np.array([], dtype="datetime64[ns]"),
+        "symbol": pd.Series(column["symbol"], dtype=object),
+        "short_volume": _to_number(column["shortvolume"]),
+        "short_exempt_volume": (_to_number(column["shortexemptvolume"]) if "shortexemptvolume" in column
+                                else np.full(len(rows), np.nan)),
+        "total_volume": _to_number(column["totalvolume"]),
+        "market": pd.Series(column["market"] if "market" in column else [""] * len(rows), dtype=object),
+    }, columns=_VOLUME_COLUMNS)
+    if len(out) and (out["date"].isna().any() or (out["symbol"] == "").any()):
+        raise DataSourceError("FINRA short volume: a line has no date or no symbol.")
+    return out
+
+
+def _short_interest_rows(lines: List[str]) -> Tuple[List[str], List[List[str]]]:
+    """Header names and rows of either layout: bare fields, or every field in double quotes with backslash escapes."""
+    quoted = lines[0].lstrip().startswith('"')
+    delimiter = "|" if "|" in lines[0] else ","
+    if quoted:
+        reader = csv.reader(lines, delimiter=delimiter, quotechar='"', escapechar="\\", doublequote=False)
+    else:
+        reader = csv.reader(lines, delimiter=delimiter, quoting=csv.QUOTE_NONE)
+    table = [row for row in reader if row]
+    header = [name.strip() for name in table[0]]
+    if not {"symbolCode", "currentShortPositionQuantity", "settlementDate"} <= set(header):
+        raise DataSourceError(f"FINRA short interest: unexpected header {lines[0][:120]!r}; "
+                              "expected symbolCode, currentShortPositionQuantity, settlementDate among the columns.")
+    rows = table[1:]
+    width = len(header)
+    if "issueName" in header:
+        # A delimiter inside an unquoted issue name adds fields: give them back to the name.
+        at = header.index("issueName")
+        after = width - at - 1
+        rows = [row if len(row) <= width else row[:at] + [delimiter.join(row[at:len(row) - after])] + row[len(row) - after:]
+                for row in rows]
+    bad = next((row for row in rows if len(row) != width), None)
+    if bad is not None:
+        raise DataSourceError(f"FINRA short interest: a line has not {width} fields: {bad!r}.")
+    return header, rows
+
+
+def parse_finra_short_interest(text: str) -> pd.DataFrame:
+    """
+    Parse one short interest file, in the bare layout (2018 to August 2026) or the quoted one (from October 2026).
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per symbol, in file order: ``settlement_date``, ``symbol`` (no separator: ``BRKB``),
+        ``issue_name``, ``market`` (``NYSE``, ``NNM``, ``ARCA``, ``OTC`` ...), ``short_interest`` and
+        ``previous_short_interest`` (shares, as traded on their own settlement date),
+        ``average_daily_volume`` (FINRA's, between the two settlement dates), ``days_to_cover`` (FINRA's:
+        floored at 1.00; NaN where FINRA writes 999.99 because the average volume is zero), ``split_flag``
+        (a split between the two settlement dates: the two positions are not comparable), ``revision_flag``
+        (the row was corrected after publication) and ``change_percent``.
+
+    Raises
+    ------
+    DataSourceError
+        Not a short interest file.
+    """
+    lines = _clean_lines(text, "FINRA short interest")
+    header, rows = _short_interest_rows(lines)
+    position = {name: i for i, name in enumerate(header)}
+
+    def text_of(name: str) -> List[str]:
+        if name not in position:
+            return [""] * len(rows)
+        at = position[name]
+        return [row[at].strip() for row in rows]
+
+    def number_of(name: str) -> np.ndarray:
+        return _to_number(text_of(name)) if name in position else np.full(len(rows), np.nan)
+
+    settlement = pd.to_datetime(pd.Series(text_of("settlementDate"), dtype=object), errors="coerce")
+    volume = number_of("averageDailyVolumeQuantity")
+    cover = number_of("daysToCoverQuantity")
+    with np.errstate(invalid="ignore"):
+        cover = np.where((volume == 0.0) | (cover >= _DAYS_TO_COVER_NO_VOLUME), np.nan, cover)
+    out = pd.DataFrame({
+        "settlement_date": settlement.to_numpy().astype("datetime64[ns]") if len(rows) else np.array([], dtype="datetime64[ns]"),
+        "symbol": pd.Series(text_of("symbolCode"), dtype=object),
+        "issue_name": pd.Series(text_of("issueName"), dtype=object),
+        "market": pd.Series(text_of("marketClassCode"), dtype=object),
+        "short_interest": number_of("currentShortPositionQuantity"),
+        "previous_short_interest": number_of("previousShortPositionQuantity"),
+        "average_daily_volume": volume,
+        "days_to_cover": cover,
+        "split_flag": np.array([flag.upper() == "S" for flag in text_of("stockSplitFlag")], dtype=bool),
+        "revision_flag": np.array([flag.upper() == "R" for flag in text_of("revisionFlag")], dtype=bool),
+        "change_percent": number_of("changePercent"),
+    }, columns=_INTEREST_COLUMNS)
+    if len(out) and (out["settlement_date"].isna().any() or (out["symbol"] == "").any()):
+        raise DataSourceError("FINRA short interest: a line has no settlement date or no symbol.")
+    return out
+
+
+# ----------------------------------------------------------------------------------------------- client
+def _empty_volume_panel() -> pd.DataFrame:
+    index = pd.MultiIndex.from_arrays([pd.DatetimeIndex([]), pd.Index([], dtype=object)], names=["date", "ticker"])
+    names = ("short_volume", "short_exempt_volume", "short_total_volume")
+    return pd.DataFrame({name: np.array([], dtype="float64") for name in names}, index=index)
+
+
+_INTEREST_PANEL_COLUMNS = ["short_interest", "previous_short_interest", "average_daily_volume", "days_to_cover",
+                           "split_flag", "revision_flag", "market"]
+
+
+def _empty_interest_panel() -> pd.DataFrame:
+    index = pd.MultiIndex.from_arrays([pd.DatetimeIndex([]), pd.Index([], dtype=object)], names=["settlement_date", "ticker"])
+    frame = pd.DataFrame({name: np.array([], dtype="float64") for name in _INTEREST_PANEL_COLUMNS[:4]}, index=index)
+    frame["split_flag"] = np.array([], dtype=bool)
+    frame["revision_flag"] = np.array([], dtype=bool)
+    frame["market"] = np.array([], dtype=object)
+    return frame
+
+
+class FinraClient:
+    """
+    Reader of FINRA's daily short-sale volume and short interest files (no API key).
+
+    One request is made per file. A file is stored gzip-compressed under ``<cache_dir>/finra`` and read from
+    there afterwards, so a research run downloads each day once. A file is treated as final, and never
+    requested again, three days after its trade date (FINRA may post an updated daily file the next day) or
+    45 days after its settlement date (short interest files are restamped after publication); a younger
+    file is reused for ``recent_max_age_hours``. Weekends, exchange holidays, days before the first file and
+    days after today are skipped without a request. Nothing is printed.
+
+    Read the module docstring for what the two files measure and for FINRA's terms of use.
+
+    Parameters
+    ----------
+    cache_dir : str, Path, False or None
+        Where files are kept. ``None`` uses ``$FACTORLAB_CACHE_DIR`` or ``~/.cache/factorlab``; ``False``
+        keeps nothing. A file placed by hand at ``<cache_dir>/finra/regsho/CNMSshvolYYYYMMDD.txt`` or
+        ``<cache_dir>/finra/short_interest/shrtYYYYMMDD.csv`` (plain or with ``.gz`` added) is used as is.
+    http : HttpClient, optional
+        Pre-configured transport (its own cache is not used).
+    fetch : callable, optional
+        ``fetch(url) -> bytes, str or None`` replacing the network altogether; ``None`` or a
+        :class:`DataNotFoundError` means that the file does not exist. This is how the tests run offline.
+    min_interval : float
+        Seconds between two requests (default 0.5).
+    recent_max_age_hours : float
+        Hours a stored copy of a file that is not yet final is reused.
+    today : date-like, optional
+        The current date (default: now in New York). Later days are not requested.
+
+    Attributes
+    ----------
+    n_requests : int
+        Files asked from the network (or from ``fetch``) so far.
+    missing_ : list of (str, pd.Timestamp)
+        ``("short_volume" or "short_interest", date)`` of the requests FINRA had no file for.
+    """
+
+    _FINAL_AFTER_DAYS = {"short_volume": 3, "short_interest": 45}
+    _FOLDER = {"short_volume": "regsho", "short_interest": "short_interest"}
+
+    def __init__(
+        self,
+        cache_dir: Union[str, Path, bool, None] = None,
+        http: Optional[HttpClient] = None,
+        fetch: Optional[Callable[[str], Any]] = None,
+        min_interval: float = 0.5,
+        recent_max_age_hours: float = 6.0,
+        today: Optional[Any] = None,
+    ):
+        if min_interval < 0:
+            raise ValueError(f"min_interval must be >= 0, got {min_interval!r}.")
+        if recent_max_age_hours < 0:
+            raise ValueError(f"recent_max_age_hours must be >= 0, got {recent_max_age_hours!r}.")
+        if fetch is not None and not callable(fetch):
+            raise TypeError("fetch must be a callable fetch(url) -> bytes, str or None.")
+        if cache_dir is False:
+            self.cache_dir: Optional[Path] = None
+        elif cache_dir is None or cache_dir is True:
+            self.cache_dir = default_cache_dir() / "finra"
+        else:
+            self.cache_dir = Path(cache_dir).expanduser() / "finra"
+        self.http = http or HttpClient(user_agent="python-factorlab", cache_dir=False, min_interval=float(min_interval),
+                                       max_retries=3)
+        self._fetch_override = fetch
+        self.recent_max_age = float(recent_max_age_hours) * 3600.0
+        self._today = _ts(today) if today is not None else None
+        if today is not None and self._today is pd.NaT:
+            raise ValueError(f"today is not a date: {today!r}.")
+        self.n_requests = 0
+        self.missing_: List[Tuple[str, pd.Timestamp]] = []
+
+    # ------------------------------------------------------------------ helpers
+    def today(self) -> pd.Timestamp:
+        """The date taken as today: the ``today`` argument, else the current date in New York."""
+        if self._today is not None:
+            return self._today
+        try:
+            return pd.Timestamp.now(tz="America/New_York").tz_localize(None).normalize()
+        except Exception:  # no time-zone database on this machine
+            return (pd.Timestamp.now(tz="UTC").tz_localize(None) - pd.Timedelta(hours=5)).normalize()
+
+    @staticmethod
+    def file_url(kind: str, date: Any) -> str:
+        """Address of the daily file (``kind="short_volume"``) or the short interest file (``"short_interest"``) of a date."""
+        stamp = _ts(date)
+        if stamp is pd.NaT:
+            raise ValueError(f"Not a date: {date!r}.")
+        if kind == "short_volume":
+            return f"{FINRA_CDN_URL}/regsho/daily/CNMSshvol{stamp:%Y%m%d}.txt"
+        if kind == "short_interest":
+            return f"{FINRA_CDN_URL}/otcmarket/biweekly/shrt{stamp:%Y%m%d}.csv"
+        raise ValueError(f"kind must be 'short_volume' or 'short_interest', got {kind!r}.")
+
+    def cache_path(self, kind: str, date: Any) -> Optional[Path]:
+        """File a download is stored in (gzip), or ``None`` when nothing is kept."""
+        if self.cache_dir is None:
+            return None
+        name = self.file_url(kind, date).rsplit("/", 1)[1]
+        return self.cache_dir / self._FOLDER[kind] / f"{name}.gz"
+
+    def _stored(self, kind: str, stamp: pd.Timestamp) -> Optional[Tuple[Path, str]]:
+        path = self.cache_path(kind, stamp)
+        if path is None:
+            return None
+        final = (self.today() - stamp).days >= self._FINAL_AFTER_DAYS[kind]
+        for candidate in (path, path.with_name(path.name[:-3])):
+            if not candidate.is_file():
+                continue
+            if not final and (time.time() - candidate.stat().st_mtime) > self.recent_max_age:
+                continue
+            raw = candidate.read_bytes()
+            try:
+                if candidate.suffix == ".gz":
+                    raw = gzip.decompress(raw)
+            except (OSError, EOFError):
+                candidate.unlink()
+                continue
+            return candidate, raw.decode("utf-8", errors="replace")
+        return None
+
+    def _store(self, kind: str, stamp: pd.Timestamp, text: str) -> None:
+        path = self.cache_path(kind, stamp)
+        if path is None:
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_bytes(gzip.compress(text.encode("utf-8")))
+        os.replace(tmp, path)  # atomic, so a crash never leaves half a file
+
+    def _download(self, kind: str, stamp: pd.Timestamp) -> Optional[str]:
+        url = self.file_url(kind, stamp)
+        self.n_requests += 1
+        try:
+            payload = self._fetch_override(url) if self._fetch_override is not None else self.http.get(url, cache=False)
+        except DataSourceError as exc:
+            # FINRA's server answers 403 "Access Denied" (not 404) for a file that does not exist.
+            if isinstance(exc, DataNotFoundError) or exc.status in (403, 404):
+                return None
+            raise
+        if payload is None:
+            return None
+        text = payload.decode("utf-8", errors="replace") if isinstance(payload, (bytes, bytearray)) else str(payload)
+        return None if text.lstrip().startswith("<") else text
+
+    def _table(self, kind: str, stamp: pd.Timestamp) -> Optional[pd.DataFrame]:
+        """The parsed file of one date, from the store or the network; ``None`` when FINRA has no such file."""
+        date_column = "date" if kind == "short_volume" else "settlement_date"
+
+        def parse(text: str) -> pd.DataFrame:
+            if kind == "short_volume":
+                table = parse_finra_short_volume(text, require_trailer=True)
+            else:
+                table = parse_finra_short_interest(text)
+            if len(table) and not (table[date_column] == stamp).all():
+                found = sorted({d.strftime("%Y-%m-%d") for d in pd.DatetimeIndex(table[date_column].unique())})[:3]
+                raise DataSourceError(f"FINRA {kind} file of {stamp.date()} holds rows dated {found}.")
+            return table
+
+        stored = self._stored(kind, stamp)
+        if stored is not None:
+            path, text = stored
+            try:
+                return parse(text)
+            except DataSourceError:
+                path.unlink()  # do not keep serving a damaged file; fall through to a download
+        text = self._download(kind, stamp)
+        if text is None:
+            self.missing_.append((kind, stamp))
+            return None
+        table = parse(text)
+        self._store(kind, stamp, text)
+        return table
+
+    def _check_refused(self, kind: str, asked: int, found: int, first: pd.Timestamp, last: pd.Timestamp) -> None:
+        if asked >= 5 and found == 0:
+            raise DataSourceError(
+                f"FINRA had no {kind} file for any of the {asked} dates asked between {first.date()} and {last.date()}. "
+                "cdn.finra.org answers HTTP 403 both for a missing file and for a blocked host: check the network."
+            )
+
+    # ------------------------------------------------------------------ daily short-sale volume
+    def short_volume(self, date: Any) -> pd.DataFrame:
+        """
+        The daily short-sale volume file of one trade date, every symbol.
+
+        Returns
+        -------
+        pd.DataFrame
+            The columns of :func:`parse_finra_short_volume` plus ``ticker`` (the symbol in the library's
+            spelling, ``BRK-B``). Empty when there is no file: a weekend, a holiday, a date before
+            1 August 2018, or a day whose file is not posted yet (FINRA posts by 6 p.m. Eastern).
+        """
+        stamp = _ts(date)
+        if stamp is pd.NaT:
+            raise ValueError(f"Not a date: {date!r}.")
+        table = None
+        if self._is_session(stamp) and FINRA_SHORT_VOLUME_START <= stamp <= self.today():
+            table = self._table("short_volume", stamp)
+        if table is None:
+            table = parse_finra_short_volume("Date|Symbol|ShortVolume|ShortExemptVolume|TotalVolume|Market\n")
+        table = table.copy()
+        table["ticker"] = [finra_symbol_to_ticker(symbol) for symbol in table["symbol"]]
+        return table
+
+    @staticmethod
+    def _is_session(stamp: pd.Timestamp) -> bool:
+        closed = np.array(_exchange_holidays(stamp.year, stamp.year), dtype="datetime64[D]")
+        return bool(np.is_busday(np.datetime64(stamp.strftime("%Y-%m-%d"), "D"), holidays=closed))
+
+    def short_volume_panel(
+        self,
+        start: Any,
+        end: Any,
+        symbols: Optional[Iterable[str]] = None,
+        progress: Optional[Callable[[int, int], None]] = None,
+    ) -> pd.DataFrame:
+        """
+        Daily short-sale volume of many days as a ``(date, ticker)`` table.
+
+        Parameters
+        ----------
+        start, end : date-like
+            First and last trade date, both included. Dates before 1 August 2018 or after today are left out.
+        symbols : iterable of str, optional
+            Tickers to keep, in the library's spelling (``BRK-B``; ``BRK.B`` and ``BRK/B`` also work). The
+            result names them as given. ``None`` keeps every symbol of the files (about 12,000 a day).
+        progress : callable, optional
+            ``progress(done, total)`` after each day. Nothing is printed otherwise.
+
+        Returns
+        -------
+        pd.DataFrame
+            Indexed by ``(date, ticker)``, sorted: ``short_volume`` (short-exempt included),
+            ``short_exempt_volume`` and ``short_total_volume`` (the total of the trades reported to FINRA,
+            NOT the consolidated volume), in shares as traded that day. A symbol without a reported trade
+            on a day has no row. ``attrs["missing_days"]`` lists the business days without a file.
+
+        Warns
+        -----
+        RuntimeWarning
+            When a business day more than two days old has no file (the result has a gap).
+
+        Raises
+        ------
+        DataSourceError
+            When five or more days were asked and none had a file, which is what a blocked host looks like.
+        """
+        first, last = _ts(start), _ts(end)
+        if first is pd.NaT or last is pd.NaT:
+            raise ValueError("start and end must be dates.")
+        if last < first:
+            raise ValueError(f"end ({last.date()}) is before start ({first.date()}).")
+        wanted = _symbol_map(symbols, "daily")
+        codes = list(wanted) if wanted is not None else None
+        today = self.today()
+        first, last = max(first, FINRA_SHORT_VOLUME_START), min(last, today)
+        days = pd.DatetimeIndex([])
+        if first <= last:
+            closed = pd.DatetimeIndex(np.array(_exchange_holidays(first.year, last.year), dtype="datetime64[ns]"))
+            days = pd.bdate_range(first, last).difference(closed)
+        pieces: List[pd.DataFrame] = []
+        missing: List[pd.Timestamp] = []
+        for done, day in enumerate(days, start=1):
+            table = self._table("short_volume", day)
+            if table is None:
+                missing.append(day)
+            else:
+                if codes is not None:
+                    table = table[table["symbol"].isin(codes)]
+                pieces.append(table[["date", "symbol", "short_volume", "short_exempt_volume", "total_volume"]])
+            if progress is not None:
+                progress(done, len(days))
+        self._check_refused("short_volume", len(days), len(days) - len(missing), first, last)
+        old_gaps = [day for day in missing if (today - day).days > 2]
+        if old_gaps:
+            shown = ", ".join(str(day.date()) for day in old_gaps[:5])
+            warnings.warn(f"FINRA has no short volume file for {len(old_gaps)} business day(s): {shown}"
+                          f"{' ...' if len(old_gaps) > 5 else ''}. Those days are missing from the result.",
+                          RuntimeWarning, stacklevel=2)
+        if not pieces:
+            out = _empty_volume_panel()
+        else:
+            table = pd.concat(pieces, ignore_index=True)
+            if wanted is not None:
+                tickers = table["symbol"].map(wanted)
+            else:
+                spelled = {symbol: finra_symbol_to_ticker(symbol) for symbol in table["symbol"].unique()}
+                tickers = table["symbol"].map(spelled)
+            out = pd.DataFrame(
+                {"short_volume": table["short_volume"].to_numpy(), "short_exempt_volume": table["short_exempt_volume"].to_numpy(),
+                 "short_total_volume": table["total_volume"].to_numpy()},
+                index=pd.MultiIndex.from_arrays([pd.DatetimeIndex(table["date"]), tickers.to_numpy(dtype=object)],
+                                                names=["date", "ticker"]),
+            )
+            out = out[~out.index.duplicated(keep="last")].sort_index()
+        out.attrs["missing_days"] = missing
+        return out
+
+    # ------------------------------------------------------------------ short interest
+    def short_interest(self, settlement_date: Any) -> pd.DataFrame:
+        """
+        The short interest file of one settlement date, every symbol.
+
+        Returns
+        -------
+        pd.DataFrame
+            The columns of :func:`parse_finra_short_interest`. Empty when FINRA has no file for that date:
+            not a settlement date (see :func:`finra_settlement_dates`), before 29 December 2017, or not
+            published yet (FINRA publishes on the 7th business day after settlement).
+        """
+        stamp = _ts(settlement_date)
+        if stamp is pd.NaT:
+            raise ValueError(f"Not a date: {settlement_date!r}.")
+        table = None
+        if FINRA_SHORT_INTEREST_START <= stamp and self._published(stamp):
+            table = self._table("short_interest", stamp)
+        if table is None:
+            table = parse_finra_short_interest("symbolCode|currentShortPositionQuantity|settlementDate\n")
+        return table
+
+    def _published(self, stamp: pd.Timestamp) -> bool:
+        return bool(short_interest_available_date(stamp, FINRA_DISSEMINATION_LAG) <= self.today())
+
+    def short_interest_panel(
+        self,
+        start: Any,
+        end: Any,
+        symbols: Optional[Iterable[str]] = None,
+        progress: Optional[Callable[[int, int], None]] = None,
+    ) -> pd.DataFrame:
+        """
+        Short interest of every settlement date in a window as a ``(settlement_date, ticker)`` table.
+
+        Parameters
+        ----------
+        start, end : date-like
+            First and last SETTLEMENT date, both included. To know the short interest on a panel that
+            starts on day ``d``, start about 45 days before ``d``.
+        symbols : iterable of str, optional
+            Tickers to keep, in the library's spelling (``BRK-B`` is looked up as FINRA's ``BRKB``); the
+            result names them as given. ``None`` keeps every symbol under FINRA's own code, which has no
+            share-class separator.
+        progress : callable, optional
+            ``progress(done, total)`` after each file.
+
+        Returns
+        -------
+        pd.DataFrame
+            Indexed by ``(settlement_date, ticker)``, sorted: ``short_interest`` and
+            ``previous_short_interest`` (shares, as traded on their settlement date),
+            ``average_daily_volume`` and ``days_to_cover`` (FINRA's), ``split_flag``, ``revision_flag`` and
+            ``market``. The index date is the settlement date, NOT the date the value became known: use
+            :func:`short_interest_available_date` or :func:`finra_short_panel` for that. A symbol absent
+            from a report has no row. ``attrs["missing_dates"]`` lists settlement dates without a file.
+        """
+        first, last = _ts(start), _ts(end)
+        if first is pd.NaT or last is pd.NaT:
+            raise ValueError("start and end must be dates.")
+        if last < first:
+            raise ValueError(f"end ({last.date()}) is before start ({first.date()}).")
+        wanted = _symbol_map(symbols, "short_interest")
+        codes = list(wanted) if wanted is not None else None
+        dates = [day for day in finra_settlement_dates(max(first, FINRA_SHORT_INTEREST_START), last) if self._published(day)]
+        pieces: List[pd.DataFrame] = []
+        missing: List[pd.Timestamp] = []
+        for done, day in enumerate(dates, start=1):
+            table = self._table("short_interest", day)
+            if table is None:
+                missing.append(day)
+            else:
+                pieces.append(table[table["symbol"].isin(codes)] if codes is not None else table)
+            if progress is not None:
+                progress(done, len(dates))
+        self._check_refused("short_interest", len(dates), len(dates) - len(missing), first, last)
+        # the newest file can come up to a week after its dissemination date: only an older gap is worth a warning
+        today = self.today()
+        late = [day for day in missing if (today - short_interest_available_date(day, FINRA_DISSEMINATION_LAG)).days > 10]
+        if late:
+            shown = ", ".join(str(day.date()) for day in late[:5])
+            warnings.warn(f"FINRA has no short interest file for {len(late)} settlement date(s): {shown}"
+                          f"{' ...' if len(late) > 5 else ''}. Those reports are missing from the result.",
+                          RuntimeWarning, stacklevel=2)
+        if not pieces:
+            out = _empty_interest_panel()
+        else:
+            table = pd.concat(pieces, ignore_index=True)
+            tickers = table["symbol"].map(wanted) if wanted is not None else table["symbol"]
+            out = table[_INTEREST_PANEL_COLUMNS].copy()
+            out.index = pd.MultiIndex.from_arrays([pd.DatetimeIndex(table["settlement_date"]), tickers.to_numpy(dtype=object)],
+                                                  names=["settlement_date", "ticker"])
+            out = out[~out.index.duplicated(keep="last")].sort_index()
+        out.attrs["missing_dates"] = missing
+        return out
+
+    def short_panel(self, index: Any, **kwargs: Any) -> pd.DataFrame:
+        """:func:`finra_short_panel` with this client: the point-in-time columns on the rows of an equity panel."""
+        return finra_short_panel(index, client=self, **kwargs)
+
+
+# -------------------------------------------------------------------------------------- point-in-time panel
+def _panel_index(index: Any) -> pd.MultiIndex:
+    if isinstance(index, (pd.DataFrame, pd.Series)):
+        index = index.index
+    if isinstance(index, pd.MultiIndex):
+        if index.nlevels != 2:
+            raise ValueError("index must be a two-level (date, ticker) MultiIndex.")
+        out = pd.MultiIndex.from_arrays([_ns_index(index.get_level_values(0)), index.get_level_values(1).astype(str)],
+                                        names=[index.names[0] or "date", index.names[1] or "ticker"])
+    elif isinstance(index, tuple) and len(index) == 2:
+        dates = _ns_index(list(index[0])).unique().sort_values()
+        tickers = list(dict.fromkeys(str(t) for t in ([index[1]] if isinstance(index[1], str) else index[1])))
+        out = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
+    else:
+        raise TypeError("index must be a (date, ticker) MultiIndex, a panel carrying one, or a tuple (dates, tickers).")
+    if len(out) == 0:
+        raise ValueError("index has no rows.")
+    if out.get_level_values(0).isna().any():
+        raise ValueError("index has a missing date.")
+    if out.has_duplicates:
+        raise ValueError("index has duplicate (date, ticker) rows.")
+    return out
+
+
+def _frame_codes(frame: pd.DataFrame, name: str, needed: Sequence[str], file: str) -> Tuple[pd.DatetimeIndex, np.ndarray]:
+    if not isinstance(frame, pd.DataFrame) or not isinstance(frame.index, pd.MultiIndex) or frame.index.nlevels != 2:
+        raise TypeError(f"{name} must be a DataFrame indexed by (date, ticker), as FinraClient returns it.")
+    lacking = [column for column in needed if column not in frame.columns]
+    if lacking:
+        raise ValueError(f"{name} lacks column(s) {lacking}.")
+    spelled = {ticker: ticker_to_finra_symbol(str(ticker), file) for ticker in frame.index.get_level_values(1).unique()}
+    codes = frame.index.get_level_values(1).map(spelled).to_numpy(dtype=object)
+    return _ns_index(frame.index.get_level_values(0)), codes
+
+
+def finra_short_panel(
+    index: Any,
+    client: Optional[FinraClient] = None,
+    short_volume: Optional[pd.DataFrame] = None,
+    short_interest: Optional[pd.DataFrame] = None,
+    lag_business_days: int = DEFAULT_SHORT_INTEREST_LAG,
+    wait_for_file: bool = False,
+    max_stale_days: int = 45,
+    short_volume_lag: int = 0,
+    holidays: Optional[Iterable[Any]] = None,
+) -> pd.DataFrame:
+    """
+    FINRA's short selling columns on the rows of an equity panel, each value on the first row it was known.
+
+    Parameters
+    ----------
+    index : pd.MultiIndex, panel, or tuple (dates, tickers)
+        The ``(date, ticker)`` rows wanted: an index, a frame or series carrying one, or a pair of dates and
+        tickers (every combination). Tickers are in the library's spelling (``BRK-B``) and are matched to
+        the symbol FINRA used on the row's date (see "Ticker changes" in the module docstring).
+    client : FinraClient, optional
+        Used to download what ``short_volume`` and ``short_interest`` do not provide (default: a new
+        ``FinraClient()``).
+    short_volume, short_interest : pd.DataFrame, optional
+        Tables already loaded with :meth:`FinraClient.short_volume_panel` and
+        :meth:`FinraClient.short_interest_panel`. The short interest table should start about 45 days
+        before the first panel date.
+    lag_business_days : int
+        Business days between a settlement date and the first row that shows its short interest (default 8;
+        FINRA's own rule is 7 and fewer is refused). See :func:`short_interest_available_date`.
+    wait_for_file : bool
+        Also wait for the first Monday after the dissemination date (see the module docstring).
+    max_stale_days : int
+        A short interest value is dropped once its settlement date is more than this many calendar days
+        old. With the default 45 a value survives one missed report (reports are about 15 days apart and
+        arrive about 12 days late) and not two: a stock that left FINRA's file does not keep its last value.
+    short_volume_lag : int
+        Panel sessions by which the daily file is delayed. 0 (default) puts the file of day ``d`` on the row
+        of ``d``: right for a signal traded on ``d + 1``, since FINRA posts by 6 p.m. Eastern. Use 1 if the
+        row of ``d`` is traded at the close of ``d``.
+    holidays : iterable of dates, optional
+        Exchange holidays to use instead of :func:`us_exchange_holidays` in the business-day count.
+
+    Returns
+    -------
+    pd.DataFrame
+        On ``index``, the columns :data:`FINRA_SHORT_PANEL_COLUMNS`:
+
+        ``short_volume``, ``short_total_volume``
+            Shares sold short and all shares in the trades reported to FINRA's facilities that day. The
+            total is NOT the consolidated volume. NaN when the symbol is not in the day's file.
+        ``short_interest``
+            Shares held short, from the latest report known on the row's date that lists the ticker, in
+            shares as traded on its settlement date (a later split is not applied).
+        ``short_interest_settlement``
+            The settlement date that value refers to (datetime).
+        ``short_days_to_cover``
+            FINRA's days to cover from the same report (floored at 1.00 by FINRA; NaN where FINRA's average
+            volume is zero).
+
+        All NaN (NaT) where nothing is known. No value is filled backwards.
+    """
+    target = _panel_index(index)
+    for name, value in (("max_stale_days", max_stale_days), ("short_volume_lag", short_volume_lag)):
+        if isinstance(value, bool) or int(value) != value:
+            raise TypeError(f"{name} must be an integer, got {value!r}.")
+    if max_stale_days < 1:
+        raise ValueError(f"max_stale_days must be >= 1, got {max_stale_days}.")
+    if short_volume_lag < 0:
+        raise ValueError(f"short_volume_lag must be >= 0, got {short_volume_lag}; a negative lag would look into the future.")
+    short_interest_available_date(pd.Timestamp("2020-01-15"), lag_business_days)  # validates the lag before any download
+
+    row_dates = target.get_level_values(0)
+    row_tickers = target.get_level_values(1)
+    sessions = row_dates.unique().sort_values()
+    tickers = list(dict.fromkeys(row_tickers))
+    if short_volume is None or short_interest is None:
+        client = client or FinraClient()
+    if short_volume is None:
+        short_volume = client.short_volume_panel(sessions[0], sessions[-1], symbols=tickers)
+    if short_interest is None:
+        first_report = sessions[0] - pd.Timedelta(days=max_stale_days + 30)
+        short_interest = client.short_interest_panel(first_report, sessions[-1], symbols=tickers)
+
+    out = pd.DataFrame(index=target)
+    position = sessions.get_indexer(row_dates)
+
+    # ---- daily file: the file of session i - lag on the row of session i
+    file_dates, file_codes = _frame_codes(short_volume, "short_volume", ("short_volume", "short_total_volume"), "daily")
+    source = pd.MultiIndex.from_arrays([file_dates, file_codes])
+    keep = ~source.duplicated(keep="last")
+    source = source[keep]
+    code_of = {ticker: ticker_to_finra_symbol(ticker, "daily") for ticker in tickers}
+    shifted = position - int(short_volume_lag)
+    known = shifted >= 0
+    asked_dates = sessions[np.where(known, shifted, 0)]
+    asked = pd.MultiIndex.from_arrays([asked_dates, row_tickers.map(code_of).to_numpy(dtype=object)])
+    at = source.get_indexer(asked)
+    found = known & (at >= 0)
+    for column in ("short_volume", "short_total_volume"):
+        values = short_volume[column].to_numpy(dtype="float64")[keep]
+        out[column] = np.where(found, values[np.where(found, at, 0)], np.nan) if len(values) else np.nan
+
+    # ---- short interest: the latest report available on the row's date that lists the ticker
+    report_dates, report_codes = _frame_codes(short_interest, "short_interest", ("short_interest",), "short_interest")
+    code_of = {ticker: ticker_to_finra_symbol(ticker, "short_interest") for ticker in tickers}
+    columns = pd.Index(list(dict.fromkeys(code_of.values())))
+    settlements = report_dates.unique().sort_values()
+    interest = np.full(len(target), np.nan)
+    cover = np.full(len(target), np.nan)
+    settled = np.full(len(target), np.datetime64("NaT", "ns"), dtype="datetime64[ns]")
+    if len(settlements):
+        available = short_interest_available_date(settlements, lag_business_days, holidays=holidays, wait_for_file=wait_for_file)
+        if not available.is_monotonic_increasing:
+            raise DataSourceError("Short interest availability dates are not increasing with the settlement dates.")
+        n_reports = len(settlements)
+        value = np.full((n_reports, len(columns)), np.nan)
+        days = np.full((n_reports, len(columns)), np.nan)
+        row_of, col_of = settlements.get_indexer(report_dates), columns.get_indexer(report_codes)
+        inside = (col_of >= 0) & np.isfinite(short_interest["short_interest"].to_numpy(dtype="float64"))
+        value[row_of[inside], col_of[inside]] = short_interest["short_interest"].to_numpy(dtype="float64")[inside]
+        if "days_to_cover" in short_interest.columns:
+            days[row_of[inside], col_of[inside]] = short_interest["days_to_cover"].to_numpy(dtype="float64")[inside]
+        # the last report, up to each one, that lists the ticker
+        listed = np.where(np.isfinite(value), np.arange(n_reports)[:, None], -1)
+        last_listed = np.maximum.accumulate(listed, axis=0)
+        report = np.searchsorted(available.to_numpy(), row_dates.to_numpy(), side="right") - 1   # latest report known on each row
+        ticker_col = columns.get_indexer(row_tickers.map(code_of))
+        has_report = report >= 0
+        source_row = np.where(has_report, last_listed[np.where(has_report, report, 0), ticker_col], -1)
+        ok = source_row >= 0
+        safe = np.where(ok, source_row, 0)
+        settled_all = settlements.to_numpy()[safe]
+        age = (row_dates.to_numpy() - settled_all) / np.timedelta64(1, "D")
+        ok &= age <= float(max_stale_days)
+        interest = np.where(ok, value[safe, ticker_col], np.nan)
+        cover = np.where(ok, days[safe, ticker_col], np.nan)
+        settled = np.where(ok, settled_all.astype("datetime64[ns]"), np.datetime64("NaT", "ns"))
+    out["short_interest"] = interest
+    out["short_interest_settlement"] = settled
+    out["short_days_to_cover"] = cover
+    out.attrs["finra"] = {
+        "lag_business_days": int(lag_business_days), "wait_for_file": bool(wait_for_file),
+        "max_stale_days": int(max_stale_days), "short_volume_lag": int(short_volume_lag),
+    }
+    return out[list(FINRA_SHORT_PANEL_COLUMNS)]

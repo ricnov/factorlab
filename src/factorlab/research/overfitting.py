@@ -955,6 +955,44 @@ class TrialRegistry:
             return romano_wolf_stepdown(inner, ann_factor=self.ann_factor, **kwargs)
         return romano_wolf_stepdown(outer, ann_factor=self.ann_factor, allow_missing=True, **kwargs)
 
+    def sharpe_inference(self, deflate: bool = True, method: str = "mc", **kwargs: Any) -> pd.DataFrame:
+        """
+        Sharpe ratio report of every trial allowing for skewness, fat tails and serial correlation
+        (standard error, PSR, critical Sharpe ratio, minimum track record, and with `alternative_sr` and
+        `prior_h1` the power and false discovery rates). See `factorlab.research.sharpe_inference`.
+
+        With `deflate` (default) the `dsr`, `p_value` and `critical_sharpe` columns treat each trial as the
+        best of the registry's effective number of independent trials (`effective_n_trials(method=...)`),
+        unless `n_trials` is passed.
+        """
+        from factorlab.research.sharpe_inference import sharpe_inference_table
+
+        self._require(1)
+        mat = self.returns_matrix()
+        if deflate and "n_trials" not in kwargs and mat.shape[1] > 1:
+            kwargs["n_trials"] = max(float(effective_n_trials(mat, method=method)["n_effective"]), 1.0)
+        return sharpe_inference_table(mat, ann_factor=self.ann_factor, **kwargs)
+
+    def shrunk_sharpe(self, **kwargs: Any) -> pd.DataFrame:
+        """
+        Expected out-of-sample Sharpe ratio of every trial after removing selection luck (empirical-Bayes
+        shrinkage of the trials' t-statistics). See `factorlab.research.data_snooping.empirical_bayes_sharpe`.
+        """
+        from factorlab.research.data_snooping import empirical_bayes_sharpe
+
+        self._require(5)
+        return empirical_bayes_sharpe(self.returns_matrix(), ann_factor=self.ann_factor, **kwargs)
+
+    def rademacher(self, **kwargs: Any) -> pd.DataFrame:
+        """
+        Rademacher Anti-Serum lower bounds on the Sharpe ratio of every trial, on the trials' common dates.
+        See `factorlab.research.data_snooping.rademacher_antiserum`.
+        """
+        from factorlab.research.data_snooping import rademacher_antiserum
+
+        self._require(1)
+        return rademacher_antiserum(self.returns_matrix("inner"), kind="sharpe", ann_factor=self.ann_factor, **kwargs)
+
     def summary(self, method: str = "mc", n_boot: int = 500, random_state: int = 42) -> pd.DataFrame:
         """
         One row per trial, best Sharpe first: name, n_obs, sharpe, psr, dsr, p_val_romano_wolf,

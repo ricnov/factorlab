@@ -12,7 +12,20 @@ from factorlab.risk.evaluation import (
     qlike,
     rolling_bias_statistics,
 )
+from factorlab.risk.dynamic import (
+    PAPER_HALF_LIVES,
+    CombinedIEWMA,
+    FactorCovarianceOverlay,
+    IteratedEWMA,
+    log_likelihood_regret,
+)
 from factorlab.risk.groups import fold_thin_groups
+from factorlab.risk.minimum_variance_test import (
+    holm_adjust,
+    minimum_variance_test,
+    minimum_variance_weights,
+    variance_difference_test,
+)
 from factorlab.risk.simulation import simulate_factor_panel
 from factorlab.risk.volatility import (
     GarchParameters,
@@ -42,4 +55,13 @@ __all__ = [
     "fit_garch",
     "garch_variance",
     "garch_horizon_variance",
+    "minimum_variance_weights",
+    "minimum_variance_test",
+    "variance_difference_test",
+    "holm_adjust",
+    "IteratedEWMA",
+    "CombinedIEWMA",
+    "FactorCovarianceOverlay",
+    "log_likelihood_regret",
+    "PAPER_HALF_LIVES",
 ]

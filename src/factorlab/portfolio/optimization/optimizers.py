@@ -13,6 +13,7 @@ from factorlab.portfolio.optimization.constrained_mvo import ConstrainedMeanVari
 from factorlab.portfolio.optimization.garleanu_pedersen import GarleanuPedersenOptimizer
 from factorlab.portfolio.optimization.cdar import CDaROptimizer
 from factorlab.portfolio.optimization.cvar import CVaROptimizer
+from factorlab.portfolio.optimization.epo import EnhancedPortfolioOptimizer
 from factorlab.portfolio.optimization.equal_weighted import EqualWeighted
 from factorlab.portfolio.optimization.herc import HERC
 from factorlab.portfolio.optimization.hrp import HRP
@@ -39,6 +40,7 @@ class PortfolioOptimizer:
         "max_diversification": MaxDiversification,
         "mean_variance": MeanVarianceOptimizer,
         "constrained_mean_variance": ConstrainedMeanVarianceOptimizer,
+        "epo": EnhancedPortfolioOptimizer,
         "garleanu_pedersen": GarleanuPedersenOptimizer,
         "black_litterman": BlackLittermanOptimizer,
         "hrp": HRP,
