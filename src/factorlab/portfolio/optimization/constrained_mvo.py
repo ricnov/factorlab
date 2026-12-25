@@ -43,6 +43,7 @@ __all__ = ["ConstrainedMeanVarianceOptimizer"]
 Bounds = Union[float, Tuple[Optional[float], Optional[float]]]
 
 _SHARED_INPUTS = ("risk_model", "benchmark", "factor_exposures", "groups")
+_ALPHA_SE_WARN_RATIO = 20.0   # median alpha_se over median |alpha| above which the two are most likely in different units
 
 
 def _as_bounds(value: Bounds, what: str) -> Tuple[float, float]:
@@ -112,6 +113,21 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         the portfolio is still empty.
     on_infeasible : {"relax", "raise"}
         What to do when the constraints cannot all hold.
+    asset_bounds : mapping, optional
+        ``{asset: (low, high)}`` on single weights, on top of ``min_weight`` and ``max_weight``.
+    alpha_uncertainty : float
+        Weight ``kappa`` of the robust term ``kappa * |se * x|_2`` taken off the objective (Ceria and Stubbs
+        2006), ``x`` being the weights, or the active weights with ``active_risk``. ``0`` (default) switches it
+        off.
+    alpha_se : float, mapping, pd.Series or pd.DataFrame, optional
+        Standard error of each alpha, in the units of the signals. Default with ``ic``: ``|ic|`` times the
+        specific volatility of the risk model (the asset's volatility without one), the scale of the alphas
+        themselves. With ``ic=None`` the signals are the alphas and there is no default: ``alpha_uncertainty >
+        0`` then needs ``alpha_se``. An asset without a finite value takes the largest known one, with a
+        warning; a warning also says when the median standard error is more than 20 times the median absolute
+        alpha, which most often means two different units.
+    net_zero_uncertainty : bool
+        Use the net-zero form of the robust term, which does not penalize a shift common to all alphas.
 
     Attributes
     ----------
@@ -229,6 +245,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         self.alpha_uncertainty = float(alpha_uncertainty)
         self.alpha_se = alpha_se
         self.net_zero_uncertainty = bool(net_zero_uncertainty)
+        self._require_alpha_se()
         self.diagnostics_: Dict[str, Any] = {}
         self._date_cache: Dict[str, Tuple[Any, pd.Index]] = {}
 
@@ -357,6 +374,35 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         if (vec < 0.0).any():
             raise ValueError(f"{self.name}: {what} must be >= 0.")
         return vec
+
+    def _require_alpha_se(self) -> None:
+        """
+        The robust term needs a standard error in the units of the alphas. With ``ic`` the signals are scores
+        and both the alpha and its default standard error are ``ic`` times a volatility. With ``ic=None`` the
+        signals are the alphas themselves and nothing in the optimizer knows their precision: the specific
+        volatility, which stood in before, is tens of times a daily alpha and returns the benchmark.
+        """
+        if getattr(self, "alpha_uncertainty", 0.0) > 0.0 and getattr(self, "alpha_se", None) is None and self.ic is None:
+            raise ValueError(
+                f"{self.name}: alpha_uncertainty > 0 with ic=None needs alpha_se, the standard error of each alpha "
+                "in the units of the signals. There is no default: a volatility is tens of times larger than a "
+                "daily alpha and would return the benchmark."
+            )
+
+    def _check_alpha_se_scale(self, mu: np.ndarray, se_vec: np.ndarray, as_of: Any) -> None:
+        """Warn when the standard errors dwarf the alphas: most often they are in another unit (bp against decimals)."""
+        size = np.abs(mu[np.isfinite(mu) & (mu != 0.0)])
+        if size.size == 0 or se_vec.size == 0:
+            return
+        typical_alpha, typical_se = float(np.median(size)), float(np.median(se_vec))
+        if typical_se > _ALPHA_SE_WARN_RATIO * typical_alpha:
+            warn(
+                f"{self.name}: the median alpha_se ({typical_se:.3g}) is {typical_se / typical_alpha:.0f} times the "
+                f"median absolute alpha ({typical_alpha:.3g}) on {pd.Timestamp(as_of).date()}. Check that both are in "
+                "the same units: at this ratio the robust term leaves little more than the benchmark.",
+                RuntimeWarning,
+                stacklevel=3,
+            )
 
     def _alpha_se_vector(self, assets: Sequence[Any], as_of: Any) -> np.ndarray:
         """
@@ -502,6 +548,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         sell_vec = self._cost_vector(self.sell_cost, assets, as_of, "sell_cost")
         se_vec: Optional[np.ndarray] = None
         if getattr(self, "alpha_uncertainty", 0.0) > 0.0 and n > 0:
+            self._require_alpha_se()
             if getattr(self, "alpha_se", None) is not None:
                 se_vec = self._alpha_se_vector(assets, as_of)
             else:
@@ -510,7 +557,8 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                     if estimators.get("factor_form") is not None
                     else np.sqrt(np.maximum(np.diag(cov), 0.0))
                 )
-                se_vec = (abs(float(self.ic)) * base_sd) if self.ic is not None else base_sd
+                se_vec = abs(float(self.ic)) * base_sd
+            self._check_alpha_se_scale(mu, se_vec, as_of)
         max_unc = (
             float(self.alpha_uncertainty) * float(np.max(se_vec))
             if (se_vec is not None and len(se_vec) > 0)
