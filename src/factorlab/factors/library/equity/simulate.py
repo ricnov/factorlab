@@ -49,7 +49,11 @@ def simulate_equity_panel(
         fundamentals of the SEC concepts (trailing-year flows and latest balance-sheet values, changing on the
         day of a report), ``net_income_fiscal_period`` and ``revenue_fiscal_period``, ``earnings_announcement``
         and the filing columns (``filing_tag_change``, ``filing_restatement_share``, ``filing_delay_change``,
-        ``filing_benford_deviation``, ``sec_red_flags``).
+        ``filing_benford_deviation``, ``sec_red_flags``) and the short selling columns of
+        :func:`factorlab.data.sources.finra.finra_short_panel` (``short_volume``, ``short_total_volume``,
+        ``short_interest``, ``short_interest_settlement``: a report every 10 bars, shown 8 bars after its
+        settlement date). The short selling columns are noise and come from their own random stream, so the
+        other columns are the same as before they were added.
     """
     if n_dates < 2 or n_assets < 2 or n_industries < 1 or quarter < 2:
         raise ValueError("n_dates, n_assets and quarter must be at least 2, n_industries at least 1.")
@@ -124,4 +128,18 @@ def simulate_equity_panel(
     panel["in_universe"] = True
     panel["net_income_fiscal_period"] = period.reshape(-1)
     panel["revenue_fiscal_period"] = period.reshape(-1)
+    # short selling, as FINRA publishes it: the off-exchange share of the day's volume and how much of it was
+    # sold short, and a short interest report every `cycle` bars that becomes public `lag` bars later
+    short_rng = np.random.default_rng(int(seed) + 20011)
+    off_exchange = volume * short_rng.uniform(0.25, 0.45, (n_dates, n_assets))
+    short_share = np.clip(short_rng.uniform(0.3, 0.6, n_assets)[None, :] + short_rng.normal(0.0, 0.08, (n_dates, n_assets)), 0.02, 0.98)
+    cycle, lag = 10, 8
+    reports = shares[None, :] * 0.03 * np.exp(np.cumsum(short_rng.normal(0.0, 0.08, (n_dates // cycle + 1, n_assets)), axis=0))
+    known = (days[:, 0] - lag) // cycle                             # number of the latest report that is public
+    public = known >= 0
+    settled = np.where(public, dates.to_numpy()[np.clip(known, 0, None) * cycle], np.datetime64("NaT", "ns"))
+    panel["short_total_volume"] = off_exchange.reshape(-1)
+    panel["short_volume"] = (off_exchange * short_share).reshape(-1)
+    panel["short_interest"] = np.where(public[:, None], reports[np.clip(known, 0, None)], np.nan).reshape(-1)
+    panel["short_interest_settlement"] = np.repeat(settled, n_assets)
     return panel

@@ -346,7 +346,7 @@ def test_theme_mapping_targets_real_jkp_themes():
     from factorlab.factors.library.equity import EQUITY_FACTORS
 
     expected_keys = {"momentum", "value", "profitability", "quality", "accruals", "investment", "issuance", "risk",
-                     "size", "volume", "reversal", "peers", "earnings", "seasonality", "intangibles", "filings"}
+                     "size", "volume", "reversal", "peers", "earnings", "seasonality", "intangibles", "filings", "shorting"}
     catalog_themes = {sp.theme for sp in EQUITY_FACTORS.values()}
     assert set(FACTORLAB_THEME_TO_JKP) == expected_keys == catalog_themes
     assert {v for v in FACTORLAB_THEME_TO_JKP.values() if v is not None} <= set(JKP_THEMES)

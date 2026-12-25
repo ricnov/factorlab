@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 
 from factorlab.data import EUROZONE_LARGE_CAP, US_SECTOR_LEADERS_50
+from factorlab.research import paper_portfolio as paper_ledger
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
 US_SUBSET = ("AAPL", "MSFT", "JPM", "UNH", "AMZN", "PG", "CAT", "XOM", "GOOGL", "NEE", "LIN", "PLD")
@@ -127,6 +128,36 @@ def test_paper_portfolio_fills_previous_orders_and_starts_each_run_from_its_posi
     payload = json.loads(Path(paths["json"]).read_text(encoding="utf-8"))
     assert payload["paper_portfolio"]["nav"] == pytest.approx(card["nav"]) and payload["paper_portfolio"]["started_this_run"] is False
     assert payload["commission"]["min_commission"] == pytest.approx(1.0) and payload["calibration"]["ic_prior"] == "sceptical"
+
+    # Evidence that may be read every day: each day is scored against the forecasts stored before it (market
+    # betas and forecast returns are stored beside the scores), an invested day against the risk predicted for it
+    first_fc = ledgers[0]["forecasts"][0]
+    assert ledgers[0]["evidence"]["skill"] == [] and set(first_fc["betas"]) <= set(US_SUBSET)
+    assert set(first_fc["expected_returns"]) == set(first_fc["scores"])
+    assert [r[0] for r in ledgers[1]["evidence"]["skill"]] == [RUN_DAYS[1]]
+    rows = ledgers[2]["evidence"]["skill"]
+    assert [(r[0], r[3]) for r in rows] == [(RUN_DAYS[1], 1), (RUN_DAYS[2], 2)]
+    assert all(-1.0 <= r[1] <= 1.0 and r[4] == len(US_SUBSET) and -1.0 <= r[6] <= 1.0 for r in rows)
+    # The first observation, by hand: the beta-neutral portfolio of the first run's scores, its return on the
+    # second day over eight times its volatility in the 63 days before
+    weights = paper_ledger.score_portfolio_weights(pd.Series(first_fc["scores"]), pd.Series(first_fc["betas"]))
+    rets = second["panel"]["ret"].unstack(level=1)
+    day_pos = rets.index.get_loc(pd.Timestamp(RUN_DAYS[1]))
+    vol = float((rets.iloc[day_pos - 63: day_pos][weights.index].fillna(0.0) @ weights).std(ddof=1))
+    day_ret = float((weights * rets.iloc[day_pos][weights.index]).sum())
+    assert rows[0][5] == pytest.approx(day_ret, abs=1e-7) and rows[0][1] == pytest.approx(day_ret / (8.0 * vol), abs=1e-5)
+    claimed = float((weights * pd.Series(first_fc["expected_returns"])).sum()) / (8.0 * vol)
+    assert rows[0][2] == pytest.approx(claimed, abs=1e-5) and claimed >= 0.0
+    assert [r[0] for r in ledgers[2]["evidence"]["z_total"]] == [RUN_DAYS[2]]
+    assert [r[0] for r in ledgers[2]["evidence"]["z_active"]] == [RUN_DAYS[2]]
+    skill = card["evidence"]["skill"]
+    assert skill["n"] == 2 and skill["status"] == "open" and not skill["rejected"]
+    assert skill["sharpe_band"] is None  # two days settle nothing
+    assert 0.5 < skill["e_value"] < 2.0 and card["evidence"]["risk_total"]["n"] == 1 and card["evidence"]["active"]["n"] == 1
+    assert "Forecast check: evidence of skill so far" in md and "may be read every day" in md
+    assert "Evidence that the forecasts earn a return (decided at 20 to 1; valid under daily reading)" in html
+    assert "Evidence that the account beats its benchmark" in html
+    assert payload["paper_portfolio"]["evidence"]["skill"]["n"] == 2
 
 
 def test_paper_cannot_be_combined_with_a_holdings_file(daily_runner, tmp_path):
