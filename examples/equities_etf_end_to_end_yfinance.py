@@ -1849,11 +1849,12 @@ def run_risk_and_turbulence_stage(
 
 #: Style factors of the risk model in the order in which they are given a place while the universe has
 #: room for one more factor: how often the return of each was significant on S&P 500 stocks from 2016 to
-#: 2026 with all fifteen in the model (README, section 5.7). `run_factor_risk_model_stage` skips those the
+#: 2026 with all of them in the model (README, section 5.7). `run_factor_risk_model_stage` skips those the
 #: data do not cover and those whose exposures do not last a month (the 21-day reversal).
 RISK_STYLE_PRIORITY: Tuple[str, ...] = (
     "beta", "momentum", "size", "reversal", "leverage", "long_term_reversal", "residual_volatility", "liquidity",
-    "dividend_yield", "book_to_price", "nonlinear_beta", "growth", "profitability", "earnings_yield", "nonlinear_size",
+    "dividend_yield", "book_to_price", "nonlinear_beta", "growth", "profitability", "earnings_yield", "earnings_quality",
+    "earnings_variability", "nonlinear_size", "investment_quality",
 )
 
 #: The groups of factors of the risk model, as they are named in the tables and in the daily report.

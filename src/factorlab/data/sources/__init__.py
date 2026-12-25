@@ -17,7 +17,9 @@ Source                      What it provides
 ``FinnhubClient``           Finnhub free-tier consensus EPS surprises, analyst
                             recommendation trends, Form 4 insider MSPR, and
                             live quotes (free API key, 60 requests a minute)
-``FredClient``              Treasury yields and other FRED series
+``FredClient``              Treasury yields and other FRED series, by the
+                            key-free download or the API (free key); the macro
+                            series of the risk model's sensitivities
 ``EcbClient``               ECB Data Portal: the euro short-term rate (the euro
                             risk-free rate), euro yield curve and exchange rates
 ``fetch_yfinance_prices``   Daily prices from Yahoo Finance (survivors only)
@@ -37,7 +39,7 @@ Source                      What it provides
 """
 from factorlab.data.sources._http import DataNotFoundError, DataQuotaError, DataSourceError, HttpClient
 from factorlab.data.sources.delisted import delisting_aware_price_loader, fetch_delisting_aware_prices
-from factorlab.data.sources.ecb import EcbClient
+from factorlab.data.sources.ecb import EURO_MACRO_SERIES, EcbClient
 from factorlab.data.sources.edgar import (
     DEFAULT_CONCEPTS,
     EXTENDED_CONCEPTS,
@@ -65,7 +67,7 @@ from factorlab.data.sources.finnhub import (
     parse_finnhub_insider_sentiment,
     parse_finnhub_recommendations,
 )
-from factorlab.data.sources.fred import FredClient, yield_to_period_return
+from factorlab.data.sources.fred import US_MACRO_SERIES, FredClient, yield_to_period_return
 from factorlab.data.sources.french import KenFrenchLibrary, parse_french_csv
 from factorlab.data.sources.industries import (
     FF12_DEFINITIONS,
@@ -123,6 +125,7 @@ __all__ = [
     "simulate_equity_market",
     "eurozone_exchange_holidays",
     "EcbClient",
+    "EURO_MACRO_SERIES",
     "DataNotFoundError",
     "DataQuotaError",
     "DataSourceError",
@@ -157,6 +160,7 @@ __all__ = [
     "load_us_equity_panel",
     "market_cap",
     "FredClient",
+    "US_MACRO_SERIES",
     "yield_to_period_return",
     "KenFrenchLibrary",
     "parse_french_csv",
