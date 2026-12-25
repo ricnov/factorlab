@@ -951,12 +951,11 @@ def test_wave3_trend_factor_uses_past_slopes_and_current_signals():
     panel = _wave3_price_panel(n=400, k=8, seed=5)[0]
     view = PanelView(panel)
     from factorlab.factors.library.equity._wide import cs_zscore, ratio
-    lags, h, step, ridge = (3, 5, 10), 5, 5, 0.05
-    out = price.trend_factor(view, lags=lags, horizon=h, step=step, n_betas=3, min_betas=2, ridge=ridge)
+    lags, h, window, ridge = (3, 5, 10), 5, 15, 0.05
+    out = price.trend_factor(view, lags=lags, horizon=h, window=window, min_regressions=10, ridge=ridge)
     signals = np.stack([cs_zscore(ratio(rolling_mean(view.price, L, min_periods=L), view.price), view.member) for L in lags])
     logp = np.log(view.price)
     first = max(lags) - 1 + h
-    formations = list(range(first, view.shape[0], step))
 
     def slope(f):
         x = signals[:, f - h, :].T
@@ -964,12 +963,29 @@ def test_wave3_trend_factor_uses_past_slopes_and_current_signals():
         xo, yo = x - x.mean(axis=0), y - y.mean()
         return np.linalg.solve(xo.T @ xo + ridge * len(y) * np.eye(len(lags)), xo.T @ yo)
 
-    i = 40
-    f = formations[i]
-    beta = np.mean([slope(formations[j]) for j in (i - 2, i - 1, i)], axis=0)
-    assert np.allclose(out[f], beta @ signals[:, f, :])
-    assert np.allclose(out[f + 2], beta @ signals[:, f + 2, :])                     # same slopes until the next formation
-    assert np.isnan(out[formations[0]]).all() and np.isfinite(out[formations[1]]).all()
+    for t in (first + window - 1, 200, 201, 399):
+        beta = np.mean([slope(j) for j in range(t - window + 1, t + 1)], axis=0)   # one regression per bar
+        assert np.allclose(out[t], beta @ signals[:, t, :])
+    # no value until the whole window lies on bars where a regression is possible
+    assert np.isnan(out[:first + window - 1]).all() and np.isfinite(out[first + window - 1:]).all()
+    assert np.isnan(price.trend_factor(view, lags=lags, horizon=h, window=400)).all()
+
+
+def test_trend_factor_does_not_depend_on_the_first_date_of_the_panel():
+    # The slopes used to be estimated on a grid of bars counted from the first row, so dropping three early
+    # rows changed every later value (rank correlation 0.59 with the values of the full history).
+    rng = np.random.default_rng(11)
+    close = 100.0 * np.cumprod(1.0 + rng.normal(0.0003, 0.015, (700, 30)), axis=0)
+    panel = tiny({"close": close, "mkt_cap": close * 1.0e7}, 700, tuple(f"S{i:02d}" for i in range(30)))
+    dates = panel.index.get_level_values(0).unique()
+    full = pd.Series(price.trend_factor(PanelView(panel)).reshape(-1), index=panel.index)
+    assert full.notna().sum() > 30 * 150
+    for drop in (1, 3, 10):
+        shorter = panel[panel.index.get_level_values(0) >= dates[drop]]
+        late = pd.Series(price.trend_factor(PanelView(shorter)).reshape(-1), index=shorter.index)
+        both = late.notna()
+        assert both.sum() == full.notna().sum() - 30 * drop           # only the first days of the shorter history go
+        np.testing.assert_allclose(late[both].to_numpy(), full.reindex(late.index)[both].to_numpy(), rtol=1e-7, atol=1e-10)
 
 
 def test_wave3_confirmed_momentum_and_drawdown_recovery():

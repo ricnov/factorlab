@@ -73,16 +73,17 @@ flowchart LR
 git clone https://github.com/ricnov/factorlab.git
 cd factorlab
 pip install -e .
+pip install -e ".[openap]"   # optional: adds pyarrow, needed only to read the Open Source Asset Pricing files
 ```
 
 ### Development & Testing Environment (with `uv` or `pip`)
 
 ```bash
 # Using uv (recommended)
-uv pip install --system -e . pytest
+uv pip install --system -e ".[openap]" pytest
 
 # Or using standard pip
-pip install -e . pytest jupyter
+pip install -e ".[openap]" pytest jupyter
 ```
 
 ### Core Dependencies (`pyproject.toml`)
@@ -91,7 +92,7 @@ pip install -e . pytest jupyter
 - **Convex & Conic Optimization:** `cvxpy >= 1.4.3`, `clarabel >= 0.9.0`, `cvxopt >= 1.3.2`
 - **Machine Learning:** `scikit-learn >= 1.4.1`, `xgboost == 2.0.3`, `joblib >= 1.2.0`
 - **Live Market Data & Visualization:** `yfinance >= 0.2.40`, `matplotlib >= 3.6.0`, `seaborn >= 0.12.1`, `plotly >= 5.11.0`, `pillow >= 9.0.0`
-- **Optional:** `lxml` (only to read the Wikipedia S&P 500 tables in `fetch_sp500_universe`)
+- **Optional:** `lxml` (only to read the Wikipedia S&P 500 tables in `fetch_sp500_universe`); `pyarrow >= 14` (extra `openap`, only to read the Parquet files of `OpenAssetPricingClient`)
 
 ---
 
@@ -977,7 +978,7 @@ filings = sec_filing_panel(EdgarClient(), {"AAPL": "0000320193"}, sessions)     
 
 **`factorlab.research.evaluate_factor_zoo`**: trades every factor net of per-stock costs and a borrow fee, one bar after it is observed, logs each trial to the `TrialRegistry` and judges it against all trials: Benjamini-Yekutieli q-value, Romano-Wolf p-value, deflated Sharpe ratio, alpha against control factors, Sharpe ratio by market period, and a verdict (`holds`, `holds, explained by the controls`, `significant alone, not after correction`, `positive, not significant`, `fails`). The bootstrap is sized from the number of trials (`bootstrap_draws`).
 
-**`factorlab.research.factor_combination`**: `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (ridge in closed form or any scikit-learn regressor, refitted on days whose outcome was known before the refit, supporting multi-exchange `allow_closed_bars`), `cost_aware_sdf_combination` (closed-form trade-canceling, PC-shrunk cross-sectional characteristic SDF combining Kozak-Nagel-Santosh Gram shrinkage, DeMiguel et al. stock-level lagged-cost trade-cancellation matrix $\Omega_{\Delta Z, t}$, and Ehsani-Linnainmaa top-PC factor momentum), `nonlinear_rff_sdf_combination` (Didisheim, Ke, Kelly & Malamud 2024 / Jensen, Kelly, Malamud & Pedersen 2024 *RFS* cost-aware nonlinear Random Fourier Feature characteristic-managed SDF), and `principal_portfolios` (Kelly, Malamud and Pedersen 2023, with optional Frobenius singular-value shrinkage `singular_value_weighted=True`). A combination is a factor like any other and goes through the same test.
+**`factorlab.research.factor_combination`**: `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (ridge in closed form or any scikit-learn regressor, refitted on days whose outcome was known before the refit, supporting multi-exchange `allow_closed_bars`), `cost_aware_ridge_combination` (pooled ridge regression of return ranks on factor ranks with a trade penalty weighted by the cost, shrinkage towards the published signs and a tilt towards the principal components that did well; called `cost_aware_sdf_combination` until December 2026, a name that still works), `random_feature_ridge_combination` (the same regression on random Fourier features of the ranks, after Didisheim, Ke, Kelly & Malamud 2024, with `n_draws` to average several draws of features; formerly `nonlinear_rff_sdf_combination`), and `principal_portfolios` (Kelly, Malamud and Pedersen 2023, with optional Frobenius singular-value shrinkage `singular_value_weighted=True`). A combination is a factor like any other and goes through the same test.
 
 ```python
 from factorlab.research import TrialRegistry, evaluate_factor_zoo, walk_forward_combination
@@ -1457,7 +1458,7 @@ Run of 23 December 2026 on the whole 132-factor catalogue with the 8 combination
 | positive, not significant | 44 |
 | net return at or below zero | 94 |
 
-The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 1.0% a year net (Sharpe ratio 0.08); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.6% and 3.5% a year (ranks 104 and 103 of 140), next to the ridge regression they extend (-2.6%); boosted trees fall from a Sharpe ratio of 0.26 on 59 factors to 0.11 on 132. The tables are in `docs/equity_factor_zoo.md`, section 4.
+The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.7% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.8% a year (ranks 103 and 108 of 140), below the ridge regression they extend (-1.7%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.22 on 132. These figures are those of the repeat of 25 December, made after `trend_factor` was redefined; the verdict counts are the same in both runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
 
 ### 7.7 Finer Industries & Country Factors on Simulated Markets
 
@@ -1484,10 +1485,10 @@ A model without the factor under-predicts the risk of the bet on it (an industry
 
 ```bash
 # Live US 50-stock 11-sector daily forecast & $100,000 benchmark-relative portfolio + order blotter
-python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 --capital 100000 --jkp-prior --openap-prior
+python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 --capital 100000
 
 # Live Eurozone EURO STOXX 50 daily forecast, €250,000 FTT-aware portfolio & walk-forward backtest
-python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000 --jkp-prior --backtest
+python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capital 250000 --backtest
 
 # Rebalance a personal small-capital Eurozone long-only account from holdings CSV (incl. CASH row)
 python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone \
@@ -1500,6 +1501,8 @@ python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 --portfoli
 # Offline deterministic smoke test (no network required)
 python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offline
 ```
+
+The theme tilts `--jkp-prior` and `--openap-prior` are not in these commands. Both sources publish their whole history once a year, while the example counts a month as known 70 business days after it ends, so the history of the tilt uses months that were not public; the tilted blend is 0.99 correlated with the equal-weight one; and the JKP data is licensed for non-commercial use (CC BY-NC 4.0). The flags remain for research.
 
 - **End-to-End Stages Executed per Run:** (1) live OHLCV/dividends/splits/FX (with automatic `TIINGO_API_KEY` / `MASSIVE_API_KEY` delisting-aware US price recovery via `--price-source`) + ECB €STR or `^IRX` + 35-field PIT accounting (`EdgarClient` + `sec_filing_panel` or `fetch_yahoo_pit_fundamentals` with IAS 21 FX translation) + optional US `FINNHUB_API_KEY` consensus EPS surprises, analyst consensus/revisions/dispersion/breadth & Form 4 insider MSPR (`--finnhub`); (2) full 132-factor `EQUITY_FACTORS` catalogue (+ active Finnhub PIT signals) with closed-exchange holiday carry; (3) wide Barra `style_characteristics` + `fold_thin_groups` + `FactorRiskModel` + online `StatisticalJumpModel` & `turbulence_index` regime risk scalar; (4) out-of-sample walk-forward combinations (`5d`, `21d`, `63d`) trained on strictly date-by-date causal macro-residual returns (**Paleologo 2025**) across equal-weight, factor momentum, trade-canceling `cost_aware_sdf_combination` (**Kozak, Nagel & Santosh 2020; DeMiguel et al. 2020; Ehsani & Linnainmaa 2022**), `nonlinear_rff_sdf_combination` (**Didisheim et al. 2024; Jensen et al. 2024**), Ridge, `HistGradientBoostingRegressor`, `horizon=23`-purged `IPCA` (**Kelly, Pruitt & Su 2019**), `horizon=23`-purged `RandomFourierFeaturesRidge` (**Kelly, Malamud & Zhou 2024**), `principal_portfolios` (**Kelly, Malamud & Pedersen 2023**), and optional causal `--jkp-prior` (**Jensen, Kelly & Pedersen 2023**) and `--openap-prior` (**Chen & Zimmermann 2022/2026**) theme tilts; (5) calibrated `%` active/total return forecasts via Empirical-Bayes shrunk OOS IC $\times$ stock specific volatility $\hat{\sigma}_{\text{spec},i}\sqrt{h}$, cross-model epistemic disagreement `alpha_se_1d_bps`, round-trip spread + FTT breakeven hurdles, and `evaluate_factor_zoo` multiple-testing scorecard; (6) side-by-side `ConstrainedMeanVarianceOptimizer` and `GarleanuPedersenOptimizer` portfolio construction (with Ceria & Stubbs 2006 / Boyd et al. 2024 net-zero ellipsoidal `alpha_uncertainty` SOCP regularization and causal Empirical-Bayes AR(1) `estimate_sleeve_decays`) across `benchmark_relative`, `long_only`, or `market_neutral` mandates with exact `FactorRiskModel.decompose` Euler asset & factor/specific variance attribution (`100.0%` sum) and Ledoit-Wolf `qis_covariance` cross-check; (7) whole-share or `--fractional` `BUY`/`SELL` order blotter (`latest_orders.csv`, `orders_<as_of>.md`) with `--max-names`, `--no-trade-band`, cross-source `REVIEW` tick sanity checks (Massive / Tiingo / Finnhub), and optional `--backtest` / `--cpcv` historical `BacktestEngine` + `PSR`/`DSR`/`MinTRL`/`CPCV` validation; and (8) self-contained `latest.html`, `latest_forecasts.csv`, `whats_new.md`, `latest.json`, and persistent `signal_state.json`.
 

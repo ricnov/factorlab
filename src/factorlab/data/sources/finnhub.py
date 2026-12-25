@@ -4,8 +4,8 @@ analyst recommendation trends, SEC Form 4 insider sentiment (MSPR), and live quo
 
 Why Finnhub is integrated in FactorLab's free-tier data layer:
 
-* **Generous free-tier rate limit:** 60 API calls per minute (``min_interval=1.05s``),
-  capable of refreshing a 50-stock universe in under a minute.
+* **Generous free-tier rate limit:** 60 API calls per minute. The client keeps to 55, and a
+  stock takes three calls, so a 50-stock universe refreshes in two to three minutes.
 * **Orthogonal non-price / non-statement alpha channels (free tier, US equities):**
   1. ``/stock/insider-sentiment`` — Monthly Share Purchase Ratio (``mspr`` in
      ``[-100, 100]``) and net insider share ``change`` aggregated from SEC Form 4
@@ -25,21 +25,33 @@ Point-in-time & local snapshot archive discipline
   ``FINNHUB_API_KEY`` secret never enters URLs, cache filenames, or error strings.
 * Because free-tier ``/stock/earnings`` and ``/stock/recommendation`` return
   rolling trailing windows (typically 4 quarters / recent months), :class:`FinnhubClient`
-  maintains an optional append-only local point-in-time snapshot archive under
-  ``cache_dir / "pit_archive"`` so daily practitioner runs accumulate deep
-  point-in-time history automatically without ever back-filling future snapshots
-  onto historical dates:
+  maintains an optional local point-in-time snapshot archive under
+  ``cache_dir / "pit_archive"`` so daily runs accumulate history. Each record carries the
+  day it was first seen (``observed_date``). A record seen after its period closed is kept
+  as first seen, whatever the vendor serves later. A record seen while its month was still
+  open (the recommendation bucket of the running month, an insider month whose filings can
+  still arrive) is provisional: the next run replaces it, and the panel does not use it. The
+  file is written to a temporary name and renamed, so a run that is interrupted or overlaps
+  another one leaves a complete file, and a file that cannot be read is set aside, not
+  written over. What the first run downloads is today's vintage of the past, not what was
+  known then: :func:`finnhub_pit_panel` counts those records (``records_backfilled``) and
+  ``first_seen_only=True`` leaves them out of the history.
+  Availability dates:
   - Monthly insider ``mspr`` for ``(year, month)`` becomes available on
     ``MonthEnd(year, month) + insider_lag_bdays`` (default ``10`` business days,
     covering the 2-business-day SEC Form 4 filing window with a conservative margin).
   - Monthly recommendation buckets ``period`` (stamped ``YYYY-MM-01`` by Finnhub
     for the whole month) become available on ``MonthEnd(period) + recommendation_lag_bdays``
     (default ``3`` business days after month-end, never on the 1st of that month).
-  - Quarterly consensus EPS surprises for fiscal ``period`` become available on the
-    first ``earnings_announcement == 1`` session in ``[period + 12d, period + 120d]``
-    (plus ``earnings_lag_bdays``), or conservatively ``period + fallback_earnings_lag_days``
-    (default ``90`` calendar days, covering the SEC Form 10-K Q4 deadline) when exact
-    announcement flags are absent.
+  - Quarterly consensus EPS surprises become available on the announcement session of
+    their quarter (plus ``earnings_lag_bdays``), or conservatively
+    ``period + fallback_earnings_lag_days`` (default ``90`` calendar days, covering the SEC
+    Form 10-K Q4 deadline) when no announcement is matched. Finnhub's ``period`` is the end
+    of the calendar quarter in which the fiscal quarter ends, not the fiscal quarter end: a
+    quarter that NVIDIA closes in late October and reports in November is labelled 31
+    December. The announcement is therefore looked for after the true quarter end, taken
+    from ``fiscal_period_ends`` when given and otherwise worked out from the announcement
+    dates (see :func:`finnhub_pit_panel`).
 """
 from __future__ import annotations
 
@@ -264,9 +276,25 @@ def parse_finnhub_insider_sentiment(payload: Any) -> pd.DataFrame:
     return out[cols]
 
 
+def _archive_closes(kind: str, keys: Any) -> pd.DatetimeIndex:
+    """
+    Day after which the vendor no longer changes a record of ``kind`` (NaT: final when first seen).
+
+    A recommendation bucket ``YYYY-MM-01`` collects the whole month. Insider filings (Form 4) are due two
+    business days after the trade, so a month is complete three business days after it ends. A quarterly
+    surprise only appears once the quarter is reported.
+    """
+    keys = pd.DatetimeIndex(keys)
+    if kind == "recommendations":
+        return keys + pd.offsets.MonthEnd(0)
+    if kind == "insider_sentiment":
+        return (keys + pd.offsets.MonthEnd(0)) + pd.offsets.BDay(3)
+    return pd.DatetimeIndex([pd.NaT] * len(keys))
+
+
 class FinnhubClient:
     """
-    Free-tier Finnhub API client (60 calls/min) with header auth and append-only PIT archiving.
+    Free-tier Finnhub API client (60 calls/min) with header auth and a first-seen PIT archive.
 
     Parameters
     ----------
@@ -313,6 +341,8 @@ class FinnhubClient:
             self._cache_root = Path(cache_dir)
             resolved_cache = self._cache_root
         self.max_age = float(max_age_days) * 86400.0
+        #: What went wrong with the archive files in this session (unreadable file set aside, failed write).
+        self.archive_issues: List[str] = []
         rl = (int(calls_per_minute), 60.0) if calls_per_minute is not None else None
         self.http = http or HttpClient(
             user_agent="python-factorlab",
@@ -321,6 +351,11 @@ class FinnhubClient:
             rate_limit=rl,
             timeout=20.0,
         )
+
+    @staticmethod
+    def _today() -> pd.Timestamp:
+        """Today's date (UTC), the day a record downloaded now is stamped with."""
+        return pd.Timestamp.now("UTC").tz_localize(None).normalize()
 
     def _headers(self) -> Dict[str, str]:
         return {"X-Finnhub-Token": self._api_key} if self._api_key else {}
@@ -343,50 +378,74 @@ class FinnhubClient:
 
     def _merge_pit_archive(self, kind: str, symbol: str, fresh: pd.DataFrame, key_col: str) -> pd.DataFrame:
         """
-        Append newly observed records into local ``pit_archive`` while preserving first-observed
-        finite historical snapshots (so retroactive vendor revisions never overwrite prior PIT observations).
+        Merge what was just downloaded into the local ``pit_archive`` and return the merged records.
+
+        A record that was seen after its period closed keeps its first value: a later revision by the
+        vendor does not replace it. A record seen while its period was still open (see
+        :func:`_archive_closes`), or one without any value, is replaced by the new download. The file is
+        written under a temporary name and renamed, and a file that cannot be read is renamed
+        ``<name>.unreadable-<date>`` instead of being written over. ``attrs["observed_dates"]`` of the
+        result maps each record to the day it was first seen.
         """
-        if self._cache_root is None:
-            return fresh
+        today_utc = self._today().strftime("%Y-%m-%d")
         clean_sym = "".join(ch for ch in str(symbol).upper() if ch.isalnum() or ch in ("_", "-", "."))
-        if not clean_sym:
-            return fresh
+        if self._cache_root is None or not clean_sym:
+            out = fresh.copy()
+            if not out.empty:
+                out.attrs["observed_dates"] = {key: today_utc for key in out[key_col]}
+            return out
         arch_dir = self._cache_root / "pit_archive" / kind
         arch_file = arch_dir / f"{clean_sym}.csv"
         old = pd.DataFrame()
         if arch_file.exists():
             try:
                 old = pd.read_csv(arch_file)
-                if key_col in old.columns:
-                    old[key_col] = pd.to_datetime(old[key_col], errors="coerce").dt.tz_localize(None)
-            except Exception:
+                if key_col not in old.columns:
+                    raise ValueError(f"no {key_col!r} column")
+                old[key_col] = pd.to_datetime(old[key_col], errors="coerce").dt.tz_localize(None)
+            except Exception as exc:
+                aside = arch_file.with_name(f"{arch_file.name}.unreadable-{today_utc.replace('-', '')}")
+                try:
+                    os.replace(arch_file, aside)
+                    kept = f"kept as {aside.name}"
+                except OSError:
+                    kept = "and could not be set aside"
+                self.archive_issues.append(f"{kind}/{clean_sym}: the archive could not be read ({type(exc).__name__}), {kept}")
                 old = pd.DataFrame()
 
-        today_utc = pd.Timestamp.now("UTC").strftime("%Y-%m-%d")
         out_cols = list(fresh.columns) if not fresh.empty else [c for c in old.columns if c != "observed_date"]
         val_cols = [c for c in out_cols if c not in (key_col, "year", "month", "quarter", "observed_date")]
 
-        if fresh.empty and not old.empty:
-            clean_old = old.dropna(subset=[key_col]).sort_values(key_col, kind="mergesort").reset_index(drop=True)
-            return clean_old[[c for c in out_cols if c in clean_old.columns]]
-
-        fresh_stamped = fresh.copy()
-        if not fresh_stamped.empty and "observed_date" not in fresh_stamped.columns:
-            fresh_stamped["observed_date"] = today_utc
-
-        if not old.empty and not fresh_stamped.empty:
+        old_stamped = pd.DataFrame()
+        if not old.empty:
             old_stamped = old.dropna(subset=[key_col]).copy()
             if "observed_date" not in old_stamped.columns:
                 old_stamped["observed_date"] = today_utc
-            # Keep first-observed rows wherever old already carries at least one finite value column;
-            # only allow fresh to replace rows whose value columns were previously all-NaN.
+            old_stamped["observed_date"] = old_stamped["observed_date"].fillna(today_utc)
+        fresh_stamped = fresh.copy()
+        if not fresh_stamped.empty:
+            fresh_stamped["observed_date"] = today_utc
+
+        if fresh_stamped.empty:
+            merged = old_stamped.sort_values(key_col, kind="mergesort").reset_index(drop=True) if not old_stamped.empty else old_stamped
+        elif old_stamped.empty:
+            merged = fresh_stamped
+        else:
+            # Final: seen after the period closed, with at least one value. Those rows keep their first
+            # value; every other row of the archive gives way to the new download.
+            seen = pd.to_datetime(old_stamped["observed_date"], errors="coerce").to_numpy()
+            closes = (_archive_closes(kind, old_stamped[key_col]) + pd.Timedelta(seconds=self.max_age)).to_numpy()
+            with np.errstate(invalid="ignore"):
+                provisional = seen <= closes          # False where the kind has no closing day (NaT)
             if val_cols and all(c in old_stamped.columns for c in val_cols):
-                old_finite = old_stamped[val_cols].apply(pd.to_numeric, errors="coerce").notna().any(axis=1)
-                old_keep = old_stamped.loc[old_finite]
-                old_nan = old_stamped.loc[~old_finite]
-                merged = pd.concat([old_keep, fresh_stamped, old_nan], ignore_index=True)
+                has_value = old_stamped[val_cols].apply(pd.to_numeric, errors="coerce").notna().any(axis=1).to_numpy()
             else:
-                merged = pd.concat([old_stamped, fresh_stamped], ignore_index=True)
+                has_value = np.ones(len(old_stamped), dtype=bool)
+            if kind == "earnings" and "actual" in old_stamped.columns:
+                # a quarter listed with its estimate only is not reported yet: the figure is still to come
+                has_value = has_value & pd.to_numeric(old_stamped["actual"], errors="coerce").notna().to_numpy()
+            final = has_value & ~provisional
+            merged = pd.concat([old_stamped.loc[final], fresh_stamped, old_stamped.loc[~final]], ignore_index=True)
             merged[key_col] = pd.to_datetime(merged[key_col], errors="coerce").dt.tz_localize(None)
             merged = (
                 merged.dropna(subset=[key_col])
@@ -394,15 +453,19 @@ class FinnhubClient:
                 .sort_values(key_col, kind="mergesort")
                 .reset_index(drop=True)
             )
-        else:
-            merged = fresh_stamped
 
-        if not merged.empty:
+        if not merged.empty and not fresh_stamped.empty:
+            temporary = arch_dir / f".{clean_sym}.{os.getpid()}.tmp"
             try:
                 arch_dir.mkdir(parents=True, exist_ok=True)
-                merged.to_csv(arch_file, index=False)
-            except OSError:
-                pass
+                merged.to_csv(temporary, index=False)
+                os.replace(temporary, arch_file)      # atomic: a reader sees the old file or the new one
+            except OSError as exc:
+                self.archive_issues.append(f"{kind}/{clean_sym}: the archive could not be written ({type(exc).__name__})")
+                try:
+                    temporary.unlink()
+                except OSError:
+                    pass
         ret = merged[[c for c in out_cols if c in merged.columns]].copy()
         if "observed_date" in merged.columns:
             ret.attrs["observed_dates"] = dict(zip(merged[key_col], merged["observed_date"]))
@@ -507,6 +570,119 @@ def _step_series_on_sessions(
     return out
 
 
+def _final_records(client: Any, kind: str, frame: pd.DataFrame, key_col: str) -> Tuple[pd.DataFrame, pd.DatetimeIndex]:
+    """
+    The records of ``frame`` that were seen after their period closed, and the day each was first seen.
+
+    A record seen while its month was still open holds part of the month. It is left out until a later
+    run has replaced it (NaT in the second result: the day is not known, the record is kept).
+    """
+    stamps = getattr(frame, "attrs", {}).get("observed_dates") or {}
+    keys = pd.DatetimeIndex(frame[key_col])
+    seen = pd.DatetimeIndex([pd.to_datetime(stamps.get(key), errors="coerce") for key in keys])
+    closes = _archive_closes(kind, keys) + pd.Timedelta(seconds=float(getattr(client, "max_age", 0.0) or 0.0))
+    with np.errstate(invalid="ignore"):
+        provisional = seen.to_numpy() <= closes.to_numpy()
+    keep = ~provisional
+    return frame.loc[keep].reset_index(drop=True), seen[keep]
+
+
+def _seen_on_session(sessions: pd.DatetimeIndex, seen: pd.DatetimeIndex) -> pd.DatetimeIndex:
+    """
+    The session from which a record first seen on ``seen`` may be used: the last session on or before that
+    day when it is at most a week earlier (the run that saw the record produces that session's signal),
+    otherwise the day itself. NaT (day unknown) puts no limit.
+    """
+    out = []
+    for day in seen:
+        if pd.isna(day):
+            out.append(pd.Timestamp.min)
+            continue
+        pos = int(sessions.searchsorted(day, side="right")) - 1
+        out.append(sessions[pos] if pos >= 0 and (day - sessions[pos]) <= pd.Timedelta(days=7) else day)
+    return pd.DatetimeIndex(out)
+
+
+def _match_announcements(period_ends: pd.DatetimeIndex, announcements: pd.DatetimeIndex) -> List[pd.Timestamp]:
+    """
+    The announcement session of each quarter (NaT: none found).
+
+    The announcement is looked for from 5 days after the quarter end, up to 100 days after it and never
+    into the next quarter's own window. When several flagged sessions follow each other within 30 days (a
+    pre-announcement and then the release), the last one is taken: the surprise against the final figure
+    is not known before the release.
+    """
+    out: List[pd.Timestamp] = []
+    for i, end in enumerate(period_ends):
+        if pd.isna(end):
+            out.append(pd.NaT)
+            continue
+        low = end + pd.Timedelta(days=5)
+        high = end + pd.Timedelta(days=100)
+        if i + 1 < len(period_ends) and not pd.isna(period_ends[i + 1]):
+            high = min(high, period_ends[i + 1] + pd.Timedelta(days=5))
+        found = announcements[(announcements >= low) & (announcements < high)]
+        if len(found) == 0:
+            out.append(pd.NaT)
+            continue
+        cluster = found[found <= found[0] + pd.Timedelta(days=30)]
+        out.append(pd.Timestamp(cluster[-1]))
+    return out
+
+
+def _fiscal_period_ends(
+    labels: pd.DatetimeIndex,
+    known_ends: Optional[Iterable[Any]],
+    announcements: pd.DatetimeIndex,
+    seen: pd.DatetimeIndex,
+) -> Tuple[pd.DatetimeIndex, int, str]:
+    """
+    The quarter ends behind Finnhub's ``period`` labels: ``(ends, months shifted, source)``.
+
+    Finnhub labels a quarter with the end of the calendar quarter in which it ends. With ``known_ends``
+    (the fiscal quarter ends of the company's own filings) the true end is the one in the 84 days before
+    the label (up to 7 days after it, for 52-week years). Without them the company's quarter is assumed
+    to end 0, 1 or 2 months before the label, the same for every quarter: a shift is ruled out when it
+    puts a quarter end on or after the day its reported figures were first seen, and among the others the
+    one under which the most quarters have an announcement wins (an announcement later than the day the
+    figures were first seen does not count), the smaller shift on a tie. This is a best effort: it can
+    keep the label for a shifted company on the first run when the flags are a quarter ahead of the
+    vendor, which delays the surprise and never brings it forward.
+    """
+    labels = pd.DatetimeIndex(labels)
+    if known_ends is not None:
+        known = pd.DatetimeIndex(pd.to_datetime(list(known_ends), errors="coerce")).dropna().unique().sort_values()
+        ends: List[Any] = []
+        for label in labels:
+            inside = known[(known > label - pd.Timedelta(days=84)) & (known <= label + pd.Timedelta(days=7))]
+            ends.append(inside[-1] if len(inside) else pd.NaT)
+        shifts = [(lab.year * 12 + lab.month) - (end.year * 12 + end.month) for lab, end in zip(labels, ends) if not pd.isna(end)]
+        if shifts:
+            shift = int(np.clip(round(float(np.median(shifts))), 0, 2))
+            filled = [end if not pd.isna(end) else (lab - pd.DateOffset(months=shift)) + pd.offsets.MonthEnd(0)
+                      for lab, end in zip(labels, ends)]
+            return pd.DatetimeIndex(filled), shift, "filings"
+
+    def shifted(months: int) -> pd.DatetimeIndex:
+        if months == 0:
+            return labels
+        return pd.DatetimeIndex([(lab - pd.DateOffset(months=months)) + pd.offsets.MonthEnd(0) for lab in labels])
+
+    possible = [k for k in (0, 1, 2)
+                if not any((not pd.isna(day)) and end >= day for end, day in zip(shifted(k), seen))]
+    if not possible:
+        possible = [2]
+    best, best_hits = possible[0], -1
+    if len(announcements):
+        slack = pd.Timedelta(days=3)
+        for k in possible:
+            matches = _match_announcements(shifted(k), announcements)
+            hits = sum((not pd.isna(a)) and (pd.isna(day) or a <= day + slack) for a, day in zip(matches, seen))
+            if hits > best_hits:
+                best, best_hits = k, hits
+    return shifted(best), best, "inferred" if best else "label"
+
+
 def finnhub_pit_panel(
     client: FinnhubClient,
     tickers: Iterable[str],
@@ -517,6 +693,8 @@ def finnhub_pit_panel(
     earnings_lag_bdays: int = 1,
     fallback_earnings_lag_days: int = 90,
     max_requests: Optional[int] = None,
+    fiscal_period_ends: Optional[Mapping[str, Iterable[Any]]] = None,
+    first_seen_only: bool = False,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Build a strictly point-in-time ``(date, ticker)`` panel of Finnhub signals.
@@ -531,11 +709,13 @@ def finnhub_pit_panel(
         Sorted trading dates of the equity panel.
     earnings_announcements : pd.Series, optional
         Optional ``(date, ticker)`` 0/1 earnings reaction-session flags (from SEC 8-K
-        Item 2.02). When provided, a quarterly consensus EPS surprise for fiscal period
-        ``P`` becomes active on ``announcement_session + earnings_lag_bdays`` for the
-        first announcement in ``[P + 12d, P + 120d]``; when unmatched (e.g. an ``--as-of``
-        evaluation date prior to the 8-K release), ``P + max(fallback_earnings_lag_days, 90)``
-        is required so pre-announcement leakage is impossible.
+        Item 2.02). When provided, a quarterly consensus EPS surprise becomes active on
+        ``announcement_session + earnings_lag_bdays``, the announcement being the flagged
+        session between 5 and 100 days after the quarter end (the last one when several follow
+        each other within 30 days, so a pre-announcement does not release the final surprise).
+        When unmatched (e.g. an ``--as-of`` evaluation date prior to the 8-K release),
+        ``P + max(fallback_earnings_lag_days, 90)`` is required, ``P`` being Finnhub's label
+        (or the true quarter end when ``fiscal_period_ends`` gives it).
     insider_lag_bdays : int
         Business days after month-end before Form 4 monthly MSPR is usable (default ``10``).
     recommendation_lag_bdays : int
@@ -547,11 +727,27 @@ def finnhub_pit_panel(
         (default ``90``, covering the SEC Form 10-K Q4 deadline).
     max_requests : int, optional
         Optional cap on live HTTP requests spent across the universe.
+    fiscal_period_ends : mapping ticker -> dates, optional
+        The fiscal quarter ends of each company's own filings (for instance the fiscal period
+        column of the SEC fundamentals). Finnhub labels a quarter with the end of the calendar
+        quarter it ends in, so for a company whose year does not follow the calendar (NVDA,
+        ORCL) the label is one or two months after the quarter end and after its announcement.
+        Without this mapping the shift is worked out from the announcement dates, which needs
+        ``earnings_announcements`` and can fail when flags are missing.
+    first_seen_only : bool
+        ``False`` (default): a record is placed on the date its publication rule gives, also
+        when the archive first saw it long after (the first run downloads today's version of
+        the past). ``True``: a record is not used before the session of the run that first saw
+        it, so the history only holds what the archive collected run after run.
 
     Returns
     -------
     (panel_df, info_dict)
         ``panel_df`` is indexed by ``(date, ticker)`` with :data:`FINNHUB_PANEL_COLUMNS`.
+        ``info_dict`` also holds ``records_backfilled`` (per feed, the records first seen more
+        than a week after their publication rule: today's vintage standing in for history),
+        ``earnings_period_shift`` (tickers whose quarters end before Finnhub's label, with the
+        months), ``auth_failed`` and ``archive_issues``.
     """
     if insider_lag_bdays < 0 or recommendation_lag_bdays < 0 or earnings_lag_bdays < 0 or fallback_earnings_lag_days < 1:
         raise ValueError("Publication lags must be non-negative (and fallback_earnings_lag_days >= 1).")
@@ -567,8 +763,17 @@ def finnhub_pit_panel(
         "tickers_with_earnings": 0,
         "requests_spent": 0,
         "quota_stopped": False,
+        "auth_failed": False,
+        "records_backfilled": {"insider": 0, "recommendations": 0, "earnings": 0},
+        "earnings_period_shift": {},
+        "archive_issues": [],
         "errors": [],
     }
+    late = pd.Timedelta(days=7)
+
+    def refused(exc: BaseException) -> bool:
+        # an invalid key is refused on every call: stop instead of spending three calls per stock
+        return getattr(exc, "status", None) == 401
     if len(sess) == 0 or len(clean_tickers) == 0:
         return empty, info
 
@@ -598,10 +803,13 @@ def finnhub_pit_panel(
 
         # 1. Insider Sentiment (10-year monthly history on free tier; omits zero-filing months!)
         try:
-            ins = client.insider_sentiment(sym, start=start_dt, end=end_dt)
+            ins, seen_ins = _final_records(client, "insider_sentiment", client.insider_sentiment(sym, start=start_dt, end=end_dt), "month_end")
             if not ins.empty:
                 ins_me = pd.DatetimeIndex(ins["month_end"])
                 avail_ins = ins_me + pd.offsets.BDay(int(insider_lag_bdays))
+                info["records_backfilled"]["insider"] += int((seen_ins > avail_ins + late).sum())
+                if first_seen_only:
+                    avail_ins = pd.DatetimeIndex(np.maximum(avail_ins.to_numpy(), _seen_on_session(sess, seen_ins).to_numpy()))
                 # Trailing 3-calendar-month smoothed MSPR (Lakonishok & Lee 2001 quarterly insider window;
                 # computed on calendar year*12+month rather than row offsets because Finnhub omits inactive months)
                 ins_ym = (ins_me.year * 12 + ins_me.month).to_numpy(dtype=int)
@@ -621,6 +829,9 @@ def finnhub_pit_panel(
             break
         except Exception as exc:
             info["errors"].append(f"insider {sym}: {type(exc).__name__}: {str(exc)[:120]}")
+            if refused(exc):
+                info["auth_failed"] = True
+                break
 
         # 2. Analyst Recommendation Trends (consensus, dispersion, breadth & calendar-month revisions)
         spent = max(int(getattr(client.http, "n_requests", 0) or 0) - before_reqs, 0)
@@ -628,13 +839,16 @@ def finnhub_pit_panel(
             info["quota_stopped"] = True
             break
         try:
-            rec = client.recommendation_trends(sym)
+            rec, seen_rec = _final_records(client, "recommendations", client.recommendation_trends(sym), "period")
             if not rec.empty:
                 rec_per = pd.DatetimeIndex(rec["period"])
                 # Bucket `YYYY-MM-01` represents recommendations through the end of that month
                 avail_rec = (rec_per + pd.offsets.MonthEnd(0)) + pd.offsets.BDay(
                     int(recommendation_lag_bdays)
                 )
+                info["records_backfilled"]["recommendations"] += int((seen_rec > avail_rec + late).sum())
+                if first_seen_only:
+                    avail_rec = pd.DatetimeIndex(np.maximum(avail_rec.to_numpy(), _seen_on_session(sess, seen_rec).to_numpy()))
                 c_scores = rec["consensus_score"].to_numpy(dtype=float)
                 arr_c = _step_series_on_sessions(sess, avail_rec, c_scores, max_stale_bdays=90)
                 if np.isfinite(arr_c).any():
@@ -717,6 +931,9 @@ def finnhub_pit_panel(
             break
         except Exception as exc:
             info["errors"].append(f"recommendation {sym}: {type(exc).__name__}: {str(exc)[:120]}")
+            if refused(exc):
+                info["auth_failed"] = True
+                break
 
         # 3. Consensus EPS Surprises
         spent = max(int(getattr(client.http, "n_requests", 0) or 0) - before_reqs, 0)
@@ -724,7 +941,7 @@ def finnhub_pit_panel(
             info["quota_stopped"] = True
             break
         try:
-            earn = client.earnings_surprises(sym)
+            earn, seen_eps = _final_records(client, "earnings", client.earnings_surprises(sym), "period")
             if not earn.empty:
                 ann_dates = ann_by_ticker.get(sym, pd.DatetimeIndex([]))
                 unmatched_lag = (
@@ -732,18 +949,27 @@ def finnhub_pit_panel(
                     if earnings_announcements is not None
                     else int(fallback_earnings_lag_days)
                 )
+                labels = pd.DatetimeIndex(earn["period"])
+                reported = np.isfinite(earn["actual"].to_numpy(dtype=float)) if "actual" in earn.columns else np.ones(len(earn), dtype=bool)
+                known_ends = None if fiscal_period_ends is None else fiscal_period_ends.get(sym)
+                ends, shift, source = _fiscal_period_ends(
+                    labels, known_ends, ann_dates, pd.DatetimeIndex([day if ok else pd.NaT for day, ok in zip(seen_eps, reported)])
+                )
+                if shift:
+                    info["earnings_period_shift"][sym] = int(shift)
+                # without the filings' own dates the fallback counts from the label, which is never early
+                fallback_base = ends if source == "filings" else labels
                 avail_list: List[pd.Timestamp] = []
-                for per in pd.DatetimeIndex(earn["period"]):
-                    matched = ann_dates[
-                        (ann_dates >= per + pd.Timedelta(days=12))
-                        & (ann_dates <= per + pd.Timedelta(days=120))
-                    ]
-                    if len(matched) > 0:
-                        av = matched[0] + pd.offsets.BDay(int(earnings_lag_bdays))
+                for matched, base in zip(_match_announcements(ends, ann_dates), fallback_base):
+                    if not pd.isna(matched):
+                        av = matched + pd.offsets.BDay(int(earnings_lag_bdays))
                     else:
-                        av = per + pd.Timedelta(days=unmatched_lag)
+                        av = base + pd.Timedelta(days=unmatched_lag)
                     avail_list.append(pd.Timestamp(av))
                 avail_eps = pd.DatetimeIndex(avail_list)
+                info["records_backfilled"]["earnings"] += int((seen_eps > avail_eps + late).sum())
+                if first_seen_only:
+                    avail_eps = pd.DatetimeIndex(np.maximum(avail_eps.to_numpy(), _seen_on_session(sess, seen_eps).to_numpy()))
                 # Winsorize extreme small-denominator percentage surprises at +/-200%
                 sp_pct = np.clip(earn["surprise_pct"].to_numpy(dtype=float), -200.0, 200.0)
                 arr_e = _step_series_on_sessions(sess, avail_eps, sp_pct, max_stale_bdays=85)
@@ -756,9 +982,13 @@ def finnhub_pit_panel(
             break
         except Exception as exc:
             info["errors"].append(f"earnings {sym}: {type(exc).__name__}: {str(exc)[:120]}")
+            if refused(exc):
+                info["auth_failed"] = True
+                break
 
     info["requests_spent"] = max(int(getattr(client.http, "n_requests", 0) or 0) - before_reqs, 0)
     info["errors"] = info["errors"][:10]
+    info["archive_issues"] = list(getattr(client, "archive_issues", []) or [])[:10]
 
     n_dates, n_tickers = len(sess), len(clean_tickers)
     t_pos = {sym: j for j, sym in enumerate(clean_tickers)}

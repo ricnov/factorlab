@@ -3,7 +3,7 @@
 This guide covers three things added in December 2026:
 
 1. `factorlab.factors.library.equity`: 132 equity factors with their direction and holding period fixed in a catalogue (8 textbook styles, 88 published SOTA factors, and 36 novel FactorLab factors).
-2. `factorlab.research.factor_zoo` and `factorlab.research.factor_combination`: a test that says which factors survive trading costs and the fact that many were tried, and six ways to combine factors without looking ahead (including `cost_aware_sdf_combination` and `nonlinear_rff_sdf_combination`).
+2. `factorlab.research.factor_zoo` and `factorlab.research.factor_combination`: a test that says which factors survive trading costs and the fact that many were tried, and six ways to combine factors without looking ahead (including `cost_aware_ridge_combination` and `random_feature_ridge_combination`).
 3. What the test says on the S&P 500 from 2016 to 2026 (`examples/equity_factor_zoo_real_prices.py`).
 
 The short version of the empirical benchmark recorded on 14 December 2026 (on the initial 59-factor + 6-combination vintage): **none of the 65 candidates held** after costs and a correction for the number of trials, while one published factor, research spending over market value (`rd_to_market`), was significant when looked at alone. The test was run again on 23 December 2026 with the 132 factors and 8 combinations of this release: **none of the 140 candidates held**, and `rd_to_market` and one factor added since, `overnight_intraday_vol_ratio`, were significant when looked at alone. The details and the limits of that statement are in the last section.
@@ -66,7 +66,7 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `idiosyncratic_skewness` | risk | published | -1 | 63 | Boyer, Mitton and Vorkink (2010); Bali, Engle and Murray (2016) |
 | `price_delay` | risk | published | +1 | 63 | Hou and Moskowitz (2005) |
 | `high_low_spread` | volume | published | +1 | 63 | Corwin and Schultz (2012) |
-| `trend_factor` | momentum | published | +1 | 21 | Han, Zhou and Zhu (2016) |
+| `trend_factor` | momentum | published | +1 | 21 | after Han, Zhou and Zhu (2016): a regression on every bar, not one a month |
 | `volatility_of_volatility` | risk | published | -1 | 63 | Baltussen, van Bekkum and van der Grient (2018) |
 | `long_term_reversal` | reversal | published | -1 | 63 | De Bondt and Thaler (1985) |
 | `gross_profitability` | profitability | published | +1 | 63 | Novy-Marx (2013) |
@@ -108,17 +108,17 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `big_firm_industry_lead` | peers | published | +1 | 5 | Hou (2007, *RFS*) |
 | `recency_of_52_week_high` | momentum | published | +1 | 21 | Bhootra and Hur (2013, *JBF*) |
 | `day_night_beta_spread` | risk | published | +1 | 63 | Hendershott, Livdan and Rosch (2020, *JFE*) |
-| `tail_risk_beta` | risk | published | +1 | 63 | Kelly and Jiang (2014, *RFS*) |
+| `tail_risk_beta` | risk | published | +1 | 63 | after Kelly and Jiang (2014, *RFS*): one year of daily bars, not ten years of months |
 | `abdi_ranaldo_spread` | volume | published | +1 | 63 | Abdi and Ranaldo (2017, *RFS*) |
-| `mohanram_g_score` | quality | published | +1 | 63 | Mohanram (2005, *RAST*) |
+| `mohanram_g_score` | quality | published | +1 | 63 | after Mohanram (2005, *RAST*): variability over two years, SG&A for advertising |
 | `expected_investment_growth` | investment | published | +1 | 63 | Hou, Mo, Xue and Zhang (2021, *Review of Finance*) |
-| `chs_distress_risk` | risk | published | -1 | 21 | Campbell, Hilscher and Szilagyi (2008, *JF*) |
+| `chs_distress_risk` | risk | published | -1 | 21 | after Campbell, Hilscher and Szilagyi (2008, *JF*): trailing-year profit, six of the eight variables |
 | `equity_duration` | value | published | -1 | 63 | Dechow, Sloan and Soliman (2004, *RAST*); Gormsen and Lazarus (2023, *JF*) |
 | `composite_debt_issuance` | issuance | published | -1 | 63 | Spiess and Affleck-Graves (1999); Lyandres, Sun and Zhang (2008, *RFS*) |
 | `working_capital_accruals` | accruals | published | -1 | 63 | Sloan (1996, *TAR*); Richardson, Sloan, Soliman and Tuna (2005, *JAE*) |
 | `overnight_intraday_vol_ratio` | risk | published | +1 | 63 | Bogousslavsky (2021, *JFE*); Hendershott, Livdan and Rosch (2020, *JFE*) |
 | `abnormal_intraday_persistence` | momentum | published | +1 | 21 | Lou, Polk and Skouras (2019, *JFE*) |
-| `downside_tail_corr` | risk | published | +1 | 63 | Ang and Chen (2002, *JFE*); Hong, Tu and Zhou (2007, *RFS*) |
+| `downside_tail_corr` | risk | published | +1 | 63 | after Ang and Chen (2002, *JFE*); Hong, Tu and Zhou (2007, *RFS*): excess over the full-sample correlation, not over the normal value |
 | `inventory_productivity` | profitability | published | +1 | 63 | Alan, Gao and Gaur (2014, *Management Science*) |
 | `gross_margin_growth` | profitability | published | +1 | 63 | Abarbanell and Bushee (1997, *JAR*); Piotroski (2000, *JAR*) |
 | `retained_earnings_to_market` | value | published | +1 | 63 | Ball, Gerakos, Linnainmaa and Nikolaev (2020, *JFE*) |
@@ -260,23 +260,23 @@ What it does, for every column of `factors`:
 | `equal_weight_composite` | average of the factors' ranks, each in its expected direction | nothing |
 | `factor_momentum_composite` | each factor signed by its own long-short return over the past year (Ehsani and Linnainmaa 2022) | the signs, from past returns |
 | `walk_forward_combination` | ridge regression of the future return rank on the factor ranks, or any scikit-learn regressor, refitted through time | the model, on days whose outcome was fully known before the refit |
-| `cost_aware_sdf_combination` | closed-form trade-canceling, PC-shrunk cross-sectional characteristic SDF solving `(G_t + lambda_t I + tau_tc Omega_{Delta Z, t}) beta_t = (1 - a_p - a_m) m_t + a_p G_t (b_+ s) + a_m G_t beta_{pc, t}` across all `T x N` stock-days (Kozak, Nagel and Santosh 2020; DeMiguel et al. 2020; Ehsani and Linnainmaa 2022) | Gram `G_t`, lagged-cost trade-cancellation matrix `Omega_{Delta Z, t}`, Empirical-Bayes prior `b_+`, and top-PC momentum `beta_{pc, t}` via `O(1)` prefix sums |
-| `nonlinear_rff_sdf_combination` | cost-aware nonlinear Random Fourier Feature characteristic-managed SDF solving `(G_t + lambda_t I + kappa_c Omega_{Delta Phi, t}) w_t = m_t` across multi-scale `(cos, sin)` nonlinear factor interactions (Didisheim, Ke, Kelly and Malamud 2024; Jensen, Kelly, Malamud and Pedersen 2024, *RFS*) | nonlinear RFF Gram `G_t` and lagged-cost RFF churn penalty `Omega_{Delta Phi, t}` via `O(1)` prefix sums |
+| `cost_aware_ridge_combination` | pooled ridge regression of the future return rank on the factor ranks with three additions: a penalty on the change of the scores weighted by the trading cost, shrinkage towards the published signs, and a tilt towards the principal components of the factors that did well. It solves `(G_t + lambda_t I + tau_tc Omega_{Delta Z, t}) beta_t = (1 - a_p - a_m) m_t + a_p G_t (b_+ s) + a_m G_t beta_{pc, t}` across all `T x N` stock-days. It was called `cost_aware_sdf_combination` (that name still works), but it regresses ranks: a factor with seven times the volatility gets a relative weight of about 0.7, where the stochastic discount factor of Kozak, Nagel and Santosh (2020) gives 0.025 | Gram `G_t`, the trade matrix `Omega_{Delta Z, t}`, the prior `b_+` and the principal-component momentum `beta_{pc, t}`, from running sums |
+| `random_feature_ridge_combination` | the same regression on random Fourier features (`cos`, `sin`) of the factor ranks, after Didisheim, Ke, Kelly and Malamud (2024). It was called `nonlinear_rff_sdf_combination` (that name still works). One draw of features is noisy (scores of two seeds are 0.61 to 0.75 rank-correlated at 132 factors); `n_draws` averages several. With 132 factors the score is 0.975 rank-correlated with its linear part | the Gram matrix of the features and their trade matrix, from running sums |
 | `principal_portfolios` | Kelly, Malamud and Pedersen (2023): the whole matrix of which signal predicts which asset, traded through its singular vectors | the prediction matrix, on a rolling window of the past |
 
 ```python
 from sklearn.ensemble import HistGradientBoostingRegressor
-from factorlab.research import (cost_aware_sdf_combination, nonlinear_rff_sdf_combination,
-                                principal_portfolios, walk_forward_combination)
+from factorlab.research import (cost_aware_ridge_combination, principal_portfolios,
+                                random_feature_ridge_combination, walk_forward_combination)
 
 ridge, weights = walk_forward_combination(factors, panel["ret"], horizon=21, universe=panel["in_universe"],
                                           min_train=504, refit_every=21, return_weights=True)
-cost_sdf, sdf_w = cost_aware_sdf_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
-                                             signs=signs, universe=panel["in_universe"],
-                                             min_train=504, refit_every=21, lag=1, return_weights=True)
-rff_sdf, rff_w = nonlinear_rff_sdf_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
-                                               n_rff=64, universe=panel["in_universe"],
-                                               min_train=504, refit_every=21, lag=1, return_weights=True)
+cost_ridge, cost_w = cost_aware_ridge_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
+                                                  signs=signs, universe=panel["in_universe"],
+                                                  min_train=504, refit_every=21, lag=1, return_weights=True)
+rff_ridge = random_feature_ridge_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
+                                             n_rff=64, n_draws=5, universe=panel["in_universe"],
+                                             min_train=504, refit_every=21, lag=1)
 trees = walk_forward_combination(factors, panel["ret"], horizon=21, refit_every=252, train_step=5,
                                  estimator=HistGradientBoostingRegressor(max_iter=200, max_depth=3, learning_rate=0.05))
 positions = principal_portfolios(industry_momentum, industry_returns, horizon=21, window=756)   # dates x industries
@@ -370,13 +370,13 @@ The Covid crash (49 days) and the tariff shock of April and May 2025 (42 days) a
 
 ### The run of 23 December 2026: 132 factors and 8 combinations
 
-The catalogue grew from 59 to 132 factors and the combinations from 6 to 8 after the run above. This is the same test on the same prices and the same window with every candidate of this release (a registry of its own):
+The catalogue grew from 59 to 132 factors and the combinations from 6 to 8 after the run above. This is the same test on the same prices and the same window with every candidate of this release (a registry of its own). It was repeated on 25 December after `trend_factor` was redefined (a regression on every bar, section 1), and the figures below are those of the repeat: the verdict counts and the twelve best are the same in both runs, only `trend_factor` and the combinations that read it moved.
 
 | Setting | Value |
 | :--- | :--- |
 | Trials in the registry | 140 (132 factors, 8 combinations), about 64 effectively independent |
 | Best Sharpe ratio expected from that many trials with no skill | 0.71 |
-| Probability of backtest overfitting | 0.23 |
+| Probability of backtest overfitting | 0.24 |
 | Time and memory | 28 minutes with two threads (factors 97 seconds, combinations 5 minutes, test 21 minutes), peak 9.8 GB |
 
 | Verdict | Candidates | Of which |
@@ -392,7 +392,7 @@ The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. T
 | Candidate | Origin | Gross | Net | Net Sharpe | t | Alpha t | Turnover a year | Break-even (bp) | Romano-Wolf p | Positive periods |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | `rd_to_market` | published | 9.9 | 9.3 | 0.77 | 2.7 | 2.1 | 8.0x | 123 | 0.25 | 6/7 |
-| `overnight_intraday_vol_ratio` | published | 8.4 | 7.7 | 0.65 | 2.3 | 2.9 | 13.6x | 62 | 0.54 | 6/7 |
+| `overnight_intraday_vol_ratio` | published | 8.4 | 7.7 | 0.65 | 2.3 | 2.9 | 13.6x | 62 | 0.55 | 6/7 |
 | `tangibility` | published | 4.4 | 3.8 | 0.45 | 1.5 | 1.4 | 8.5x | 52 | 0.96 | 4/7 |
 | `net_operating_assets` | published | 4.0 | 3.4 | 0.37 | 1.2 | 1.5 | 8.3x | 48 | 1.00 | 6/7 |
 | `cash_to_assets` | published | 5.2 | 4.6 | 0.36 | 1.3 | 0.2 | 9.2x | 57 | 1.00 | 6/7 |
@@ -416,19 +416,19 @@ The eight combinations:
 
 | Combination | Gross | Net | Net Sharpe | t | Alpha t | Turnover a year | Rank of 140 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `combo_post2005_survivors` | 2.6 | 1.8 | 0.16 | 0.6 | 0.2 | 15.6x | 25 |
-| `combo_boosted_trees` | 2.4 | 1.3 | 0.11 | 0.4 | -0.3 | 25.2x | 36 |
-| `combo_equal_weight` | 2.0 | 1.0 | 0.08 | 0.3 | 2.3 | 21.7x | 38 |
-| `combo_ridge` | -1.4 | -2.6 | -0.21 | -0.8 | -2.1 | 25.9x | 97 |
-| `combo_nonlinear_rff_sdf` | -2.5 | -3.5 | -0.25 | -0.9 | -2.8 | 23.1x | 103 |
-| `combo_cost_aware_sdf` | -2.5 | -3.6 | -0.25 | -0.9 | -2.2 | 24.4x | 104 |
-| `combo_factor_momentum` | -4.9 | -6.1 | -0.32 | -1.1 | -0.9 | 27.0x | 120 |
-| `principal_industry_momentum` | -1.9 | -3.2 | -0.55 | -1.9 | -2.1 | 32.8x | 139 |
+| `combo_boosted_trees` | 3.8 | 2.7 | 0.22 | 0.8 | 0.2 | 25.7x | 16 |
+| `combo_post2005_survivors` | 2.6 | 1.8 | 0.16 | 0.6 | 0.2 | 15.6x | 26 |
+| `combo_equal_weight` | 1.7 | 0.7 | 0.06 | 0.2 | 2.2 | 21.7x | 41 |
+| `combo_ridge` | -0.6 | -1.7 | -0.15 | -0.5 | -1.7 | 26.3x | 85 |
+| `combo_cost_aware_sdf` | -2.3 | -3.4 | -0.24 | -0.9 | -2.1 | 24.6x | 103 |
+| `combo_nonlinear_rff_sdf` | -2.8 | -3.8 | -0.27 | -1.0 | -2.9 | 23.1x | 108 |
+| `combo_factor_momentum` | -5.0 | -6.2 | -0.33 | -1.1 | -1.0 | 26.9x | 121 |
+| `principal_industry_momentum` | -1.9 | -3.2 | -0.55 | -1.9 | -2.1 | 32.8x | 138 |
 
 - **`rd_to_market` is where it was** (9.3% a year net, Sharpe ratio 0.77). Its Romano-Wolf p-value goes from 0.16 to 0.25 because it now stands among 140 candidates, and its deflated Sharpe ratio from 0.66 to 0.58.
 - **One of the 73 factors added since comes close**: `overnight_intraday_vol_ratio` (volatility of overnight returns over volatility of intraday returns) earns 7.7% a year net with a Sharpe ratio of 0.65, a t-statistic of 2.3, a positive return in six of seven periods and an alpha t-statistic of 2.9 against the market and the eight styles. That is below the 0.71 that luck explains among 140 trials (deflated Sharpe ratio 0.42): a second lead to follow forward, not a discovery.
-- **The rest of the 73**: 24 have a positive net return and none is significant. The two bid-ask spread estimators (`abdi_ranaldo_spread`, `high_low_spread`) earn 5.3% and 3.4% a year, but their alpha against the styles is negative (t of -0.5 and -1.6): among stocks this liquid a spread estimated from daily bars ranks volatility (rank correlation 0.98 in a simulation with one true spread for all stocks). `trend_factor`, `chs_distress_risk` and `organizational_capital` are among the fifteen worst.
-- **The two combiners added with this release lose money before costs.** `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 2.5% a year gross and 3.6% and 3.5% net (ranks 104 and 103 of 140), next to the ridge regression they extend (-2.6% net). The average rank of the 88 published factors, which estimates nothing, earns 1.0% (Sharpe ratio 0.08). With 132 inputs instead of 59, boosted trees fall from a Sharpe ratio of 0.26 to 0.11. More inputs did not help the fitted combinations in this sample.
+- **The rest of the 73**: 24 have a positive net return and none is significant. The two bid-ask spread estimators (`abdi_ranaldo_spread`, `high_low_spread`) earn 5.3% and 3.4% a year, but their alpha against the styles is negative (t of -0.5 and -1.6): among stocks this liquid a spread estimated from daily bars ranks volatility (rank correlation 0.98 in a simulation with one true spread for all stocks). `chs_distress_risk` and `organizational_capital` are among the fifteen worst, and `trend_factor` is the second worst of the 140: it loses 8.5% a year before costs (net Sharpe ratio -0.61, alpha t-statistic -2.7) and has no positive period out of seven. With the former definition, whose values depended on the first date of the panel, it stood at -0.38.
+- **The two combiners added with this release lose money before costs.** `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 2.3% and 2.8% a year gross and 3.4% and 3.8% net (ranks 103 and 108 of 140), below the ridge regression they extend (-1.7% net). The average rank of the 88 published factors, which estimates nothing, earns 0.7% (Sharpe ratio 0.06). With 132 inputs instead of 59, boosted trees go from a Sharpe ratio of 0.26 to 0.22. More inputs did not help the fitted combinations in this sample. Nor are the differences between them reliable: the new definition of one input out of 132, `trend_factor`, moved boosted trees from 0.11 to 0.22 and the ridge regression from -0.21 to -0.15 between the two runs.
 - **Factor momentum** agreed with a factor's published direction on 53% of the factor-days (54% in the first run).
 
 | Candidate | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
@@ -436,11 +436,12 @@ The eight combinations:
 | `rd_to_market` | 0.64 | 0.89 | 1.75 | -0.49 | 0.32 | 0.59 | 1.64 |
 | `overnight_intraday_vol_ratio` | 0.34 | -0.22 | 1.11 | 0.03 | 0.91 | 2.70 | 0.81 |
 | `tangibility` | 0.09 | -0.76 | 1.11 | 0.73 | -0.01 | -0.08 | 1.08 |
-| `combo_equal_weight` | -0.44 | 1.67 | -0.43 | 0.98 | 0.37 | -1.93 | 0.45 |
-| `combo_boosted_trees` | 0.01 | 1.59 | 1.21 | -1.37 | 0.04 | 4.64 | -0.21 |
-| `combo_ridge` | 0.04 | -2.25 | -0.18 | -1.45 | 0.31 | 3.49 | -0.56 |
-| `combo_cost_aware_sdf` | -0.08 | -0.55 | -0.29 | -1.43 | 0.11 | 2.97 | -0.39 |
-| `combo_nonlinear_rff_sdf` | -0.18 | 1.07 | -0.45 | -1.78 | 0.46 | 3.41 | -0.30 |
+| `combo_equal_weight` | -0.43 | 1.41 | -0.47 | 0.98 | 0.34 | -1.92 | 0.44 |
+| `combo_boosted_trees` | 0.10 | 2.13 | 1.01 | -1.34 | 0.62 | 4.45 | -0.23 |
+| `combo_ridge` | -0.02 | -1.94 | -0.04 | -1.51 | 0.26 | 3.53 | -0.41 |
+| `combo_cost_aware_sdf` | -0.15 | -0.40 | -0.25 | -1.40 | 0.03 | 2.92 | -0.32 |
+| `combo_nonlinear_rff_sdf` | -0.20 | 0.72 | -0.45 | -1.81 | 0.45 | 3.25 | -0.33 |
+| `trend_factor` | -0.21 | -3.34 | -0.90 | -0.73 | -0.34 | -1.85 | -0.50 |
 
 ### Checks on the test itself
 

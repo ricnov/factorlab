@@ -27,15 +27,19 @@ Each zip holds one CSV in long format::
 JKP way (long the side the literature found to earn more), so it is already an
 excess return; ``mkt`` is the market return in excess of the US T-bill.
 
-Point in time. A month's return is only known after the month ends, and the
-files are rebuilt a few times a year (the vintage live in December 2026 ends in
-December 2025 and was built in April 2026). :func:`jkp_available_from` stamps
-each row with the first day it may be used (month end plus
-``publication_lag_bdays`` business days by default); every reader takes an
-``as_of`` date and drops rows not yet available. The default lag is the
-mechanical minimum. For a backtest that must mimic the actual release
-schedule, pass a lag of about 70 business days, and remember that each
-download is a revised vintage, not the series as first published.
+Point in time. The files are not updated month by month. The whole history
+is rebuilt and published in one release: the files online in December 2026
+were built on 14 April 2026, announced on 16 April 2026 and end in December
+2025. So in December 2026 the newest month anyone could read was twelve months
+old. :func:`jkp_available_from` stamps each row with the first day it may be
+used, and every reader takes an ``as_of`` date and drops rows not yet
+available. By default the stamp is the release (:data:`JKP_RELEASES`), and for
+a year with no release on record the end of April of the following year, which
+is an assumption taken from the one release on record. A number of business
+days (``publication_lag_bdays``) replaces the releases with "month end plus n
+business days": the old default of 1 let a factor momentum signal read up to
+eleven months that were not public, and 70 business days still up to eight.
+Each download is also a revised vintage, not the series as first published.
 """
 from __future__ import annotations
 
@@ -56,6 +60,7 @@ __all__ = [
     "JKP_THEMES",
     "JKP_REGIONS",
     "JKP_EUROZONE_COUNTRIES",
+    "JKP_RELEASES",
     "FACTORLAB_THEME_TO_JKP",
     "JkpClient",
     "jkp_file_url",
@@ -172,24 +177,69 @@ def parse_jkp_csv(data: Union[str, bytes]) -> pd.DataFrame:
     return frame.sort_values(["location", "name", "date"], kind="stable").reset_index(drop=True)
 
 
-def jkp_available_from(dates: Iterable[Any], frequency: str = "monthly", publication_lag_bdays: int = 1) -> pd.DatetimeIndex:
+#: Releases on record: (day the release was announced, last month it holds). One release rebuilds the
+#: whole history. Add a line when a new one comes out (the site's news and
+#: https://github.com/bkelly-lab/jkp-data/discussions list them).
+JKP_RELEASES: tuple = (
+    ("2026-04-16", "2025-12"),
+)
+
+
+def jkp_available_from(
+    dates: Iterable[Any],
+    frequency: str = "monthly",
+    publication_lag_bdays: Optional[int] = None,
+    releases: Sequence[Sequence[str]] = JKP_RELEASES,
+    file_date: Optional[Any] = None,
+) -> pd.DatetimeIndex:
     """
     First date each observation may be used without look-ahead.
 
-    Monthly: the month end of the return month plus ``publication_lag_bdays``
-    business days (a January return is usable from the first business day of
-    February by default). Daily: the return date plus the lag.
+    Default (``publication_lag_bdays=None``): the release that first held the observation. An
+    observation of a year with a release on record is public from the day of that release (2025:
+    16 April 2026). For any other year it is public from 30 April of the following year, the
+    schedule the one release on record supports; before 2021 the site did not exist, so a backtest
+    there shows what the rule would have given, not what could be downloaded.
+
+    With a number, the releases are ignored: the month end of the return month (daily: the return
+    date) plus that many business days. That is the caller's own assumption about the delay.
+
+    ``file_date`` (the build date of the downloaded file, ``attrs["file_date"]`` of the readers)
+    caps the default: what the file holds was public when the file was built, also when the release
+    is not on record yet. It is not used with an explicit lag.
     """
-    if publication_lag_bdays < 0:
-        raise ValueError("publication_lag_bdays must be >= 0.")
     idx = pd.DatetimeIndex(pd.to_datetime(list(dates) if not isinstance(dates, pd.Index) else dates))
     if frequency == "monthly":
         idx = idx + pd.offsets.MonthEnd(0)
     elif frequency != "daily":
         raise ValueError(f"frequency must be one of {_FREQUENCIES}, got {frequency!r}.")
-    if publication_lag_bdays:
-        idx = idx + pd.offsets.BDay(int(publication_lag_bdays))
-    return pd.DatetimeIndex(idx)
+    if publication_lag_bdays is not None:
+        if publication_lag_bdays < 0:
+            raise ValueError("publication_lag_bdays must be >= 0.")
+        if publication_lag_bdays:
+            idx = idx + pd.offsets.BDay(int(publication_lag_bdays))
+        return pd.DatetimeIndex(idx)
+    if len(idx) == 0:
+        return idx
+    by_year = {}
+    for announced, last_month in releases:
+        last = pd.Period(last_month, freq="M")
+        by_year[int(last.year)] = (pd.Timestamp(announced).normalize(), last.to_timestamp(how="end").normalize())
+    built = None if file_date is None or pd.isna(file_date) else pd.Timestamp(file_date).normalize()
+    out = []
+    for stamp in idx:
+        if pd.isna(stamp):
+            out.append(pd.NaT)
+            continue
+        release = by_year.get(int(stamp.year))
+        if release is not None and stamp.normalize() <= release[1]:
+            out.append(release[0])
+            continue
+        # no release on record that holds this observation: the yearly schedule, or the build date
+        # of the file that holds it when that is earlier
+        scheduled = pd.Timestamp(year=int(stamp.year) + 1, month=4, day=30)
+        out.append(built if built is not None and stamp.normalize() <= built < scheduled else scheduled)
+    return pd.DatetimeIndex(out)
 
 
 def _clip(frame: pd.DataFrame, start: Optional[Any], end: Optional[Any]) -> pd.DataFrame:
@@ -295,7 +345,7 @@ class JkpClient:
         start: Optional[Any],
         end: Optional[Any],
         as_of: Optional[Any],
-        publication_lag_bdays: int,
+        publication_lag_bdays: Optional[int],
     ) -> pd.DataFrame:
         loc = _norm_location(location)
         if loc in _MULTI_LOCATIONS:
@@ -316,12 +366,13 @@ class JkpClient:
         wide.index.name = "date"
         wide.columns.name = None
         if as_of is not None:
-            wide = wide[jkp_available_from(wide.index, frequency, publication_lag_bdays) <= _ts(as_of)]
+            available = jkp_available_from(wide.index, frequency, publication_lag_bdays, file_date=long.attrs.get("file_date"))
+            wide = wide[available <= _ts(as_of)]
         wide = _clip(wide, start, end)
         wide.attrs.update({
             "source": "jkp", "location": loc, "frequency": frequency, "weighting": weighting,
             "url": long.attrs.get("url"), "file_date": long.attrs.get("file_date"),
-            "publication_lag_bdays": int(publication_lag_bdays),
+            "publication_lag_bdays": None if publication_lag_bdays is None else int(publication_lag_bdays),
             "last_date": wide.index.max() if len(wide) else pd.NaT,
         })
         return wide
@@ -337,7 +388,7 @@ class JkpClient:
         start: Optional[Any] = None,
         end: Optional[Any] = None,
         as_of: Optional[Any] = None,
-        publication_lag_bdays: int = 1,
+        publication_lag_bdays: Optional[int] = None,
     ) -> pd.DataFrame:
         """
         JKP long-short returns as a wide frame (date index, one column per factor).
@@ -363,8 +414,10 @@ class JkpClient:
             Return-date window.
         as_of : date-like, optional
             Keep only rows already available on that date (see :func:`jkp_available_from`).
-        publication_lag_bdays : int
-            Business days after the period end before a row counts as available.
+        publication_lag_bdays : int, optional
+            ``None`` (default): a row counts as available from the release that held it (see
+            :func:`jkp_available_from`), and at the latest from the build date of the file read.
+            A number: that many business days after the period end instead.
 
         Returns
         -------
@@ -392,7 +445,7 @@ class JkpClient:
         start: Optional[Any] = None,
         end: Optional[Any] = None,
         as_of: Optional[Any] = None,
-        publication_lag_bdays: int = 1,
+        publication_lag_bdays: Optional[int] = None,
     ) -> pd.DataFrame:
         """Returns of the 13 JKP themes (or the ``themes`` asked for); see :meth:`factor_returns`."""
         return self.factor_returns(
@@ -408,7 +461,7 @@ class JkpClient:
         start: Optional[Any] = None,
         end: Optional[Any] = None,
         as_of: Optional[Any] = None,
-        publication_lag_bdays: int = 1,
+        publication_lag_bdays: Optional[int] = None,
     ) -> pd.Series:
         """The JKP market return in excess of the US T-bill, in USD (``mkt`` file)."""
         wide = self._wide(country, "mkt", ["mkt"], frequency, weighting, start, end, as_of, publication_lag_bdays)
@@ -440,8 +493,8 @@ def _to_monthly(returns: pd.DataFrame) -> pd.DataFrame:
     return frame
 
 
-def _published(monthly: pd.DataFrame, as_of: Any, publication_lag_bdays: int) -> pd.DataFrame:
-    return monthly[jkp_available_from(monthly.index, "monthly", publication_lag_bdays) <= _ts(as_of)]
+def _published(monthly: pd.DataFrame, as_of: Any, publication_lag_bdays: Optional[int], file_date: Optional[Any] = None) -> pd.DataFrame:
+    return monthly[jkp_available_from(monthly.index, "monthly", publication_lag_bdays, file_date=file_date) <= _ts(as_of)]
 
 
 def jkp_factor_momentum_prior(
@@ -450,16 +503,22 @@ def jkp_factor_momentum_prior(
     lookback_months: int = 12,
     min_months: int = 6,
     method: str = "sign",
-    publication_lag_bdays: int = 1,
-    max_stale_months: Optional[int] = None,
+    publication_lag_bdays: Optional[int] = None,
+    max_stale_months: Optional[int] = 6,
 ) -> pd.Series:
     """
     Time-series factor momentum per theme (Ehsani and Linnainmaa, 2022, JF).
 
     A factor whose trailing-year return is positive tends to keep earning its premium;
-    one whose return is negative tends not to. Only months fully published by ``as_of``
-    (month end plus ``publication_lag_bdays`` business days) are used. The window is the
-    ``lookback_months`` months ending at the latest published month.
+    one whose return is negative tends not to. Only months published by ``as_of`` are used (see
+    :func:`jkp_available_from`: by release unless ``publication_lag_bdays`` is given). The window
+    is the ``lookback_months`` months ending at the latest published month.
+
+    The timing decides the result. On the files of April 2026 the sign rule on the 13 US themes
+    (1965 to 2025) earns a Sharpe ratio of 0.54 when every month counts as known one business day
+    after it ends, 0.28 with 70 business days and 0.16 (t 1.2) when the data arrives once a year;
+    for the developed markets 0.66, 0.30 and 0.30 (t 1.8). So the signal is switched off when the
+    newest published month is older than ``max_stale_months``.
 
     Parameters
     ----------
@@ -473,7 +532,8 @@ def jkp_factor_momentum_prior(
         Themes with fewer non-missing months in the window get NaN.
     max_stale_months : int, optional
         If the latest published month is more than this many months before ``as_of``'s
-        month, every theme gets NaN (guards against a stale vintage).
+        month, every theme gets NaN. Default 6: with one release a year the signal is on from the
+        release until June and off for the rest of the year. ``None`` switches the guard off.
 
     Returns
     -------
@@ -486,7 +546,7 @@ def jkp_factor_momentum_prior(
     if method not in ("sign", "vol_scaled", "mean"):
         raise ValueError("method must be 'sign', 'vol_scaled' or 'mean'.")
     monthly = _to_monthly(theme_returns)
-    published = _published(monthly, as_of, publication_lag_bdays)
+    published = _published(monthly, as_of, publication_lag_bdays, getattr(theme_returns, "attrs", {}).get("file_date"))
     result = pd.Series(np.nan, index=list(monthly.columns), dtype=float, name="factor_momentum")
     result.attrs.update({"as_of": _ts(as_of), "method": method, "window_start": pd.NaT, "window_end": pd.NaT})
     if published.empty:
@@ -519,7 +579,7 @@ def jkp_long_run_premia(
     as_of: Any,
     shrink: Union[str, float] = "auto",
     min_months: int = 36,
-    publication_lag_bdays: int = 1,
+    publication_lag_bdays: Optional[int] = None,
     periods_per_year: int = 12,
     target: Optional[pd.DataFrame] = None,
 ) -> pd.DataFrame:
@@ -567,7 +627,7 @@ def jkp_long_run_premia(
         raise ValueError("shrink must be 'auto' or a number in [0, 1].")
     if target is not None and not {"shrunk_mean", "shrunk_sharpe"} <= set(getattr(target, "columns", ())):
         raise ValueError("target must be a frame with 'shrunk_mean' and 'shrunk_sharpe' columns.")
-    monthly = _published(_to_monthly(theme_returns), as_of, publication_lag_bdays)
+    monthly = _published(_to_monthly(theme_returns), as_of, publication_lag_bdays, getattr(theme_returns, "attrs", {}).get("file_date"))
     n = monthly.notna().sum().astype(float)
     mean = monthly.mean()
     std = monthly.std(ddof=1)
