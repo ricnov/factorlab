@@ -414,14 +414,17 @@ Variables set with `setx` are visible to scheduled tasks that run as your user.
 | `--commission-bps B` | 2 (US), 5 (Eurozone) | Broker commission in basis points of the trade value. It enters the cost-aware combiners, both optimizers, the order sheet and `--backtest`. |
 | `--min-commission V` | 1.00 (US), 3.00 (Eurozone) | Broker's minimum commission per order, in account currency. Each order is charged `max(V, rate x value)`; the cash budget and the alpha hurdle of `--no-trade-band` use the same amount, and unless `--min-order` is given no order is sent on which the minimum is more than 1% of the value (so no order under 100 x V). `0` switches it off. |
 | `--ic-prior {sceptical,literature}` | `sceptical` | Belief the measured out-of-sample IC is shrunk toward (see "Forecast calibration" below). |
+| `--long-only-guard {evidence,sign,off}` | `evidence` | Which stocks `--portfolio-mode long_only` may not open a position in (see "Long-only bar" below). |
 
 #### 7. Forecast calibration, sizing guide and paper portfolio
 
 **Forecast calibration (`--ic-prior`).** A score becomes a return forecast through
 `E[r] = IC x specific volatility x sqrt(horizon) x z-score`, so the IC decides how large every forecast,
 every target weight and every order is. The script measures each combined signal's IC out of sample
-and shrinks it for its sampling error (`weight = tau^2 / (tau^2 + se^2)` with `tau = 0.025` and a
-Newey-West standard error). What it shrinks toward is the prior:
+and shrinks it for its sampling error (`weight = tau^2 / (tau^2 + se^2)` with `tau = 0.025`). Forward
+returns of neighbouring days overlap, so the standard error counts every autocovariance up to the
+horizon in full (Hansen & Hodrick 1980); Newey-West weights understate it by 10% to 18% on such a
+series, which gave the record too much weight. What the IC shrinks toward is the prior:
 
 * `sceptical` (default): zero. A signal has no skill until its own record shows it, which is the
   reading of the replication literature for an untested signal (Harvey, Liu & Zhu 2016; McLean &
@@ -451,6 +454,42 @@ cap keeps the portfolio from holding a concentrated index (seven stocks are over
 reference is the lowest-active-risk portfolio under the same caps, and the report says so. Any limit
 the optimizer still has to give way on is listed as a warning: a target built that way follows the
 limits more than the forecasts.
+
+**Long-only bar (`--long-only-guard`).** A long-only portfolio cannot short the stock it likes least;
+the strongest view it can express is to leave the stock out, and for a large index member that is a
+large bet. A limit of that kind takes the same active risk whether the signal's IC is 0.03 or 0.002,
+where theory sizes active risk in proportion to skill (Grinold & Kahn 2000) and every hard limit
+lowers the share of the skill that reaches the portfolio (Clarke, de Silva & Thorley 2002). The flag
+sets which stocks may not be bought:
+
+* `evidence` (default): a stock whose forecast lies more than one standard error below zero. The
+  ratio is `t = m z / sqrt(z^2 s^2 + m^2 d^2)`, with `m` the IC used, `s` its posterior standard
+  deviation (`sqrt(weight) x se` of the calibration above), `z` the stock's composite score and `d`
+  the standard deviation of that score across the combined models. Its size never exceeds `m / s`:
+  no forecast is more certain than the record of the signal behind it, so a signal within one
+  standard error of no skill bars nothing, and the number of barred stocks grows with the record.
+* `sign`: every stock with a forecast or score of zero or less, whatever its size. This was the
+  behaviour before.
+* `off`: no stock. The optimizer alone trades forecast against active risk.
+
+A stock already held is never barred (the optimizer sells it at its own pace, with the costs
+counted), and no stock is barred unless those left can fill the caps: enough names, four sectors and,
+in a market of several countries, three countries. Live runs on prices of 23 Dec 2026, composite IC
+used +0.011 (US) and +0.023 (Eurozone):
+
+| Market | Rule | Barred (share of index) | Tracking error | Beta | Expected active return | Return per unit of tracking error |
+|---|---|---|---|---|---|---|
+| `us_50` | `sign` | 26 stocks (72%) | 14.05% | 0.62 | +0.72% a year | 0.052 |
+| `us_50` | `evidence` | none | 4.13% | 0.92 | +0.24% a year | 0.059 |
+| Eurozone | `sign` | 22 stocks (41%) | 4.62% | 0.99 | +0.98% a year | 0.213 |
+| Eurozone | `evidence` | 6 stocks (8%) | 3.63% | 1.00 | +0.83% a year | 0.228 |
+
+Under `sign` the US portfolio was a low-beta portfolio whose shape came from the bar; under `evidence`
+it stays near the index and tilts toward the forecasts in proportion to what the signal has shown.
+The expected return is smaller because the risk taken is smaller; per unit of tracking error it is
+higher in both markets. `latest.json["long_only_guard"]` lists the rule, the barred stocks and their
+index weight, the report states them under "What Is New", and `latest_forecasts.csv` carries each
+stock's ratio as `forecast_t`.
 
 **Paper portfolio (`--paper`).** A run without holdings builds a fresh portfolio from cash every day,
 which shows nothing about how the forecasts and the risk numbers hold up. With `--paper` the report
@@ -483,7 +522,8 @@ be rewound (a run dated before its last mark needs another `--report-dir`). The 
 New outputs:
 
 * `paper_portfolio.json`, `paper_portfolio_history.csv` (with `--paper`): the ledger and the daily value of both accounts.
-* `latest.json`: `calibration`, `commission`, `sizing_guide`, `relaxed_constraints`, `long_only_no_view`, `paper_portfolio`.
+* `latest.json`: `calibration`, `commission`, `sizing_guide`, `relaxed_constraints`, `long_only_no_view`, `long_only_guard`, `paper_portfolio`.
+* `latest_forecasts.csv`: new column `forecast_t` (standard errors between the composite forecast and zero).
 * `orders_<as_of>.md`: the broker ticket list.
 * `latest_orders.csv`: new columns `limit_price`, `rank`, `reason`, `status` (`OK` / `REVIEW`, empty for `HOLD`), `review_reason`.
 * `latest.json`: new keys

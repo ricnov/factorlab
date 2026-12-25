@@ -71,7 +71,7 @@ End-to-End Daily Workflow
 5. **Calibrated ``%`` Expected Return Forecasts, Epistemic Alpha SE & Multiple-Testing Evidence**:
    - Converts standardized multi-horizon alpha scores into calibrated ``5d``,
      ``21d``, ``63d``, and annualized expected active returns (``%``) via the
-     Grinold-Kahn fundamental law with Empirical-Bayes Newey-West shrunk OOS IC
+     Grinold-Kahn fundamental law with Empirical-Bayes shrunk OOS IC (Hansen-Hodrick standard error)
      multiplied by each stock's ``FactorRiskModel`` specific volatility
      ``sigma_spec_i * sqrt(h)``, alongside cross-model epistemic disagreement
      ``alpha_se_1d_bps`` and per-stock round-trip spread + European FTT hurdles.
@@ -265,6 +265,17 @@ IC_PRIOR_MEANS: Dict[str, Dict[Any, float]] = {
     "literature": {5: 0.020, 21: 0.028, 63: 0.035, "composite_21": 0.030},
 }
 IC_PRIOR_FLOORS = {"sceptical": 0.0, "literature": 0.005}
+# Long-only mode can bar new positions in stocks the forecasts rank low, so the caps are not filled with names the
+# model expects to lag. A bar is a hard limit, and a hard limit that reads only the sign of a forecast takes the
+# same active risk whether the measured IC is 0.03 or 0.002, where theory sizes active risk in proportion to the
+# skill (Grinold & Kahn 2000) and every added constraint lowers the transfer of that skill into the portfolio
+# (Clarke, de Silva & Thorley 2002). "evidence" (default) bars a stock only when its forecast is below zero by
+# more than LONG_ONLY_GUARD_SE standard errors (``forecast_t_ratio``): the bar then bites in step with the record
+# of the signal and lifts entirely while that record is within one standard error of no skill. "sign" bars every
+# stock with a negative forecast or score, whatever its size (the rule before). "off" leaves the whole trade-off
+# between forecast and active risk to the optimizer.
+LONG_ONLY_GUARD_CHOICES = ("evidence", "sign", "off")
+LONG_ONLY_GUARD_SE = 1.0
 HORIZON_DECAYS = {"alpha_5d": 0.35, "alpha_21d": 0.12, "alpha_63d": 0.04}
 TEXTBOOK_CONTROLS = (
     "size",
@@ -457,12 +468,16 @@ def _causal_risk_free_rate(
         except Exception as exc:
             fund = market.risk_free_fallback_fund
             if fund and fund in adj_close_all.columns and adj_close_all[fund].notna().sum() > 21:
+                # A money-market fund's price moves in steps of one cent, so the mean of a handful of daily
+                # returns is no rate (one or two returns gave 4.7% for January 2023 against a true 1.9%).
+                # The accrual needs a month of returns; until then the market's default rate stands, which
+                # keeps the series causal.
                 accrual = (
                     adj_close_all[fund]
                     .reindex(trading_dates)
                     .ffill()
                     .pct_change()
-                    .rolling(63, min_periods=1)
+                    .rolling(63, min_periods=21)
                     .mean()
                 )
                 rate = ((1.0 + accrual) ** float(ANN_FACTOR) - 1.0).ffill().fillna(default)
@@ -3210,6 +3225,36 @@ def _causal_forward_returns(
     return fwd.stack(future_stack=True).rename(f"fwd_ret_{int(horizon)}")
 
 
+def mean_ic_standard_error(ic_values: Any, horizon: int) -> float:
+    """
+    Standard error of the mean of a daily IC series measured on ``horizon``-day forward returns.
+
+    Forward returns of neighbouring days overlap, so with no skill the daily IC series is a moving average of
+    order ``horizon - 1`` and every one of its autocovariances enters the long-run variance with full weight
+    (Hansen & Hodrick 1980). Bartlett weights (Newey & West 1987) shrink them, and on such a series understate the
+    error of the mean by 10% to 18% (simulated at horizons of 5, 21 and 63 days over 1,060 dates). The unweighted
+    sum is not guaranteed to be positive, so the Bartlett estimate and a quarter of the variance stay as lower
+    bounds. Returns ``nan`` for fewer than two values.
+    """
+    vals = np.asarray(ic_values, dtype=float)
+    vals = vals[np.isfinite(vals)]
+    n_obs = int(vals.size)
+    if n_obs < 2:
+        return float("nan")
+    max_lag = max(1, int(horizon) - 1)
+    centered = vals - float(np.mean(vals))
+    gamma0 = float(np.dot(centered, centered) / n_obs)
+    bartlett_var = gamma0
+    hh_var = gamma0
+    for k in range(1, min(max_lag + 1, n_obs - 1)):
+        weight = 1.0 - k / float(max_lag + 1)
+        cov_k = float(np.dot(centered[k:], centered[:-k]) / n_obs)
+        bartlett_var += 2.0 * weight * cov_k
+        hh_var += 2.0 * cov_k
+    long_run_var = max(hh_var, bartlett_var, 0.25 * gamma0) / float(n_obs)
+    return float(np.sqrt(max(long_run_var, 1e-12)))
+
+
 def _shrunk_oos_ic(
     score: pd.Series,
     fwd_ret: pd.Series,
@@ -3218,7 +3263,8 @@ def _shrunk_oos_ic(
     prior_tau: float = 0.025,
 ) -> Dict[str, float]:
     """
-    Empirical-Bayes Newey-West shrunk out-of-sample cross-sectional Spearman rank IC.
+    Out-of-sample cross-sectional Spearman rank IC, its standard error on overlapping returns
+    (``mean_ic_standard_error``) and its precision-weighted shrinkage toward ``prior_ic``.
     """
     common = score.index.intersection(fwd_ret.index)
     ic_df = cross_sectional_ic(score.reindex(common), fwd_ret.reindex(common), min_names=5)
@@ -3236,17 +3282,7 @@ def _shrunk_oos_ic(
         }
     vals = ic_series.to_numpy(dtype=float)
     mean_ic = float(np.mean(vals))
-    # Newey-West standard error accounting for (horizon - 1) overlapping daily observations
-    max_lag = max(1, int(horizon) - 1)
-    centered = vals - mean_ic
-    gamma0 = float(np.dot(centered, centered) / n_obs)
-    nw_var = gamma0
-    for k in range(1, min(max_lag + 1, n_obs - 1)):
-        weight = 1.0 - k / float(max_lag + 1)
-        cov_k = float(np.dot(centered[k:], centered[:-k]) / n_obs)
-        nw_var += 2.0 * weight * cov_k
-    nw_var = max(nw_var, 0.25 * gamma0) / float(n_obs)
-    se = float(np.sqrt(max(nw_var, 1e-12)))
+    se = mean_ic_standard_error(vals, horizon)
     t_stat = mean_ic / se if se > 0.0 else 0.0
 
     # Precision-weighted shrinkage of the measured IC toward the prior mean (zero under the sceptical prior)
@@ -3542,7 +3578,7 @@ def calibrate_return_forecasts_and_evidence(
             signs=all_signs,
         )
 
-    return {
+    bundle = {
         "forecast_table": forecast_table,
         "ic_calibration": ic_stats,
         "ic_prior": ic_prior,
@@ -3553,6 +3589,41 @@ def calibrate_return_forecasts_and_evidence(
         "ic_evidence": ic_evidence,
         "trial_registry": registry,
     }
+    # Standard errors between each composite forecast and zero (see ``forecast_t_ratio``)
+    forecast_table["forecast_t"] = forecast_t_ratio(bundle).reindex(forecast_table.index)
+    return bundle
+
+
+def forecast_t_ratio(forecast_bundle: Dict[str, Any]) -> pd.Series:
+    """
+    How many standard errors each stock's composite forecast lies from zero.
+
+    The forecast of a stock is ``IC x specific volatility x score``. Two things about it are uncertain: the IC,
+    known only through its out-of-sample record, and the score, on which the combined models disagree. With the
+    IC's posterior mean ``m`` (the IC the forecasts use) and standard deviation ``s`` (``sqrt(evidence weight) x
+    standard error``, the precision-weighted update of ``_shrunk_oos_ic``), a score ``z`` and the cross-model
+    standard deviation ``d`` of that score, the ratio is::
+
+        t = m z / sqrt(z^2 s^2 + m^2 d^2)
+
+    Its size can never exceed ``m / s``: no single forecast is more certain than the record of the signal that
+    produced it. With no measured record (fewer than 15 dates) or an IC of zero the ratio is zero for every stock.
+    """
+    ftable: pd.DataFrame = forecast_bundle["forecast_table"]
+    z = pd.to_numeric(ftable.get("alpha_composite"), errors="coerce").astype(float)
+    if "alpha_disagreement" in ftable.columns:
+        d = pd.to_numeric(ftable["alpha_disagreement"], errors="coerce").astype(float).fillna(0.50).clip(lower=0.05)
+    else:
+        d = pd.Series(0.50, index=ftable.index, dtype=float)
+    stats = dict((forecast_bundle.get("ic_calibration") or {}).get("composite_21") or {})
+    m = float(forecast_bundle.get("effective_ic_21d", 0.0) or 0.0)
+    se = float(stats.get("ic_se", np.nan))
+    w_ev = float(stats.get("evidence_weight", 0.0) or 0.0)
+    if not np.isfinite(m) or m <= 0.0 or not np.isfinite(se) or se <= 0.0 or w_ev <= 0.0:
+        return pd.Series(0.0, index=ftable.index, dtype=float)
+    s_post = float(np.sqrt(w_ev) * se)
+    denom = np.sqrt((z ** 2) * s_post ** 2 + (m ** 2) * (d ** 2))
+    return (m * z / denom.replace(0.0, np.nan)).fillna(0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -3848,6 +3919,7 @@ def construct_optimal_portfolios(
     capital: Optional[float] = None,
     fractional: bool = False,
     current_shares: Optional[pd.Series] = None,
+    long_only_guard: str = "evidence",
 ) -> Dict[str, Any]:
     """
     Construct optimal portfolios using BOTH ``ConstrainedMeanVarianceOptimizer`` and ``GarleanuPedersenOptimizer``.
@@ -3862,6 +3934,8 @@ def construct_optimal_portfolios(
         raise ValueError("portfolio_mode must be 'long_only', 'benchmark_relative', or 'market_neutral'.")
     if primary_optimizer not in ("garleanu_pedersen", "constrained_mvo"):
         raise ValueError("primary_optimizer must be 'garleanu_pedersen' or 'constrained_mvo'.")
+    if long_only_guard not in LONG_ONLY_GUARD_CHOICES:
+        raise ValueError(f"long_only_guard must be one of {LONG_ONLY_GUARD_CHOICES}, got {long_only_guard!r}.")
     if max_names is not None:
         if isinstance(max_names, bool) or int(max_names) < 1:
             raise ValueError(f"max_names must be an integer >= 1 when specified, got {max_names!r}.")
@@ -4047,28 +4121,47 @@ def construct_optimal_portfolios(
             for t in unaffordable_whole_share:
                 base_asset_bounds[t] = (0.0, 0.0)
 
-    # Pure-alpha long_only guard: never initiate new long positions in negative-alpha stocks when the positive-alpha
-    # affordable pool has ample diversification capacity across names, sectors, and countries.
+    # Long-only guard: open no new position in a stock the forecasts mark down, as long as the stocks left have
+    # ample room across names, sectors and countries. Which stocks count as marked down is ``long_only_guard``:
+    # "evidence" needs a forecast below zero by more than LONG_ONLY_GUARD_SE standard errors, "sign" any negative
+    # forecast or score, "off" none (see LONG_ONLY_GUARD_CHOICES).
+    guard_info: Dict[str, Any] = {}
     if portfolio_mode == "long_only":
         ub_lo = float(mandate_kwargs["max_weight"])
-        eligible_pos = [
-            t
-            for t in tickers
-            if t not in base_asset_bounds
-            and float(mu_1d_comp.loc[t]) > 0.0
-            and float(alpha_scores.loc[t]) > 0.0
-        ]
+        mu_arr = mu_1d_comp.reindex(tickers).astype(float)
+        score_arr = alpha_scores.reindex(tickers).astype(float)
+        t_ratio = forecast_t_ratio(forecast_bundle).reindex(tickers).fillna(0.0)
+        if long_only_guard == "sign":
+            marked_down = (mu_arr <= 0.0) | (score_arr <= 0.0)
+        elif long_only_guard == "evidence":
+            marked_down = t_ratio < -LONG_ONLY_GUARD_SE
+        else:
+            marked_down = pd.Series(False, index=tickers)
+        marked_down = marked_down.reindex(tickers).fillna(False).astype(bool)
+        eligible_pos = [t for t in tickers if t not in base_asset_bounds and not bool(marked_down.loc[t])]
         min_pos_names = max((int(max_names) + 2) if max_names else 8, int(np.ceil(1.30 / max(ub_lo, 1e-6))))
         pos_sec_n = int(sector_s.reindex(eligible_pos).nunique()) if eligible_pos else 0
         pos_cty_n = int(country_s.reindex(eligible_pos).nunique()) if (multi_country and eligible_pos) else 3
-        if len(eligible_pos) >= min_pos_names and pos_sec_n >= 4 and pos_cty_n >= (3 if multi_country else 1):
+        room = len(eligible_pos) >= min_pos_names and pos_sec_n >= 4 and pos_cty_n >= (3 if multi_country else 1)
+        barred: List[str] = []
+        if room and long_only_guard != "off":
             for t in tickers:
                 if t in base_asset_bounds:
                     continue
-                if (float(mu_1d_comp.loc[t]) <= 0.0 or float(alpha_scores.loc[t]) <= 0.0) and abs(
-                    float(w_curr_map.loc[t])
-                ) <= 1e-8:
+                if bool(marked_down.loc[t]) and abs(float(w_curr_map.loc[t])) <= 1e-8:
                     base_asset_bounds[t] = (0.0, 0.0)
+                    barred.append(t)
+        guard_info = {
+            "rule": long_only_guard,
+            "se_multiple": float(LONG_ONLY_GUARD_SE) if long_only_guard == "evidence" else None,
+            "lowest_t_ratio": float(t_ratio.min()) if len(t_ratio) else None,
+            "n_marked_down": int(marked_down.sum()),
+            "barred": sorted(barred),
+            "n_barred": len(barred),
+            "n_universe": int(n_assets),
+            "applied": bool(room and long_only_guard != "off"),
+            "barred_benchmark_weight": float(bench_w.reindex(barred).sum()) if barred else 0.0,
+        }
 
     init_bounds_arg = base_asset_bounds if base_asset_bounds else None
 
@@ -4380,6 +4473,7 @@ def construct_optimal_portfolios(
         "uncapped_target_weights": w_uncapped.rename("uncapped_target_weight"),
         "n_target_names": int((w_target.abs() > 1e-8).sum()),
         "long_only_no_view": neutral_info,
+        "long_only_guard": guard_info,
     }
 
 
@@ -6164,6 +6258,44 @@ def write_daily_alpha_dashboard_and_artifacts(
                 f"{float(no_view['beta_exposure']):+.2f}, so +/-0.25 around the benchmark itself cannot be reached.",
             )
         )
+    guard = dict(portfolio_bundle.get("long_only_guard") or {})
+    if guard:
+        g_rule = str(guard.get("rule", "evidence"))
+        g_n, g_univ = int(guard.get("n_barred", 0) or 0), int(guard.get("n_universe", 0) or 0)
+        g_share = float(guard.get("barred_benchmark_weight", 0.0) or 0.0)
+        g_names = ", ".join(list(guard.get("barred") or [])[:12]) + (" ..." if g_n > 12 else "")
+        if g_rule == "evidence":
+            g_k = float(guard.get("se_multiple") or LONG_ONLY_GUARD_SE)
+            g_low = guard.get("lowest_t_ratio")
+            if g_n:
+                g_text = (
+                    f"Long-only bar (evidence rule): {g_n} of {g_univ} stocks ({g_share:.0%} of the benchmark) are barred "
+                    f"from new purchases, their forecast being more than {g_k:g} standard error(s) below zero: {g_names}. "
+                    "Any other stock with a negative forecast may be held, under its benchmark weight, where that keeps "
+                    "the portfolio near the index."
+                )
+            elif int(guard.get("n_marked_down", 0) or 0) and not bool(guard.get("applied")):
+                g_text = (
+                    f"Long-only bar (evidence rule): no stock is barred. {int(guard['n_marked_down'])} stock(s) have a "
+                    f"forecast more than {g_k:g} standard error(s) below zero, but barring them would leave too few "
+                    "names, sectors or countries to fill the caps."
+                )
+            else:
+                g_text = (
+                    "Long-only bar (evidence rule): no stock is barred. The signal's record puts the lowest forecast "
+                    f"{abs(float(g_low or 0.0)):.2f} standard errors below zero and a bar needs more than {g_k:g}, so a stock "
+                    "with a negative forecast may be held, under its benchmark weight, where that keeps the portfolio "
+                    "near the index."
+                )
+        elif g_rule == "sign":
+            g_text = (
+                f"Long-only bar (sign rule): {g_n} of {g_univ} stocks ({g_share:.0%} of the benchmark) are barred from new "
+                "purchases because their forecast or score is not positive, whatever its size"
+                + ("." if bool(guard.get("applied")) else " (not applied: too few stocks would be left).")
+            )
+        else:
+            g_text = "Long-only bar is off: the optimizer alone trades each forecast against active risk."
+        status_items.append(("info", g_text))
     comm_info = dict(notes.get("commission") or {})
     if comm_info:
         status_items.append(
@@ -6803,6 +6935,7 @@ def write_daily_alpha_dashboard_and_artifacts(
             if no_view
             else None
         ),
+        "long_only_guard": _jsonable(guard) if guard else None,
         "sizing_guide": _jsonable(sizing) if sizing else None,
         "paper_portfolio": (
             {
@@ -7199,10 +7332,13 @@ def _validate_runner_controls(
     ic_prior: str = "sceptical",
     commission_bps: Optional[float] = None,
     min_commission: Optional[float] = None,
+    long_only_guard: str = "evidence",
 ) -> None:
     """Validate practitioner and price-source parameters eagerly."""
     if ic_prior not in IC_PRIOR_CHOICES:
         raise ValueError(f"ic_prior must be one of {IC_PRIOR_CHOICES}, got {ic_prior!r}.")
+    if long_only_guard not in LONG_ONLY_GUARD_CHOICES:
+        raise ValueError(f"long_only_guard must be one of {LONG_ONLY_GUARD_CHOICES}, got {long_only_guard!r}.")
     if commission_bps is not None:
         cb = float(commission_bps)
         if not np.isfinite(cb) or cb < 0.0 or cb > 500.0:
@@ -7277,6 +7413,7 @@ def run_daily_alpha_forecast_and_portfolio(
     commission_bps: Optional[float] = None,
     min_commission: Optional[float] = None,
     paper: bool = False,
+    long_only_guard: str = "evidence",
     tiingo_client: Any = None,
     massive_client: Any = None,
     finnhub_client: Any = None,
@@ -7301,7 +7438,9 @@ def run_daily_alpha_forecast_and_portfolio(
     Calibration & cost controls: ``ic_prior`` (``sceptical``: the forecast has the size the signal's own
     out-of-sample record supports and is zero without one; ``literature``: the positive prior of published
     signals with a floor), ``commission_bps`` and ``min_commission`` (the broker's commission as bps of the
-    trade value and its minimum per order; ``None`` takes the market's entry in ``BROKER_COMMISSIONS``).
+    trade value and its minimum per order; ``None`` takes the market's entry in ``BROKER_COMMISSIONS``),
+    ``long_only_guard`` (which stocks ``long_only`` mode bars from new purchases: ``evidence``, a forecast below
+    zero by more than one standard error; ``sign``, any negative forecast; ``off``, none).
 
     ``paper=True`` carries a hypothetical portfolio from run to run in ``<report_dir>/paper_portfolio.json``:
     the previous run's orders are filled at the next close, the account is marked to market against a
@@ -7323,6 +7462,7 @@ def run_daily_alpha_forecast_and_portfolio(
         ic_prior=ic_prior,
         commission_bps=commission_bps,
         min_commission=min_commission,
+        long_only_guard=long_only_guard,
     )
     # Stage 1: Data & Enriched Multi-Statement PIT Fundamentals (+ Finnhub consensus/insider on US runs)
     ingested = ingest_market_and_pit_panel(
@@ -7469,6 +7609,7 @@ def run_daily_alpha_forecast_and_portfolio(
         capital=eff_capital,
         fractional=fractional,
         current_shares=curr_shares,
+        long_only_guard=long_only_guard,
     )
 
     # Stage 7: Whole-Share (or fractional) Order Execution Blotter
@@ -7870,6 +8011,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "the IC of published signals (0.02 to 0.035) with a floor of 0.005, for demonstrations."
         ),
     )
+    g_cal.add_argument(
+        "--long-only-guard",
+        choices=LONG_ONLY_GUARD_CHOICES,
+        default="evidence",
+        help=(
+            "Which stocks --portfolio-mode long_only bars from new purchases. 'evidence' (default): a forecast below "
+            "zero by more than one standard error, so the bar follows the signal's own record and lifts when that "
+            "record is weak. 'sign': every stock with a negative forecast, whatever its size (the rule before). "
+            "'off': none; the optimizer alone trades forecast against active risk."
+        ),
+    )
     return p
 
 
@@ -7917,6 +8069,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         commission_bps=args.commission_bps,
         min_commission=args.min_commission,
         ic_prior=args.ic_prior,
+        long_only_guard=args.long_only_guard,
         paper=args.paper,
         use_jkp_prior=args.jkp_prior,
         use_openap_prior=args.openap_prior,
