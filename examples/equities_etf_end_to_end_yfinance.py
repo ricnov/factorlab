@@ -636,8 +636,10 @@ def _risk_free_annual_rate(
 
     US: the 13-week Treasury bill yield from Yahoo (`^IRX`, quoted in percent). Eurozone: the euro
     short-term rate from the ECB Data Portal, each day showing the latest rate published by then. If
-    the ECB cannot be reached the rate is read off the return of a fund that accrues the overnight rate,
-    and if that fails too a flat rate is assumed; both cases warn. The rate is clipped at
+    the ECB cannot be reached the rate is read off the return of a fund that accrues the overnight rate
+    (its mean daily return over the last three months, and over at least one month: the first month of the
+    history shows the fund's accrual over that month), and if that fails too a flat rate is assumed; both
+    cases warn. The rate is clipped at
     `market.risk_free_floor` only when the market sets one: euro rates were negative from 2014 to 2022.
     """
     ticker, default = market.risk_free_ticker, float(market.risk_free_default)
@@ -660,9 +662,14 @@ def _risk_free_annual_rate(
                 raise RuntimeError("the ECB Data Portal returned no observation for the window")
         except Exception as exc:  # a daily job must not die because one host is down
             fund = market.risk_free_fallback_fund
+            accrual = None
             if fund and fund in adj_close_all.columns and adj_close_all[fund].notna().sum() > 63:
-                accrual = adj_close_all[fund].reindex(trading_dates).ffill().pct_change().rolling(63, min_periods=1).mean()
-                rate = ((1.0 + accrual) ** 252.0 - 1.0).ffill().fillna(default)
+                # The fund trades a basis point or two around its value, which is more than a day's interest: a
+                # mean over fewer than 21 returns is that noise and not a rate (4.7% for January 2023, when the
+                # rate was 1.9%). The first month therefore shows what the fund accrued over that month.
+                accrual = adj_close_all[fund].reindex(trading_dates).ffill().pct_change().rolling(63, min_periods=21).mean()
+            if accrual is not None and accrual.notna().any():
+                rate = ((1.0 + accrual) ** 252.0 - 1.0).bfill().ffill()
                 source = f"return of {fund} over the last three months (the ECB could not be reached)"
                 warnings.warn(
                     f"The {market.risk_free_label} could not be read ({exc}). The risk-free rate is taken from the "

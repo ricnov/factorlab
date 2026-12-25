@@ -279,6 +279,30 @@ def test_when_the_ecb_is_down_the_rate_falls_back_and_says_so(example):
     assert (flat == 0.02).all() and source == "flat 2% a year (no data)"
 
 
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_the_fallback_rate_is_not_read_off_a_few_daily_returns(example, seed):
+    # A fund that accrues 1.9% a year and trades a basis point around its value, as XEON.DE does on Xetra. One
+    # daily return of it is that noise and not a rate: in a live run in which the ECB did not answer, the mean of
+    # the first two returns of January 2023 read 4.7% a year
+    days = pd.bdate_range("2023-01-02", "2023-12-29")
+    value = 136.60 * 1.019 ** (np.arange(len(days)) / 252.0)
+    traded = np.round(value * (1.0 + 0.8e-4 * np.random.default_rng(seed).standard_normal(len(days))), 2)
+    prices = pd.DataFrame({"XEON.DE": traded}, index=days)
+    client, _ = _ecb(fail=True)
+    with pytest.warns(RuntimeWarning, match="could not be read"):
+        rate, source = example._risk_free_annual_rate(EUROZONE_LARGE_CAP, prices, prices, days, simulated=False, ecb=client)
+    assert source.startswith("return of XEON.DE") and rate.notna().all() and rate.index.equals(days)
+    assert (rate - 0.019).abs().max() < 0.005                                  # every day within half a point
+    assert rate.iloc[:22].nunique() == 1 and rate.iloc[:23].nunique() == 2     # the first month shows its own accrual
+
+    # a fund with less than a month of prices gives no rate: the flat default, and a warning that says so
+    short = prices.copy()
+    short.loc[days[15]:] = np.nan
+    with pytest.warns(RuntimeWarning, match="XEON.DE has no\\s+prices: the risk-free rate is set to a flat 2% a year"):
+        flat, source = example._risk_free_annual_rate(EUROZONE_LARGE_CAP, short, short, days, simulated=False, ecb=client)
+    assert (flat == 0.02).all() and source == "flat 2% a year (no data)"
+
+
 # ---------------------------------------------------------------- cache and survivorship
 
 
