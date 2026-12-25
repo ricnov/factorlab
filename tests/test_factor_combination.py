@@ -8,6 +8,7 @@ import pandas as pd
 import pytest
 
 from factorlab.research.factor_combination import (
+    nonlinear_rff_sdf_combination,
     cost_aware_sdf_combination, equal_weight_composite, factor_momentum_composite, oriented_ranks,
     principal_portfolios, rank_factor_returns, walk_forward_combination,
 )
@@ -593,3 +594,79 @@ def test_nonlinear_rff_sdf_combination_captures_xor_interaction_cost_shrinkage_a
 
 
 
+
+
+def test_nonlinear_rff_takes_counts_given_as_floats_and_one_bandwidth():
+    rng = np.random.default_rng(5)
+    dates = pd.bdate_range("2021-01-01", periods=220)
+    idx = pd.MultiIndex.from_product([dates, [f"S{i:02d}" for i in range(25)]], names=["date", "ticker"])
+    factors = pd.DataFrame(rng.standard_normal((len(idx), 4)), index=idx, columns=list("abcd"))
+    returns = pd.Series(0.01 * rng.standard_normal(len(idx)), index=idx)
+    kw = dict(min_train=80, refit_every=10, n_rff=8, ridge=0.5, cost_bps=5.0)
+    base = nonlinear_rff_sdf_combination(factors, returns, horizon=5, gamma=(1.5,), **kw)
+    assert base.notna().sum() > 1000
+    # before the fix a float horizon raised IndexError and a single number for gamma raised TypeError
+    as_float = nonlinear_rff_sdf_combination(factors, returns, horizon=5.0, gamma=1.5, **{**kw, "min_train": 80.0, "refit_every": 10.0})
+    pd.testing.assert_series_equal(base, as_float)
+
+
+FROZEN_SDF = {"lin_n": 3370, "rff_n": 3370, "lin_abs": 15.523835275631217, "rff_abs": 14.739817401204016,
+              "lin_last": 0.005273572857360732, "rff_last": 0.002400606866142186}
+
+
+def test_sdf_combinations_built_one_date_at_a_time_give_the_frozen_values():
+    # The trade penalty is built one date at a time (the copies of the dates x assets x factors cube it used to
+    # make did not fit in memory on the S&P 500 with 132 factors). The frozen values below come from the code
+    # before that change: the streaming version gives the same numbers.
+    rng = np.random.default_rng(9)
+    dates = pd.bdate_range("2019-01-01", periods=260)
+    assets = [f"S{i:02d}" for i in range(20)]
+    idx = pd.MultiIndex.from_product([dates, assets], names=["date", "ticker"])
+    x = rng.standard_normal((260, 20, 5))
+    for d in range(1, 260):
+        x[d] = 0.9 * x[d - 1] + np.sqrt(0.19) * x[d]
+    factors = pd.DataFrame(x.reshape(-1, 5), index=idx, columns=list("abcde"))
+    factors.loc[idx.get_level_values(0) < dates[60], "c"] = np.nan                 # a factor that starts late
+    returns = pd.Series(0.02 * rng.standard_normal(len(idx)), index=idx)
+    closed = idx.get_level_values(0).isin(dates[[100, 101, 180]]) & idx.get_level_values(1).isin(assets[:10])
+    factors, returns = factors[~closed], returns[~closed]                           # half the market closed
+    cost = pd.Series(5.0 + 20.0 * rng.random(len(factors)), index=factors.index)
+    lin = cost_aware_sdf_combination(factors, returns, cost_bps=cost, horizon=5, min_train=80, refit_every=10,
+                                     allow_closed_bars=2)
+    rff = nonlinear_rff_sdf_combination(factors, returns, cost_bps=cost, horizon=5, min_train=80, refit_every=10,
+                                        n_rff=8, allow_closed_bars=2)
+    assert int(lin.notna().sum()) == FROZEN_SDF["lin_n"] and int(rff.notna().sum()) == FROZEN_SDF["rff_n"]
+    assert float(lin.abs().sum()) == pytest.approx(FROZEN_SDF["lin_abs"], rel=1e-10)
+    assert float(rff.abs().sum()) == pytest.approx(FROZEN_SDF["rff_abs"], rel=1e-10)
+    assert float(lin.dropna().iloc[-1]) == pytest.approx(FROZEN_SDF["lin_last"], rel=1e-9, abs=1e-12)
+    assert float(rff.dropna().iloc[-1]) == pytest.approx(FROZEN_SDF["rff_last"], rel=1e-9, abs=1e-12)
+
+
+def test_composites_do_not_depend_on_the_block_size_of_the_average(monkeypatch):
+    # The average over the factors is taken a block of dates at a time (in one piece its temporary arrays were the
+    # memory peak of the factor zoo on the S&P 500). Any block size gives the same numbers, and they are the plain
+    # average of the oriented ranks present.
+    import factorlab.research.factor_combination as fc
+
+    rng = np.random.default_rng(3)
+    dates = pd.bdate_range("2018-01-01", periods=180)
+    assets = [f"A{i:02d}" for i in range(25)]
+    idx = pd.MultiIndex.from_product([dates, assets], names=["date", "ticker"])
+    factors = pd.DataFrame(rng.standard_normal((len(idx), 6)), index=idx, columns=list("abcdef"))
+    factors = factors.mask(rng.random(factors.shape) < 0.1)
+    factors.loc[idx.get_level_values(0) < dates[40], "d"] = np.nan                  # a factor that starts late
+    returns = pd.Series(0.02 * rng.standard_normal(len(idx)), index=idx)
+    universe = pd.Series(rng.random(len(idx)) > 0.05, index=idx)
+
+    def both():
+        return (equal_weight_composite(factors, universe=universe, min_factors=2),
+                factor_momentum_composite(factors, returns, universe=universe, lookback=60))
+
+    whole = both()
+    for cells in (1, 25 * 6 * 7, 25 * 6 * 180):                                      # one date, seven dates, all dates
+        monkeypatch.setattr(fc, "_BLEND_BLOCK_CELLS", cells)
+        for one, other in zip(whole, both()):
+            pd.testing.assert_series_equal(one, other, check_exact=True)
+    ranks = oriented_ranks(factors, universe=universe)
+    expected = ranks.mean(axis=1).where(ranks.notna().sum(axis=1) >= 2)
+    np.testing.assert_allclose(whole[0].to_numpy(), expected.to_numpy(), rtol=0, atol=1e-12, equal_nan=True)

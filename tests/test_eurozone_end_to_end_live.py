@@ -84,7 +84,11 @@ def test_the_eurozone_daily_run_on_live_data(tmp_path):
     # The risk-free rate: the ECB's, or the cash fund's return when the portal did not answer
     source = panel.attrs["risk_free_source"]
     assert source == "euro short-term rate (ECB)" or source.startswith("return of XEON.DE"), source
-    assert rf_annual.between(0.0, 0.045).all()                             # 1.9% in January 2023, 3.9% at the peak, 2.4% at the end
+    if source == "euro short-term rate (ECB)":
+        assert rf_annual.between(0.0, 0.045).all()                         # 1.9% in January 2023, 3.9% at the peak, 2.4% at the end
+    else:
+        # the return of a cash fund is noisier day by day than the policy rate (4.7% on 4 January 2023)
+        assert rf_annual.between(0.0, 0.06).all() and 0.015 < float(rf_annual.median()) < 0.04
     if source == "euro short-term rate (ECB)":
         assert rf_annual.loc["2023-01-10"] == pytest.approx(0.019, abs=0.001)
         assert rf_annual.loc["2023-10-16"] == pytest.approx(0.039, abs=0.001)

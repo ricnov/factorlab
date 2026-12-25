@@ -204,15 +204,29 @@ def rank_factor_returns(factors: pd.DataFrame, returns: pd.Series, signs: Option
     return pd.DataFrame(_rank_returns(cube, ret, lag), index=grid.dates, columns=factors.columns)
 
 
+_BLEND_BLOCK_CELLS = 8_000_000
+
+
 def _blend(cube: np.ndarray, weights: np.ndarray, min_factors: int) -> np.ndarray:
-    """Weighted average over the factors present, ``weights`` being ``factors`` or ``dates x factors``."""
-    finite = np.isfinite(cube)
-    w = np.broadcast_to(weights[:, None, :] if weights.ndim == 2 else weights[None, None, :], cube.shape)
-    used = np.where(finite, np.abs(w), 0.0).sum(axis=2)
-    total = np.where(finite, cube * w, 0.0).sum(axis=2)
-    enough = (finite & (w != 0.0)).sum(axis=2) >= min_factors
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return np.where(enough & (used > 0.0), total / used, np.nan)
+    """
+    Weighted average over the factors present, ``weights`` being ``factors`` or ``dates x factors``.
+
+    The dates are worked through in blocks: in one piece the three temporary arrays of the size of the cube
+    took 8 GB on the S&P 500 with 132 factors, the peak of the whole factor zoo run.
+    """
+    n_dates = cube.shape[0]
+    out = np.full(cube.shape[:2], np.nan, dtype=float)
+    step = max(1, int(_BLEND_BLOCK_CELLS // max(int(cube.shape[1]) * int(cube.shape[2]), 1)))
+    for start in range(0, n_dates, step):
+        block = cube[start:start + step]
+        finite = np.isfinite(block)
+        w = np.broadcast_to(weights[start:start + step, None, :] if weights.ndim == 2 else weights[None, None, :], block.shape)
+        used = np.where(finite, np.abs(w), 0.0).sum(axis=2)
+        total = np.where(finite, block * w, 0.0).sum(axis=2)
+        enough = (finite & (w != 0.0)).sum(axis=2) >= min_factors
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[start:start + step] = np.where(enough & (used > 0.0), total / used, np.nan)
+    return out
 
 
 def equal_weight_composite(factors: pd.DataFrame, signs: Optional[Mapping[str, int]] = None,
@@ -543,9 +557,10 @@ def cost_aware_sdf_combination(
     2. **Stock-Level Cost-Weighted Trade-Cancellation Matrix ``Omega_{Delta Z, t}``** (DeMiguel,
        Martin-Utrera, Nogales and Uppal 2020, *RFS*):
        Penalizes ``beta' Omega_{Delta Z, t} beta`` where
-       ``Omega_{Delta Z, d} = 0.5 * Delta_h Z_d' diag(c_{d-1}) Delta_h Z_d + 2.0 * Delta_1 Z_d' diag(c_{d-1}) Delta_1 Z_d``
-       uses each stock's lagged one-way cost ``c_{d-1}`` (commission, half-spread, and transaction taxes such
-       as European FTT). Negative off-diagonals ``(Omega_{Delta Z})_{k,l} < 0`` explicitly reward signal pairs
+       ``Omega_{Delta Z, d} = 1.5 * Delta_h Z_d' diag(c_{d-1}) Delta_h Z_d + 0.5 * Delta_1 Z_d' diag(c_{d-1}) Delta_1 Z_d``
+       (``h = min(horizon, min_train // 2)`` bars; ``2.0 * Delta_1 Z_d' diag(c_{d-1}) Delta_1 Z_d`` alone when
+       ``h = 1``) uses each stock's lagged one-way cost ``c_{d-1}`` (commission, half-spread, and transaction
+       taxes such as European FTT). Negative off-diagonals ``(Omega_{Delta Z})_{k,l} < 0`` explicitly reward signal pairs
        whose stock-level trades offset one another while large diagonals penalize standalone high-turnover churn.
     3. **Principal-Component Factor Momentum ``beta_{pc, t}``** (Ehsani and Linnainmaa 2022, *JF*):
        Projects recent ``mom_lookback`` purged cross-sectional predictability onto the top ``n_pc_factors``
@@ -627,33 +642,41 @@ def cost_aware_sdf_combination(
         # Carry rank scores up to allow_closed_bars across single-exchange holidays (where ret is NaN) so closed
         # exchanges are not penalized as fake 100% liquidations and buybacks, and mask each factor's first-ever
         # inception bar so late-starting fundamental factors do not register a one-off inception jump as churn.
-        cube_eff = np.where(member[:, :, None] & finite_cube, cube, np.nan)
-        mem_eff = member.copy()
-        if int(allow_closed_bars) > 0:
-            closed_bar = ~np.isfinite(ret)
-            streak = np.zeros(n_assets, dtype=int)
-            for d_c in range(1, n_dates):
-                is_cl = closed_bar[d_c]
-                streak = np.where(is_cl, streak + 1, 0)
-                carry_mask = is_cl & (streak <= int(allow_closed_bars)) & mem_eff[d_c - 1]
-                if carry_mask.any():
-                    mem_eff[d_c, carry_mask] = True
-                    miss_f = carry_mask[:, None] & (~np.isfinite(cube_eff[d_c]))
-                    cube_eff[d_c] = np.where(miss_f, cube_eff[d_c - 1], cube_eff[d_c])
-        fin_eff = np.isfinite(cube_eff)
-        x_clean = np.where(mem_eff[:, :, None] & fin_eff, cube_eff, 0.0)
-        fac_live_day = (mem_eff[:, :, None] & fin_eff).any(axis=1)
-        fac_started = np.maximum.accumulate(fac_live_day, axis=0)
-
+        # The scores are worked through one date at a time and only the last ``turn_step + 1`` dates are kept,
+        # so that this step adds nothing of the size of the ``dates x assets x factors`` cube to the memory.
         w1_mult = 2.0 if turn_step <= 1 else 0.5
         wh_mult = 1.5
-        for d in range(1, n_dates):
+        allow = int(allow_closed_bars)
+        mem_eff = member.copy()
+        fac_started = np.zeros((n_dates, n_factors), dtype=bool)
+        started = np.zeros(n_factors, dtype=bool)
+        streak = np.zeros(n_assets, dtype=int)
+        recent: dict = {}                                       # date position -> its scores, zero where missing
+        eff_prev = np.empty((0, n_factors), dtype=float)        # yesterday's scores after the carry, NaN where missing
+        for d in range(n_dates):
+            eff_d = np.where(member[d][:, None] & finite_cube[d], cube[d], np.nan)
+            if allow > 0 and d >= 1:
+                is_cl = ~np.isfinite(ret[d])
+                streak = np.where(is_cl, streak + 1, 0)
+                carry_mask = is_cl & (streak <= allow) & mem_eff[d - 1]
+                if carry_mask.any():
+                    mem_eff[d, carry_mask] = True
+                    miss_f = carry_mask[:, None] & (~np.isfinite(eff_d))
+                    eff_d = np.where(miss_f, eff_prev, eff_d)
+            live_d = mem_eff[d][:, None] & np.isfinite(eff_d)
+            started = started | live_d.any(axis=0)
+            fac_started[d] = started
+            recent[d] = np.where(live_d, eff_d, 0.0)
+            recent.pop(d - turn_step - 1, None)
+            eff_prev = eff_d
+            if d == 0:
+                continue
             # Lagged cost c_mat[d - 1] ensures day-d return volatility never leaks into day-d cost weights
             c_prev = np.maximum(c_mat[d - 1], 0.0)
             live_1 = mem_eff[d] | mem_eff[d - 1]
             if not live_1.any():
                 continue
-            dx1 = x_clean[d, live_1, :] - x_clean[d - 1, live_1, :]
+            dx1 = recent[d][live_1, :] - recent[d - 1][live_1, :]
             # Zero out factor columns whose very first active cross-section occurs on day d
             dx1 = np.where(fac_started[d - 1][None, :], dx1, 0.0)
             w1 = np.sqrt(w1_mult * c_prev[live_1])[:, None]
@@ -661,12 +684,13 @@ def cost_aware_sdf_combination(
             if turn_step > 1 and d >= turn_step:
                 live_h = mem_eff[d] | mem_eff[d - turn_step]
                 if live_h.any():
-                    dxh = x_clean[d, live_h, :] - x_clean[d - turn_step, live_h, :]
+                    dxh = recent[d][live_h, :] - recent[d - turn_step][live_h, :]
                     dxh = np.where(fac_started[d - turn_step][None, :], dxh, 0.0)
                     wh = np.sqrt(wh_mult * c_prev[live_h])[:, None]
                     part = part + (dxh * wh).T @ (dxh * wh)
             omega_cum[d + 1] = part
             omega_days[d + 1] = 1
+        del recent, eff_prev
         omega_cum = np.cumsum(omega_cum, axis=0)
         omega_days = np.cumsum(omega_days, axis=0)
 
@@ -819,6 +843,10 @@ def nonlinear_rff_sdf_combination(
     """
     if horizon < 1 or lag < 0 or min_train < 2 or refit_every < 1:
         raise ValueError("horizon >= 1, lag >= 0, min_train >= 2 and refit_every >= 1 are required.")
+    # the counts index arrays below: 21.0 is taken as 21, and one bandwidth may be given as a number
+    horizon, lag, min_train, refit_every, embargo = int(horizon), int(lag), int(min_train), int(refit_every), int(embargo)
+    window = None if window is None else int(window)
+    gamma = [gamma] if np.isscalar(gamma) else gamma
     if int(n_rff) < 2:
         raise ValueError("n_rff must be >= 2.")
     if float(ridge) <= 0.0:
@@ -889,87 +917,101 @@ def nonlinear_rff_sdf_combination(
     w_proj = np.hstack(w_blocks)  # (n_factors, m_feat)
     inv_sqrt_m = 1.0 / np.sqrt(float(m_feat))
 
-    # Build strictly cross-sectional nonlinear RFF managed-portfolio characteristics Phi in R^{T x N x 2M}
+    # Strictly cross-sectional nonlinear RFF managed-portfolio characteristics Phi_d in R^{N x 2M}, built one
+    # date at a time: the whole ``dates x assets x 2M`` array would be 2.6 GB for the S&P 500 over 14 years with
+    # 64 features, and the cost matrix below would need it twice.
     finite_cube = np.isfinite(cube)
     has_any_char = member & finite_cube.any(axis=2)
-    x_in = np.where(member[:, :, None] & finite_cube, cube, 0.0)
 
-    phi = np.zeros((n_dates, n_assets, p_dim), dtype=float)
-    scored = np.zeros((n_dates, n_assets), dtype=bool)
-    for d in range(n_dates):
+    def features(d: int) -> Tuple[np.ndarray, np.ndarray]:
+        """Features of date ``d`` (zero for the stocks that are not scored) and the stocks that are scored."""
+        phi_d = np.zeros((n_assets, p_dim), dtype=float)
         act_d = has_any_char[d]
-        n_act = int(act_d.sum())
-        if n_act < 3:
-            continue
-        proj_d = x_in[d, act_d, :] @ w_proj
+        if int(act_d.sum()) < 3:
+            return phi_d, np.zeros(n_assets, dtype=bool)
+        x_d = np.where(member[d][:, None] & finite_cube[d], cube[d], 0.0)
+        proj_d = x_d[act_d, :] @ w_proj
         raw_phi_d = inv_sqrt_m * np.hstack([np.cos(proj_d), np.sin(proj_d)])
         # Cross-sectional demeaning across active universe members makes every RFF column dollar-neutral
-        raw_phi_d = raw_phi_d - raw_phi_d.mean(axis=0, keepdims=True)
-        phi[d, act_d, :] = raw_phi_d
-        scored[d, act_d] = True
+        phi_d[act_d, :] = raw_phi_d - raw_phi_d.mean(axis=0, keepdims=True)
+        return phi_d, act_d
 
-    # Prefix-sum Gram matrix G and mean vector m of realized nonlinear RFF managed-portfolio returns
+    # Prefix-sum Gram matrix G and mean vector m of realized nonlinear RFF managed-portfolio returns, and the
+    # prefix-sum cost-weighted nonlinear turnover matrix Omega_{Delta Phi}, in one pass over the dates
     gram = np.zeros((n_dates + 1, p_dim, p_dim), dtype=float)
     moment = np.zeros((n_dates + 1, p_dim), dtype=float)
     seen = np.zeros(n_dates + 1, dtype=int)
+    scored = np.zeros((n_dates, n_assets), dtype=bool)
 
-    for d in range(n_dates):
-        ok = scored[d] & np.isfinite(fwd[d])
-        n_ok = int(ok.sum())
-        if n_ok < 3:
-            continue
-        y = fwd[d, ok] - float(fwd[d, ok].mean())
-        phi_ok = phi[d, ok, :]
-        # Re-center on stocks with finite forward return so m_d is strictly zero-cost, and combine
-        # cross-sectional RFF Gram (Phi_d' Phi_d) with managed-portfolio covariance (m_d m_d' / N_d)
-        # so G_t, m_t, and Omega_{Delta Phi, t} share exact O(T * N) scaling for any universe size N.
-        phi_ok = phi_ok - phi_ok.mean(axis=0, keepdims=True)
-        m_d = phi_ok.T @ y
-        gram[d + 1] = (phi_ok.T @ phi_ok) + (np.outer(m_d, m_d) / float(n_ok))
-        moment[d + 1] = m_d
-        seen[d + 1] = 1
-
-    gram = np.cumsum(gram, axis=0)
-    moment = np.cumsum(moment, axis=0)
-    seen = np.cumsum(seen)
-
-    # Prefix-sum cost-weighted nonlinear turnover matrix Omega_{Delta Phi}
     turn_step = max(1, min(horizon, max(1, min_train // 2)))
     omega_cum = np.zeros((n_dates + 1, p_dim, p_dim), dtype=float)
     omega_days = np.zeros(n_dates + 1, dtype=int)
     cost_scale = 500.0 * float(cost_aversion) * float(np.sqrt(5.0 / max(float(horizon), 1.0)))
-    if cost_scale > 0.0 and n_dates > 1:
-        phi_eff = phi.copy()
-        mem_eff = scored.copy()
-        if int(allow_closed_bars) > 0:
-            closed_bar = ~np.isfinite(ret)
-            streak = np.zeros(n_assets, dtype=int)
-            for d_c in range(1, n_dates):
-                is_cl = closed_bar[d_c]
-                streak = np.where(is_cl, streak + 1, 0)
-                carry_mask = is_cl & (streak <= int(allow_closed_bars)) & mem_eff[d_c - 1]
-                if carry_mask.any():
-                    mem_eff[d_c, carry_mask] = True
-                    phi_eff[d_c, carry_mask, :] = phi_eff[d_c - 1, carry_mask, :]
+    with_costs = cost_scale > 0.0 and n_dates > 1
+    allow = int(allow_closed_bars)
+    w1_mult = 2.0 if turn_step <= 1 else 0.5
+    wh_mult = 1.5
+    mem_eff = np.zeros((n_dates, n_assets), dtype=bool)
+    streak = np.zeros(n_assets, dtype=int)
+    recent: dict = {}                                           # date position -> its features after the carry
 
-        w1_mult = 2.0 if turn_step <= 1 else 0.5
-        wh_mult = 1.5
-        for d in range(1, n_dates):
-            c_prev = np.maximum(c_mat[d - 1], 0.0)
-            live_1 = mem_eff[d] | mem_eff[d - 1]
-            if not live_1.any():
-                continue
-            dx1 = phi_eff[d, live_1, :] - phi_eff[d - 1, live_1, :]
-            w1 = np.sqrt(w1_mult * c_prev[live_1])[:, None]
-            part = (dx1 * w1).T @ (dx1 * w1)
-            if turn_step > 1 and d >= turn_step:
-                live_h = mem_eff[d] | mem_eff[d - turn_step]
-                if live_h.any():
-                    dxh = phi_eff[d, live_h, :] - phi_eff[d - turn_step, live_h, :]
-                    wh = np.sqrt(wh_mult * c_prev[live_h])[:, None]
-                    part = part + (dxh * wh).T @ (dxh * wh)
-            omega_cum[d + 1] = part
-            omega_days[d + 1] = 1
+    for d in range(n_dates):
+        phi_d, act_d = features(d)
+        scored[d] = act_d
+
+        ok = act_d & np.isfinite(fwd[d])
+        n_ok = int(ok.sum())
+        if n_ok >= 3:
+            y = fwd[d, ok] - float(fwd[d, ok].mean())
+            phi_ok = phi_d[ok, :]
+            # Re-center on stocks with finite forward return so m_d is strictly zero-cost, and combine
+            # cross-sectional RFF Gram (Phi_d' Phi_d) with managed-portfolio covariance (m_d m_d' / N_d)
+            # so G_t, m_t, and Omega_{Delta Phi, t} share exact O(T * N) scaling for any universe size N.
+            phi_ok = phi_ok - phi_ok.mean(axis=0, keepdims=True)
+            m_d = phi_ok.T @ y
+            gram[d + 1] = (phi_ok.T @ phi_ok) + (np.outer(m_d, m_d) / float(n_ok))
+            moment[d + 1] = m_d
+            seen[d + 1] = 1
+
+        if not with_costs:
+            continue
+        # Carry the features of a stock across up to allow_closed_bars closed bars (where ret is NaN), so that a
+        # closed exchange is not counted as a sale and a purchase
+        mem_eff[d] = act_d
+        eff_d = phi_d
+        if allow > 0 and d >= 1:
+            is_cl = ~np.isfinite(ret[d])
+            streak = np.where(is_cl, streak + 1, 0)
+            carry_mask = is_cl & (streak <= allow) & mem_eff[d - 1]
+            if carry_mask.any():
+                mem_eff[d, carry_mask] = True
+                eff_d = phi_d.copy()
+                eff_d[carry_mask, :] = recent[d - 1][carry_mask, :]
+        recent[d] = eff_d
+        recent.pop(d - turn_step - 1, None)
+        if d == 0:
+            continue
+        c_prev = np.maximum(c_mat[d - 1], 0.0)
+        live_1 = mem_eff[d] | mem_eff[d - 1]
+        if not live_1.any():
+            continue
+        dx1 = recent[d][live_1, :] - recent[d - 1][live_1, :]
+        w1 = np.sqrt(w1_mult * c_prev[live_1])[:, None]
+        part = (dx1 * w1).T @ (dx1 * w1)
+        if turn_step > 1 and d >= turn_step:
+            live_h = mem_eff[d] | mem_eff[d - turn_step]
+            if live_h.any():
+                dxh = recent[d][live_h, :] - recent[d - turn_step][live_h, :]
+                wh = np.sqrt(wh_mult * c_prev[live_h])[:, None]
+                part = part + (dxh * wh).T @ (dxh * wh)
+        omega_cum[d + 1] = part
+        omega_days[d + 1] = 1
+    del recent
+
+    gram = np.cumsum(gram, axis=0)
+    moment = np.cumsum(moment, axis=0)
+    seen = np.cumsum(seen)
+    if with_costs:
         omega_cum = np.cumsum(omega_cum, axis=0)
         omega_days = np.cumsum(omega_days, axis=0)
 
@@ -1011,7 +1053,7 @@ def nonlinear_rff_sdf_combination(
         weights[grid.dates[t]] = beta
 
         stop = min(t + refit_every, n_dates)
-        block = phi[t:stop] @ beta
+        block = np.stack([features(d)[0] for d in range(t, stop)]) @ beta
         scores[t:stop] = np.where(scored[t:stop], block, np.nan)
 
     out = grid.long(scores, name)

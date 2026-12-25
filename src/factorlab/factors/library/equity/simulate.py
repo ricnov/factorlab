@@ -94,7 +94,7 @@ def simulate_equity_panel(
     period = calendar[days - ((days - offset[None, :]) % quarter) + quarter] - np.timedelta64(30, "D")
 
     data = {
-        "open": opening, "high": high, "low": low, "close": close, "ret": ret, "volume": volume,
+        "open": opening, "high": high, "low": low, "close": close, "close_unadj": close, "ret": ret, "volume": volume,
         "dollar_volume": volume * close, "mkt_cap": close * shares[None, :],
         "dividends": np.where(days % quarter == (offset[None, :] + 5) % quarter, 0.3, 0.0),
         "total_assets": assets, "revenue": revenue, "cost_of_revenue": cost, "gross_profit": revenue - cost,
