@@ -24,8 +24,8 @@ The eight combinations are the "can many weak factors make one strong one" candi
     combo_post2005_survivors      average rank of the eight factors Chen and Welch (2026) found alive after 2005
     combo_factor_momentum         each factor signed by its own return over the past year
     combo_ridge                   ridge regression on all 132, refitted every month on the past only
-    combo_cost_aware_sdf          trade-canceling cost-aware SDF on all 132, refitted every month on the past only
-    combo_nonlinear_rff_sdf       cost-aware nonlinear Random Fourier Feature SDF on all 132, refitted every month on the past only
+    combo_cost_aware_sdf          ridge regression with a trade penalty on all 132, refitted every month on the past only
+    combo_nonlinear_rff_sdf       ridge regression on random Fourier features of all 132, refitted every month on the past only
     combo_boosted_trees           gradient-boosted trees on all 132, refitted every year on the past only
     principal_industry_momentum   principal portfolios (Kelly, Malamud and Pedersen 2023) of industry momentum
 
@@ -58,9 +58,9 @@ import pandas as pd
 
 from factorlab.factors.library.equity import (EQUITY_FACTORS, SEC_PANEL_COLUMNS, compute_equity_factors, equity_factor_table,
                                               sec_filing_panel, simulate_equity_panel)
-from factorlab.research.factor_combination import (cost_aware_sdf_combination, equal_weight_composite,
-                                                   factor_momentum_composite, nonlinear_rff_sdf_combination,
-                                                   principal_portfolios, walk_forward_combination)
+from factorlab.research.factor_combination import (cost_aware_ridge_combination, equal_weight_composite,
+                                                   factor_momentum_composite, principal_portfolios,
+                                                   random_feature_ridge_combination, walk_forward_combination)
 from factorlab.research.factor_zoo import VERDICTS, FactorZooResult, evaluate_factor_zoo
 from factorlab.research.overfitting import TrialRegistry
 
@@ -78,8 +78,9 @@ COMBINATIONS = {
     "combo_post2005_survivors": "average rank of the eight factors Chen and Welch (2026) found alive after 2005",
     "combo_factor_momentum": f"all {len(EQUITY_FACTORS)} factors, each signed by its own long-short return over the past year",
     "combo_ridge": f"ridge regression of the 21-day return rank on all {len(EQUITY_FACTORS)} factors, refitted monthly on the past",
-    "combo_cost_aware_sdf": f"trade-canceling cost-aware SDF on all {len(EQUITY_FACTORS)} factors, refitted monthly on the past",
-    "combo_nonlinear_rff_sdf": f"cost-aware nonlinear Random Fourier Feature SDF on all {len(EQUITY_FACTORS)} factors, refitted monthly on the past",
+    # the two keys keep the names of the first run, so that registries and saved tables stay comparable
+    "combo_cost_aware_sdf": f"ridge regression with a trade penalty on all {len(EQUITY_FACTORS)} factors, refitted monthly on the past",
+    "combo_nonlinear_rff_sdf": f"ridge regression on random Fourier features of all {len(EQUITY_FACTORS)} factors, refitted monthly on the past",
     "combo_boosted_trees": f"gradient-boosted trees on all {len(EQUITY_FACTORS)} factors, refitted yearly on the past",
     "principal_industry_momentum": "principal portfolios of one-month industry momentum (12 industries)",
 }
@@ -221,11 +222,11 @@ def combined_candidates(panel: pd.DataFrame, factors: pd.DataFrame, returns: pd.
     out["combo_ridge"], details["ridge_weights"] = walk_forward_combination(
         factors, returns, horizon=COMBINATION_HOLDING, ridge=0.1, universe=universe, min_train=min_train,
         refit_every=21, return_weights=True)
-    out["combo_cost_aware_sdf"], details["cost_sdf_weights"] = cost_aware_sdf_combination(
+    out["combo_cost_aware_sdf"], details["cost_sdf_weights"] = cost_aware_ridge_combination(
         factors, returns, cost_bps=eff_costs, horizon=COMBINATION_HOLDING, ridge=0.25, cost_aversion=1.0,
         prior_shrinkage=0.15, pc_momentum_weight=0.15, universe=universe, min_train=min_train,
         refit_every=21, return_weights=True)
-    out["combo_nonlinear_rff_sdf"], details["rff_sdf_weights"] = nonlinear_rff_sdf_combination(
+    out["combo_nonlinear_rff_sdf"], details["rff_sdf_weights"] = random_feature_ridge_combination(
         factors, returns, cost_bps=eff_costs, horizon=COMBINATION_HOLDING, n_rff=n_rff, ridge=2.0,
         cost_aversion=1.0, universe=universe, min_train=min_train, refit_every=21, return_weights=True)
     trees = HistGradientBoostingRegressor(max_iter=tree_rounds, max_depth=3, learning_rate=0.05, min_samples_leaf=100,

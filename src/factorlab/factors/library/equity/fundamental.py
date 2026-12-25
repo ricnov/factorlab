@@ -842,6 +842,10 @@ def mohanram_g_score(v: PanelView) -> np.ndarray:
     cash flow to assets (``G2``), operating cash flow above net income (``G3``), below-industry earnings
     variability (``G4``) and sales-growth variability (``G5``), and above-industry R&D (``G6``), capital
     expenditure (``G7``), and SG&A/marketing intensity (``G8``). Financial companies are left out.
+
+    Departures from the paper: the variability of earnings and of sales growth is measured over eight quarterly
+    snapshots (two years) where the paper uses five years, and ``G8`` uses SG&A because the free statements
+    carry no advertising line. Without an industry column the comparison is with the universe median.
     """
     ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
     ni = v.wide("net_income")
@@ -977,6 +981,12 @@ def chs_distress_risk(v: PanelView) -> np.ndarray:
     (half-life 3 months, ``phi = 2^(-1/3)``), annualized 63-bar daily return volatility ``SIGMA``, and
     market-to-adjusted-book ``MB``. Distressed firms with high failure scores earn anomalously low subsequent
     returns (``sign = -1``).
+
+    Departures from the paper: the paper averages four quarterly profits with weights that halve every quarter
+    (0.533 on the latest). The panel carries trailing-twelve-month figures, so the four lags here overlap and
+    the latest quarter ends with a weight of about 0.09. Relative size and the price per share, two of the
+    paper's eight variables, are left out. Read the value as a distress score "after" the paper, not as its
+    fitted failure probability.
     """
     ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
     be = v.wide("book_equity")

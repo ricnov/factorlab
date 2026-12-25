@@ -670,3 +670,41 @@ def test_composites_do_not_depend_on_the_block_size_of_the_average(monkeypatch):
     ranks = oriented_ranks(factors, universe=universe)
     expected = ranks.mean(axis=1).where(ranks.notna().sum(axis=1) >= 2)
     np.testing.assert_allclose(whole[0].to_numpy(), expected.to_numpy(), rtol=0, atol=1e-12, equal_nan=True)
+
+
+def test_the_combiners_keep_their_first_names_and_draws_of_features_can_be_averaged():
+    import factorlab.research as research
+    from factorlab.research.factor_combination import cost_aware_ridge_combination, random_feature_ridge_combination
+
+    # the names of the first release are the same functions
+    assert cost_aware_sdf_combination is cost_aware_ridge_combination is research.cost_aware_ridge_combination
+    assert nonlinear_rff_sdf_combination is random_feature_ridge_combination is research.random_feature_ridge_combination
+
+    rng = np.random.default_rng(4)
+    dates = pd.bdate_range("2019-01-01", periods=220)
+    assets = [f"S{i:02d}" for i in range(30)]
+    idx = pd.MultiIndex.from_product([dates, assets], names=["date", "ticker"])
+    factors = pd.DataFrame(rng.standard_normal((len(idx), 12)), index=idx, columns=[f"f{k:02d}" for k in range(12)])
+    returns = pd.Series(0.02 * rng.standard_normal(len(idx)), index=idx)
+    kw = dict(horizon=5, min_train=80, refit_every=20, n_rff=8, cost_bps=10.0)
+
+    one = random_feature_ridge_combination(factors, returns, random_state=7, **kw)
+    pd.testing.assert_series_equal(one, random_feature_ridge_combination(factors, returns, random_state=7, n_draws=1, **kw))
+    singles = [random_feature_ridge_combination(factors, returns, random_state=7 + d, **kw) for d in range(3)]
+    mean3, weights = random_feature_ridge_combination(factors, returns, random_state=7, n_draws=3, return_weights=True, **kw)
+    np.testing.assert_allclose(mean3.to_numpy(), (singles[0] + singles[1] + singles[2]).to_numpy() / 3.0, rtol=1e-12,
+                               atol=1e-15, equal_nan=True)
+    assert mean3.name == one.name and list(weights.columns.names) == ["draw", "feature"]
+    assert sorted(set(weights.columns.get_level_values("draw"))) == [0, 1, 2] and weights.shape[1] == 3 * 16
+
+    # on noise the scores of two seeds have little in common, and averaging draws brings two sets of seeds closer
+    def agreement(a, b):
+        both = a.notna() & b.notna()
+        return float(a[both].rank().corr(b[both].rank()))
+
+    one_draw = agreement(singles[0], random_feature_ridge_combination(factors, returns, random_state=107, **kw))
+    six_draws = agreement(random_feature_ridge_combination(factors, returns, random_state=7, n_draws=6, **kw),
+                          random_feature_ridge_combination(factors, returns, random_state=107, n_draws=6, **kw))
+    assert six_draws > one_draw + 0.1
+    with pytest.raises(ValueError, match="n_draws"):
+        random_feature_ridge_combination(factors, returns, n_draws=0, **kw)

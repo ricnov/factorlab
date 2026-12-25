@@ -153,6 +153,16 @@ fifth of days with the widest moves, which are the days that carry the most mone
 So the t-statistic of the mean rank IC stood two to three times above the t-statistic of what the
 scores earned, and a test on rank ICs, however valid its arithmetic, answers a question the investor
 did not ask. The ledger therefore tests returns, and keeps the rank IC beside them for comparison.
+
+This is a property of rank ICs on single days. A rank IC on a 21-day forward return, which is what sizes
+the forecasts of the daily alpha example, is not affected, because a 21-day return already counts each
+day by how far stocks moved. On the same histories the composite's 21-day rank IC is +0.048 (t 1.9) in
+the Eurozone and +0.022 (t 0.9) in the US, and the cross-sectional regression slope of beta-adjusted
+21-day returns, in units of residual risk, on the score is +0.070 (t 2.7) and +0.016 (t 0.6). Nor does
+the weighting of the score portfolio matter: in proportion to the score, to the score over residual
+volatility or to the score times residual volatility, the t-statistic of its daily return is 1.8, 1.8
+and 1.4 in the Eurozone and 0.5 to 0.7 in the US.
+
 Two cautions on the table: the histories are backtests of today's code on today's index members, so
 they say how the two measures differ and not how good the signal is; and the wide days could not be
 told in advance from the dispersion of the 21 days before (sorting on that shows no pattern, and

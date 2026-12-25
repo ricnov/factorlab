@@ -484,9 +484,12 @@ def test_risk_industries_and_style_columns(example):
     assert example.style_columns(frame, "core") == (list(CORE_STYLES), [])
     have, absent = example.style_columns(frame, "wide")
     assert have == [*CORE_STYLES, "leverage", "growth"]
-    assert absent == ["nonlinear_size", "nonlinear_beta", "dividend_yield", "long_term_reversal", "profitability"]
+    assert absent == ["nonlinear_size", "nonlinear_beta", "dividend_yield", "long_term_reversal", "profitability",
+                      "earnings_quality", "earnings_variability", "investment_quality"]
     assert len(STYLE_CHARACTERISTICS) == len(have) + len(absent)
     assert "revenue" in example.FUNDAMENTALS and "total_assets" in example.FUNDAMENTALS
+    assert "operating_cash_flow" in example.FUNDAMENTALS          # the earnings quality is read from it
+    assert set(example.ACCOUNT_STYLES) <= set(STYLE_CHARACTERISTICS)
 
 
 def test_fine_industries_asks_ken_french_for_the_scheme(example, monkeypatch):
@@ -505,6 +508,181 @@ def test_fine_industries_asks_ken_french_for_the_scheme(example, monkeypatch):
     assert labels.index.equals(sic.index) and labels["software"] == "FBusEq" and labels["bank"] == "FMoney"
     assert pd.isna(labels["unknown"])
     assert set(example.INDUSTRY_SCHEMES) == {"ff12", "ff17", "ff30", "ff38", "ff48", "ff49"}
+
+
+# ---------------------------------------------------------------------------------------------------- new factors
+def _macro_panel(example, n_dates=420, n_assets=60, seed=2, window=150):
+    truth = {}
+    panel, styles, _ = example.simulated_panel(n_dates, n_assets, seed, window, n_macro=2, truth=truth)
+    return panel, styles, truth
+
+
+def test_the_simulated_market_can_have_macro_series(example):
+    plain, styles, periods = example.simulated_panel(200, 30, 2, 100)
+    truth = {}
+    same, _, _ = example.simulated_panel(200, 30, 2, 100, truth=truth)
+    pd.testing.assert_frame_equal(same, plain)
+    assert truth["macro_shocks"] is None and "factor_returns" in truth
+    truth = {}
+    moved, moved_styles, moved_periods = example.simulated_panel(200, 30, 2, 100, n_macro=2, truth=truth)
+    assert list(moved.columns) == list(plain.columns) and moved_styles == styles and moved_periods == periods
+    assert list(truth["macro_shocks"].columns) == ["macro0", "macro1"] and len(truth["macro_shocks"]) == 200
+    pd.testing.assert_frame_equal(moved[styles + ["industry"]], plain[styles + ["industry"]])
+    assert not np.allclose(moved["ret"].dropna(), plain["ret"].dropna())
+    placebo = example.placebo_shocks(truth["macro_shocks"].index, 3, seed=5)
+    assert list(placebo.columns) == ["placebo1", "placebo2", "placebo3"] and placebo.index.equals(truth["macro_shocks"].index)
+    pd.testing.assert_frame_equal(placebo, example.placebo_shocks(truth["macro_shocks"].index, 3, seed=5))
+    assert not placebo.equals(example.placebo_shocks(truth["macro_shocks"].index, 3, seed=6))
+    assert abs(placebo.corrwith(truth["macro_shocks"]["macro0"])).max() < 0.25
+
+
+def test_new_factors_are_scored_next_to_a_placebo(example):
+    panel, styles, truth = _macro_panel(example)
+    # three characteristics under the names of the account styles: here they are noise, and move nothing
+    rng = np.random.default_rng(0)
+    assets = panel.index.get_level_values(1)
+    for name in example.ACCOUNT_STYLES:
+        panel[name] = pd.Series(rng.normal(size=assets.nunique()), index=assets.unique()).reindex(assets).to_numpy()
+    result = example.new_factors(panel, styles + list(example.ACCOUNT_STYLES), truth["macro_shocks"], window=150,
+                                 sensitivity_window=100, return_bars=1, n_random=20, n_optimized=10)
+    macro = ["macro0_sensitivity", "macro1_sensitivity"]
+    placebo = [f"placebo{k}_sensitivity" for k in (1, 2, 3)]
+    sets = result.attrs["sets"]
+    assert sets == {example.BEFORE: [], example.WITH_ACCOUNTS: list(example.ACCOUNT_STYLES), example.WITH_MACRO: macro,
+                    example.WITH_BOTH: list(example.ACCOUNT_STYLES) + macro, example.WITH_PLACEBO: placebo}
+    assert result.attrs["candidates"] == {"accounts": list(example.ACCOUNT_STYLES), "macro": macro, "placebo": placebo}
+    assert result.attrs["baseline"] == example.BEFORE and result.attrs["sensitivity"] == (100, 1)
+    assert list(result.index.names) == ["model", "period", "test"]
+    assert list(result.index.get_level_values("model").unique()) == list(sets)
+    assert set(result.index.get_level_values("period")) == {"all", "first half", "second half"}
+    tests = set(result.index.get_level_values("test"))
+    assert {*example.ACCOUNT_STYLES, *macro, *placebo, *example.NEW_FACTOR_TESTS} <= tests
+    counts = result.attrs["n_dates"]
+    assert counts["all"] == 420 - 150 - 1 and counts["first half"] + counts["second half"] == counts["all"]
+    assert abs(counts["first half"] - counts["second half"]) <= 1
+
+    def bias(model, test):
+        return result.loc[(model, "all", test), "bias"]
+
+    for name in macro:
+        # the stocks most and least sensitive to a series the model lacks: far more risk than it predicts, and
+        # about the risk it predicts once the sensitivity is a style (12 seeds: 1.34 to 1.65 and 0.83 to 1.02,
+        # with twelve stocks a side)
+        assert bias(example.BEFORE, name) > 1.2 and 0.75 < bias(example.WITH_MACRO, name) < 1.2
+        assert result.loc[(example.WITH_MACRO, "all", name), "qlike_t"] < -1.0
+        # noise under the name of an account style, or random series, do not explain it (1.31 and more)
+        assert bias(example.WITH_ACCOUNTS, name) > 1.2 and bias(example.WITH_PLACEBO, name) > 1.2
+    assert np.isnan(result.loc[(example.BEFORE, "all", macro[0]), "qlike_t"])
+    for name in example.ACCOUNT_STYLES:
+        assert 0.75 < bias(example.BEFORE, name) < 1.3                  # 0.87 to 1.17
+
+    factors = result.attrs["factors"]
+    assert list(factors.index.names) == ["model", "factor"]
+    assert list(factors.xs(example.BEFORE, level="model").index) == styles
+    assert list(factors.xs(example.WITH_BOTH, level="model").index) == styles + list(example.ACCOUNT_STYLES) + macro
+    assert {"significant", "significant, first half", "significant, second half", "volatility", "coverage", "stability",
+            "vif"} <= set(factors.columns)
+    with_macro = factors.xs(example.WITH_MACRO, level="model")
+    with_accounts = factors.xs(example.WITH_ACCOUNTS, level="model")
+    # a factor that is there is significant on a quarter of the days and more (12 seeds: 26% to 36%), and its
+    # returns are larger than those of the noise (by 1.2 to 2.1 times)
+    assert (with_macro.loc[macro, "significant"] > 0.2).all()
+    assert (with_macro.loc[macro, "volatility"] > with_accounts.loc[list(example.ACCOUNT_STYLES), "volatility"].max()).all()
+    assert (with_macro.loc[macro, "stability"] > 0.7).all() and (with_macro["vif"] < 3.0).all()
+    precision = result.attrs["precision"]
+    assert {"min_variance_realized_vol", "min_variance_var_ratio", "min_variance_var_t", "mahalanobis_mean"} <= set(precision.columns)
+    assert np.isfinite(precision.loc[(example.WITH_MACRO, "all"), "min_variance_var_t"])
+
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        example.print_new_factors(result)
+    text = printed.getvalue()
+    assert "7. New factors: 269 forecast dates (first half 134, second half 135)." in text
+    assert f"The model '{example.BEFORE}' has 3 style factors." in text
+    assert "slope of a stock's 1-bar returns on the shock of a series over 100 bars" in text
+    for name in [*example.ACCOUNT_STYLES, *macro, *placebo]:
+        assert text.count(f"\n   {name} ") == 2                     # its tilt portfolio, and the factor itself
+    for label in example.NEW_FACTOR_TESTS.values():
+        assert f"\n   {label} " in text
+    assert "Mahalanobis mean" in text and "variance inflation factor" in text
+    assert all(len(line) == len(line.rstrip()) for line in text.splitlines())
+
+
+def test_new_factors_run_with_what_the_panel_has(example):
+    panel, styles, truth = _macro_panel(example, n_dates=300, n_assets=40, window=120)
+    with pytest.raises(ValueError, match="Nothing to test"):
+        example.new_factors(panel, styles, None, window=120)
+    # no macro series (FRED did not answer): the account styles alone, and no placebo
+    rng = np.random.default_rng(1)
+    assets = panel.index.get_level_values(1)
+    panel["earnings_quality"] = pd.Series(rng.normal(size=assets.nunique()), index=assets.unique()).reindex(assets).to_numpy()
+    alone = example.new_factors(panel, styles + ["earnings_quality"], None, window=120, n_random=10, n_optimized=0)
+    assert alone.attrs["sets"] == {example.BEFORE: [], example.WITH_ACCOUNTS: ["earnings_quality"]}
+    assert alone.attrs["candidates"] == {"accounts": ["earnings_quality"], "macro": [], "placebo": []}
+    assert alone.attrs["placebo_models"] == []
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        example.print_new_factors(alone)
+    assert "placebo" not in printed.getvalue() and "earnings_quality" in printed.getvalue()
+    # series alone: the model with them and the placebo, here drawn three times
+    series = example.new_factors(panel, styles, truth["macro_shocks"][["macro0"]], window=120, sensitivity_window=80,
+                                 n_placebo=1, placebo_draws=3, n_random=10, n_optimized=0)
+    second, third = f"{example.WITH_PLACEBO}, draw 2", f"{example.WITH_PLACEBO}, draw 3"
+    assert series.attrs["sets"] == {example.BEFORE: [], example.WITH_MACRO: ["macro0_sensitivity"],
+                                    example.WITH_PLACEBO: ["placebo1_sensitivity"],
+                                    second: ["draw2_placebo1_sensitivity"], third: ["draw3_placebo1_sensitivity"]}
+    assert series.attrs["placebo_models"] == [example.WITH_PLACEBO, second, third]
+    # only the first draw has a tilt portfolio; every draw is a model that is scored
+    assert series.attrs["candidates"]["placebo"] == ["placebo1_sensitivity"]
+    assert "draw2_placebo1_sensitivity" not in series.index.get_level_values("test")
+    assert np.isfinite(series.attrs["precision"].loc[(third, "all"), "min_variance_var_ratio"])
+    assert np.isfinite(series.loc[(third, "all", "random_long_short"), "qlike_t"])
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        example.print_new_factors(series)
+    text = printed.getvalue()
+    assert "The placebo drawn 3 times, 1 other series of random numbers each time" in text
+    assert f"'{example.WITH_MACRO}': " in text and "draw 2" not in text         # the further draws get a line, no column
+    assert all(len(line) == len(line.rstrip()) for line in text.splitlines())
+
+
+def test_new_factors_are_an_option_of_the_run(example, run):
+    assert "new_factors" not in run and "7. New factors" not in run["printed"]
+    printed = io.StringIO()
+    # sixty stocks: thirty are too few for a model with three more style factors
+    args = ["--offline", "--n-dates", "300", "--n-assets", "60", "--window", "120", "--seed", "2", "--processes", "1"]
+    with contextlib.redirect_stdout(printed):
+        out = example.main(args + ["--new-factors", "--skip-backtest", "--skip-use4"])
+    text = printed.getvalue()
+    assert "Two macro series move the stocks" in text and "Two macro series" not in run["printed"]
+    result = out["new_factors"]
+    assert list(result.attrs["sets"]) == [example.BEFORE, example.WITH_MACRO, example.WITH_PLACEBO]
+    assert result.attrs["sensitivity"] == (60, example.SENSITIVITY_BARS)          # half the window offline
+    assert len(result.attrs["sets"][example.WITH_PLACEBO]) == example.N_PLACEBO == 3
+    assert result.attrs["placebo_models"] == [example.WITH_PLACEBO] and "The placebo drawn" not in text
+    assert f"7. New factors: {TEST_DATES} forecast dates" in text
+    assert "+ macro             macro0_sensitivity, macro1_sensitivity" in text
+    assert all(len(line) == len(line.rstrip()) for line in text.splitlines())
+
+
+def test_us_macro_shocks_ask_fred_for_the_window_of_the_panel(example, monkeypatch):
+    from factorlab.data.sources import FredClient
+
+    asked = {}
+    days = pd.bdate_range("2024-01-02", periods=6)
+
+    def levels(self, start=None, end=None, series=None):
+        asked.update(start=pd.Timestamp(start), end=pd.Timestamp(end), series=series)
+        return pd.DataFrame({"rate": [4.0, 4.1, 4.1, 4.3, 4.2, 4.2], "oil": [70.0, 71.0, 72.0, 71.0, np.nan, np.nan],
+                             "dollar": [120.0, 120.6, 120.0, 119.4, 119.4, 120.0]}, index=days)
+
+    monkeypatch.setattr(FredClient, "macro_levels", levels)
+    shocks = example.us_macro_shocks(days)
+    assert asked["start"] < days[0] and asked["end"] == days[-1] and asked["series"] is None
+    assert list(shocks.columns) == ["rate", "oil", "dollar"] and shocks.index.equals(days)
+    assert shocks["rate"].iloc[1:].tolist() == pytest.approx([0.1, 0.0, 0.2, -0.1, 0.0])
+    assert shocks["oil"].iloc[1] == pytest.approx(np.log(71.0 / 70.0)) and shocks["oil"].iloc[4:].isna().all()
+    assert shocks["dollar"].iloc[1] == pytest.approx(np.log(120.6 / 120.0))
 
 
 # ------------------------------------------------------------------------------------- repairs applied to real data

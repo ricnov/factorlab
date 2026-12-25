@@ -13,6 +13,7 @@ from typing import List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 
 from factorlab.factors.library.equity._wide import (
     PanelView, _masked, cs_rank, cs_zscore, lagged, ratio, rolling_mean, rolling_std, window_sum,
@@ -1049,45 +1050,58 @@ def high_low_spread(v: PanelView, window: int = 21, min_periods: int = 15) -> np
 
 
 def trend_factor(v: PanelView, lags: Tuple[int, ...] = (3, 5, 10, 20, 50, 100, 200), horizon: int = 21,
-                 step: int = 21, n_betas: int = 12, min_betas: int = 3, ridge: float = 0.05,
+                 window: int = 252, min_regressions: int = 126, ridge: float = 0.05,
                  min_assets: Optional[int] = None) -> np.ndarray:
     """
-    Trend factor of Han, Zhou and Zhu (2016, *JFE*), the moving-average forerunner of the price-trend
+    Trend factor after Han, Zhou and Zhu (2016, *JFE*), the moving-average forerunner of the price-trend
     signals of Jiang, Kelly and Xiu (2023, *JF*): the expected return implied by a stock's moving-average
     signals ``A_L = MA_L(P) / P`` (``L`` in ``lags``), with the cross-sectional slopes of each signal averaged
-    over the last ``n_betas`` monthly regressions. Every ``step`` bars the ``horizon``-bar return just realized
-    is regressed across the universe on the signals as they stood ``horizon`` bars earlier (cross-sectionally
-    standardized and lightly ridge-shrunk, because the moving averages are close to collinear); the daily value
-    is the averaged slopes times today's standardized signals. Only past returns enter the slopes. A
+    over the regressions of the last ``window`` bars. On every bar the ``horizon``-bar return just realized is
+    regressed across the universe on the signals as they stood ``horizon`` bars earlier (cross-sectionally
+    standardized and lightly ridge-shrunk, because the moving averages are close to collinear); the value is
+    the average of those slopes times today's standardized signals. Only past returns enter the slopes. A
     regression needs ``min_assets`` stocks (default: the number of signals plus three, which the ridge keeps
     well posed on small universes).
+
+    The paper runs one regression a month and averages twelve. On daily bars that needs a grid of formation
+    days, and a grid counted from the first row of the panel made every value depend on where the history
+    starts: dropping three early rows changed the ranks of all later days (rank correlation 0.59 with the
+    values of the full history). Here a regression is run on every bar, which is the monthly estimator averaged
+    over its 21 possible starting days, and a value needs its whole ``window`` to lie after the first bar on
+    which a regression is possible, with at least ``min_regressions`` of them run. The value of a day is then
+    the same on any history that is long enough to give one: ``max(lags) + horizon + window - 1`` bars.
     """
     price, member = v.price, v.member
     signals = np.stack([cs_zscore(ratio(rolling_mean(price, lag, min_periods=lag), price), member) for lag in lags])
     total, count = window_sum(v.logret, horizon)
     realized = _masked(total, count, 0.8 * horizon)
-    n_rows = v.shape[0]
-    n_sig = len(lags)
+    n_rows, n_sig = v.shape[0], len(lags)
+    window = int(window)
     first = max(lags) - 1 + horizon
-    formations = list(range(first, n_rows, step))
-    slopes = np.full((len(formations), n_sig), np.nan)
-    for i, f in enumerate(formations):
-        x = signals[:, f - horizon, :].T
-        y = realized[f]
-        ok = member[f - horizon] & member[f] & np.isfinite(x).all(axis=1) & np.isfinite(y)
+    need = n_sig + 3 if min_assets is None else int(min_assets)
+    slopes = np.zeros((n_rows, n_sig))
+    done = np.zeros(n_rows, dtype=bool)
+    for t in range(first, n_rows):
+        x = signals[:, t - horizon, :].T
+        y = realized[t]
+        ok = member[t - horizon] & member[t] & np.isfinite(x).all(axis=1) & np.isfinite(y)
         n_ok = int(ok.sum())
-        if n_ok < (n_sig + 3 if min_assets is None else min_assets):
+        if n_ok < need:
             continue
         xo, yo = x[ok] - x[ok].mean(axis=0), y[ok] - y[ok].mean()
-        slopes[i] = np.linalg.solve(xo.T @ xo + ridge * n_ok * np.eye(n_sig), xo.T @ yo)
+        beta = np.linalg.solve(xo.T @ xo + ridge * n_ok * np.eye(n_sig), xo.T @ yo)
+        if np.isfinite(beta).all():
+            slopes[t], done[t] = beta, True
     out = np.full(v.shape, np.nan)
-    finite = np.isfinite(slopes).all(axis=1)
-    for i, f in enumerate(formations):
-        recent = slopes[max(0, i - n_betas + 1): i + 1][finite[max(0, i - n_betas + 1): i + 1]]
-        if len(recent) < min_betas:
-            continue
-        stop = formations[i + 1] if i + 1 < len(formations) else n_rows
-        out[f:stop] = np.einsum("k,ktn->tn", recent.mean(axis=0), signals[:, f:stop, :])
+    start = first + window - 1                    # the first bar whose whole window lies on regression bars
+    if n_rows <= start:
+        return out
+    sums = sliding_window_view(slopes, window, axis=0).sum(axis=-1)[first:]            # windows ending at start, start + 1, ...
+    runs = sliding_window_view(done, window).sum(axis=-1)[first:]
+    enough = runs >= int(min_regressions)
+    mean = sums / np.maximum(runs, 1)[:, None]
+    values = np.einsum("tk,ktn->tn", mean, signals[:, start:, :])
+    out[start:] = np.where(enough[:, None], values, np.nan)
     return out
 
 
@@ -1377,6 +1391,12 @@ def tail_risk_beta(
     (preventing near-zero calm-rally thresholds from blowing up ``log(r / u_t)``). Each stock's tail-risk beta
     is the rolling ``window``-bar predictive slope of completed ``horizon``-bar stock returns on ``lambda_{t-h}``;
     crash-sensitive stocks with high positive tail-risk beta earn a positive risk premium.
+
+    Departure from the paper: Kelly and Jiang estimate the loading from 120 monthly returns. The default here
+    is one year of daily bars, which holds 12 non-overlapping ``horizon``-bar returns: the value is noisy (its
+    rank autocorrelation over a year was about 0.05 in the review of December 2026) and should be read as "after" the
+    paper.
+    A longer ``window`` brings it closer.
     """
     r_univ = np.where(v.member, v.ret, np.nan)
     n_rows = v.shape[0]
@@ -1551,6 +1571,12 @@ def downside_tail_corr(v: PanelView, window: int = 252, min_periods: int = 126, 
     correlations of equity portfolios"; Hong, Tu and Zhou 2007, *RFS*). Stocks whose correlation with the
     market jumps during market selloffs fail to provide crash diversification and earn a higher expected return
     premium (``sign = +1``).
+
+    Departure from the papers: Ang and Chen compare the downside correlation with the value a bivariate normal
+    implies for the same tail, which is lower than the full-sample correlation. This factor subtracts the
+    full-sample correlation instead, so it is negative for most stocks of a symmetric market (91% of the values
+    in a Gaussian one-factor simulation) and ranks stocks by the level of their correlation as much as by its
+    asymmetry.
     """
     r_mat = np.where(v.present, v.ret, np.nan)
     mkt = v.market

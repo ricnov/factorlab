@@ -76,6 +76,9 @@ def simulate_factor_panel(
     specific_autocorr: float = 0.0,
     style_structure: float = 0.0,
     specific_vol_style: float = 0.0,
+    n_macro: int = 0,
+    macro_vol: float = 0.004,
+    macro_market_corr: float = 0.0,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Simulate daily returns of ``n_assets`` stocks driven by a market factor, industries and styles,
@@ -169,6 +172,22 @@ def simulate_factor_panel(
         structural specific risk model of ``FactorRiskModel`` reads when a
         stock has too short a history of its own. Default 0: a stock's
         specific volatility depends on its size and on chance only.
+    n_macro, macro_vol, macro_market_corr : int, float, float
+        Number of macroeconomic series that move the stocks, the standard
+        deviation across stocks of the daily return one standard deviation
+        of a series brings, and the correlation of every series with the
+        market factor. Each stock has a fixed loading on each series, with
+        a mean of zero across stocks, and the panel has no column that
+        tells it: the series are in ``truth["macro_shocks"]`` (dates x
+        series, unit variance), the loadings in ``truth["macro_loadings"]``
+        (assets x series), and only the part of a series that is independent
+        of the market moves the stocks. A regression of a stock's return on
+        a series and the market
+        (:func:`~factorlab.risk.characteristics.macro_sensitivities`)
+        therefore estimates ``loading / sqrt(1 - macro_market_corr ** 2)``,
+        and one without the market mixes the stock's beta into it. The
+        common movement is one a model with the panel's industries and
+        styles cannot see. Default 0: no such series.
 
     Returns
     -------
@@ -189,7 +208,8 @@ def simulate_factor_panel(
         before), ``exposures`` (array dates x assets x
         factors; row ``t`` drives the returns of ``t + 1``), ``industry``,
         ``subindustry``, ``country`` (label per asset, ``None`` when absent),
-        ``subindustry_parent`` (industry of each finer industry) and ``ic``.
+        ``subindustry_parent`` (industry of each finer industry), ``ic``, and
+        ``macro_shocks`` and ``macro_loadings`` (``None`` without ``n_macro``).
 
     Notes
     -----
@@ -214,7 +234,9 @@ def simulate_factor_panel(
     capitalizations neither is anything that depends on them. The same holds
     for ``factor_autocorr``, ``specific_autocorr`` and ``specific_vol_style``.
     ``style_structure`` draws from a stream of its own, which leaves the
-    shocks as they are and changes the characteristics.
+    shocks as they are and changes the characteristics. The macroeconomic
+    series draw from a stream of their own too: they add a term to the
+    returns and leave every other shock as it is.
     """
     T, N, J, Ks = int(n_dates), int(n_assets), int(n_industries), int(n_styles)
     S, C = int(n_subindustries), int(n_countries)
@@ -235,6 +257,11 @@ def simulate_factor_panel(
     f_ar, s_ar = float(factor_autocorr), float(specific_autocorr)
     if not (-1.0 < f_ar < 1.0 and -1.0 < s_ar < 1.0):
         raise ValueError("factor_autocorr and specific_autocorr must be between -1 and 1.")
+    M, macro_corr = int(n_macro), float(macro_market_corr)
+    if M < 0 or float(macro_vol) < 0.0:
+        raise ValueError("n_macro and macro_vol must be >= 0.")
+    if not -1.0 < macro_corr < 1.0:
+        raise ValueError("macro_market_corr must be between -1 and 1.")
     structure, vol_slope = float(style_structure), float(specific_vol_style)
     if not 0.0 <= structure < 1.0:
         raise ValueError("style_structure must be in [0, 1).")
@@ -311,6 +338,19 @@ def simulate_factor_panel(
         full_cov[np.arange(X0, X0 + S + C), np.arange(X0, X0 + S + C)] = extra_vols ** 2
         factor_cov = full_cov
 
+    macro_names = [f"macro{m}" for m in range(M)]
+    macro_move = np.zeros((T, N))
+    macro_series = np.zeros((T, 0))
+    macro_load = np.zeros((N, 0))
+    if M:
+        # a stream of its own: the series add a term to the returns and leave every other shock as it is
+        macro_rng = np.random.default_rng([int(seed), 3])
+        own_part = macro_rng.normal(size=(T, M))
+        macro_load = macro_rng.normal(size=(N, M))
+        macro_load = float(macro_vol) * (macro_load - macro_load.mean(axis=0)) / macro_load.std(axis=0)
+        macro_series = macro_corr * shocks[:, [0]] + np.sqrt(1.0 - macro_corr ** 2) * own_part
+        macro_move = (own_part @ macro_load.T) * scale[:, None]
+
     if t_dof is not None:
         if not float(t_dof) > 2.0:
             raise ValueError("t_dof must be > 2.")
@@ -360,6 +400,8 @@ def simulate_factor_panel(
                 eps[t] *= tilt
                 spec_path[t] *= tilt
             ret[t] = B[t - 1] @ f[t] + eps[t]
+            if M:
+                ret[t] += macro_move[t]
             cap[t] = cap[t - 1] * (1.0 + ret[t])
         B[t, :, 0] = 1.0
         B[t, :, 1:1 + J] = dummies
@@ -422,5 +464,7 @@ def simulate_factor_panel(
         "country": pd.Series(np.asarray(cty_names, dtype=object)[cty], index=assets, name="country") if C else None,
         "subindustry_parent": pd.Series(np.asarray(ind_names, dtype=object)[sub_parent], index=sub_names, name="industry") if S else None,
         "ic": float(ic),
+        "macro_shocks": pd.DataFrame(macro_series, index=dates, columns=macro_names) if M else None,
+        "macro_loadings": pd.DataFrame(macro_load, index=assets, columns=macro_names) if M else None,
     }
     return panel, truth

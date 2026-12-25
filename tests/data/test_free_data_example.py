@@ -50,7 +50,7 @@ def test_example_builds_an_audited_panel(monkeypatch, capsys):
         "2020-08-12",
         universe=universe,
         edgar=EdgarClient(http=make_http(edgar_routes())),
-        fred=FredClient(http=make_http({fred_url: fred_csv.encode()})),
+        fred=FredClient(http=make_http({fred_url: fred_csv.encode()}), api_key=""),
         french=KenFrenchLibrary(http=make_http(routes)),
     )
     panel, report = result["panel"], result["report"]
@@ -69,7 +69,7 @@ def test_example_builds_an_audited_panel(monkeypatch, capsys):
     subset = _load_example().build_panel(
         "2020-01-02", "2020-08-12", universe=universe, max_names=3,
         edgar=EdgarClient(http=make_http(edgar_routes())),
-        fred=FredClient(http=make_http({fred_url: fred_csv.encode()})),
+        fred=FredClient(http=make_http({fred_url: fred_csv.encode()}), api_key=""),
         french=KenFrenchLibrary(http=make_http(routes)),
     )
     assert set(subset["universe"].ids) == {"OLDCO", "GHOST", "ACME"}                # departed names are kept first
