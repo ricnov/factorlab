@@ -105,7 +105,10 @@ def test_regime_adjustment_measures_one_bar(trend_models, bounce_models):
     correlation of the average factor or stock, and scale the correction away.
     """
     for plain, lagged in (trend_models, bounce_models):
-        pd.testing.assert_frame_equal(lagged.regime_multiplier_, plain.regime_multiplier_, check_exact=False, rtol=1e-9)
+        # "factor" and "specific" are the regime adjustment; "market" is the market factor's own forecast over its
+        # variance of one bar, which lags on the factors do move
+        regime = ["factor", "specific"]
+        pd.testing.assert_frame_equal(lagged.regime_multiplier_[regime], plain.regime_multiplier_[regime], check_exact=False, rtol=1e-9)
         after = plain.regime_multiplier_.iloc[FIRST:]
         assert after["factor"].mean() == pytest.approx(1.0, abs=0.08)
         assert after["specific"].mean() == pytest.approx(1.0, abs=0.05)
@@ -155,13 +158,16 @@ def test_lags_make_the_forecast_of_a_longer_horizon_right(bouncing, bounce_model
 # ---------------------------------------------------------------------------------------------------
 # Separate lags for volatilities and correlations
 # ---------------------------------------------------------------------------------------------------
-def test_correlation_lags_are_set_apart_from_volatility_lags(trending, trend_models):
+def test_correlation_lags_are_set_apart_from_volatility_lags(trending):
+    # The identities are those of the covariance before it is scaled to the market factor's own forecast: the
+    # scaling keeps every factor's sensitivity to the market factor, and so moves volatilities with correlations.
+    own = dict(market_vol=None, specific_nw_lags=0)
     panel = trending[0]
-    plain = trend_models[0]
+    plain = _fit(panel, **own)
     date = plain.dates_[-1]
-    both = _fit(panel, nw_lags=3, specific_nw_lags=0)
-    vol_only = _fit(panel, nw_lags=3, corr_nw_lags=0, specific_nw_lags=0)
-    corr_only = _fit(panel, nw_lags=0, corr_nw_lags=3)
+    both = _fit(panel, nw_lags=3, **own)
+    vol_only = _fit(panel, nw_lags=3, corr_nw_lags=0, **own)
+    corr_only = _fit(panel, nw_lags=0, corr_nw_lags=3, **own)
     variances = lambda model: np.diag(model.factor_covariance(date).to_numpy())
     # lags on the volatilities alone: the correlations of the model without lags, and the volatilities of the model with both
     assert np.allclose(_correlations(vol_only, date), _correlations(plain, date), atol=1e-12)

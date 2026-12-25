@@ -465,7 +465,8 @@ def test_the_daily_run_on_a_day_milan_is_closed(example, tmp_path):
     assert fitted["structure"]["groups"]["country"]["names"] == {"Other countries": 10, "Germany": 6}
     table = fitted["risk_decomposition"]
     assert table.loc["Equal-weighted universe", "n_names"] == 16                         # the closed stocks stay in the universe
-    assert friday.risk["volatility"] == pytest.approx(float(table.loc["Long-short on composite_alpha", "predicted_vol"]))
+    # the report keeps six decimals
+    assert friday.risk["volatility"] == pytest.approx(float(table.loc["Long-short on composite_alpha", "predicted_vol"]), abs=1e-6)
 
     monday = run("2025-08-18")
     third = monday["stage11_signal_monitor"]["report"]

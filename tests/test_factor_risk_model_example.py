@@ -42,7 +42,8 @@ def run(example):
 
 def test_scorecard_covers_every_model_and_period(example, run):
     card = run["scorecard"]
-    assert list(card.index) == ["factor model", f"factor model, {example.FAST}", "sample", "Ledoit-Wolf", "QIS shrinkage"]
+    assert list(card.index) == ["factor model", f"factor model, {example.FAST}", example.OWN_MARKET,
+                                "sample", "Ledoit-Wolf", "QIS shrinkage"]
     assert list(card.columns.get_level_values(1).unique()) == list(example.PERIODS)
     assert np.isfinite(card.to_numpy(dtype=float)).all()
     assert np.isfinite(card.attrs["precision"].to_numpy(dtype=float)).all()
@@ -64,6 +65,15 @@ def test_factor_model_wins_the_tests_an_optimizer_depends_on(run):
     long_short = card["random L/S"]
     assert (long_short["shock"] > long_short["calm"]).all()
     assert (long_short["shock"] > long_short["after"]).all()
+
+
+def test_market_forecast_waits_for_a_year_of_returns(example, run):
+    # 180 days hold no GARCH estimate of the market factor (252 returns are needed), so the default model is
+    # the one with its own market variance here; the full-size run of the example is where the two differ
+    card, precision = run["scorecard"], run["scorecard"].attrs["precision"]
+    assert np.array_equal(card.loc["factor model"].to_numpy(dtype=float), card.loc[example.OWN_MARKET].to_numpy(dtype=float))
+    assert np.array_equal(precision.loc["factor model"].to_numpy(dtype=float),
+                          precision.loc[example.OWN_MARKET].to_numpy(dtype=float))
 
 
 def test_faster_regime_adjustment_reacts_sooner_to_the_shock(example, run):
