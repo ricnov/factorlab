@@ -186,11 +186,39 @@ def test_available_from_month_end_plus_business_days():
         jkp_available_from(["2024-01-31"], "monthly", -1)
 
 
+def test_months_become_public_with_their_release_not_at_month_end(jkp):
+    # One release rebuilds the whole history. The one on record came out on 16 April 2026 and ends in
+    # December 2025; a year without a recorded release is public from 30 April of the next year.
+    months = pd.to_datetime(["2019-12-31", "2020-01-31", "2024-12-31", "2025-01-31", "2025-12-31", "2026-01-31"])
+    expected = ["2020-04-30", "2021-04-30", "2025-04-30", "2026-04-16", "2026-04-16", "2027-04-30"]
+    assert list(jkp_available_from(months)) == [pd.Timestamp(d) for d in expected]
+    assert list(jkp_available_from(pd.to_datetime(["2025-12-30", "2026-01-02"]), "daily")) == [
+        pd.Timestamp("2026-04-16"), pd.Timestamp("2027-04-30")]
+    # a file built before the schedule proves that what it holds was public by then; a recorded release stays
+    capped = jkp_available_from(months, file_date="2027-03-10 12:00")
+    assert list(capped) == [pd.Timestamp(d) for d in expected[:5]] + [pd.Timestamp("2027-03-10")]
+
+    # the readers use the releases by default: the months of 2024 are not public until 30 April 2025
+    assert jkp.theme_returns("usa", as_of="2025-04-29").empty
+    released = jkp.theme_returns("usa", as_of="2025-04-30")
+    assert released.index[-1] == pd.Timestamp("2024-06-30") and released.attrs["publication_lag_bdays"] is None
+
+    themes = _themes()
+    # the newest public month is eleven months old in May 2025: momentum is off unless the guard is lifted
+    assert jkp_factor_momentum_prior(themes, "2025-05-15", lookback_months=3, min_months=2).isna().all()
+    live = jkp_factor_momentum_prior(themes, "2025-05-15", lookback_months=3, min_months=2, max_stale_months=None)
+    assert live.attrs["window_end"] == pd.Timestamp("2024-06-30") and live["momentum"] == 1.0
+    # and before the release it sees nothing, whatever the months of 2024 hold
+    assert jkp_factor_momentum_prior(themes, "2025-04-15", min_months=1, max_stale_months=None).isna().all()
+    assert jkp_long_run_premia(themes, as_of="2025-04-15", min_months=2)["n_months"].eq(0).all()
+    assert jkp_long_run_premia(themes, as_of="2025-05-15", min_months=2).loc["momentum", "n_months"] == 6
+
+
 def test_as_of_excludes_months_not_yet_published(jkp):
-    # March 2024 ends on a Sunday: published Monday April 1 with a 1-business-day lag.
-    on_month_end = jkp.theme_returns("usa", as_of="2024-03-31")
+    # With a lag given in business days. March 2024 ends on a Sunday: published Monday April 1 with one day.
+    on_month_end = jkp.theme_returns("usa", as_of="2024-03-31", publication_lag_bdays=1)
     assert on_month_end.index[-1] == pd.Timestamp("2024-02-29")
-    next_bday = jkp.theme_returns("usa", as_of="2024-04-01")
+    next_bday = jkp.theme_returns("usa", as_of="2024-04-01", publication_lag_bdays=1)
     assert next_bday.index[-1] == pd.Timestamp("2024-03-31")
     lagged = jkp.theme_returns("usa", as_of="2024-04-01", publication_lag_bdays=5)
     assert lagged.index[-1] == pd.Timestamp("2024-02-29")
@@ -207,38 +235,41 @@ def _themes() -> pd.DataFrame:
 def test_factor_momentum_sign_uses_only_published_months():
     themes = _themes()
     # As of 2024-05-15: Jan-Apr published (May not finished). Lookback 3 -> Feb, Mar, Apr.
-    prior = jkp_factor_momentum_prior(themes, "2024-05-15", lookback_months=3, min_months=2)
+    prior = jkp_factor_momentum_prior(themes, "2024-05-15", lookback_months=3, min_months=2, publication_lag_bdays=1)
     assert prior.attrs["window_start"] == pd.Timestamp("2024-02-29")
     assert prior.attrs["window_end"] == pd.Timestamp("2024-04-30")
     assert prior["momentum"] == 1.0                     # 0.02 - 0.01 + 0.03 > 0
     assert prior["value"] == -1.0                       # -0.01 + 0 - 0.03 < 0
     assert prior["low_risk"] == 1.0                     # NaN skipped: 2 months >= min_months
-    strict = jkp_factor_momentum_prior(themes, "2024-05-15", lookback_months=3, min_months=3)
+    strict = jkp_factor_momentum_prior(themes, "2024-05-15", lookback_months=3, min_months=3, publication_lag_bdays=1)
     assert np.isnan(strict["low_risk"]) and strict["momentum"] == 1.0
     # Changing an unpublished month leaves the signal unchanged (causality).
     bumped = themes.copy()
     bumped.loc["2024-05-31":, :] = -0.5
-    pd.testing.assert_series_equal(prior, jkp_factor_momentum_prior(bumped, "2024-05-15", 3, 2))
+    pd.testing.assert_series_equal(prior, jkp_factor_momentum_prior(bumped, "2024-05-15", 3, 2, publication_lag_bdays=1))
 
 
 def test_factor_momentum_vol_scaled_and_mean_arithmetic():
     themes = _themes()
     window = themes.loc["2024-01-31":"2024-06-30", "momentum"]
-    vs = jkp_factor_momentum_prior(themes, "2024-07-02", lookback_months=12, min_months=6, method="vol_scaled")
+    vs = jkp_factor_momentum_prior(themes, "2024-07-02", lookback_months=12, min_months=6, method="vol_scaled",
+                                   publication_lag_bdays=1)
     assert vs["momentum"] == pytest.approx(window.mean() / window.std(ddof=1))
     assert np.isnan(vs["low_risk"])                     # only 5 non-missing months
-    mean = jkp_factor_momentum_prior(themes, "2024-07-02", lookback_months=12, min_months=5, method="mean")
+    mean = jkp_factor_momentum_prior(themes, "2024-07-02", lookback_months=12, min_months=5, method="mean",
+                                     publication_lag_bdays=1)
     assert mean["low_risk"] == pytest.approx(np.mean([0.005, 0.004, 0.006, 0.002, 0.003]))
-    empty = jkp_factor_momentum_prior(themes, "2024-01-15")
+    empty = jkp_factor_momentum_prior(themes, "2024-01-15", publication_lag_bdays=1)
     assert empty.isna().all()
-    stale = jkp_factor_momentum_prior(themes, "2025-06-30", min_months=1, max_stale_months=3)
+    stale = jkp_factor_momentum_prior(themes, "2025-06-30", min_months=1, max_stale_months=3, publication_lag_bdays=1)
     assert stale.isna().all()
 
 
 def test_factor_momentum_aggregates_daily_returns_to_complete_months():
     days = pd.bdate_range("2024-01-01", "2024-03-15")
     daily = pd.DataFrame({"momentum": 0.001}, index=days)
-    prior = jkp_factor_momentum_prior(daily, "2024-03-15", lookback_months=12, min_months=1, method="mean")
+    prior = jkp_factor_momentum_prior(daily, "2024-03-15", lookback_months=12, min_months=1, method="mean",
+                                      publication_lag_bdays=1)
     assert prior.attrs["window_end"] == pd.Timestamp("2024-02-29")   # March is not finished
     feb = (1.001 ** len(days[(days.month == 2)])) - 1
     jan = (1.001 ** len(days[(days.month == 1)])) - 1
@@ -283,9 +314,12 @@ def test_long_run_premia_empirical_bayes_shrinkage():
 def test_long_run_premia_respects_as_of():
     idx = pd.date_range("2010-01-31", periods=60, freq="ME")
     themes = pd.DataFrame({"x": np.linspace(-0.01, 0.02, 60), "y": 0.001 + np.sin(np.arange(60)) / 100}, index=idx)
-    early = jkp_long_run_premia(themes, as_of="2013-01-01", min_months=12)
+    early = jkp_long_run_premia(themes, as_of="2013-01-01", min_months=12, publication_lag_bdays=1)
     assert early.loc["x", "n_months"] == 36           # Jan 2010 .. Dec 2012
     assert early.attrs["window_end"] == pd.Timestamp("2012-12-31")
+    by_release = jkp_long_run_premia(themes, as_of="2013-01-01", min_months=12)
+    assert by_release.loc["x", "n_months"] == 24      # 2012 comes out in April 2013
+    assert by_release.attrs["window_end"] == pd.Timestamp("2011-12-31")
 
 
 def test_long_run_premia_shrinks_toward_a_target_region():

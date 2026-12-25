@@ -3,7 +3,7 @@
 This guide covers three things added in December 2026:
 
 1. `factorlab.factors.library.equity`: 132 equity factors with their direction and holding period fixed in a catalogue (8 textbook styles, 88 published SOTA factors, and 36 novel FactorLab factors).
-2. `factorlab.research.factor_zoo` and `factorlab.research.factor_combination`: a test that says which factors survive trading costs and the fact that many were tried, and six ways to combine factors without looking ahead (including `cost_aware_sdf_combination` and `nonlinear_rff_sdf_combination`).
+2. `factorlab.research.factor_zoo` and `factorlab.research.factor_combination`: a test that says which factors survive trading costs and the fact that many were tried, and six ways to combine factors without looking ahead (including `cost_aware_ridge_combination` and `random_feature_ridge_combination`).
 3. What the test says on the S&P 500 from 2016 to 2026 (`examples/equity_factor_zoo_real_prices.py`).
 
 The short version of the empirical benchmark recorded on 14 December 2026 (on the initial 59-factor + 6-combination vintage): **none of the 65 candidates held** after costs and a correction for the number of trials, while one published factor, research spending over market value (`rd_to_market`), was significant when looked at alone. The test was run again on 23 December 2026 with the 132 factors and 8 combinations of this release: **none of the 140 candidates held**, and `rd_to_market` and one factor added since, `overnight_intraday_vol_ratio`, were significant when looked at alone. The details and the limits of that statement are in the last section.
@@ -66,7 +66,7 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `idiosyncratic_skewness` | risk | published | -1 | 63 | Boyer, Mitton and Vorkink (2010); Bali, Engle and Murray (2016) |
 | `price_delay` | risk | published | +1 | 63 | Hou and Moskowitz (2005) |
 | `high_low_spread` | volume | published | +1 | 63 | Corwin and Schultz (2012) |
-| `trend_factor` | momentum | published | +1 | 21 | Han, Zhou and Zhu (2016) |
+| `trend_factor` | momentum | published | +1 | 21 | after Han, Zhou and Zhu (2016): a regression on every bar, not one a month |
 | `volatility_of_volatility` | risk | published | -1 | 63 | Baltussen, van Bekkum and van der Grient (2018) |
 | `long_term_reversal` | reversal | published | -1 | 63 | De Bondt and Thaler (1985) |
 | `gross_profitability` | profitability | published | +1 | 63 | Novy-Marx (2013) |
@@ -108,17 +108,17 @@ The catalogue fixes two things **before** any test: the direction (`sign`, from 
 | `big_firm_industry_lead` | peers | published | +1 | 5 | Hou (2007, *RFS*) |
 | `recency_of_52_week_high` | momentum | published | +1 | 21 | Bhootra and Hur (2013, *JBF*) |
 | `day_night_beta_spread` | risk | published | +1 | 63 | Hendershott, Livdan and Rosch (2020, *JFE*) |
-| `tail_risk_beta` | risk | published | +1 | 63 | Kelly and Jiang (2014, *RFS*) |
+| `tail_risk_beta` | risk | published | +1 | 63 | after Kelly and Jiang (2014, *RFS*): one year of daily bars, not ten years of months |
 | `abdi_ranaldo_spread` | volume | published | +1 | 63 | Abdi and Ranaldo (2017, *RFS*) |
-| `mohanram_g_score` | quality | published | +1 | 63 | Mohanram (2005, *RAST*) |
+| `mohanram_g_score` | quality | published | +1 | 63 | after Mohanram (2005, *RAST*): variability over two years, SG&A for advertising |
 | `expected_investment_growth` | investment | published | +1 | 63 | Hou, Mo, Xue and Zhang (2021, *Review of Finance*) |
-| `chs_distress_risk` | risk | published | -1 | 21 | Campbell, Hilscher and Szilagyi (2008, *JF*) |
+| `chs_distress_risk` | risk | published | -1 | 21 | after Campbell, Hilscher and Szilagyi (2008, *JF*): trailing-year profit, six of the eight variables |
 | `equity_duration` | value | published | -1 | 63 | Dechow, Sloan and Soliman (2004, *RAST*); Gormsen and Lazarus (2023, *JF*) |
 | `composite_debt_issuance` | issuance | published | -1 | 63 | Spiess and Affleck-Graves (1999); Lyandres, Sun and Zhang (2008, *RFS*) |
 | `working_capital_accruals` | accruals | published | -1 | 63 | Sloan (1996, *TAR*); Richardson, Sloan, Soliman and Tuna (2005, *JAE*) |
 | `overnight_intraday_vol_ratio` | risk | published | +1 | 63 | Bogousslavsky (2021, *JFE*); Hendershott, Livdan and Rosch (2020, *JFE*) |
 | `abnormal_intraday_persistence` | momentum | published | +1 | 21 | Lou, Polk and Skouras (2019, *JFE*) |
-| `downside_tail_corr` | risk | published | +1 | 63 | Ang and Chen (2002, *JFE*); Hong, Tu and Zhou (2007, *RFS*) |
+| `downside_tail_corr` | risk | published | +1 | 63 | after Ang and Chen (2002, *JFE*); Hong, Tu and Zhou (2007, *RFS*): excess over the full-sample correlation, not over the normal value |
 | `inventory_productivity` | profitability | published | +1 | 63 | Alan, Gao and Gaur (2014, *Management Science*) |
 | `gross_margin_growth` | profitability | published | +1 | 63 | Abarbanell and Bushee (1997, *JAR*); Piotroski (2000, *JAR*) |
 | `retained_earnings_to_market` | value | published | +1 | 63 | Ball, Gerakos, Linnainmaa and Nikolaev (2020, *JFE*) |
@@ -260,23 +260,23 @@ What it does, for every column of `factors`:
 | `equal_weight_composite` | average of the factors' ranks, each in its expected direction | nothing |
 | `factor_momentum_composite` | each factor signed by its own long-short return over the past year (Ehsani and Linnainmaa 2022) | the signs, from past returns |
 | `walk_forward_combination` | ridge regression of the future return rank on the factor ranks, or any scikit-learn regressor, refitted through time | the model, on days whose outcome was fully known before the refit |
-| `cost_aware_sdf_combination` | closed-form trade-canceling, PC-shrunk cross-sectional characteristic SDF solving `(G_t + lambda_t I + tau_tc Omega_{Delta Z, t}) beta_t = (1 - a_p - a_m) m_t + a_p G_t (b_+ s) + a_m G_t beta_{pc, t}` across all `T x N` stock-days (Kozak, Nagel and Santosh 2020; DeMiguel et al. 2020; Ehsani and Linnainmaa 2022) | Gram `G_t`, lagged-cost trade-cancellation matrix `Omega_{Delta Z, t}`, Empirical-Bayes prior `b_+`, and top-PC momentum `beta_{pc, t}` via `O(1)` prefix sums |
-| `nonlinear_rff_sdf_combination` | cost-aware nonlinear Random Fourier Feature characteristic-managed SDF solving `(G_t + lambda_t I + kappa_c Omega_{Delta Phi, t}) w_t = m_t` across multi-scale `(cos, sin)` nonlinear factor interactions (Didisheim, Ke, Kelly and Malamud 2024; Jensen, Kelly, Malamud and Pedersen 2024, *RFS*) | nonlinear RFF Gram `G_t` and lagged-cost RFF churn penalty `Omega_{Delta Phi, t}` via `O(1)` prefix sums |
+| `cost_aware_ridge_combination` | pooled ridge regression of the future return rank on the factor ranks with three additions: a penalty on the change of the scores weighted by the trading cost, shrinkage towards the published signs, and a tilt towards the principal components of the factors that did well. It solves `(G_t + lambda_t I + tau_tc Omega_{Delta Z, t}) beta_t = (1 - a_p - a_m) m_t + a_p G_t (b_+ s) + a_m G_t beta_{pc, t}` across all `T x N` stock-days. It was called `cost_aware_sdf_combination` (that name still works), but it regresses ranks: a factor with seven times the volatility gets a relative weight of about 0.7, where the stochastic discount factor of Kozak, Nagel and Santosh (2020) gives 0.025 | Gram `G_t`, the trade matrix `Omega_{Delta Z, t}`, the prior `b_+` and the principal-component momentum `beta_{pc, t}`, from running sums |
+| `random_feature_ridge_combination` | the same regression on random Fourier features (`cos`, `sin`) of the factor ranks, after Didisheim, Ke, Kelly and Malamud (2024). It was called `nonlinear_rff_sdf_combination` (that name still works). One draw of features is noisy (scores of two seeds are 0.61 to 0.75 rank-correlated at 132 factors); `n_draws` averages several. With 132 factors the score is 0.975 rank-correlated with its linear part | the Gram matrix of the features and their trade matrix, from running sums |
 | `principal_portfolios` | Kelly, Malamud and Pedersen (2023): the whole matrix of which signal predicts which asset, traded through its singular vectors | the prediction matrix, on a rolling window of the past |
 
 ```python
 from sklearn.ensemble import HistGradientBoostingRegressor
-from factorlab.research import (cost_aware_sdf_combination, nonlinear_rff_sdf_combination,
-                                principal_portfolios, walk_forward_combination)
+from factorlab.research import (cost_aware_ridge_combination, principal_portfolios,
+                                random_feature_ridge_combination, walk_forward_combination)
 
 ridge, weights = walk_forward_combination(factors, panel["ret"], horizon=21, universe=panel["in_universe"],
                                           min_train=504, refit_every=21, return_weights=True)
-cost_sdf, sdf_w = cost_aware_sdf_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
-                                             signs=signs, universe=panel["in_universe"],
-                                             min_train=504, refit_every=21, lag=1, return_weights=True)
-rff_sdf, rff_w = nonlinear_rff_sdf_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
-                                               n_rff=64, universe=panel["in_universe"],
-                                               min_train=504, refit_every=21, lag=1, return_weights=True)
+cost_ridge, cost_w = cost_aware_ridge_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
+                                                  signs=signs, universe=panel["in_universe"],
+                                                  min_train=504, refit_every=21, lag=1, return_weights=True)
+rff_ridge = random_feature_ridge_combination(factors, panel["ret"], horizon=21, cost_bps=one_way_bps,
+                                             n_rff=64, n_draws=5, universe=panel["in_universe"],
+                                             min_train=504, refit_every=21, lag=1)
 trees = walk_forward_combination(factors, panel["ret"], horizon=21, refit_every=252, train_step=5,
                                  estimator=HistGradientBoostingRegressor(max_iter=200, max_depth=3, learning_rate=0.05))
 positions = principal_portfolios(industry_momentum, industry_returns, horizon=21, window=756)   # dates x industries

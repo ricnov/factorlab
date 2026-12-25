@@ -64,6 +64,7 @@ def _make_openap_parquet_bytes(n_months: int = 48) -> bytes:
             "GP": 0.65 + 0.12 * np.cos(idx / 3.5),
         }
     )
+    pytest.importorskip("pyarrow", reason='the OpenAP files are Parquet: pip install "factorlab[openap]"')
     buf = io.BytesIO()
     df.to_parquet(buf, index=False)
     return buf.getvalue()
@@ -143,6 +144,35 @@ def test_openap_theme_returns_and_empirical_bayes_priors(openap_client: OpenAsse
     dt_indexed = pd.DataFrame({"BM": [0.5, -0.2]}, index=pd.to_datetime(["2025-01-31", "2025-02-28"]))
     parsed_idx = parse_openap_ls_wide(dt_indexed, in_percent=True)
     assert list(parsed_idx["BM"]) == pytest.approx([0.005, -0.002])
+
+
+def test_openap_months_become_public_with_their_release_not_at_month_end(openap_client: OpenAssetPricingClient):
+    # The data comes out once a year. A month counted as known one business day after it ended, so a prior
+    # "as of" a date read up to 20 months that nobody had.
+    months = pd.to_datetime(["2020-12-31", "2021-01-31", "2021-12-31", "2022-01-31", "2025-12-31", "2026-01-31"])
+    expected = ["2021-04-30", "2022-03-31", "2022-03-31", "2023-08-31", "2026-10-31", "2027-10-31"]
+    assert list(openap_available_from(months)) == [pd.Timestamp(d) for d in expected]
+    # a number of business days is still the caller's own assumption
+    assert list(openap_available_from(months[:2], publication_lag_bdays=1)) == [pd.Timestamp("2021-01-01"), pd.Timestamp("2021-02-01")]
+
+    # the readers use the releases by default: in July 2025 the newest public month was December 2023
+    assert openap_client.long_short_returns(as_of="2025-07-15").index[-1] == pd.Timestamp("2023-12-31")
+    assert openap_client.long_short_returns(as_of="2025-10-31").index[-1] == pd.Timestamp("2024-12-31")
+    assert openap_client.long_short_returns(as_of="2026-12-22").index[-1] == pd.Timestamp("2025-12-31")
+
+    # a prior as of September 2026 does not move when the months of 2025, not yet released then, are changed
+    themes = openap_client.theme_returns()
+    changed = themes.copy()
+    changed.loc[changed.index >= "2025-01-01"] *= -5.0
+    pd.testing.assert_frame_equal(openap_long_run_premia(themes, as_of="2026-09-15", min_months=24),
+                                  openap_long_run_premia(changed, as_of="2026-09-15", min_months=24))
+    pd.testing.assert_series_equal(openap_factor_momentum_prior(themes, as_of="2026-09-15", max_stale_months=None),
+                                   openap_factor_momentum_prior(changed, as_of="2026-09-15", max_stale_months=None))
+
+    # momentum older than six months is switched off by default: after the release of October 2026 the
+    # newest month is eleven months old
+    assert openap_factor_momentum_prior(themes, as_of="2026-11-16").isna().all()
+    assert openap_factor_momentum_prior(themes, as_of="2026-11-16", max_stale_months=12).notna().all()
 
 
 # ---------------------------------------------------------------------------
@@ -332,6 +362,179 @@ def test_finnhub_pit_panel_enforces_strict_publication_lags_and_calendar_month_w
     assert parse_finnhub_earnings([]).empty
     assert parse_finnhub_recommendations([]).empty
     assert parse_finnhub_insider_sentiment({"data": []}).empty
+
+
+def _rec(period, strong_buy, buy, hold):
+    return {"period": period, "strongBuy": strong_buy, "buy": buy, "hold": hold, "sell": 0, "strongSell": 0}
+
+
+def _finnhub_on(day, tmp_path, routes):
+    client = FinnhubClient(api_key="k", cache_dir=tmp_path, http=make_http({u: json.dumps(v).encode() for u, v in routes.items()}))
+    client._today = lambda: pd.Timestamp(day)
+    return client
+
+
+def test_finnhub_archive_does_not_freeze_a_month_that_is_still_open(tmp_path):
+    # On 22 December the bucket of December holds three weeks of the month. The archive kept that first
+    # value for ever; a month that has closed must keep its first value, an open one must not.
+    url = f"{FINNHUB_API_URL}/stock/recommendation?symbol=AAPL"
+    first = _finnhub_on("2026-12-22", tmp_path, {url: [_rec("2026-11-01", 10, 10, 5), _rec("2026-12-01", 5, 5, 15)]})
+    seen_first = first.recommendation_trends("AAPL")
+    assert list(seen_first["strong_buy"]) == [10.0, 5.0]
+
+    # the panel does not use the open month, also when nothing replaces it later
+    sessions = pd.bdate_range("2026-11-02", "2027-01-29")
+    stale = _finnhub_on("2027-01-29", tmp_path / "copy", {url: [_rec("2026-11-01", 10, 10, 5), _rec("2026-12-01", 5, 5, 15)]})
+    stale._today = lambda: pd.Timestamp("2026-12-22")
+    stale.recommendation_trends("AAPL")
+    stale.http = make_http({url: b"[]"})
+    stale._today = lambda: pd.Timestamp("2027-01-29")
+    panel, _ = finnhub_pit_panel(stale, ["AAPL"], sessions)
+    consensus = panel.xs("AAPL", level="ticker")["finnhub_analyst_consensus"]
+    november = (2.0 * 10 + 10) / 25.0
+    assert consensus.loc["2026-12-03":].dropna().eq(november).all() and consensus.loc["2027-01-06"] == pytest.approx(november)
+
+    # the next run after the month end: December is replaced, November (closed when first seen) is not
+    second = _finnhub_on("2027-01-05", tmp_path, {url: [_rec("2026-11-01", 1, 1, 1), _rec("2026-12-01", 12, 8, 5)]})
+    seen_second = second.recommendation_trends("AAPL")
+    assert list(seen_second["strong_buy"]) == [10.0, 12.0]
+    assert seen_second.attrs["observed_dates"][pd.Timestamp("2026-12-01")] == "2027-01-05"
+    assert seen_second.attrs["observed_dates"][pd.Timestamp("2026-11-01")] == "2026-12-22"
+    # and from then on December keeps that value
+    third = _finnhub_on("2027-02-10", tmp_path, {url: [_rec("2026-12-01", 20, 0, 0)]})
+    assert list(third.recommendation_trends("AAPL")["strong_buy"]) == [10.0, 12.0]
+    panel, info = finnhub_pit_panel(third, ["AAPL"], sessions)
+    december = (2.0 * 12 + 8) / 25.0
+    assert panel.xs("AAPL", level="ticker")["finnhub_analyst_consensus"].loc["2027-01-06"] == pytest.approx(december)
+    # November was first seen three weeks after it could be used: today's version standing in for history
+    assert info["records_backfilled"]["recommendations"] == 1
+
+
+def test_finnhub_archive_is_replaced_in_one_step_and_an_unreadable_file_is_kept(tmp_path, monkeypatch):
+    import factorlab.data.sources.finnhub as finnhub_module
+
+    url = f"{FINNHUB_API_URL}/stock/earnings?symbol=MSFT"
+    row = {"period": "2024-06-30", "actual": 2.95, "estimate": 2.93, "surprise": 0.02, "surprisePercent": 0.6826, "quarter": 4, "year": 2024}
+    archive = tmp_path / "pit_archive" / "earnings" / "MSFT.csv"
+    client = _finnhub_on("2024-08-01", tmp_path, {url: [row]})
+    client.earnings_surprises("MSFT")
+    good = archive.read_bytes()
+    assert [p.name for p in archive.parent.iterdir()] == ["MSFT.csv"] and client.archive_issues == []
+
+    # a write that fails half way leaves the file as it was, and says so
+    def no_replace(src, dst):
+        raise OSError("disk full")
+    monkeypatch.setattr(finnhub_module.os, "replace", no_replace)
+    later = dict(row, period="2024-09-30", quarter=1, year=2025)
+    failing = _finnhub_on("2024-11-01", tmp_path, {url: [row, later]})
+    assert len(failing.earnings_surprises("MSFT")) == 2
+    assert archive.read_bytes() == good and [p.name for p in archive.parent.iterdir()] == ["MSFT.csv"]
+    assert failing.archive_issues and "could not be written" in failing.archive_issues[0]
+    monkeypatch.undo()
+
+    # a quarter first seen with its estimate only takes its reported figure when that arrives
+    ahead = dict(row, period="2024-12-31", actual=None, surprise=None, surprisePercent=None, quarter=2, year=2025)
+    _finnhub_on("2024-11-01", tmp_path, {url: [row, ahead]}).earnings_surprises("MSFT")
+    reported = dict(ahead, actual=3.23, surprise=0.30, surprisePercent=10.24)
+    filled = _finnhub_on("2025-01-30", tmp_path, {url: [dict(row, actual=9.99), reported]}).earnings_surprises("MSFT")
+    assert list(filled["actual"]) == [2.95, 3.23]          # and the quarter already reported keeps its first figure
+
+    # a file that cannot be read is set aside, not written over
+    archive.write_bytes(b"\x00\xff not a csv \x00")
+    recovering = _finnhub_on("2024-11-02", tmp_path, {url: [later]})
+    assert list(recovering.earnings_surprises("MSFT")["period"]) == [pd.Timestamp("2024-09-30")]
+    kept = archive.with_name("MSFT.csv.unreadable-20241102")
+    assert kept.read_bytes() == b"\x00\xff not a csv \x00"
+    assert "could not be read" in recovering.archive_issues[0]
+    assert pd.read_csv(archive)["period"].tolist() == ["2024-09-30"]
+
+
+def test_finnhub_quarters_off_the_calendar_meet_their_own_announcement(tmp_path):
+    # Finnhub labels a quarter with the end of the calendar quarter it ends in. The quarter this company
+    # closed on 25 October and reported on 18 November is labelled 31 December (figures of December 2026).
+    def quarter(period, actual, estimate):
+        return {"period": period, "actual": actual, "estimate": estimate, "surprise": actual - estimate,
+                "surprisePercent": (actual - estimate) / estimate * 100.0, "quarter": 1, "year": 2027}
+
+    rows = [quarter("2026-03-31", 1.62, 1.5634), quarter("2026-06-30", 1.87, 1.7922),
+            quarter("2026-09-30", 2.22, 2.1384), quarter("2026-12-31", 2.68, 2.5252)]
+    surprise = [(r["actual"] - r["estimate"]) / r["estimate"] * 100.0 for r in rows]
+    sessions = pd.bdate_range("2026-01-02", "2026-12-22")
+    routes = {
+        f"{FINNHUB_API_URL}/stock/earnings?symbol=NVDA": rows,
+        f"{FINNHUB_API_URL}/stock/earnings?symbol=CALQ": rows[:3],
+        f"{FINNHUB_API_URL}/stock/recommendation?symbol=NVDA": [], f"{FINNHUB_API_URL}/stock/recommendation?symbol=CALQ": [],
+        f"{FINNHUB_API_URL}/stock/insider-sentiment?symbol=NVDA&from=2024-11-28&to=2026-12-22": {"data": []},
+        f"{FINNHUB_API_URL}/stock/insider-sentiment?symbol=CALQ&from=2024-11-28&to=2026-12-22": {"data": []},
+    }
+    idx = pd.MultiIndex.from_product([sessions, ["NVDA", "CALQ"]], names=["date", "ticker"])
+    flags = pd.Series(0.0, index=idx)
+    for day in ("2026-02-25", "2026-05-27", "2026-08-26", "2026-11-18"):
+        flags.loc[(pd.Timestamp(day), "NVDA")] = 1.0
+    for day in ("2026-04-28", "2026-07-28", "2026-10-27"):       # a company on the calendar, four weeks after the quarter
+        flags.loc[(pd.Timestamp(day), "CALQ")] = 1.0
+
+    client = _finnhub_on("2026-12-22", tmp_path, routes)
+    panel, info = finnhub_pit_panel(client, ["NVDA", "CALQ"], sessions, earnings_announcements=flags)
+    assert info["earnings_period_shift"] == {"NVDA": 2}
+    nvda = panel.xs("NVDA", level="ticker")["finnhub_eps_surprise_pct"]
+    assert nvda.loc[:"2026-02-25"].isna().all()
+    for announced, value in zip(("2026-02-26", "2026-05-28", "2026-08-27", "2026-11-19"), surprise):
+        assert nvda.loc[announced] == pytest.approx(value)
+    # the figure of the quarter reported in November is not shown as the news of August
+    assert nvda.loc["2026-11-18"] == pytest.approx(surprise[2])
+    calq = panel.xs("CALQ", level="ticker")["finnhub_eps_surprise_pct"]
+    assert calq.loc["2026-04-28":"2026-04-28"].isna().all() and calq.loc["2026-04-29"] == pytest.approx(surprise[0])
+    assert calq.loc["2026-10-28"] == pytest.approx(surprise[2])
+
+    # with the quarter ends of the filings the same dates, also when the flags are missing: 90 days after the true end
+    ends = {"NVDA": ["2026-01-25", "2026-04-26", "2026-07-26", "2026-10-25"]}
+    by_filings, info2 = finnhub_pit_panel(client, ["NVDA"], sessions, earnings_announcements=flags, fiscal_period_ends=ends)
+    pd.testing.assert_series_equal(by_filings.xs("NVDA", level="ticker")["finnhub_eps_surprise_pct"], nvda)
+    assert info2["earnings_period_shift"] == {"NVDA": 2}
+    no_flags, _ = finnhub_pit_panel(client, ["NVDA"], sessions, fiscal_period_ends=ends)
+    late = no_flags.xs("NVDA", level="ticker")["finnhub_eps_surprise_pct"]
+    assert late.loc[:"2026-04-24"].isna().all() and late.loc["2026-04-27"] == pytest.approx(surprise[0])   # 25 Jan + 90 days
+
+    # a pre-announcement and the release within 30 days: the surprise waits for the release
+    flags.loc[(pd.Timestamp("2026-11-05"), "NVDA")] = 1.0
+    with_early, _ = finnhub_pit_panel(client, ["NVDA"], sessions, earnings_announcements=flags)
+    early = with_early.xs("NVDA", level="ticker")["finnhub_eps_surprise_pct"]
+    assert early.loc["2026-11-06":"2026-11-18"].eq(surprise[2]).all() and early.loc["2026-11-19"] == pytest.approx(surprise[3])
+
+
+def test_finnhub_first_seen_only_and_a_refused_key(tmp_path):
+    sessions = pd.bdate_range("2026-06-01", "2026-12-18")
+    ins_url = f"{FINNHUB_API_URL}/stock/insider-sentiment?symbol=AAPL&from=2025-04-27&to=2026-12-18"
+    routes = {
+        ins_url: {"data": [{"symbol": "AAPL", "year": 2026, "month": 6, "change": 100, "mspr": 20.0},
+                           {"symbol": "AAPL", "year": 2026, "month": 11, "change": -50, "mspr": -40.0}]},
+        f"{FINNHUB_API_URL}/stock/recommendation?symbol=AAPL": [],
+        f"{FINNHUB_API_URL}/stock/earnings?symbol=AAPL": [],
+    }
+    client = _finnhub_on("2026-12-18", tmp_path, routes)
+    panel, info = finnhub_pit_panel(client, ["AAPL"], sessions)
+    mspr = panel.xs("AAPL", level="ticker")["finnhub_insider_mspr"]
+    assert mspr.loc["2026-07-15"] == pytest.approx(20.0) and mspr.loc["2026-12-18"] == pytest.approx(-40.0)
+    assert info["records_backfilled"]["insider"] == 1        # June was first seen five months late, November within the week
+    strict, _ = finnhub_pit_panel(client, ["AAPL"], sessions, first_seen_only=True)
+    seen = strict.xs("AAPL", level="ticker")["finnhub_insider_mspr"]
+    assert seen.loc[:"2026-12-17"].isna().all() and seen.loc["2026-12-18"] == pytest.approx(-40.0)
+
+    # an invalid key is refused on the first call: one request, not three per stock
+    class Refusing:
+        def __init__(self):
+            self.n_requests = 0
+
+        def get_json(self, url, **kwargs):
+            self.n_requests += 1
+            error = DataSourceError("answered HTTP 401.")
+            error.status = 401
+            raise error
+
+    refused = FinnhubClient(api_key="wrong", cache_dir=False, http=Refusing())
+    _, info = finnhub_pit_panel(refused, ["AAPL", "MSFT", "NVDA"], sessions)
+    assert info["auth_failed"] and info["requests_spent"] == 1 and info["tickers_queried"] == 1
 
 
 # ---------------------------------------------------------------------------
