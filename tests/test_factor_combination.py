@@ -640,3 +640,33 @@ def test_sdf_combinations_built_one_date_at_a_time_give_the_frozen_values():
     assert float(rff.abs().sum()) == pytest.approx(FROZEN_SDF["rff_abs"], rel=1e-10)
     assert float(lin.dropna().iloc[-1]) == pytest.approx(FROZEN_SDF["lin_last"], rel=1e-9, abs=1e-12)
     assert float(rff.dropna().iloc[-1]) == pytest.approx(FROZEN_SDF["rff_last"], rel=1e-9, abs=1e-12)
+
+
+def test_composites_do_not_depend_on_the_block_size_of_the_average(monkeypatch):
+    # The average over the factors is taken a block of dates at a time (in one piece its temporary arrays were the
+    # memory peak of the factor zoo on the S&P 500). Any block size gives the same numbers, and they are the plain
+    # average of the oriented ranks present.
+    import factorlab.research.factor_combination as fc
+
+    rng = np.random.default_rng(3)
+    dates = pd.bdate_range("2018-01-01", periods=180)
+    assets = [f"A{i:02d}" for i in range(25)]
+    idx = pd.MultiIndex.from_product([dates, assets], names=["date", "ticker"])
+    factors = pd.DataFrame(rng.standard_normal((len(idx), 6)), index=idx, columns=list("abcdef"))
+    factors = factors.mask(rng.random(factors.shape) < 0.1)
+    factors.loc[idx.get_level_values(0) < dates[40], "d"] = np.nan                  # a factor that starts late
+    returns = pd.Series(0.02 * rng.standard_normal(len(idx)), index=idx)
+    universe = pd.Series(rng.random(len(idx)) > 0.05, index=idx)
+
+    def both():
+        return (equal_weight_composite(factors, universe=universe, min_factors=2),
+                factor_momentum_composite(factors, returns, universe=universe, lookback=60))
+
+    whole = both()
+    for cells in (1, 25 * 6 * 7, 25 * 6 * 180):                                      # one date, seven dates, all dates
+        monkeypatch.setattr(fc, "_BLEND_BLOCK_CELLS", cells)
+        for one, other in zip(whole, both()):
+            pd.testing.assert_series_equal(one, other, check_exact=True)
+    ranks = oriented_ranks(factors, universe=universe)
+    expected = ranks.mean(axis=1).where(ranks.notna().sum(axis=1) >= 2)
+    np.testing.assert_allclose(whole[0].to_numpy(), expected.to_numpy(), rtol=0, atol=1e-12, equal_nan=True)

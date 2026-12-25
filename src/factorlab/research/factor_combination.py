@@ -204,15 +204,29 @@ def rank_factor_returns(factors: pd.DataFrame, returns: pd.Series, signs: Option
     return pd.DataFrame(_rank_returns(cube, ret, lag), index=grid.dates, columns=factors.columns)
 
 
+_BLEND_BLOCK_CELLS = 8_000_000
+
+
 def _blend(cube: np.ndarray, weights: np.ndarray, min_factors: int) -> np.ndarray:
-    """Weighted average over the factors present, ``weights`` being ``factors`` or ``dates x factors``."""
-    finite = np.isfinite(cube)
-    w = np.broadcast_to(weights[:, None, :] if weights.ndim == 2 else weights[None, None, :], cube.shape)
-    used = np.where(finite, np.abs(w), 0.0).sum(axis=2)
-    total = np.where(finite, cube * w, 0.0).sum(axis=2)
-    enough = (finite & (w != 0.0)).sum(axis=2) >= min_factors
-    with np.errstate(invalid="ignore", divide="ignore"):
-        return np.where(enough & (used > 0.0), total / used, np.nan)
+    """
+    Weighted average over the factors present, ``weights`` being ``factors`` or ``dates x factors``.
+
+    The dates are worked through in blocks: in one piece the three temporary arrays of the size of the cube
+    took 8 GB on the S&P 500 with 132 factors, the peak of the whole factor zoo run.
+    """
+    n_dates = cube.shape[0]
+    out = np.full(cube.shape[:2], np.nan, dtype=float)
+    step = max(1, int(_BLEND_BLOCK_CELLS // max(int(cube.shape[1]) * int(cube.shape[2]), 1)))
+    for start in range(0, n_dates, step):
+        block = cube[start:start + step]
+        finite = np.isfinite(block)
+        w = np.broadcast_to(weights[start:start + step, None, :] if weights.ndim == 2 else weights[None, None, :], block.shape)
+        used = np.where(finite, np.abs(w), 0.0).sum(axis=2)
+        total = np.where(finite, block * w, 0.0).sum(axis=2)
+        enough = (finite & (w != 0.0)).sum(axis=2) >= min_factors
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out[start:start + step] = np.where(enough & (used > 0.0), total / used, np.nan)
+    return out
 
 
 def equal_weight_composite(factors: pd.DataFrame, signs: Optional[Mapping[str, int]] = None,
