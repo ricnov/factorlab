@@ -12,7 +12,12 @@ forecasts and its risk numbers hold up. This module keeps the missing memory in 
 * **the forecasts of each run**, so that their realised information coefficient can be read
   once the horizon has passed, next to the calibrated value the run assumed;
 * **the predicted volatility and tracking error of the holdings**, so that the realised returns
-  can be standardised into the bias statistic of the risk model (1 = well calibrated).
+  can be standardised into the bias statistic of the risk model (1 = well calibrated);
+* **the evidence each day adds**: what a portfolio long the stocks the stored forecasts favour and short
+  those they disfavour earned on that day alone, in units of its own volatility, and the day's return
+  of the account divided by the risk predicted for it. A record read every day needs tests that stay
+  valid under daily reading (``factorlab.research.anytime``); ``evidence_summary`` runs them on these
+  observations.
 
 Everything is a plain function on a ``dict`` (the ledger) and pandas inputs; nothing here
 downloads data or depends on a particular example script.
@@ -47,6 +52,8 @@ __all__ = [
     "record_run",
     "history_frame",
     "realised_forecast_ic",
+    "score_portfolio_weights",
+    "evidence_summary",
     "paper_scorecard",
 ]
 
@@ -60,6 +67,21 @@ MIN_DIVIDEND_YIELD = 0.0003
 MAX_HISTORY_ROWS = 2600
 MAX_FORECAST_RUNS = 520
 MAX_EVENTS = 400
+# Evidence is one short row per day and its tests need the record whole, so it is kept far longer than the rest
+MAX_EVIDENCE_ROWS = 13000
+# Score vectors of this many previous trading days are scored against each day's returns (the forecast horizon)
+IC_EVIDENCE_HORIZON = 21
+# A day's return of a score portfolio is divided by its own volatility over the previous EVIDENCE_VOL_WINDOW days
+# (at least EVIDENCE_VOL_MIN of them) and cut at +/- EVIDENCE_CLIP_SIGMAS of those, which bounds the observation.
+# Eight standard deviations are out of reach of an ordinary day, and the cut costs no power while the daily
+# Sharpe ratio is under 1 / EVIDENCE_CLIP_SIGMAS (an annual Sharpe ratio of 2).
+EVIDENCE_VOL_WINDOW = 63
+EVIDENCE_VOL_MIN = 20
+EVIDENCE_CLIP_SIGMAS = 8.0
+# Candidate means of the bounded observation for the confidence band: steps of 0.0005, which is 0.06 of an
+# annual Sharpe ratio
+EVIDENCE_BAND_GRID = tuple(float(v) for v in np.round(np.arange(-0.125, 0.125 + 1e-9, 0.0005), 4))
+EVIDENCE_ALPHA = 0.05
 
 
 def _ts(value: Any) -> pd.Timestamp:
@@ -129,7 +151,13 @@ def new_ledger(
         ],
         "forecasts": [],
         "events": [],
+        "evidence": _empty_evidence(),
     }
+
+
+def _empty_evidence() -> Dict[str, Any]:
+    """Daily observations for the anytime-valid tests: rows ``[date, ...]`` (see ``roll_forward``)."""
+    return {"ic_horizon": int(IC_EVIDENCE_HORIZON), "skill": [], "z_total": [], "z_active": []}
 
 
 def load_ledger(path: Any) -> Optional[Dict[str, Any]]:
@@ -307,6 +335,123 @@ def _fill_orders(
     return traded, costs, fills
 
 
+def score_portfolio_weights(scores: pd.Series, betas: Optional[pd.Series] = None) -> Optional[pd.Series]:
+    """
+    The portfolio a score vector stands for: one unit long and one unit short, each stock in proportion to
+    its score less the mean score. With ``betas`` (on any scale) the weights are also made orthogonal to
+    them, so the portfolio carries no market exposure. ``None`` when all scores are equal.
+    """
+    z = pd.to_numeric(scores, errors="coerce").dropna().astype(float)
+    if len(z) < 2:
+        return None
+    z = z - float(z.mean())
+    if betas is not None:
+        b = pd.to_numeric(pd.Series(betas, dtype=float).reindex(z.index), errors="coerce")
+        if int(b.notna().sum()) >= max(2, len(b) // 2):
+            b = b.fillna(float(b.mean())) - float(b.mean())
+            norm = float((b * b).sum())
+            if norm > 1e-12:
+                z = z - b * (float((z * b).sum()) / norm)
+    gross = float(z.abs().sum())
+    if not math.isfinite(gross) or gross <= 1e-12:
+        return None
+    return 2.0 * z / gross
+
+
+def _daily_skill_observation(
+    forecasts: Sequence[Mapping[str, Any]],
+    date_pos: Mapping[str, int],
+    day_pos: int,
+    total_returns: pd.DataFrame,
+    horizon: int,
+    min_names: int = 5,
+) -> Optional[Dict[str, Any]]:
+    """
+    One day's evidence on the stored forecasts.
+
+    Every score vector stored on one of the ``horizon`` trading days before this one is turned into its
+    portfolio (``score_portfolio_weights``: long what it favours, short what it disfavours, no market
+    exposure when betas were stored), and the return of that portfolio **on this day alone** is divided by
+    its own volatility over the previous ``EVIDENCE_VOL_WINDOW`` days, cut at ``EVIDENCE_CLIP_SIGMAS`` of
+    them and averaged over the score vectors. Three things make the series fit for a test that is read
+    every day (``factorlab.research.anytime``):
+
+    * returns of single days do not overlap, where a 21-day return observed daily shares 20 days with its
+      neighbour; scoring each of the last ``horizon`` vectors is the calendar-time counterpart of holding
+      each forecast for its horizon (Jegadeesh & Titman 1993);
+    * weights and volatility are fixed before the day's returns are known;
+    * the observation is a return, so each day counts by what it earns. A rank correlation counts every day
+      alike, and on two live panels (50 US and 50 Eurozone stocks, 2022 to 2026) the composite ranked
+      returns on ordinary days and lost on the fifth of days with the widest moves: the mean daily rank IC
+      overstated what the portfolio earned by a factor of two. The rank IC is stored for comparison only.
+
+    Returns ``{"x", "assumed", "n_forecasts", "n_names", "ret", "rank_ic"}`` or ``None`` when no stored
+    forecast can be scored. ``x`` lies in [-1, 1]; ``x * EVIDENCE_CLIP_SIGMAS * sqrt(252)`` averaged over days
+    is the annual Sharpe ratio of the score portfolio. ``assumed`` is the same quantity for the return the
+    forecasts expected (from the ``expected_returns`` stored with them).
+    """
+    day_returns = total_returns.iloc[int(day_pos)]
+    lo = max(0, int(day_pos) - int(EVIDENCE_VOL_WINDOW))
+    xs: List[float] = []
+    assumed: List[float] = []
+    rets: List[float] = []
+    ics: List[float] = []
+    n_names = 0
+    for fc in forecasts:
+        f_pos = date_pos.get(str(fc.get("date")))
+        if f_pos is None or not (1 <= int(day_pos) - int(f_pos) <= int(horizon)):
+            continue
+        scores = pd.Series(fc.get("scores", {}), dtype=float)
+        both = pd.concat([scores, pd.to_numeric(day_returns.reindex(scores.index), errors="coerce")], axis=1).dropna()
+        if len(both) < int(min_names):
+            continue
+        betas = pd.Series(fc["betas"], dtype=float) if fc.get("betas") else None
+        weights = score_portfolio_weights(both.iloc[:, 0], betas)
+        if weights is None:
+            continue
+        past = total_returns.iloc[lo: int(day_pos)].reindex(columns=weights.index)
+        past = past.loc[past.notna().sum(axis=1) >= max(int(min_names), len(weights) // 2)]
+        if len(past) < int(EVIDENCE_VOL_MIN):
+            continue
+        vol = float((past.fillna(0.0).to_numpy(dtype=float) @ weights.to_numpy(dtype=float)).std(ddof=1))
+        if not math.isfinite(vol) or vol <= 1e-10:
+            continue
+        y = both.iloc[:, 1]
+        day_ret = float((weights * y.reindex(weights.index)).sum())
+        scale = float(EVIDENCE_CLIP_SIGMAS) * vol
+        xs.append(min(max(day_ret / scale, -1.0), 1.0))
+        rets.append(day_ret)
+        n_names = max(n_names, int(len(weights)))
+        expected = fc.get("expected_returns")
+        if expected:
+            mu = pd.Series(expected, dtype=float).reindex(weights.index)
+            if int(mu.notna().sum()) >= max(int(min_names), len(mu) // 2):
+                assumed.append(min(max(float((weights * mu.fillna(0.0)).sum()) / scale, -1.0), 1.0))
+        # For comparison: the rank correlation of the same vector with the day's returns (beta taken out)
+        resid = y.to_numpy(dtype=float)
+        if betas is not None:
+            b = betas.reindex(both.index)
+            if int(b.notna().sum()) >= max(int(min_names), len(b) // 2) and b.nunique() > 1:
+                design = np.column_stack([np.ones(len(b)), b.fillna(float(b.mean())).to_numpy(dtype=float)])
+                coef, *_ = np.linalg.lstsq(design, resid, rcond=None)
+                resid = resid - design @ coef
+        s_rank, y_rank = both.iloc[:, 0].rank(), pd.Series(resid, index=both.index).rank()
+        if s_rank.nunique() > 1 and y_rank.nunique() > 1:
+            ic = float(s_rank.corr(y_rank))
+            if math.isfinite(ic):
+                ics.append(ic)
+    if not xs:
+        return None
+    return {
+        "x": float(np.mean(xs)),
+        "assumed": float(np.mean(assumed)) if assumed else None,
+        "n_forecasts": len(xs),
+        "n_names": n_names,
+        "ret": float(np.mean(rets)),
+        "rank_ic": float(np.mean(ics)) if ics else None,
+    }
+
+
 def roll_forward(
     ledger: Dict[str, Any],
     closes: pd.DataFrame,
@@ -346,6 +491,11 @@ def roll_forward(
     out["events"].extend(_apply_share_basis(ledger, closes, last))
     new_dates = [d for d in closes.index if last < d <= as_of_ts]
     risk_fc = ledger.get("risk_forecast")
+    evidence = ledger.setdefault("evidence", _empty_evidence())
+    for key in ("skill", "z_total", "z_active"):
+        evidence.setdefault(key, [])
+    ic_horizon = int(evidence.setdefault("ic_horizon", IC_EVIDENCE_HORIZON))
+    ret_pos = {_iso(d): i for i, d in enumerate(total_returns.index)} if total_returns is not None else {}
     for d in new_dates:
         row = closes.loc[d]
         prev_nav = _nav(ledger)
@@ -406,11 +556,30 @@ def roll_forward(
                 "pred_te_ann": _f(use_fc.get("te_ann")) if use_fc else None,
             }
         )
+        # 4. What this day alone adds to the evidence: on the scores stored before it, and on the risk
+        #    predicted for it the day before (both fixed before the day's returns were known)
+        if total_returns is not None and _iso(d) in ret_pos and ledger.get("forecasts"):
+            obs = _daily_skill_observation(ledger["forecasts"], ret_pos, ret_pos[_iso(d)], total_returns, ic_horizon)
+            if obs is not None:
+                evidence["skill"].append(
+                    [_iso(d), _f(obs["x"], 6), _f(obs["assumed"], 6), int(obs["n_forecasts"]), int(obs["n_names"]),
+                     _f(obs["ret"], 8), _f(obs["rank_ic"], 6)]
+                )
+        if use_fc and had_fills_before and prev_nav > 0.0:
+            day_ret = nav / prev_nav - 1.0
+            vol_d = float(use_fc.get("vol_ann") or 0.0) / math.sqrt(float(ANN_FACTOR))
+            te_d = float(use_fc.get("te_ann") or 0.0) / math.sqrt(float(ANN_FACTOR))
+            if vol_d > 1e-8:
+                evidence["z_total"].append([_iso(d), _f(day_ret / vol_d, 5)])
+            if bench_r is not None and te_d > 1e-8:
+                evidence["z_active"].append([_iso(d), _f((day_ret - bench_r) / te_d, 5)])
         ledger["last_mark_date"] = _iso(d)
         out["n_days"] += 1
         out["fills"].extend(fills)
         out["dividends"] += div_cash
     del ledger["history"][:-MAX_HISTORY_ROWS]
+    for key in ("skill", "z_total", "z_active"):
+        del evidence[key][:-MAX_EVIDENCE_ROWS]
     ledger["cash"] = round(float(ledger["cash"]), 6)
     return out
 
@@ -474,11 +643,17 @@ def record_run(
     held_vol_ann: Optional[float] = None,
     held_te_ann: Optional[float] = None,
     extra: Optional[Mapping[str, Any]] = None,
+    betas: Optional[pd.Series] = None,
+    expected_returns: Optional[pd.Series] = None,
 ) -> None:
     """
     Store what this run forecast: the cross-section of ``scores`` (for the realised IC), the IC the run
     assumed, and the predicted volatility and tracking error of the *holdings* carried into the next day.
     A second run on the same date replaces the first.
+
+    ``betas`` (optional, one per stock, on any scale) are stored with the scores; the portfolio that scores
+    the forecasts each day is then free of market exposure. ``expected_returns`` (optional, the return each
+    stock is forecast to earn in one day) gives the daily evidence the size of what the forecasts claim.
     """
     day = _iso(date)
     ledger["risk_forecast"] = {"date": day, "vol_ann": _f(held_vol_ann), "te_ann": _f(held_te_ann)}
@@ -489,6 +664,16 @@ def record_run(
             "expected_ic": _f(expected_ic),
             "scores": {str(t): round(float(v), 4) for t, v in clean.items()},
         }
+        if betas is not None and len(betas):
+            b_clean = pd.to_numeric(betas, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+            b_clean = b_clean.reindex([t for t in clean.index if t in b_clean.index])
+            if len(b_clean):
+                entry["betas"] = {str(t): round(float(v), 3) for t, v in b_clean.items()}
+        if expected_returns is not None and len(expected_returns):
+            mu = pd.to_numeric(expected_returns, errors="coerce").replace([np.inf, -np.inf], np.nan).dropna()
+            mu = mu.reindex([t for t in clean.index if t in mu.index])
+            if len(mu):
+                entry["expected_returns"] = {str(t): round(float(v), 8) for t, v in mu.items()}
         if extra:
             entry.update({str(k): v for k, v in extra.items()})
         ledger["forecasts"] = [f for f in ledger.get("forecasts", []) if f.get("date") != day] + [entry]
@@ -564,6 +749,129 @@ def realised_forecast_ic(
     return pd.DataFrame(rows).set_index("horizon") if rows else pd.DataFrame()
 
 
+def _evidence_series(rows: Iterable[Sequence[Any]], column: int = 1) -> pd.Series:
+    data = {str(r[0]): r[column] for r in rows if len(r) > column and r[column] is not None}
+    out = pd.Series(data, dtype=float)
+    out.index = pd.to_datetime(out.index)
+    return out.sort_index()
+
+
+def evidence_summary(ledger: Mapping[str, Any], alpha: float = EVIDENCE_ALPHA) -> Dict[str, Any]:
+    """
+    What the record shows so far, in numbers that stay valid however often they are read.
+
+    A paper portfolio is looked at every day, and a t-statistic or a 95% band read every day is crossed by
+    chance sooner or later. The tests here are bets at odds that are fair under the hypothesis under test
+    (``factorlab.research.anytime``): the chance that the capital of such a bet *ever* reaches ``1 / alpha``
+    is at most ``alpha``, for any distribution of returns.
+
+    ``skill``
+        Null: the portfolios the stored scores stand for earn nothing on the days after they were stored
+        (``_daily_skill_observation``). ``e_value`` is the capital now, ``rejected`` whether it has ever
+        reached ``1 / alpha``. ``sharpe`` is the annual Sharpe ratio of those portfolios so far (returns over
+        the volatility of the 63 days before each), ``sharpe_band`` a band that holds it on every day at once
+        with probability ``1 - alpha`` (``None`` until the record can exclude anything), ``assumed_sharpe``
+        what the forecasts claim and ``years_to_decision`` how long a record takes to reach the level if
+        they are right. ``status`` is ``"shown"`` (skill established), ``"short"`` (the band lies below what
+        the forecasts claim), else ``"open"``. ``mean_rank_ic`` is the mean daily rank IC, for comparison.
+    ``active``
+        The same test on the account itself: its daily return over the benchmark's, in units of the
+        tracking error predicted the day before. ``information_ratio`` and its band are annual.
+    ``risk_total``, ``risk_active``
+        Null: the predicted volatility (tracking error) does not understate the realised one
+        (``variance_forecast_test``). A rejection is a warning that holds under daily reading.
+    """
+    from factorlab.research.anytime import (
+        betting_confidence_sequence,
+        betting_test,
+        observations_to_decision,
+        variance_forecast_test,
+    )
+
+    ev = dict(ledger.get("evidence") or {})
+    horizon = int(ev.get("ic_horizon", IC_EVIDENCE_HORIZON))
+    clip = float(EVIDENCE_CLIP_SIGMAS)
+    annual = clip * math.sqrt(float(ANN_FACTOR))  # bounded daily observation -> annual Sharpe ratio
+    out: Dict[str, Any] = {"alpha": float(alpha), "threshold": 1.0 / float(alpha), "clip_sigmas": clip}
+
+    def _mean_test(x: pd.Series) -> Dict[str, Any]:
+        """E-value of "the mean is at most zero" and the band of the mean, in annual Sharpe units."""
+        res = betting_test(x, 0.0, -1.0, 1.0, alternative="greater", alpha=alpha).summary()
+        band = betting_confidence_sequence(x, -1.0, 1.0, alpha=alpha, grid=EVIDENCE_BAND_GRID, n_bets=12).iloc[-1]
+        lo, hi = float(band["lower"]), float(band["upper"])
+        settled = lo > -1.0 and hi < 1.0  # both ends inside the grid: the record excludes something on each side
+        return {
+            "from": str(x.index[0].date()),
+            "to": str(x.index[-1].date()),
+            "e_value": _f(res["e_value"], 4),
+            "max_e_value": _f(res["max_e_value"], 4),
+            "p_value": _f(res["p_value"], 5),
+            "rejected": bool(res["rejected"]),
+            "first_rejection": res["first_rejection"][:10] if res["first_rejection"] else None,
+            "ratio": _f(float(x.mean()) * annual, 3),
+            "ratio_band": [_f(lo * annual, 2), _f(hi * annual, 2)] if settled else None,
+            "_upper": hi,
+        }
+
+    rows = list(ev.get("skill", []))
+    x = _evidence_series(rows, 1).clip(-1.0, 1.0)
+    skill: Dict[str, Any] = {"n": int(len(x)), "horizon": horizon, "status": "open"}
+    if len(x):
+        res = _mean_test(x)
+        upper = res.pop("_upper")
+        assumed = _evidence_series(rows, 2)
+        assumed_x = float(assumed.mean()) if len(assumed) else None
+        # A return over its own volatility has a standard deviation of one, 1 / clip after the scaling
+        sd = float(x.std(ddof=1)) if len(x) >= 60 else 1.0 / clip
+        years = (
+            observations_to_decision(assumed_x, sd, alpha) / float(ANN_FACTOR)
+            if (assumed_x is not None and assumed_x > 0.0 and sd > 0.0)
+            else None
+        )
+        day_ret, rank_ic = _evidence_series(rows, 5), _evidence_series(rows, 6)
+        skill.update(res)
+        skill["sharpe"], skill["sharpe_band"] = skill.pop("ratio"), skill.pop("ratio_band")
+        skill.update(
+            {
+                "assumed_sharpe": _f(assumed_x * annual, 3) if assumed_x is not None else None,
+                "years_to_decision": _f(years, 1) if (years is not None and math.isfinite(years)) else None,
+                "mean_return_ann": _f(float(day_ret.mean()) * float(ANN_FACTOR), 5) if len(day_ret) else None,
+                "mean_rank_ic": _f(float(rank_ic.mean()), 5) if len(rank_ic) else None,
+            }
+        )
+        if skill["rejected"]:
+            skill["status"] = "shown"
+        elif assumed_x is not None and upper < assumed_x:
+            skill["status"] = "short"
+    out["skill"] = skill
+
+    z_active = _evidence_series(ev.get("z_active", []), 1)
+    active: Dict[str, Any] = {"n": int(len(z_active))}
+    if len(z_active):
+        res = _mean_test((z_active / clip).clip(-1.0, 1.0))
+        res.pop("_upper")
+        active.update(res)
+        active["information_ratio"], active["information_ratio_band"] = active.pop("ratio"), active.pop("ratio_band")
+    out["active"] = active
+
+    for key, label in (("z_total", "risk_total"), ("z_active", "risk_active")):
+        z = _evidence_series(ev.get(key, []), 1)
+        block: Dict[str, Any] = {"n": int(len(z))}
+        if len(z):
+            res = variance_forecast_test(z, pd.Series(1.0, index=z.index), alpha=alpha).summary()
+            block.update(
+                {
+                    "e_value": _f(res["e_value"], 4),
+                    "max_e_value": _f(res["max_e_value"], 4),
+                    "p_value": _f(res["p_value"], 5),
+                    "rejected": bool(res["rejected"]),
+                    "first_rejection": res["first_rejection"][:10] if res["first_rejection"] else None,
+                }
+            )
+        out[label] = block
+    return out
+
+
 def _bias(returns: pd.Series, pred_ann: pd.Series) -> Tuple[float, int]:
     """Bias statistic: standard deviation of the returns standardised by their predicted volatility."""
     sigma = pred_ann / math.sqrt(float(ANN_FACTOR))
@@ -583,7 +891,8 @@ def paper_scorecard(
 ) -> Dict[str, Any]:
     """
     What the paper portfolio has shown so far: value against the benchmark account, realised against
-    predicted risk, trading costs, and the realised IC of the stored forecasts.
+    predicted risk, trading costs, the realised IC of the stored forecasts, and under ``"evidence"`` the
+    tests that may be read every day (``evidence_summary``).
 
     ``enough_history`` is ``False`` under ``min_days`` invested days: the numbers are then shown for
     information and say nothing yet about skill (the standard error of a yearly return is the yearly
@@ -654,4 +963,5 @@ def paper_scorecard(
         }
     else:
         card["forecast_ic"] = {}
+    card["evidence"] = evidence_summary(ledger)
     return card
