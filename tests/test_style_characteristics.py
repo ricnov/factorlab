@@ -67,9 +67,10 @@ def reference(panel: pd.DataFrame):
 def test_default_styles_are_all_when_the_columns_exist():
     panel = make_panel()
     styles = style_characteristics(panel)
-    # the panel has no total assets, sales or dividends: the eight core styles, the two non-linear ones, and
-    # a growth that rests on earnings alone
-    assert list(styles.columns) == list(CORE_STYLES) + ["nonlinear_size", "nonlinear_beta", "growth", "long_term_reversal"]
+    # the panel has no total assets, sales, cash flow or dividends: the eight core styles, the two non-linear
+    # ones, and a growth and an earnings variability that rest on earnings alone
+    assert list(styles.columns) == list(CORE_STYLES) + ["nonlinear_size", "nonlinear_beta", "growth", "long_term_reversal",
+                                                         "earnings_variability"]
     assert set(styles.columns) < set(STYLE_CHARACTERISTICS)
     assert styles.index.equals(panel.index)
     assert not np.isinf(styles.to_numpy(dtype=float)).any()

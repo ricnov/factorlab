@@ -11,6 +11,7 @@ from factorlab.risk.evaluation import (
     evaluate_specific_risk,
     qlike,
     rolling_bias_statistics,
+    tilt_portfolios,
 )
 from factorlab.risk.groups import fold_thin_groups
 from factorlab.risk.simulation import simulate_factor_panel
@@ -32,6 +33,7 @@ __all__ = [
     "evaluate_specific_risk",
     "evaluate_predicted_beta",
     "rolling_bias_statistics",
+    "tilt_portfolios",
     "calibrated_bias",
     "bias_statistic",
     "qlike",

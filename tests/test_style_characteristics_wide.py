@@ -16,6 +16,7 @@ from factorlab.risk.characteristics import (
 
 YEAR = 64          # bars of a "year" in these panels: four quarters of 16 bars keep the histories short
 NEW_STYLES = ["nonlinear_size", "nonlinear_beta", "leverage", "growth", "dividend_yield", "long_term_reversal", "profitability"]
+LATER_STYLES = ["earnings_quality", "earnings_variability", "investment_quality"]    # tests/test_later_styles.py
 LONG_WINDOW, LONG_SKIP = 4 * YEAR, YEAR      # the long-term return: four "years" back, skipping the last one
 
 
@@ -118,8 +119,9 @@ def reference_residual(y: np.ndarray, x: np.ndarray, w: np.ndarray) -> np.ndarra
 def test_the_wide_set_is_the_default_and_the_core_set_can_be_asked_for():
     panel = make_panel()
     styles = wide_styles(panel)
-    assert list(styles.columns) == list(STYLE_CHARACTERISTICS)
-    assert list(STYLE_CHARACTERISTICS) == list(CORE_STYLES) + NEW_STYLES
+    # the panel has no cash-flow statement, which the earnings quality is read from
+    assert list(styles.columns) == [name for name in STYLE_CHARACTERISTICS if name != "earnings_quality"]
+    assert list(STYLE_CHARACTERISTICS) == list(CORE_STYLES) + NEW_STYLES + LATER_STYLES
     assert styles.index.equals(panel.index)
     assert not np.isinf(styles.to_numpy(dtype=float)).any()
     assert all(styles[name].notna().sum() > 0.4 * len(styles) for name in NEW_STYLES)
@@ -515,7 +517,7 @@ def test_the_wide_set_feeds_the_factor_risk_model():
     data = panel.join(styles)
     model = FactorRiskModel(style_factors=list(styles.columns), industry_col="industry", weight_col="mkt_cap",
                             universe_col="in_universe").fit(data)
-    assert model.factors_[-len(styles.columns):] == list(STYLE_CHARACTERISTICS)
+    assert model.factors_[-len(styles.columns):] == [name for name in STYLE_CHARACTERISTICS if name != "earnings_quality"]
     last = data.index.get_level_values(0).max()
     cov = model.covariance(last)
     assert np.isfinite(cov.to_numpy()).all() and np.all(np.linalg.eigvalsh(cov.to_numpy()) > 0.0)
