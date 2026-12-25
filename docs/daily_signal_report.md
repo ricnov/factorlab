@@ -170,6 +170,15 @@ from the Actions tab ("Run workflow", with the market and optional tickers and s
   `examples/daily_alpha_forecast_and_portfolio.py` on `us_50` ($100,000) or `eurozone` (€250,000) and
   uploads `daily-alpha-portfolio` / `daily-alpha-portfolio-eurozone` (HTML dashboard, calibrated `%`
   return forecasts CSV, and whole-share order blotter CSV).
+- The `alpha-portfolio` job carries two hypothetical portfolios per market from run to run with
+  `--paper` (see "Paper portfolio" below): the index with tilts (`benchmark_relative`, the artifact
+  names above) and the concentrated long-only portfolio (`long_only`, artifacts
+  `daily-alpha-portfolio-long-only` / `daily-alpha-portfolio-eurozone-long-only`). Each ledger
+  (`paper_portfolio.json`) travels in the Actions cache; when the cache has none, the job takes it
+  from the newest artifact of an earlier run before it starts a new one.
+- Optional repository secrets used by the `alpha-portfolio` job when present: `FINNHUB_API_KEY`,
+  `TIINGO_API_KEY`, `MASSIVE_API_KEY` (a key saved only in a cloud development environment is not
+  visible to GitHub Actions).
 - The history file travels from run to run in the Actions cache. Each market has its own, and a
   manual run with its own tickers or score gets a separate one, so it cannot disturb the scheduled
   history. GitHub removes a cache that has not been used for seven days; the next run then starts
@@ -341,6 +350,13 @@ python examples\daily_alpha_forecast_and_portfolio.py --market us_50 --universe 
     --report-dir reports\us_pit --cache-dir cache --quiet
 ```
 
+```powershell
+# No money in yet: let the script keep a hypothetical portfolio and follow it day by day
+python examples\daily_alpha_forecast_and_portfolio.py --market eurozone --start 2020-01-01 `
+    --capital 25000 --portfolio-mode long_only --max-names 15 --paper `
+    --report-dir reports\ez_paper --cache-dir cache --quiet
+```
+
 Run the script after the close (Europe after about 18:00 CET, US after about 22:30 CET). Its signals use the latest **closed** bar. Then place the orders the next morning. When your broker shows the fills, update `my_holdings.csv`, including the new `CASH`, before the next run.
 
 On EUR 2,500 with whole shares, a few expensive names (ASML, Rheinmetall and so on) may be impossible to buy. The order logic shrinks or skips them and spends the stranded cash on the next-best affordable targets within budget, so the cash left over is usually below the price of one share. If your broker supports fractional shares, `--fractional` lets you hold the exact target weights.
@@ -394,9 +410,80 @@ Variables set with `setx` are visible to scheduled tasks that run as your user.
 | `--fractional` | off | Fractional share quantities (4 decimals), if your broker supports them. |
 | `--min-order V` | `max(10, min(150, 0.5% of NAV), 0.15% of NAV)` | Minimum order value in account currency. |
 | `--holdings PATH` | none | Current positions, with an optional `CASH` row (see above). |
+| `--paper` | off | Keeps a hypothetical portfolio in `<report-dir>/paper_portfolio.json` and starts each run from its positions (see "Paper portfolio" below). `--capital` only funds a new ledger. Not with `--holdings`. |
+| `--commission-bps B` | 2 (US), 5 (Eurozone) | Broker commission in basis points of the trade value. It enters the cost-aware combiners, both optimizers, the order sheet and `--backtest`. |
+| `--min-commission V` | 1.00 (US), 3.00 (Eurozone) | Broker's minimum commission per order, in account currency. Each order is charged `max(V, rate x value)`; the cash budget and the alpha hurdle of `--no-trade-band` use the same amount, and unless `--min-order` is given no order is sent on which the minimum is more than 1% of the value (so no order under 100 x V). `0` switches it off. |
+| `--ic-prior {sceptical,literature}` | `sceptical` | Belief the measured out-of-sample IC is shrunk toward (see "Forecast calibration" below). |
+
+#### 7. Forecast calibration, sizing guide and paper portfolio
+
+**Forecast calibration (`--ic-prior`).** A score becomes a return forecast through
+`E[r] = IC x specific volatility x sqrt(horizon) x z-score`, so the IC decides how large every forecast,
+every target weight and every order is. The script measures each combined signal's IC out of sample
+and shrinks it for its sampling error (`weight = tau^2 / (tau^2 + se^2)` with `tau = 0.025` and a
+Newey-West standard error). What it shrinks toward is the prior:
+
+* `sceptical` (default): zero. A signal has no skill until its own record shows it, which is the
+  reading of the replication literature for an untested signal (Harvey, Liu & Zhu 2016; McLean &
+  Pontiff 2016; Hou, Xue & Zhang 2020). A shrunk IC of zero or less switches the forecast off: it is
+  never turned into a forecast of the opposite sign. With every horizon at zero the target is the
+  lowest-active-risk portfolio the limits allow.
+* `literature`: the IC of published composite signals (0.020 at 5 days, 0.028 at 21, 0.035 at 63) with
+  a floor of 0.005. This was the behaviour before; it produces forecasts even where the measured IC is
+  negative, so keep it for demonstrations.
+
+The report states the measured IC, its t-statistic, the weight its record carries and the IC used
+("Forecast calibration" under "What Is New"); `latest.json["calibration"]` holds the same numbers.
+
+**Sizing guide.** The line "Sizing guide (Treynor-Black)" answers how much of an account the stock
+portfolio deserves next to the index fund. For a portfolio with expected active return `alpha` (net of
+trading costs), market beta `beta` and residual variance `s2` against an index with premium `ERP`
+(4.5% a year) and variance `v`, Treynor & Black (1973) give the Sharpe-maximising share
+`w0 / (1 + (1 - beta) w0)` with `w0 = (alpha / s2) / (ERP / v)`, held between 0 and 1. Trading costs
+are the target's weighted round-trip cost times a yearly one-way turnover, 100% until the paper
+portfolio has 60 invested days and its own turnover is used. The guide does not change the orders,
+which are sized for the whole capital; `latest.json["sizing_guide"]` carries the inputs.
+
+**Long-only limits.** `--portfolio-mode long_only` caps each name (`min(15%, max(6%, 2.5 / n))`), each
+sector (30%) and country (40%), and holds the style-beta exposure within 0.25 of a reference. The
+exposure is a z-score against the cap-weighted universe, so the index sits at zero; where the per-name
+cap keeps the portfolio from holding a concentrated index (seven stocks are over 60% of `us_50`) the
+reference is the lowest-active-risk portfolio under the same caps, and the report says so. Any limit
+the optimizer still has to give way on is listed as a warning: a target built that way follows the
+limits more than the forecasts.
+
+**Paper portfolio (`--paper`).** A run without holdings builds a fresh portfolio from cash every day,
+which shows nothing about how the forecasts and the risk numbers hold up. With `--paper` the report
+folder keeps a ledger, `paper_portfolio.json`, and each run:
+
+1. fills the previous run's orders at the close of the next trading day, charging the commission (and
+   its minimum), the half-spread and the purchase tax; sells first, and a buy that no longer fits the
+   cash is cut to what the cash buys;
+2. credits cash dividends on the ex-date, rescales the shares after a split, and marks every day since
+   the last run to market;
+3. compares the account with a benchmark account that put the same capital into the index fund at the
+   close of the first fills (it pays no costs, so the comparison leans against the paper portfolio);
+4. starts today's optimisation and order sheet from the ledger's positions and cash;
+5. stores today's scores, the IC the run assumed and the predicted volatility and tracking error of the
+   holdings.
+
+The section "Paper Portfolio" of the dashboard then shows the value of both accounts, realised against
+predicted volatility and tracking error, the bias statistic (standard deviation of daily returns
+divided by the volatility predicted the day before; 1 means calibrated, and the report warns when it
+leaves the 95% band `1 +/- sqrt(2 / days)`), turnover, costs, dividends, and the realised rank IC of
+the stored forecasts once 5 and 21 trading days have passed, next to the IC the runs assumed.
+Under 60 invested days the numbers are a log, not evidence: the standard error of a yearly return is
+the yearly volatility divided by the square root of the years observed.
+
+Limits: fills are at the close (no limit-price logic, no partial fills for liquidity), dividends are
+credited gross on the ex-date, short positions pay no borrow fee in the ledger, and the ledger cannot
+be rewound (a run dated before its last mark needs another `--report-dir`). The functions live in
+`factorlab.research.paper_portfolio` and work on any panel.
 
 New outputs:
 
+* `paper_portfolio.json`, `paper_portfolio_history.csv` (with `--paper`): the ledger and the daily value of both accounts.
+* `latest.json`: `calibration`, `commission`, `sizing_guide`, `relaxed_constraints`, `long_only_no_view`, `paper_portfolio`.
 * `orders_<as_of>.md`: the broker ticket list.
 * `latest_orders.csv`: new columns `limit_price`, `rank`, `reason`, `status` (`OK` / `REVIEW`, empty for `HOLD`), `review_reason`.
 * `latest.json`: new keys

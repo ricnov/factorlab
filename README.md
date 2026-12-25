@@ -1482,6 +1482,10 @@ python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --capit
 python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone \
     --portfolio-mode long_only --holdings my_holdings.csv --max-names 15 --no-trade-band 0.005
 
+# Follow a hypothetical long-only portfolio from day to day (orders filled at the next close, value vs the index fund)
+python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 --portfolio-mode long_only \
+    --capital 50000 --max-names 20 --paper --report-dir reports/us_paper
+
 # Offline deterministic smoke test (no network required)
 python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offline
 ```
