@@ -7078,6 +7078,13 @@ def close_paper_portfolio(
     )
     held_vol = float(np.sqrt(max(float(w_held @ cov @ w_held), 0.0) * float(ANN_FACTOR)))
     held_te = float(np.sqrt(max(float((w_held - b_ref) @ cov @ (w_held - b_ref)), 0.0) * float(ANN_FACTOR)))
+    # Market betas and the forecast returns go with the scores: the portfolio that scores the forecasts each day
+    # then carries no market exposure, and the evidence knows the size of what the forecasts claim
+    exposures = risk_bundle.get("exposures_latest")
+    betas = exposures["beta"] if (isinstance(exposures, pd.DataFrame) and "beta" in exposures.columns) else None
+    expected_1d = (
+        pd.to_numeric(ft["exp_active_21d_pct"], errors="coerce") / 100.0 / 21.0 if "exp_active_21d_pct" in ft else None
+    )
     paper_ledger.record_run(
         ledger,
         latest_date,
@@ -7085,6 +7092,8 @@ def close_paper_portfolio(
         expected_ic=float(forecast_bundle["effective_ic_21d"]),
         held_vol_ann=held_vol,
         held_te_ann=held_te,
+        betas=betas,
+        expected_returns=expected_1d,
     )
     paper_ledger.save_ledger(ledger, paper_bundle["path"])
     adj = panel.loc[panel.index.get_level_values(0) <= latest_date, "close"].unstack(level=1)
@@ -7238,17 +7247,97 @@ def _paper_status_and_table(
                     "needed before its return, risk and forecast numbers say anything; read them as a log until then.",
                 )
             )
+        # Checks that stay valid however often the record is read (factorlab.research.anytime). A 95% band read
+        # every day is left by chance sooner or later, so the warnings come from these and not from the band.
+        evidence = dict(card.get("evidence") or {})
+        level = float(evidence.get("threshold") or 20.0)
+        for key, what, bias_key in (
+            ("risk_total", "volatility", "bias_total"),
+            ("risk_active", "tracking error", "bias_active"),
+        ):
+            risk_ev = dict(evidence.get(key) or {})
+            if risk_ev.get("rejected"):
+                bias_txt = (
+                    f" Realised daily moves are {float(card[bias_key]):.2f} times the predicted ones."
+                    if card.get(bias_key) is not None
+                    else ""
+                )
+                items.append(
+                    (
+                        "warning",
+                        f"Paper portfolio risk check: realised {what} has run above the predicted one. The evidence "
+                        f"reached {level:.0f} to 1 on {risk_ev.get('first_rejection')} (now {float(risk_ev.get('e_value') or 0.0):,.1f} "
+                        f"to 1), a level a model that does not understate risk reaches in at most 1 record in "
+                        f"{level:.0f}, however often it is read.{bias_txt} Treat the predicted {what} as too low.",
+                    )
+                )
         band = card.get("bias_band")
-        if band and card.get("bias_total") is not None and not (float(band[0]) <= float(card["bias_total"]) <= float(band[1])):
+        if (
+            band
+            and card.get("enough_history")
+            and card.get("bias_total") is not None
+            and float(card["bias_total"]) < float(band[0])
+        ):
             items.append(
                 (
-                    "warning",
+                    "info",
                     f"Paper portfolio risk check: realised daily moves are {float(card['bias_total']):.2f} times the "
-                    f"predicted volatility over {card.get('bias_total_n')} days (a calibrated model stays within "
-                    f"{float(band[0]):.2f} to {float(band[1]):.2f}); the risk numbers "
-                    f"{'understate' if float(card['bias_total']) > 1.0 else 'overstate'} the risk taken.",
+                    f"predicted volatility over {card.get('bias_total_n')} days, under the {float(band[0]):.2f} to "
+                    f"{float(band[1]):.2f} of a calibrated model at a single look; the risk numbers may overstate the "
+                    "risk taken.",
                 )
             )
+        skill = dict(evidence.get("skill") or {})
+        if int(skill.get("n", 0) or 0) > 0:
+            conf = f"{1.0 - float(evidence.get('alpha') or 0.05):.0%}"
+            band_sr = skill.get("sharpe_band")
+            claimed = skill.get("assumed_sharpe")
+            facts = (
+                "a portfolio long the stocks the stored forecasts favour and short those they disfavour, scored on "
+                f"each following day alone, has a Sharpe ratio of {float(skill.get('sharpe') or 0.0):+.2f} over "
+                f"{int(skill['n'])} day(s)"
+                + (
+                    f", between {float(band_sr[0]):+.1f} and {float(band_sr[1]):+.1f} with {conf} confidence on every "
+                    "day at once"
+                    if band_sr
+                    else ", too few for a band"
+                )
+                + (f"; the forecasts claim {float(claimed):+.2f}" if claimed is not None else "")
+            )
+            if skill.get("status") == "shown":
+                items.append(
+                    (
+                        "new" if str(skill.get("first_rejection")) == str(card.get("last_mark_date")) else "info",
+                        f"Forecast check: the stored forecasts have earned a return. The evidence reached {level:.0f} to 1 "
+                        f"on {skill.get('first_rejection')} (now {float(skill.get('e_value') or 0.0):,.1f} to 1); {facts}.",
+                    )
+                )
+            elif skill.get("status") == "short":
+                items.append(
+                    (
+                        "warning",
+                        f"Forecast check: the record falls short of what the forecasts claim ({facts}). The forecasts, "
+                        "and the positions sized on them, are larger than the live record supports.",
+                    )
+                )
+            else:
+                years = skill.get("years_to_decision")
+                wait_txt = (
+                    " If the forecasts are right, the record takes "
+                    + ("more than 100 years" if float(years) > 100.0 else f"about {max(float(years), 1.0):,.0f} year(s)")
+                    + " to reach that level: the live record can warn of a failure, the proof of a skill this small "
+                    "has to come from the longer out-of-sample history."
+                    if years is not None
+                    else ""
+                )
+                items.append(
+                    (
+                        "info",
+                        f"Forecast check: evidence of skill so far {float(skill.get('e_value') or 1.0):,.2f} to 1 ({level:.0f} "
+                        f"to 1 is the {float(evidence.get('alpha') or 0.05):.0%} level, and this number may be read every "
+                        f"day without wearing it out); {facts}.{wait_txt}",
+                    )
+                )
 
     def _num(v: Any, fmt: str) -> str:
         return "n/a" if v is None else fmt.format(float(v))
@@ -7285,6 +7374,62 @@ def _paper_status_and_table(
         ("Dividends received", f"{ccy}{float(card.get('total_dividends') or 0.0):,.2f}"),
         ("Orders waiting for the next close", str(card.get("n_pending_orders", 0))),
     ]
+    evidence_tbl = dict(card.get("evidence") or {})
+    skill_tbl = dict(evidence_tbl.get("skill") or {})
+    active_tbl = dict(evidence_tbl.get("active") or {})
+    level_tbl = float(evidence_tbl.get("threshold") or 20.0)
+
+    def _odds(block: Mapping[str, Any]) -> str:
+        return f"{float(block.get('e_value') or 1.0):,.2f} to 1 after {int(block['n'])} day(s)" + (
+            f"; reached {level_tbl:.0f} on {block.get('first_rejection')}" if block.get("rejected") else ""
+        )
+
+    def _ratio(value: Any, band: Any) -> str:
+        return f"{float(value or 0.0):+.2f} " + (
+            f"({float(band[0]):+.1f} to {float(band[1]):+.1f})" if band else "(too few days for a band)"
+        )
+
+    if int(skill_tbl.get("n", 0) or 0) > 0:
+        rows.append((f"Evidence that the forecasts earn a return (decided at {level_tbl:.0f} to 1; valid under daily reading)", _odds(skill_tbl)))
+        rows.append(
+            (
+                "Sharpe ratio of the stored forecasts' long-short portfolio (band valid on every day at once)",
+                _ratio(skill_tbl.get("sharpe"), skill_tbl.get("sharpe_band"))
+                + (
+                    f"; the forecasts claim {float(skill_tbl['assumed_sharpe']):+.2f}"
+                    if skill_tbl.get("assumed_sharpe") is not None
+                    else ""
+                ),
+            )
+        )
+        if skill_tbl.get("years_to_decision") is not None and not skill_tbl.get("rejected"):
+            rows.append(
+                (
+                    "Years of record needed to decide, if the forecasts are right",
+                    "more than 100"
+                    if float(skill_tbl["years_to_decision"]) > 100.0
+                    else f"{max(float(skill_tbl['years_to_decision']), 1.0):,.0f}",
+                )
+            )
+        if skill_tbl.get("mean_rank_ic") is not None:
+            rows.append(
+                (
+                    "Mean daily rank IC of the stored forecasts (counts every day alike; for comparison)",
+                    f"{float(skill_tbl['mean_rank_ic']):+.4f}",
+                )
+            )
+    if int(active_tbl.get("n", 0) or 0) > 0:
+        rows.append((f"Evidence that the account beats its benchmark (decided at {level_tbl:.0f} to 1)", _odds(active_tbl)))
+        rows.append(
+            (
+                "Information ratio of the account (active return over predicted tracking error)",
+                _ratio(active_tbl.get("information_ratio"), active_tbl.get("information_ratio_band")),
+            )
+        )
+    for key, label in (("risk_total", "volatility"), ("risk_active", "tracking error")):
+        risk_tbl = dict(evidence_tbl.get(key) or {})
+        if int(risk_tbl.get("n", 0) or 0) > 0:
+            rows.append((f"Evidence that {label} is under-predicted (warning at {level_tbl:.0f} to 1)", _odds(risk_tbl)))
     for h in sorted(ic, key=lambda k: int(k)):
         rec = ic[h]
         rows.append(
