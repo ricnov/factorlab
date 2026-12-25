@@ -602,8 +602,9 @@ def style_characteristics(
     turned: of two companies with the same earnings, the one whose earnings
     came in as cash scores higher. The balance-sheet measure commercial models
     add (the change in net operating assets) needs the debt and the cash of
-    the filings; on the S&P 500 it was significant less often with it (16%
-    of the days against 20%) and is left out.
+    the filings, which give it for 85% of the S&P 500; a composite of the two
+    was significant on 16 to 17% of the days there against 20% for the
+    cash-flow measure alone, so it is left out.
 
     ``earnings_variability`` divides the standard deviation of the trailing
     figure today and ``1, 2, ...`` years of bars ago by the mean of their
@@ -1043,17 +1044,22 @@ def macro_sensitivities(
     whatever series it is estimated on. On the S&P 500 from 2016 to 2026,
     with twelve sectors and the fifteen styles of the time, the portfolio
     long the fifth of the stocks most sensitive to a series of random numbers
-    and short the least sensitive fifth had 27% more risk than the model
-    predicted, and that sensitivity, added as a style, was significant on a
-    quarter of the days. The same test for the ten-year Treasury yield, the
-    oil price and the dollar gave 35 to 37% more risk than predicted and
-    styles significant on 28 to 35% of the days; and where four placebo
-    styles left the minimum-variance portfolio no better (11.9% realised
-    volatility against 11.8%), these three lowered it to 11.5% and the tilts
-    on rates, oil and the dollar came back to within 5% of their predicted
-    risk. Sensitivities to the credit spread and to the VIX were barely above
-    the placebo, and adding the breakeven inflation rate made the rate
-    sensitivity collinear (variance inflation factor 6) for no further gain.
+    and short the least sensitive fifth had 25 to 32% more risk than the
+    model predicted, and such a sensitivity, added as a style, was
+    significant on 23 to 26% of the days. That placebo is the yardstick. The
+    same test for the ten-year Treasury yield, the oil price and the dollar
+    gave 35 to 37% more risk than predicted and styles significant on 28 to
+    35% of the days. With the three as styles their tilts came back to
+    within 5% of their predicted risk, a third of the placebo tilts' excess
+    went too (placebo styles took none of theirs), and random long-short
+    portfolios were forecast better (paired QLIKE t -6.1, against -1.6 to
+    +2.7 for 21 placebo trios). The minimum-variance portfolio realised 6%
+    less variance (t -2.1); the placebo trios gave between 4.5% less and 2%
+    more, so the macro series did more than each of them, by a margin eleven
+    years do not settle. Sensitivities to the credit spread and to the VIX
+    were at the level of the placebo, and adding the breakeven inflation rate
+    made the rate sensitivity collinear (variance inflation factor 6) for no
+    further gain.
     Run that placebo before trusting a new series: pass random numbers as
     ``shocks``.
 

@@ -15,7 +15,9 @@ question: is the model calibrated on real stocks, with factors that only approxi
    `--industries ff49` (or ff17, ff30, ff38, ff48) gives the risk model a finer Fama-French scheme, with
    the industries of fewer than `--min-names` stocks (10) folded into the rest of their sector
    (`fold_thin_groups`); `--styles wide` adds non-linear size and beta, leverage, growth, dividend yield,
-   long-term reversal and profitability. The results below are the default run; README section 5.7
+   long-term reversal and profitability, and the three styles of December 2026 read from the accounts
+   (earnings quality, earnings variability, investment quality): eighteen styles, where the runs recorded
+   in the README before that month had fifteen. The results below are the default run; README section 5.7
    measures both options on this panel.
 
 2. Scorecard. One-day-ahead covariance forecasts from the last trading day of 2015 onwards, scored with
@@ -69,14 +71,30 @@ question: is the model calibrated on real stocks, with factors that only approxi
    (`missing_exposures="fit"`). The 33 stocks that really were young are scored next to them, on the complete
    panel.
 
+7. Factors the model does not have yet (`--new-factors`). Three styles from the accounts (`ACCOUNT_STYLES`:
+   earnings quality, earnings variability, investment quality) and the sensitivities of each stock to the
+   ten-year Treasury yield, the oil price and the dollar (`macro_sensitivities`, with the series from FRED),
+   each group added to the styles of the run and both together (`new_factors`). The test of a candidate is its
+   tilt: the portfolio long the fifth of the stocks with the highest values and short the lowest fifth
+   (`tilt_portfolios`), scored under the model without the candidate and under the model with it on the same
+   days (`compare_risk_models(baseline=...)`). A sensitivity is estimated from past returns, and a sort on
+   past co-movement finds common movements whatever it is estimated on, so the run carries a placebo: the
+   sensitivities to `N_PLACEBO` series of random numbers, built in the same way, as candidates and as a model
+   of their own. `--placebo-draws N` scores N such models, which gives the range a gain has to leave before it
+   says anything about the macro series. `--styles wide` is the setting to run it with: the model before is
+   then the one with the fifteen styles that are not candidates.
+
 Run:  python examples/factor_risk_model_real_prices.py              (sections 1 to 4; about 30 minutes the first time)
       python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
       python examples/factor_risk_model_real_prices.py --industries ff49 --styles wide
-                                                                    (finer industries, fifteen styles)
+                                                                    (finer industries, eighteen styles)
       python examples/factor_risk_model_real_prices.py --parameters --skip-backtest --skip-use4
                                                                     (section 5; about 15 minutes more than section 2)
       python examples/factor_risk_model_real_prices.py --short-histories --skip-backtest --skip-use4
                                                                     (section 6; about 8 minutes more than section 2)
+      python examples/factor_risk_model_real_prices.py --new-factors --styles wide --placebo-draws 11
+                                                                    (section 7, with --skip-backtest --skip-use4
+                                                                    as above; about 15 minutes more than section 2)
       python examples/factor_risk_model_real_prices.py --help
 
 Keys and network. Yahoo, Wikipedia and data.sec.gov need no account. `TIINGO_API_KEY` (free) adds the
@@ -84,7 +102,9 @@ delisted stocks: 50 requests an hour, so the first complete run takes about four
 continues from the cache each time (`--tiingo-requests N` caps one run). `MASSIVE_API_KEY` (free) is used
 for its ticker reference, which maps the tickers of departed companies to their SEC number; without it
 departed companies get no share count and drop out of the tests. The SEC asks automated clients to name
-themselves: set `SEC_USER_AGENT` to your own name and e-mail address. Everything downloaded is cached
+themselves: set `SEC_USER_AGENT` to your own name and e-mail address. Section 7 reads three series from FRED:
+with `FRED_API_KEY` (free) through its API, without it from the CSV endpoint, which some cloud networks cannot
+reach; if FRED does not answer, the section runs with the account styles alone. Everything downloaded is cached
 under `FACTORLAB_CACHE_DIR` (default `~/.cache/factorlab`, about 3 GB, most of it SEC filings data), and
 the assembled panel next to it. Vendor data stays there: do not commit it.
 
@@ -423,6 +443,71 @@ Section 6 (`--short-histories`), same run:
        Stocks with 252 returns and more, specific risk on the complete panel (1,365,098 stock-days): bias statistic
        size-decile median 1.040, library defaults 1.040 (QLIKE -0.00000, t -0.0), fitted exposures 1.040 (QLIKE -0.00013, t -2.4)
 
+Section 7 (`--new-factors --styles wide --placebo-draws 11`), run of 25 December 2026 on the same panel and the
+same defaults (about 12 minutes on four cores for its fifteen models):
+
+    7. New factors: 2,752 forecast dates (first half 1,376, second half 1,376).
+       The model 'styles before' has 15 style factors. The others add:
+         + accounts          earnings_quality, earnings_variability, investment_quality
+         + macro             rate_sensitivity, oil_sensitivity, dollar_sensitivity
+         + accounts, macro   earnings_quality, earnings_variability, investment_quality, rate_sensitivity, oil_sensitivity, dollar_sensitivity
+         + placebo           placebo1_sensitivity, placebo2_sensitivity, placebo3_sensitivity
+       A sensitivity is the slope of a stock's 5-bar returns on the shock of a series over 252 bars, the market's
+       return held fixed. The placebo series are random numbers: what their sensitivities show is owed to the method.
+
+       Portfolios long the fifth of the stocks highest on a characteristic and short the lowest fifth, rebuilt every
+       month. Bias statistic under each model; in brackets the t-statistic of its QLIKE less that of 'styles before'
+       on the same days (negative: a better forecast).
+                                 styles before      + accounts         + macro            + accounts, macro  + placebo
+       earnings_quality          1.12               1.04 (-2.3)        1.11 (-0.5)        1.04 (-2.3)        1.13 (+2.8)
+       earnings_variability      1.12               1.06 (-3.5)        1.11 (-0.4)        1.05 (-2.6)        1.13 (+1.8)
+       investment_quality        1.25               1.14 (-6.6)        1.24 (-1.7)        1.14 (-6.2)        1.27 (+3.5)
+       rate_sensitivity          1.37               1.38 (+3.0)        1.04 (-6.7)        1.04 (-6.6)        1.39 (+3.1)
+       oil_sensitivity           1.36               1.36 (+2.0)        1.03 (-4.6)        1.03 (-4.6)        1.34 (-2.0)
+       dollar_sensitivity        1.35               1.35 (-0.2)        1.05 (-6.8)        1.05 (-6.8)        1.35 (-0.3)
+       placebo1_sensitivity      1.29               1.29 (-0.6)        1.22 (-6.7)        1.22 (-6.8)        1.11 (-6.6)
+       placebo2_sensitivity      1.29               1.29 (-0.4)        1.20 (-6.8)        1.20 (-6.8)        1.13 (-5.9)
+       placebo3_sensitivity      1.32               1.33 (+3.1)        1.18 (-5.4)        1.18 (-5.3)        1.12 (-5.5)
+
+       The usual portfolios, read the same way
+                                 styles before      + accounts         + macro            + accounts, macro  + placebo
+       index                     1.03               1.03 (+1.8)        1.03 (+0.7)        1.03 (+1.4)        1.03 (-0.4)
+       long-short                1.06               1.06 (-1.8)        1.06 (-6.1)        1.05 (-6.5)        1.06 (+0.7)
+       optimized                 1.02               1.02 (-1.8)        1.02 (-0.2)        1.02 (+0.6)        1.02 (-1.4)
+       eigen low                 1.11               1.11 (-1.7)        1.13 (-1.8)        1.12 (-0.6)        1.12 (-1.5)
+       min-variance              1.01               1.01 (-0.0)        1.02 (-1.9)        1.01 (-1.3)        1.01 (-1.5)
+
+       Each model's own minimum-variance portfolio: realised volatility, and for the others the realised variance against
+       that of 'styles before' with the t-statistic of the difference (negative: a better precision matrix)
+                                 styles before            + accounts               + macro                  + accounts, macro        + placebo
+       all                       11.83%                   11.83% -0.0% (-0.1)      11.47% -6.0% (-2.1)      11.49% -5.7% (-2.1)      11.59% -4.1% (-1.5)
+       first half                12.77%                   12.78% +0.2% (+0.2)      12.17% -9.2% (-1.9)      12.23% -8.3% (-1.8)      12.36% -6.4% (-1.4)
+       second half               10.82%                   10.80% -0.3% (-0.4)      10.74% -1.5% (-1.1)      10.70% -2.2% (-1.3)      10.77% -0.9% (-1.2)
+       Mahalanobis mean          1.086                    1.082                    1.083                    1.080                    1.084
+
+       The placebo drawn 11 times, 3 other series of random numbers each time: the realised variance of
+       the minimum-variance portfolio against that of 'styles before' runs from -4.1% to +0.6% (mean -1.9%),
+       and the t-statistic of the QLIKE of the long-short portfolios from -0.4 to +2.7.
+       '+ macro': -6.0% and -6.1.
+       '+ accounts, macro': -5.7% and -6.5.
+
+       The added factors, each in the first model that has it: share of the days its return is significant (|t| > 2),
+       in the whole test and in each half; annual volatility of the factor; correlation of the exposures a month apart;
+       variance inflation factor (how much of the exposure the other factors already give); share of stocks with a value
+                                 model              |t| > 2  first   second  vol     stability  VIF    coverage
+       earnings_quality          + accounts         20.1%    14.4%   25.7%   2.0%    0.95       1.7    98.9%
+       earnings_variability      + accounts         17.4%    14.2%   20.5%   2.3%    0.99       2.4    97.6%
+       investment_quality        + accounts         14.2%    12.6%   15.8%   1.6%    0.95       1.5    99.3%
+       rate_sensitivity          + macro            34.5%    34.8%   34.2%   4.2%    0.96       4.0    99.7%
+       oil_sensitivity           + macro            27.7%    23.9%   31.5%   3.6%    0.95       3.1    99.7%
+       dollar_sensitivity        + macro            28.2%    25.9%   30.4%   3.2%    0.94       2.7    99.7%
+       placebo1_sensitivity      + placebo          23.2%    20.6%   25.8%   2.1%    0.91       1.6    99.7%
+       placebo2_sensitivity      + placebo          23.9%    19.0%   28.7%   2.2%    0.91       1.5    99.7%
+       placebo3_sensitivity      + placebo          25.8%    23.0%   28.5%   2.3%    0.91       1.5    99.7%
+       Factors of 'styles before' that are significant on a different share of the days in '+ accounts, macro': growth 24%
+       to 17%, leverage 32% to 25%, beta 62% to 56%, book_to_price 25% to 20%, size 45% to 41%, long_term_reversal 32% to
+       29%, earnings_yield 22% to 19%, reversal 44% to 42%, momentum 57% to 55%, dividend_yield 28% to 26%
+
 What it shows, in short (the full reading is in README section 7.5):
 
 - The factor model is calibrated in calm markets on every test; the minimum-variance portfolio comes out
@@ -477,6 +562,17 @@ What it shows, in short (the full reading is in README section 7.5):
   take a third of the factor part out of the specific returns; they are a little better still for the stocks
   listed late and no better for the 33 that really were young, so they stay an option. The first five days
   of those 33, spin-offs for the most part, are under-predicted by any of the three (2.2 to 2.8).
+- Section 7. The fifteen-style model under-predicts the risk of a portfolio sorted on asset growth and share
+  issuance by 25% and on accruals or the variability of earnings by 12%; with the three account styles the
+  figures are 14%, 4% and 6% (t -6.6, -2.3, -3.5) and nothing else moves, so they are in the library's default
+  set. A sort on a sensitivity to anything finds risk the model lacks, random numbers included (1.29 to 1.32),
+  which is why the placebo is there. The sensitivities to rates, oil and the dollar go beyond it: their own
+  tilts come back from 1.35 to 1.37 to within 5%, they take a third of the placebo tilts' excess where placebo
+  styles take none of theirs, and random long-short portfolios are forecast better (t -6.1; -0.4 to +2.7 over
+  eleven placebo models). The minimum-variance portfolio realises 6.0% less variance with them (t -2.1),
+  nearly all of it before mid-2021; a placebo model gives -4.1% to +0.6%, so the macro series do more than
+  every draw by a margin that eleven years do not settle. They are a function of the library
+  (`macro_sensitivities`), not a default.
 - Specific risk is 6% too low on average and a fifth too high on an ordinary day (robust statistic 0.78): the
   few days with company news make up the difference.
 - The model's betas are right where the variance is (weighted slope 1.01) and too close together in a typical
@@ -491,6 +587,7 @@ import multiprocessing
 import os
 import pickle
 import sys
+import textwrap
 import time
 import warnings
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -1769,8 +1866,8 @@ def _score_new(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any], pd.DataFra
 
 
 def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.DataFrame] = None,
-                first: Any = None, window: int = WINDOW, n_placebo: int = N_PLACEBO, seed: int = 7,
-                sensitivity_window: int = SENSITIVITY_WINDOW, return_bars: int = SENSITIVITY_BARS,
+                first: Any = None, window: int = WINDOW, n_placebo: int = N_PLACEBO, placebo_draws: int = 1,
+                seed: int = 7, sensitivity_window: int = SENSITIVITY_WINDOW, return_bars: int = SENSITIVITY_BARS,
                 n_random: int = 100, n_optimized: int = N_OPTIMIZED, processes: int = 1) -> pd.DataFrame:
     """
     Test characteristics the model does not have yet: do they carry risk it lacks, and is the model better with them?
@@ -1784,7 +1881,9 @@ def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.
     A sensitivity is estimated from past returns, and any sort on past co-movement gathers stocks that move
     together for a reason the model lacks. So `n_placebo` series of random numbers go through the same steps: their
     tilts say how much of a sensitivity's result is owed to the method, and a model with the placebo sensitivities
-    as styles says whether a gain is more than what any estimated exposure would bring.
+    as styles says whether a gain is more than what any estimated exposure would bring. One draw of random series
+    is one answer to that, and it varies: `placebo_draws` repeats it with other series, each draw the styles of a
+    model of its own (`"+ placebo, draw 2"`, ...; only the first draw has tilt portfolios).
 
     Returns the table of `compare_risk_models(baseline=BEFORE)`, indexed by `(model, period, test)`: the periods
     are `"all"` and the two halves of the test, the tests are the usual ones and one per candidate (the name of its
@@ -1792,8 +1891,9 @@ def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.
     the minimum-variance portfolios (`min_variance_var_ratio`, `min_variance_var_t`) and the Mahalanobis
     statistic, `.attrs["factors"]`, indexed by `(model, factor)`, the share of days each style factor is
     significant (`|t| > 2`), its annual volatility and the coverage, stability and variance inflation factor of
-    its exposures, `.attrs["sets"]` the columns each model adds and `.attrs["candidates"]` the candidates by kind.
-    Models whose columns the panel lacks are left out.
+    its exposures, `.attrs["sets"]` the columns each model adds, `.attrs["candidates"]` the candidates by kind and
+    `.attrs["placebo_models"]` the names of the placebo models, one per draw. Models whose columns the panel lacks
+    are left out.
     """
     styles = list(styles)
     accounts = [name for name in styles if name in ACCOUNT_STYLES]
@@ -1818,13 +1918,21 @@ def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.
             WITH_BOTH: kinds["accounts"] + kinds["macro"] if kinds["accounts"] and kinds["macro"] else [],
             WITH_PLACEBO: kinds["placebo"]}
     sets = {name: added for name, added in sets.items() if added or name == BEFORE}
+    placebo_models = [WITH_PLACEBO] if kinds["placebo"] else []
+    for draw in range(2, int(placebo_draws) + 1 if kinds["placebo"] else 0):
+        again = placebo_shocks(dates, n_placebo, seed + draw - 1).add_prefix(f"draw{draw}_")
+        sensitivities = macro_sensitivities(panel, again, return_col="ret", universe_col=universe,
+                                            window=sensitivity_window, return_bars=return_bars)
+        data = data.join(sensitivities)
+        sets[f"{WITH_PLACEBO}, draw {draw}"] = list(sensitivities.columns)
+        placebo_models.append(f"{WITH_PLACEBO}, draw {draw}")
+    added = [name for names in sets.values() for name in names]
     tilts = {name: tilt_portfolios(data[name], universe=wide["eligible"], start=first) for name in candidates}
     scored = dates[(dates >= first) & (dates <= dates[-2])]
     middle = scored[len(scored) // 2]
     halves = {"first half": (scored[0], scored[scored.searchsorted(middle) - 1]), "second half": (middle, None)}
-    # the GARCH forecast of the market factor is named, so that the figures do not depend on the library's default
-    settings = {**factor_settings(data, base), "market_vol": "garch"}
-    keep = list(dict.fromkeys(["ret", "mkt_cap", settings["industry_col"], *([universe] if universe else []), *base, *candidates]))
+    settings = factor_settings(data, base)
+    keep = list(dict.fromkeys(["ret", "mkt_cap", settings["industry_col"], *([universe] if universe else []), *base, *added]))
     _SHARED.update(panel=data[keep], wide=wide, sets=sets, base=base, settings=settings, tilts=tilts, first=first,
                    periods=halves, n_random=n_random, n_optimized=n_optimized)
     try:
@@ -1837,6 +1945,7 @@ def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.
         cards[name] = table
     out = compare_risk_models(cards, baseline=BEFORE, periods=halves)
     out.attrs = {"precision": out.attrs["precision"], "baseline": BEFORE, "sets": sets, "candidates": kinds,
+                 "placebo_models": placebo_models,
                  "factors": pd.concat({name: factors for name, _, _, factors in finished}, names=["model"]),
                  "n_dates": {period: int(values["n_dates"]) for period, values in cards[BEFORE].attrs["periods"].items()},
                  "sensitivity": (int(sensitivity_window), int(return_bars))}
@@ -2103,7 +2212,8 @@ def print_short_histories(result: pd.DataFrame) -> None:
 def print_new_factors(result: pd.DataFrame) -> None:
     attrs = result.attrs
     baseline, sets, kinds, factors, precision = attrs["baseline"], attrs["sets"], attrs["candidates"], attrs["factors"], attrs["precision"]
-    models = list(sets)
+    draws = attrs["placebo_models"]
+    models = [name for name in sets if name not in draws[1:]]          # the further draws get a line, not a column
     counts = attrs["n_dates"]
     bars, per_return = attrs["sensitivity"]
     n_base = len(factors.xs(baseline, level="model"))
@@ -2151,6 +2261,17 @@ def print_new_factors(result: pd.DataFrame) -> None:
             cells.append(text)
         row(period, cells, width + 6)
     row("Mahalanobis mean", [f"{precision.loc[(model, 'all'), 'mahalanobis_mean']:.3f}" for model in models], width + 6)
+    if len(draws) > 1:
+        variance = pd.Series({name: 100.0 * (precision.loc[(name, "all"), "min_variance_var_ratio"] - 1.0) for name in draws})
+        t_stat = pd.Series({name: result.loc[(name, "all", "random_long_short"), "qlike_t"] for name in draws})
+        say(f"\n   The placebo drawn {len(draws)} times, {len(sets[draws[0]])} other series of random numbers each time: the realised variance of")
+        say(f"   the minimum-variance portfolio against that of '{baseline}' runs from {variance.min():+.1f}% to {variance.max():+.1f}%"
+            f" (mean {variance.mean():+.1f}%),")
+        say(f"   and the t-statistic of the QLIKE of the long-short portfolios from {t_stat.min():+.1f} to {t_stat.max():+.1f}.")
+        for name in (WITH_MACRO, WITH_BOTH):
+            if name in sets:
+                say(f"   '{name}': {100.0 * (precision.loc[(name, 'all'), 'min_variance_var_ratio'] - 1.0):+.1f}% and "
+                    f"{result.loc[(name, 'all', 'random_long_short'), 'qlike_t']:+.1f}.")
 
     say("\n   The added factors, each in the first model that has it: share of the days its return is significant (|t| > 2),")
     say("   in the whole test and in each half; annual volatility of the factor; correlation of the exposures a month apart;")
@@ -2167,13 +2288,14 @@ def print_new_factors(result: pd.DataFrame) -> None:
             say("   " + f"{name:<26s}{model:<{width}s}{line['significant']:<9.1%}"
                 + "".join(f"{line[column]:<8.1%}" for column in halves)
                 + f"{line['volatility']:<8.1%}{line['stability']:<11.2f}{line['vif']:<7.1f}{line['coverage']:.1%}")
-    fullest = max(models[1:], key=lambda name: (name != WITH_PLACEBO, len(sets[name])))
+    fullest = max(models[1:], key=lambda name: (name not in draws, len(sets[name])))
     before, after = factors.xs(baseline, level="model")["significant"], factors.xs(fullest, level="model")["significant"]
     change = (after.reindex(before.index) - before).sort_values()
     moved = change[change.abs() > 0.02]
     if len(moved):
-        say(f"   Factors of '{baseline}' that are significant on a different share of the days in '{fullest}': "
-            + ", ".join(f"{name} {before[name]:.0%} to {after[name]:.0%}" for name in moved.index))
+        text = (f"Factors of '{baseline}' that are significant on a different share of the days in '{fullest}': "
+                + ", ".join(f"{name} {before[name]:.0%} to {after[name]:.0%}" for name in moved.index))
+        say(textwrap.fill(text, width=118, initial_indent="   ", subsequent_indent="   "))
     else:
         say(f"   No factor of '{baseline}' is significant on a share of the days that differs by 2 points in '{fullest}'.")
 
@@ -2203,6 +2325,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
                         help="run section 7: the styles read from the accounts in December 2026 and the sensitivities to "
                              "the Treasury yield, the oil price and the dollar, tested as additions to the model next to a "
                              "placebo (about 10 minutes more on real prices; use it with --styles wide)")
+    parser.add_argument("--placebo-draws", type=int, default=1,
+                        help="section 7: times the placebo is drawn, each with other series of random numbers "
+                             "(default %(default)s; a draw adds a model, about a minute on real prices)")
     parser.add_argument("--save", default=None, metavar="FILE",
                         help="pickle the scorecard, the survivorship report and the daily backtest frames to FILE")
     parser.add_argument("--backtest-half-lives", type=float, nargs="*", default=None,
@@ -2298,6 +2423,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
                 shocks = None
                 say(f"\n   FRED did not answer ({error}); section 7 runs without the macro sensitivities and the placebo.")
         out["new_factors"] = new_factors(panel, styles, shocks, first=first, window=window, processes=args.processes,
+                                         placebo_draws=args.placebo_draws,
                                          sensitivity_window=window // 2 if args.offline else SENSITIVITY_WINDOW)
         print_new_factors(out["new_factors"])
     if args.save:
