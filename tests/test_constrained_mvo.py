@@ -529,3 +529,94 @@ def test_ceria_stubbs_net_zero_alpha_uncertainty_socp_and_empirical_sleeve_decay
     assert w_gp["CERTAIN_WIN"] > w_gp["NOISY_WIN"] + 0.02
     assert gp_rob.diagnostics_["alpha_uncertainty_penalty"] > 0.0
 
+
+
+def _orthogonal_returns(assets, n_dates=160, seed=3):
+    dates = pd.bdate_range("2024-01-02", periods=n_dates)
+    q_orth, _ = np.linalg.qr(np.random.default_rng(seed).normal(size=(n_dates, len(assets))))
+    return pd.DataFrame(q_orth * (0.012 * np.sqrt(n_dates)), index=dates, columns=assets)
+
+
+@pytest.mark.parametrize("how", ["absent", "nan", "inf"])
+def test_missing_alpha_se_is_the_largest_uncertainty_and_never_zero(how):
+    # Three assets with the same alpha, risk and standard error must get the same weight. When the standard
+    # error of one is missing it is the least known of the three: it may not get more weight than the others.
+    assets = ["A", "B", "C", "D", "E", "F"]
+    rets = _orthogonal_returns(assets)
+    mu = pd.Series([0.0008, 0.0008, 0.0008, -0.0004, -0.0004, -0.0004], index=assets)
+    se = pd.Series([0.0006, 0.0006, 0.0006, 0.0003, 0.0003, 0.0003], index=assets)
+    kw = dict(risk_aversion=2.0, benchmark=pd.Series(1 / 6, index=assets), min_weight=0.0, max_weight=0.6,
+              fully_invested=True, alpha_uncertainty=1.0)
+    w_full = ConstrainedMeanVarianceOptimizer(alpha_se=se, **kw).fit(rets).transform(mu, None)
+    assert w_full["C"] == pytest.approx(w_full["A"], abs=1e-4)
+
+    broken = se.drop("C") if how == "absent" else se.where(se.index != "C", np.nan if how == "nan" else np.inf)
+    opt = ConstrainedMeanVarianceOptimizer(alpha_se=broken, **kw).fit(rets)
+    with pytest.warns(RuntimeWarning, match="alpha_se is missing for 1 of 6"):
+        w = opt.transform(mu, None)
+    assert w["C"] <= w["A"] + 1e-4                       # before the fix: 0.59 against 0.20
+    pd.testing.assert_series_equal(w, w_full, atol=1e-4)  # here the largest known value is C's own
+
+    # a missing value takes the LARGEST known standard error: C then loses weight to the better known A and B
+    wider = se.where(se.index != "A", 0.0012).drop("C")
+    with pytest.warns(RuntimeWarning, match="alpha_se is missing"):
+        w_wide = ConstrainedMeanVarianceOptimizer(alpha_se=wider, **kw).fit(rets).transform(mu, None)
+    assert w_wide["C"] == pytest.approx(w_wide["A"], abs=1e-4) and w_wide["B"] > w_wide["C"] + 0.02
+
+
+def test_alpha_se_that_matches_no_asset_is_an_error_not_a_silent_switch_off():
+    assets = ["A", "B", "C", "D"]
+    rets = _orthogonal_returns(assets)
+    mu = pd.Series([0.0008, 0.0008, -0.0004, -0.0004], index=assets)
+    kw = dict(risk_aversion=2.0, min_weight=0.0, max_weight=0.6, fully_invested=True, alpha_uncertainty=1.0)
+    other_labels = pd.Series(0.0005, index=[a.lower() for a in assets])
+    for bad in (other_labels, pd.Series(dtype=float), {}):
+        with pytest.raises(ValueError, match="alpha_se has no finite value"):
+            ConstrainedMeanVarianceOptimizer(alpha_se=bad, **kw).fit(rets).transform(mu, None)
+    with pytest.raises(ValueError, match="alpha_se must be >= 0"):
+        ConstrainedMeanVarianceOptimizer(alpha_se=-pd.Series(0.0005, index=assets), **kw).fit(rets).transform(mu, None)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")                    # complete inputs: no warning, scalar or by asset
+        ConstrainedMeanVarianceOptimizer(alpha_se=0.0005, **kw).fit(rets).transform(mu, None)
+        ConstrainedMeanVarianceOptimizer(alpha_se=pd.Series(0.0005, index=assets), **kw).fit(rets).transform(mu, None)
+
+
+@pytest.mark.parametrize("gp", [False, True])
+def test_asset_bounds_keep_the_budget_when_the_weights_are_rescaled(gp):
+    from factorlab.portfolio.optimization import GarleanuPedersenOptimizer
+
+    rng = np.random.default_rng(4)
+    dates = pd.bdate_range("2023-01-02", periods=300)
+    assets = [f"A{i}" for i in range(10)]
+    load = rng.normal(size=(10, 2)) * 0.008
+    rets = pd.DataFrame(rng.normal(size=(300, 2)) @ load.T + rng.normal(size=(300, 10)) * 0.01, index=dates, columns=assets)
+    mu = pd.Series(rng.normal(size=10) * 5e-4, index=assets)
+    cls = GarleanuPedersenOptimizer if gp else ConstrainedMeanVarianceOptimizer
+    # a high risk aversion without the budget constraint leaves most in cash; normalize_weights scales it up
+    kw = dict(fully_invested=False, max_weight=0.4, normalize_weights=True, risk_aversion=200.0)
+    w = cls(asset_bounds={"A0": (None, 0.05)}, **kw).fit(rets).transform(mu, None)
+    assert w.sum() == pytest.approx(1.0, abs=1e-6)        # before the fix: 0.96 (0.93 for Garleanu-Pedersen)
+    assert w["A0"] <= 0.05 + 1e-9 and w.max() <= 0.4 + 1e-9 and w.min() >= -1e-12
+    if not gp:
+        w_plain = ConstrainedMeanVarianceOptimizer(**kw).fit(rets).transform(mu, None)
+        assert w_plain["A0"] < 0.05                       # the cap does not bind here: same portfolio as without it
+        pd.testing.assert_series_equal(w, w_plain, atol=1e-6)
+    # caps that cannot hold the budget are respected, the rest stays in cash
+    tight = cls(asset_bounds={a: (None, 0.05) for a in assets}, **kw).fit(rets).transform(mu, None)
+    assert tight.max() <= 0.05 + 1e-9 and tight.sum() <= 0.5 + 1e-9
+
+
+def test_project_box_simplex_matches_its_definition():
+    rng = np.random.default_rng(11)
+    project = ConstrainedMeanVarianceOptimizer._project_box_simplex
+    for _ in range(20):
+        w = rng.normal(0.1, 0.2, size=8)
+        lb, ub = np.zeros(8), rng.uniform(0.05, 0.6, size=8)
+        if ub.sum() <= 1.0:
+            continue
+        x = project(w, 1.0, lb, ub)
+        assert x.sum() == pytest.approx(1.0, abs=1e-9) and (x >= lb - 1e-12).all() and (x <= ub + 1e-12).all()
+        # optimality: every coordinate strictly inside its bounds is shifted by the same amount
+        inside = (x > lb + 1e-9) & (x < ub - 1e-9)
+        if inside.sum() >= 2:
+            assert np.ptp((x - w)[inside]) < 1e-8

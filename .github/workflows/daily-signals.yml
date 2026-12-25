@@ -139,9 +139,25 @@ jobs:
           path: ${{ steps.plan.outputs.dir }}
           retention-days: 90
 
+  # Two hypothetical portfolios are carried from run to run for each market (--paper): the index with tilts
+  # ("benchmark_relative", the folder and artifact names used so far) and the concentrated long-only
+  # portfolio ("long_only", names ending in "-long-only"). Each keeps its positions, cash, pending orders
+  # and daily value in paper_portfolio.json: the orders of one run are filled at the next close and the
+  # account is compared with the same capital in the index fund. The ledger travels in the Actions cache;
+  # when the cache has none (GitHub drops a cache unused for seven days) it is taken from the newest
+  # artifact of an earlier run, and only if that fails too does a new ledger start.
   alpha-portfolio:
+    name: alpha-portfolio (${{ matrix.mode }})
     runs-on: ubuntu-latest
     timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        mode: [benchmark_relative, long_only]
     steps:
       - uses: actions/checkout@v4
       - name: Choose market, mandate capital, and state cache key
@@ -151,6 +167,7 @@ jobs:
           SCHEDULE: ${{ github.event.schedule }}
           MARKET_INPUT: ${{ inputs.market }}
           TICKERS: ${{ inputs.tickers }}
+          MODE: ${{ matrix.mode }}
         run: |
           base_market=us
           if [ "${EVENT}" = "schedule" ] && [ "${SCHEDULE}" = "${EUROZONE_CRON}" ]; then base_market=eurozone; fi
@@ -168,6 +185,12 @@ jobs:
             state="daily-alpha-portfolio-state-${base_market}"
             artifact="daily-alpha-portfolio-${base_market}"
           fi
+          if [ "${MODE}" != "benchmark_relative" ]; then
+            suffix="$(printf '%s' "${MODE}" | tr '_' '-')"
+            dir="${dir}-${suffix}"
+            state="${suffix}-${state}"
+            artifact="${artifact}-${suffix}"
+          fi
           if [ -n "${TICKERS}" ]; then
             variant="custom-$(printf '%s' "${TICKERS}" | sha1sum | cut -c1-10)"
             state="${variant}-${state}"
@@ -180,7 +203,7 @@ jobs:
             echo "state=${state}"
             echo "artifact=${artifact}"
           } >> "$GITHUB_OUTPUT"
-          echo "Alpha portfolio market: ${run_market} (capital=${capital}). Folder: ${dir}. State key: ${state}."
+          echo "Alpha portfolio market: ${run_market} (${MODE}, capital=${capital}). Folder: ${dir}. State key: ${state}."
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -196,18 +219,56 @@ jobs:
           key: ${{ steps.plan.outputs.state }}-${{ github.run_id }}
           restore-keys: |
             ${{ steps.plan.outputs.state }}-
+      - name: Restore the paper-portfolio ledger
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ steps.plan.outputs.dir }}/paper_portfolio.json
+          key: paper-${{ steps.plan.outputs.state }}-${{ github.run_id }}
+          restore-keys: |
+            paper-${{ steps.plan.outputs.state }}-
+      - name: Take the ledger from the newest earlier artifact when the cache has none
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_DIR: ${{ steps.plan.outputs.dir }}
+          ARTIFACT: ${{ steps.plan.outputs.artifact }}
+        run: |
+          set +e
+          if [ -f "${REPORT_DIR}/paper_portfolio.json" ]; then
+            echo "Paper ledger restored from the cache."
+            exit 0
+          fi
+          runs=$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow daily-signals.yml --branch "${GITHUB_REF_NAME}" \
+            --status success --limit 40 --json databaseId --jq '.[].databaseId')
+          for run_id in ${runs}; do
+            if [ "${run_id}" = "${GITHUB_RUN_ID}" ]; then continue; fi
+            rm -rf /tmp/previous-report
+            gh run download "${run_id}" --repo "${GITHUB_REPOSITORY}" -n "${ARTIFACT}" -D /tmp/previous-report >/dev/null 2>&1
+            if [ -f /tmp/previous-report/paper_portfolio.json ]; then
+              mkdir -p "${REPORT_DIR}"
+              cp /tmp/previous-report/paper_portfolio.json "${REPORT_DIR}/paper_portfolio.json"
+              echo "Paper ledger taken from the artifact of run ${run_id}."
+              exit 0
+            fi
+          done
+          echo "No earlier paper ledger found: this run starts a new one."
+          exit 0
       - name: Run daily alpha forecast & dynamic portfolio construction
         env:
           MPLBACKEND: Agg
           OPENBLAS_NUM_THREADS: "1"
           OMP_NUM_THREADS: "1"
           SEC_USER_AGENT: ${{ secrets.SEC_USER_AGENT }}
+          FINNHUB_API_KEY: ${{ secrets.FINNHUB_API_KEY }}
+          TIINGO_API_KEY: ${{ secrets.TIINGO_API_KEY }}
+          MASSIVE_API_KEY: ${{ secrets.MASSIVE_API_KEY }}
           TICKERS: ${{ inputs.tickers }}
           RUN_MARKET: ${{ steps.plan.outputs.run_market }}
           CAPITAL: ${{ steps.plan.outputs.capital }}
           REPORT_DIR: ${{ steps.plan.outputs.dir }}
+          MODE: ${{ matrix.mode }}
         run: |
           args=(--market "${RUN_MARKET}" --capital "${CAPITAL}" --report-dir "${REPORT_DIR}" --n-boot 500)
+          args+=(--portfolio-mode "${MODE}" --paper)
           if [ -n "${TICKERS}" ]; then args+=(--tickers "${TICKERS}"); fi
           python examples/daily_alpha_forecast_and_portfolio.py "${args[@]}"
       - name: Publish daily alpha forecast & order blotter summary
@@ -225,6 +286,12 @@ jobs:
         with:
           path: ${{ steps.plan.outputs.dir }}/signal_state.json
           key: ${{ steps.plan.outputs.state }}-${{ github.run_id }}
+      - name: Save the paper-portfolio ledger for next run
+        if: hashFiles(format('{0}/paper_portfolio.json', steps.plan.outputs.dir)) != ''
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ steps.plan.outputs.dir }}/paper_portfolio.json
+          key: paper-${{ steps.plan.outputs.state }}-${{ github.run_id }}
       - name: Upload daily alpha forecast, HTML dashboard & order blotter
         uses: actions/upload-artifact@v4
         with:

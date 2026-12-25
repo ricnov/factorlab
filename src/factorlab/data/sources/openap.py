@@ -25,6 +25,15 @@ A monthly return for month ``m`` is only observable after month ``m`` closes, an
 academic releases arrive periodically. :func:`openap_available_from` stamps each
 monthly observation at ``MonthEnd(m) + publication_lag_bdays`` business days;
 every return reader accepts ``as_of`` and drops rows not yet available on that date.
+
+The default lag of one business day is the mechanical minimum, not the release
+schedule. The data comes out about once a year: the releases of April 2021, March
+2022, August 2023, August 2024 and October 2025 each end in the previous December,
+so a month became public 2 to 18 months after it ended, and each release recomputes
+the whole history. A backtest that uses these returns with a short lag reads months
+that nobody had. For a history that could have been traded, pass a lag of at least
+400 business days (or the dates of the releases), and remember that the file is the
+latest vintage, not the series as first published.
 """
 from __future__ import annotations
 
