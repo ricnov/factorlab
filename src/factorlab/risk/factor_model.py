@@ -57,15 +57,16 @@ Estimation choices, with their sources:
   ratio is read from the assets with a full history when there are enough of
   them: what a stand-in gets wrong about a young asset is no news about the
   level of volatility.
-* Optionally the market factor gets a volatility forecast of its own
-  (``market_vol``), a GARCH(1,1) fitted to its returns, and the factor
-  covariance is scaled to it as in the Barra Risk Model Handbook
-  ("Covariance matrix scaling: computing market volatility"): every other
-  factor keeps its sensitivity to the market factor and the covariance of
-  what that sensitivity does not explain. The level of market volatility
-  moves apart from the level of the other factors, which the one multiplier
-  of the regime adjustment cannot follow, and a GARCH forecast has a level
-  to return to, so it can be made for a horizon (``horizon``).
+* The market factor gets a volatility forecast of its own (``market_vol``),
+  a GARCH(1,1) fitted to its returns, and the factor covariance is scaled
+  to it as in the Barra Risk Model Handbook ("Covariance matrix scaling:
+  computing market volatility"): every other factor keeps its sensitivity
+  to the market factor and the covariance of what that sensitivity does not
+  explain. The level of market volatility moves apart from the level of the
+  other factors, which the one multiplier of the regime adjustment cannot
+  follow, and a GARCH forecast has a level to return to, so it can be made
+  for a horizon (``horizon``). ``market_vol=None`` leaves the market factor
+  with the exponentially weighted variance of every other factor.
 * The sampling-error correction is bounded in every direction, not only for
   single factors: no combination of factors keeps less than a tenth of the
   variance of its estimated returns. Without the bound a short history can
@@ -422,10 +423,11 @@ class FactorRiskModel:
         period, reverting ones take some off. Each lag also adds estimation
         noise to every forecast. USE4 uses 5 lags for a one-month horizon. On
         S&P 500 stocks, 2016 to 2026, five lags here and two on correlations
-        improved the forecast of the index, whose market factor reverts from
-        day to day after a shock, and of nothing else; a GARCH forecast of
-        the market factor (``market_vol``) improved it four times as much,
-        and with it the lags added nothing. Over a month the
+        improved the forecast of the index for a model without the market
+        factor's own forecast (``market_vol=None``), whose market factor
+        reverts from day to day after a shock, and of nothing else; that
+        forecast, the default, improves it four times as much, and beside it
+        the lags made the index's forecast slightly worse. Over a month the
         minimum-variance portfolio built from the model with lags realised 6%
         less variance, which is within chance on eleven years
         (``examples/factor_risk_model_real_prices.py --parameters``). Measure
@@ -526,45 +528,68 @@ class FactorRiskModel:
         gives a noisy factor: fold thin countries first
         (:func:`~factorlab.risk.groups.fold_thin_groups`). Rows without a
         label are left out, as for industries.
-    market_vol : {"garch", "gjr"} or a forecaster, optional
-        Give the market factor a volatility forecast of its own. ``"garch"``
-        fits a GARCH(1,1) to the market factor's returns, ``"gjr"`` its
-        asymmetric extension, both out of sample
+    market_vol : {"auto", "garch", "gjr"}, a forecaster or None
+        The volatility forecast of the market factor. ``"garch"`` fits a
+        GARCH(1,1) to the market factor's returns, ``"gjr"`` its asymmetric
+        extension, both out of sample
         (:class:`~factorlab.risk.volatility.GarchVolatility`); pass a
         configured ``GarchVolatility``, or any object with ``fit(returns)``
         and ``forecast(horizon)`` (a series of variances per bar, each made
-        with the returns up to its date), to set it up differently. The
-        factor covariance is then scaled as in the Barra Risk Model Handbook:
-        the market factor's variance becomes the forecast, every other factor
-        keeps its sensitivity to the market factor (their covariance over the
-        market variance), and what that sensitivity does not explain keeps
-        its covariance. So a portfolio's predicted variance changes by its
-        squared sensitivity to the market factor times the change of the
-        market variance, and a portfolio without that sensitivity is not
-        touched. The forecast is one of estimated returns: the variance of
-        their sampling error is taken off it, as for every factor. Dates
-        before the forecaster's first forecast keep the model's own. Needs
-        ``market_factor``. Default ``None``: the market factor is treated
-        like every other factor.
+        with the returns up to its date), to set it up differently. ``None``
+        treats the market factor like every other factor: it keeps the
+        model's own exponentially weighted variance. ``"auto"``, the default,
+        is ``"garch"`` for a model with a market factor and ``None`` for one
+        without (the attribute holds the one in use). Until December 2026
+        the default was ``None``.
+
+        With a forecast the factor covariance is scaled as in the Barra Risk
+        Model Handbook: the market factor's variance becomes the forecast,
+        every other factor keeps its sensitivity to the market factor (their
+        covariance over the market variance), and what that sensitivity does
+        not explain keeps its covariance. So a portfolio's predicted variance
+        changes by its squared sensitivity to the market factor times the
+        change of the market variance, and a portfolio without that
+        sensitivity is not touched. The forecast is one of estimated returns:
+        the variance of their sampling error is taken off it, as for every
+        factor. Dates before the forecaster's first forecast keep the model's
+        own: a GARCH forecast starts after 252 returns of the market factor.
+        A value other than ``"auto"`` and ``None`` needs ``market_factor``.
 
         On S&P 500 stocks, 2016 to 2026, ``"garch"`` took the mean absolute
         deviation of the index's 12-month bias statistics from 0.14 to 0.08
         and its QLIKE from 1.81 to 1.63, lower in six of seven periods (the
-        minimum-variance portfolio: 0.12 to 0.08 and 1.54 to 1.44); long-short
-        portfolios and predicted betas did not change. The asymmetric model
-        was not significantly better at one day and no better over a month
-        (``examples/factor_risk_model_real_prices.py``).
+        minimum-variance portfolio: 0.12 to 0.08 and 1.54 to 1.44); random
+        long-short portfolios changed only in the 2020 crash (bias statistic
+        1.33 instead of 1.39) and predicted betas by 0.01. Tested date by date
+        the gain of the index has a t-statistic of -4.4 at one day and -2.8
+        over 21 days, and it was the one setting among those of the USE4
+        notes with a clear gain at both horizons, which made it the default.
+        The asymmetric model was not significantly better at one day and no
+        better over a month (``examples/factor_risk_model_real_prices.py``).
+
+        Its limit: with a forecast the market factor no longer takes the
+        regime adjustment, so its variance follows only what the market's
+        own returns have shown. On a simulated market without volatility
+        clustering whose volatilities all double overnight, the forecast
+        follows the step later than the model's own variance and leaves it
+        sooner (bias statistic of the capitalization-weighted portfolio 1.49
+        against 1.19 in the shock and 0.90 against 0.75 after it, 12 seeds);
+        with clustering as in real markets the two are 1.24 and 1.18. Score
+        ``market_vol=None`` beside the default when the market factor's
+        history is short and calm
+        (``examples/factor_risk_model_calibration.py``).
     horizon : int
         Bars the forecast is made for. The covariance stays per bar: it is
         the mean over the next ``horizon`` bars, so multiply by ``horizon``
         for the risk over the whole horizon. Only the market factor's own
         forecast depends on it (after a shock a GARCH forecast for the
         average day of next month is closer to the long-run level than the
-        forecast for tomorrow), so any value but 1 needs ``market_vol``. The
-        variances of the other factors are held: letting them return to a
-        long-run level over the horizon was tried on S&P 500 stocks, 2016 to
-        2026, and gave no clear gain. Serial correlation over the horizon is
-        a separate matter: see ``nw_lags``.
+        forecast for tomorrow), so any value but 1 needs a market factor
+        with a forecast of its own (``market_vol``). The variances of the
+        other factors are held: letting them return to a long-run level over
+        the horizon was tried on S&P 500 stocks, 2016 to 2026, and gave no
+        clear gain. Serial correlation over the horizon is a separate matter:
+        see ``nw_lags``.
     corr_nw_lags : int, optional
         Newey-West lags for factor correlations. Default: ``nw_lags``. USE4
         uses fewer lags for correlations (2) than for volatilities (5). A lag
@@ -686,12 +711,13 @@ class FactorRiskModel:
         Variance multipliers of the regime adjustment (``factor``, ``specific``).
         They compare the returns of one bar with the variances predicted for
         one bar, so Newey-West lags do not change them.
-        With ``market_vol`` there is a column ``market``: the market factor's
-        variance over the one it would have without any adjustment.
+        With ``market_vol`` (the default for a model with a market factor)
+        there is a column ``market``: the market factor's variance over the
+        one it would have without any adjustment.
     market_vol_ : forecaster or None
         With ``market_vol``: the fitted forecaster of the market factor's
         variance (for a ``GarchVolatility``, ``parameters_`` holds the
-        estimates date by date).
+        estimates date by date). ``None`` without it.
     eigen_bias_ : pd.DataFrame or None
         With ``eigen_adjust``: the volatility multiplier applied to each
         eigenvector of the factor correlations (dates x rank; rank 0 is the
@@ -735,7 +761,7 @@ class FactorRiskModel:
         ann_factor: int = 252,
         country_col: Optional[str] = None,
         max_stale_bars: int = 0,
-        market_vol: Any = None,
+        market_vol: Any = "auto",
         horizon: int = 1,
         corr_nw_lags: Optional[int] = None,
         specific_nw_half_life: Optional[float] = None,
@@ -783,12 +809,14 @@ class FactorRiskModel:
             raise ValueError("eigen_simulations and eigen_refresh must be >= 1.")
         if int(random_state) < 0:
             raise ValueError("random_state must be >= 0.")
+        if isinstance(market_vol, str) and market_vol == "auto":
+            market_vol = "garch" if market_factor else None
         if isinstance(market_vol, str):
             if market_vol not in {"garch", "gjr"}:
-                raise ValueError("market_vol must be 'garch', 'gjr', a forecaster with fit() and forecast(), or None.")
+                raise ValueError("market_vol must be 'auto', 'garch', 'gjr', a forecaster with fit() and forecast(), or None.")
         elif market_vol is not None and not (callable(getattr(market_vol, "fit", None))
                                              and callable(getattr(market_vol, "forecast", None))):
-            raise ValueError("market_vol must be 'garch', 'gjr', a forecaster with fit() and forecast(), or None.")
+            raise ValueError("market_vol must be 'auto', 'garch', 'gjr', a forecaster with fit() and forecast(), or None.")
         if market_vol is not None and not market_factor:
             raise ValueError("market_vol needs market_factor=True: it is the market factor's volatility forecast.")
         if missing_exposures not in {"zero", "fit"}:
@@ -796,7 +824,7 @@ class FactorRiskModel:
         if int(horizon) < 1:
             raise ValueError("horizon must be >= 1.")
         if int(horizon) != 1 and market_vol is None:
-            raise ValueError("horizon only changes the market factor's own forecast: set market_vol, or leave horizon at 1.")
+            raise ValueError("horizon only changes the market factor's own forecast: it needs a market factor and market_vol, or leave it at 1.")
 
         self.industry_col = industry_col
         self.country_col = country_col
