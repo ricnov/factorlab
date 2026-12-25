@@ -957,6 +957,24 @@ write_signal_report(report, "reports")
 
 The evidence is in-sample and the daily check is repeated, so a factor that has just started passing is a candidate, not a finding. Strategy-level validation stays with `run_cpcv`, the `TrialRegistry` and the Deflated Sharpe ratio (section 5.11).
 
+**Evidence that may be read every day** (`factorlab.research.anytime`, guide: `docs/anytime_valid_evidence.md`). A t-statistic or a 95% band is valid for one look at a sample of fixed size; read after every day it is passed by chance sooner or later (in 42% of simulated ten-year records without skill). Testing by betting (Ville 1939; Shafer 2021; Waudby-Smith & Ramdas 2024) gives numbers that hold on every day at once, for any distribution of bounded observations:
+
+- `betting_test(x, null_mean, lower, upper)`: the capital of a bettor who stakes against the null at fair odds. The chance that it ever reaches `1 / alpha` is at most `alpha`, so `e_value` can be read daily and `p_value` survives any stopping rule. Bets: a mixture of constant bets (default), the estimated Kelly bet (`"agrapa"`), or your own predictable bets (`betting_log_wealth`).
+- `betting_confidence_sequence`: a band for the mean that holds on all dates at once, by inverting the test on a grid.
+- `variance_forecast_test(returns, predicted_vol)`: is risk under-predicted? Exact with fat tails; flags a volatility 30% above the forecasts in about 100 days.
+- `observations_to_decision(effect, sd)`: `2 ln(1 / alpha) sd^2 / effect^2`, the length of record needed. For a daily return that is `5.99 / SR^2` years: 24 years at an annual Sharpe ratio of 0.5, 6 at 1.0, 1.5 at 2.0.
+
+```python
+from factorlab.research import betting_test, betting_confidence_sequence
+
+# x: one observation per day in [-1, 1], e.g. a return over 8 times the volatility of the 63 days before
+test = betting_test(x, null_mean=0.0, lower=-1.0, upper=1.0)           # null: the strategy earns nothing
+print(test.e_value, test.p_value, test.first_rejection)
+band = betting_confidence_sequence(x, -1.0, 1.0).iloc[-1]              # valid on every day at once
+```
+
+`factorlab.research.paper_portfolio` (the ledger behind `--paper` of the daily alpha example) records the series these tests need and `evidence_summary` reports them: each day's return of the beta-neutral long-short portfolios of the scores stored on the previous 21 trading days (`score_portfolio_weights`), and each day's return and active return of the account over the risk predicted for it. The evidence is a return and not a rank IC for a measured reason: on four years of out-of-sample history of the US and Eurozone runs the composite ranked returns on calm days and failed on the fifth of days with the widest moves, so the t-statistic of the mean daily rank IC (3.9 and 1.6) stood two to three times above that of what the scores earned (1.6 and 0.7).
+
 ### 5.15 Equity Factor Library, Factor Zoo Test & Combinations
 
 Guide: `docs/equity_factor_zoo.md`. Three pieces that answer one question: which equity factors are still worth trading after costs, when many were tried?
