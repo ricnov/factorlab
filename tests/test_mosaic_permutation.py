@@ -283,6 +283,27 @@ def test_a_tile_is_shuffled_as_a_whole():
     assert same["statistic"].iloc[0] == pytest.approx(found["statistic"].iloc[0])
 
 
+def test_a_copy_that_equals_the_statistic_to_rounding_counts_as_reaching_it():
+    # Rows in another order sum to the same number only up to rounding, on some platforms a hair below (the
+    # check on Python 3.10 with numpy 2.2 read p = 0.42 for copies that cannot differ). The count has a margin.
+    returns, exposures = known_panel(6)
+    residuals = mosaic_residuals(returns, exposures, batch=10, n_groups=3, seed=0)
+    calls = []
+
+    def a_hair_below(correlations):
+        calls.append(1)
+        return 0.3 if len(calls) == 1 else 0.3 * (1.0 - 4e-16 * (len(calls) % 3))
+
+    assert mosaic_permutation_test(residuals, a_hair_below, n_permutations=19)["p_value"].iloc[0] == 1.0
+    calls.clear()
+
+    def clearly_below(correlations):
+        calls.append(1)
+        return 0.3 if len(calls) == 1 else 0.3 * (1.0 - 1e-6)
+
+    assert mosaic_permutation_test(residuals, clearly_below, n_permutations=19)["p_value"].iloc[0] == pytest.approx(1 / 20)
+
+
 def test_rolling_windows_and_a_statistic_of_ones_own():
     returns, exposures = known_panel(6, n_dates=241, hidden=1.0, hidden_until=121)        # the factor ends half way
     residuals = mosaic_residuals(returns, exposures, batch=10, n_groups=3, seed=0)

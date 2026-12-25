@@ -37,6 +37,7 @@ __all__ = ["MOSAIC_STATISTICS", "mosaic_residuals", "mosaic_permutation_test"]
 
 #: Names `mosaic_permutation_test(statistic=...)` accepts.
 MOSAIC_STATISTICS = ("mean_max_corr", "max_corr_quantile", "top_eigenvalue")
+_TIE = 1e-9          # relative margin within which a shuffled statistic equals the observed one
 
 Exposures = Union[pd.DataFrame, Mapping[Any, pd.DataFrame], Callable[[pd.Timestamp], pd.DataFrame], Any]
 
@@ -281,6 +282,7 @@ def mosaic_permutation_test(
         a number that is larger when the residuals depend on each other more.
     n_permutations : int
         Shuffled copies. The smallest p-value is ``1 / (n_permutations + 1)``.
+        A copy whose statistic equals the observed one (to nine digits) counts as reaching it.
     window : int, optional
         Bars per test, rounded down to whole batches. Default: one test on all the residuals. With a
         window the test is repeated on rolling windows, which shows when a model was missing
@@ -373,7 +375,9 @@ def mosaic_permutation_test(
             source = np.concatenate([perms, identity], axis=1)[batch_index, ext]          # batches x assets x bars
             index = (source.transpose(0, 2, 1) + starts).reshape(per_window * bars, len(cols))
             null[r] = _statistic(statistic, _correlations(np.take_along_axis(Z, index, axis=0), pairs, valid), quantile)
-        p_value = (1.0 + float((null >= observed).sum())) / (R + 1.0)
+        # A copy that equals the statistic counts as reaching it. Rows in another order sum to the same number only up
+        # to rounding, so equal is read with a margin far above rounding and far below any difference that matters.
+        p_value = (1.0 + float((null >= observed - _TIE * abs(observed)).sum())) / (R + 1.0)
         records.append({
             "date": residuals.index[stop * bars - 1], "statistic": observed, "null_mean": float(null.mean()),
             "null_q95": float(np.quantile(null, 0.95)), "excess": observed / float(null.mean()) - 1.0,
