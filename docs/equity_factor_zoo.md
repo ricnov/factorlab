@@ -6,11 +6,11 @@ This guide covers three things added in December 2026:
 2. `factorlab.research.factor_zoo` and `factorlab.research.factor_combination`: a test that says which factors survive trading costs and the fact that many were tried, and six ways to combine factors without looking ahead (including `cost_aware_sdf_combination` and `nonlinear_rff_sdf_combination`).
 3. What the test says on the S&P 500 from 2016 to 2026 (`examples/equity_factor_zoo_real_prices.py`).
 
-The short version of the empirical benchmark recorded on 14 December 2026 (on the initial 59-factor + 6-combination vintage): **none of the 65 candidates held** after costs and a correction for the number of trials, while one published factor, research spending over market value (`rd_to_market`), was significant when looked at alone. The details and the limits of that statement are in the last section.
+The short version of the empirical benchmark recorded on 14 December 2026 (on the initial 59-factor + 6-combination vintage): **none of the 65 candidates held** after costs and a correction for the number of trials, while one published factor, research spending over market value (`rd_to_market`), was significant when looked at alone. The test was run again on 23 December 2026 with the 132 factors and 8 combinations of this release: **none of the 140 candidates held**, and `rd_to_market` and one factor added since, `overnight_intraday_vol_ratio`, were significant when looked at alone. The details and the limits of that statement are in the last section.
 
 ## 1. The factor library
 
-The other families of the factor library work asset by asset on any market. Equity factors mostly need a cross-section (industry averages, peer groups) or point-in-time fundamentals, so they are computed on dense `dates x assets` arrays, all 132 in under half a minute on 2.25 million rows.
+The other families of the factor library work asset by asset on any market. Equity factors mostly need a cross-section (industry averages, peer groups) or point-in-time fundamentals, so they are computed on dense `dates x assets` arrays, all 132 in about a minute and a half on 2.25 million rows (two threads).
 
 ```python
 from factorlab.factors.library.equity import compute_equity_factors, equity_factor_table
@@ -367,6 +367,80 @@ Every Benjamini-Yekutieli q-value is 1.00. The example prints all 65 rows.
 | `short_term_reversal` | 0.75 | -0.73 | 0.35 | 0.19 | -0.15 | 0.06 | -0.12 |
 
 The Covid crash (49 days) and the tariff shock of April and May 2025 (42 days) are short: a Sharpe ratio of 3 there is a few percent. The pattern is the familiar one: profitability pays in a crash and value loses, 2022 is the reverse.
+
+### The run of 23 December 2026: 132 factors and 8 combinations
+
+The catalogue grew from 59 to 132 factors and the combinations from 6 to 8 after the run above. This is the same test on the same prices and the same window with every candidate of this release (a registry of its own):
+
+| Setting | Value |
+| :--- | :--- |
+| Trials in the registry | 140 (132 factors, 8 combinations), about 64 effectively independent |
+| Best Sharpe ratio expected from that many trials with no skill | 0.71 |
+| Probability of backtest overfitting | 0.23 |
+| Time and memory | 28 minutes with two threads (factors 97 seconds, combinations 5 minutes, test 21 minutes), peak 9.8 GB |
+
+| Verdict | Candidates | Of which |
+| :--- | ---: | :--- |
+| holds | 0 | |
+| holds, explained by the controls | 0 | |
+| significant alone, not after correction | 2 | `rd_to_market`, `overnight_intraday_vol_ratio` |
+| positive, not significant | 44 | 31 published, 12 new, 1 style |
+| fails (net return at or below zero) | 94 | 55 published, 32 new, 7 style |
+
+The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. The twelve with the highest net Sharpe ratio:
+
+| Candidate | Origin | Gross | Net | Net Sharpe | t | Alpha t | Turnover a year | Break-even (bp) | Romano-Wolf p | Positive periods |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rd_to_market` | published | 9.9 | 9.3 | 0.77 | 2.7 | 2.1 | 8.0x | 123 | 0.25 | 6/7 |
+| `overnight_intraday_vol_ratio` | published | 8.4 | 7.7 | 0.65 | 2.3 | 2.9 | 13.6x | 62 | 0.54 | 6/7 |
+| `tangibility` | published | 4.4 | 3.8 | 0.45 | 1.5 | 1.4 | 8.5x | 52 | 0.96 | 4/7 |
+| `net_operating_assets` | published | 4.0 | 3.4 | 0.37 | 1.2 | 1.5 | 8.3x | 48 | 1.00 | 6/7 |
+| `cash_to_assets` | published | 5.2 | 4.6 | 0.36 | 1.3 | 0.2 | 9.2x | 57 | 1.00 | 6/7 |
+| `day_night_beta_spread` | published | 6.2 | 5.5 | 0.35 | 1.2 | 1.7 | 10.9x | 57 | 1.00 | 5/7 |
+| `rd_cash_self_funding` | new | 5.0 | 4.4 | 0.34 | 1.2 | 1.1 | 9.3x | 54 | 1.00 | 5/7 |
+| `accruals` | published | 3.2 | 2.5 | 0.33 | 1.2 | 1.0 | 10.2x | 31 | 1.00 | 5/7 |
+| `cash_conversion_momentum` | new | 2.6 | 1.9 | 0.33 | 1.1 | 1.3 | 11.4x | 23 | 1.00 | 4/7 |
+| `abdi_ranaldo_spread` | published | 6.0 | 5.3 | 0.31 | 1.1 | -0.5 | 13.8x | 44 | 1.00 | 5/7 |
+| `coskewness` | published | 3.2 | 2.6 | 0.28 | 1.0 | 1.5 | 11.8x | 28 | 1.00 | 4/7 |
+| `net_payout_yield` | published | 4.5 | 3.8 | 0.28 | 1.0 | 2.6 | 9.7x | 46 | 1.00 | 5/7 |
+
+By the date a candidate entered the library:
+
+| Group | Candidates | Median Sharpe before costs | Median net Sharpe | Positive net return | Best (net Sharpe) |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Factors of the run of 14 December | 59 | -0.04 | -0.11 | 18 | `rd_to_market` (0.77) |
+| Factors added on 15 December | 26 | 0.01 | -0.13 | 9 | `rd_cash_self_funding` (0.34) |
+| Factors added on 21 and 22 December | 47 | 0.01 | -0.08 | 16 | `overnight_intraday_vol_ratio` (0.65) |
+
+The eight combinations:
+
+| Combination | Gross | Net | Net Sharpe | t | Alpha t | Turnover a year | Rank of 140 |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `combo_post2005_survivors` | 2.6 | 1.8 | 0.16 | 0.6 | 0.2 | 15.6x | 25 |
+| `combo_boosted_trees` | 2.4 | 1.3 | 0.11 | 0.4 | -0.3 | 25.2x | 36 |
+| `combo_equal_weight` | 2.0 | 1.0 | 0.08 | 0.3 | 2.3 | 21.7x | 38 |
+| `combo_ridge` | -1.4 | -2.6 | -0.21 | -0.8 | -2.1 | 25.9x | 97 |
+| `combo_nonlinear_rff_sdf` | -2.5 | -3.5 | -0.25 | -0.9 | -2.8 | 23.1x | 103 |
+| `combo_cost_aware_sdf` | -2.5 | -3.6 | -0.25 | -0.9 | -2.2 | 24.4x | 104 |
+| `combo_factor_momentum` | -4.9 | -6.1 | -0.32 | -1.1 | -0.9 | 27.0x | 120 |
+| `principal_industry_momentum` | -1.9 | -3.2 | -0.55 | -1.9 | -2.1 | 32.8x | 139 |
+
+- **`rd_to_market` is where it was** (9.3% a year net, Sharpe ratio 0.77). Its Romano-Wolf p-value goes from 0.16 to 0.25 because it now stands among 140 candidates, and its deflated Sharpe ratio from 0.66 to 0.58.
+- **One of the 73 factors added since comes close**: `overnight_intraday_vol_ratio` (volatility of overnight returns over volatility of intraday returns) earns 7.7% a year net with a Sharpe ratio of 0.65, a t-statistic of 2.3, a positive return in six of seven periods and an alpha t-statistic of 2.9 against the market and the eight styles. That is below the 0.71 that luck explains among 140 trials (deflated Sharpe ratio 0.42): a second lead to follow forward, not a discovery.
+- **The rest of the 73**: 24 have a positive net return and none is significant. The two bid-ask spread estimators (`abdi_ranaldo_spread`, `high_low_spread`) earn 5.3% and 3.4% a year, but their alpha against the styles is negative (t of -0.5 and -1.6): among stocks this liquid a spread estimated from daily bars ranks volatility (rank correlation 0.98 in a simulation with one true spread for all stocks). `trend_factor`, `chs_distress_risk` and `organizational_capital` are among the fifteen worst.
+- **The two combiners added with this release lose money before costs.** `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 2.5% a year gross and 3.6% and 3.5% net (ranks 104 and 103 of 140), next to the ridge regression they extend (-2.6% net). The average rank of the 88 published factors, which estimates nothing, earns 1.0% (Sharpe ratio 0.08). With 132 inputs instead of 59, boosted trees fall from a Sharpe ratio of 0.26 to 0.11. More inputs did not help the fitted combinations in this sample.
+- **Factor momentum** agreed with a factor's published direction on 53% of the factor-days (54% in the first run).
+
+| Candidate | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `rd_to_market` | 0.64 | 0.89 | 1.75 | -0.49 | 0.32 | 0.59 | 1.64 |
+| `overnight_intraday_vol_ratio` | 0.34 | -0.22 | 1.11 | 0.03 | 0.91 | 2.70 | 0.81 |
+| `tangibility` | 0.09 | -0.76 | 1.11 | 0.73 | -0.01 | -0.08 | 1.08 |
+| `combo_equal_weight` | -0.44 | 1.67 | -0.43 | 0.98 | 0.37 | -1.93 | 0.45 |
+| `combo_boosted_trees` | 0.01 | 1.59 | 1.21 | -1.37 | 0.04 | 4.64 | -0.21 |
+| `combo_ridge` | 0.04 | -2.25 | -0.18 | -1.45 | 0.31 | 3.49 | -0.56 |
+| `combo_cost_aware_sdf` | -0.08 | -0.55 | -0.29 | -1.43 | 0.11 | 2.97 | -0.39 |
+| `combo_nonlinear_rff_sdf` | -0.18 | 1.07 | -0.45 | -1.78 | 0.46 | 3.41 | -0.30 |
 
 ### Checks on the test itself
 
