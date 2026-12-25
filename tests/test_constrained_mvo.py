@@ -620,3 +620,44 @@ def test_project_box_simplex_matches_its_definition():
         inside = (x > lb + 1e-9) & (x < ub - 1e-9)
         if inside.sum() >= 2:
             assert np.ptp((x - w)[inside]) < 1e-8
+
+
+def test_robust_alpha_with_raw_alphas_needs_a_standard_error():
+    # With ic=None the signals are the alphas. The specific volatility that stood in for their standard error is
+    # tens of times a daily alpha, so the robust option returned the benchmark without a word.
+    from factorlab.portfolio.optimization import GarleanuPedersenOptimizer
+
+    assets = [f"A{i}" for i in range(6)]
+    rets = _orthogonal_returns(assets)
+    kw = dict(risk_aversion=2.0, min_weight=0.0, max_weight=0.6, fully_invested=True, benchmark="equal")
+    with pytest.raises(ValueError, match="needs alpha_se"):
+        ConstrainedMeanVarianceOptimizer(ic=None, alpha_uncertainty=0.5, **kw)
+    with pytest.raises(ValueError, match="needs alpha_se"):
+        GarleanuPedersenOptimizer(ic=None, alpha_uncertainty=0.5, **kw)
+    opt = ConstrainedMeanVarianceOptimizer(ic=None, alpha_uncertainty=0.5, alpha_se=0.0004, **kw).fit(rets)
+    opt.alpha_se = None                                      # switched off after construction: caught at the solve
+    with pytest.raises(ValueError, match="needs alpha_se"):
+        opt.transform(pd.Series(np.linspace(-0.001, 0.001, 6), index=assets), None)
+    # with ic the default standard error is ic times the volatility, the scale of the alphas: it stays
+    scores = pd.Series(np.linspace(-1.5, 1.5, 6), index=assets)
+    with_ic = ConstrainedMeanVarianceOptimizer(ic=0.05, alpha_uncertainty=0.5, **kw).fit(rets)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        weights = with_ic.transform(scores, None)
+    assert float(np.abs(weights - 1.0 / 6.0).sum()) > 0.05     # it still takes positions
+
+
+def test_standard_errors_in_another_unit_are_reported():
+    assets = [f"A{i}" for i in range(6)]
+    rets = _orthogonal_returns(assets)
+    mu = pd.Series(np.linspace(-0.001, 0.001, 6), index=assets)                 # alphas in decimals
+    kw = dict(risk_aversion=2.0, min_weight=0.0, max_weight=0.6, fully_invested=True, benchmark="equal", ic=None,
+              alpha_uncertainty=0.5)
+    in_bps = pd.Series(4.0, index=assets)                                        # 4 basis points typed as 4.0
+    with pytest.warns(RuntimeWarning, match="times the median absolute alpha"):
+        collapsed = ConstrainedMeanVarianceOptimizer(alpha_se=in_bps, **kw).fit(rets).transform(mu, None)
+    assert float(np.abs(collapsed - 1.0 / 6.0).sum()) < 1e-4                     # the benchmark, as the warning says
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        fine = ConstrainedMeanVarianceOptimizer(alpha_se=in_bps / 1e4, **kw).fit(rets).transform(mu, None)
+    assert float(np.abs(fine - 1.0 / 6.0).sum()) > 0.05

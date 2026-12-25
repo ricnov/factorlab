@@ -21,19 +21,20 @@ Key files served by :class:`OpenAssetPricingClient`:
 
 Point-in-time discipline
 ------------------------
-A monthly return for month ``m`` is only observable after month ``m`` closes, and
-academic releases arrive periodically. :func:`openap_available_from` stamps each
-monthly observation at ``MonthEnd(m) + publication_lag_bdays`` business days;
-every return reader accepts ``as_of`` and drops rows not yet available on that date.
+The data comes out about once a year, and each release recomputes the whole history. The
+releases read in December 2026 (:data:`OPENAP_RELEASES`) are those of April 2021, March
+2022, August 2023, August 2024, October 2025 and October 2026; each ends in the previous
+December, so a month became public 2 to 20 months after it ended.
 
-The default lag of one business day is the mechanical minimum, not the release
-schedule. The data comes out about once a year: the releases of April 2021, March
-2022, August 2023, August 2024 and October 2025 each end in the previous December,
-so a month became public 2 to 18 months after it ended, and each release recomputes
-the whole history. A backtest that uses these returns with a short lag reads months
-that nobody had. For a history that could have been traded, pass a lag of at least
-400 business days (or the dates of the releases), and remember that the file is the
-latest vintage, not the series as first published.
+:func:`openap_available_from` therefore stamps a monthly return with the release that
+first carried it (the end of the release's month, because the day is not recorded). A
+month after the last recorded release is taken as public on 31 October of the following
+year, the pattern of the last releases. Every reader accepts ``as_of`` and drops the
+months not yet public on that date. ``publication_lag_bdays`` replaces the calendar with
+"month end plus so many business days" for a caller who knows better; a short lag there
+reads months that nobody had (the timing value of theme momentum is in those months: its
+t-statistic is 3.3 one month after the window, 0.9 nine months after and -0.9 at twelve).
+The file itself is always the latest vintage, not the series as first published.
 """
 from __future__ import annotations
 
@@ -55,12 +56,25 @@ __all__ = [
     "openap_file_url",
     "parse_openap_signal_doc",
     "parse_openap_ls_wide",
+    "OPENAP_RELEASES",
     "openap_available_from",
     "openap_long_run_premia",
     "openap_factor_momentum_prior",
 ]
 
 OPENAP_BASE_URL = "https://huggingface.co/datasets/OpenSourceAP/CrossSection/resolve"
+
+#: The releases whose return file was read in December 2026: ``(label, taken as public from, last return
+#: month)``. The label names the month of the release; its day is not recorded, so the end of that month is
+#: used, which is never too early. Add a line when a release appears.
+OPENAP_RELEASES: Tuple[Tuple[str, str, str], ...] = (
+    ("2021.04", "2021-04-30", "2020-12-31"),
+    ("2022.03", "2022-03-31", "2021-12-31"),
+    ("2023.08", "2023-08-31", "2022-12-31"),
+    ("2024.08", "2024-08-31", "2023-12-31"),
+    ("2025.10", "2025-10-31", "2024-12-31"),
+    ("2026.10", "2026-10-31", "2025-12-31"),
+)
 
 #: Mapping from FactorLab equity catalogue themes (``EquityFactorSpec.theme``) to
 #: Chen-Zimmermann ``Cat.Economic`` labels in ``SignalDoc.csv``.
@@ -94,21 +108,37 @@ def openap_file_url(relative_path: str, revision: str = "main") -> str:
     return f"{OPENAP_BASE_URL}/{rev}/{quoted_path}"
 
 
-def openap_available_from(dates: Iterable[Any], publication_lag_bdays: int = 1) -> pd.DatetimeIndex:
+def openap_available_from(
+    dates: Iterable[Any],
+    publication_lag_bdays: Optional[int] = None,
+    releases: Sequence[Tuple[str, Any, Any]] = OPENAP_RELEASES,
+) -> pd.DatetimeIndex:
     """
-    First trading/business date on which each monthly OpenAP observation is causally usable.
+    First date on which each monthly OpenAP observation was public.
 
-    Monthly dates are normalized to calendar month-end and shifted forward by
-    ``publication_lag_bdays`` business days (``>= 0``).
+    By default the date of the release that first carried the month (:data:`OPENAP_RELEASES`; months before
+    the first recorded release count as public with it, months after the last one on 31 October of the
+    following year). With ``publication_lag_bdays`` (``>= 0``) the calendar is not used: the month end is
+    shifted forward by that many business days, which is the caller's assumption about the release schedule.
     """
-    lag = int(publication_lag_bdays)
-    if lag < 0:
-        raise ValueError("publication_lag_bdays must be >= 0; negative lags look into the future.")
     idx = pd.DatetimeIndex(pd.to_datetime(list(dates))).tz_localize(None)
-    month_ends = idx + pd.offsets.MonthEnd(0)
-    if lag == 0:
-        return pd.DatetimeIndex(month_ends)
-    return pd.DatetimeIndex(month_ends + pd.offsets.BDay(lag))
+    month_ends = pd.DatetimeIndex(idx + pd.offsets.MonthEnd(0))
+    if publication_lag_bdays is not None:
+        lag = int(publication_lag_bdays)
+        if lag < 0:
+            raise ValueError("publication_lag_bdays must be >= 0; negative lags look into the future.")
+        return month_ends if lag == 0 else pd.DatetimeIndex(month_ends + pd.offsets.BDay(lag))
+    table = sorted((pd.Timestamp(last) + pd.offsets.MonthEnd(0), pd.Timestamp(public)) for _, public, last in releases)
+    last_months = np.array([last for last, _ in table], dtype="datetime64[ns]")
+    public_from = np.array([public for _, public in table], dtype="datetime64[ns]")
+    later = pd.DatetimeIndex([pd.Timestamp(year=int(y) + 1, month=10, day=31) for y in month_ends.year])
+    if len(table) == 0:
+        return later
+    slot = np.searchsorted(last_months, month_ends.to_numpy(dtype="datetime64[ns]"), side="left")
+    known = slot < len(table)
+    out = later.to_numpy(dtype="datetime64[ns]").copy()
+    out[known] = public_from[slot[known]]
+    return pd.DatetimeIndex(out)
 
 
 def parse_openap_signal_doc(data: Union[str, bytes]) -> pd.DataFrame:
@@ -238,7 +268,7 @@ class OpenAssetPricingClient:
         start: Optional[Any] = None,
         end: Optional[Any] = None,
         as_of: Optional[Any] = None,
-        publication_lag_bdays: int = 1,
+        publication_lag_bdays: Optional[int] = None,
     ) -> pd.DataFrame:
         """
         Monthly original-paper-signed long-short returns (decimal) of the 212 OpenAP predictors.
@@ -252,8 +282,9 @@ class OpenAssetPricingClient:
         as_of : date-like, optional
             Point-in-time cutoff: drops any month whose ``openap_available_from(..., publication_lag_bdays)``
             exceeds ``as_of``.
-        publication_lag_bdays : int
-            Business days after month-end before a monthly return becomes observable (default ``1``).
+        publication_lag_bdays : int, optional
+            Default: a month counts as public with the release that first carried it
+            (:func:`openap_available_from`). A number replaces that with "month end plus so many business days".
         """
         url = openap_file_url("Portfolios/Full Sets OP/PredictorLSretWide.parquet", self.revision)
         raw = self.http.get(url, max_age=self.max_age)
@@ -261,7 +292,7 @@ class OpenAssetPricingClient:
             raw_df = pd.read_parquet(io.BytesIO(raw))
         except ImportError as exc:
             raise DataSourceError(
-                "Reading OpenAP Parquet files requires 'pyarrow' or 'fastparquet' (pip install pyarrow)."
+                "Reading OpenAP Parquet files requires 'pyarrow' or 'fastparquet' (pip install \"factorlab[openap]\" or pip install pyarrow)."
             ) from exc
         except Exception as exc:
             raise DataSourceError("Could not parse OpenAP PredictorLSretWide.parquet.") from exc
@@ -285,7 +316,7 @@ class OpenAssetPricingClient:
     def theme_returns(
         self,
         as_of: Optional[Any] = None,
-        publication_lag_bdays: int = 1,
+        publication_lag_bdays: Optional[int] = None,
         start: Optional[Any] = None,
         end: Optional[Any] = None,
     ) -> pd.DataFrame:
@@ -322,7 +353,7 @@ def openap_long_run_premia(
     min_months: int = 36,
     prior_sharpe: float = 0.25,
     prior_years: float = 10.0,
-    publication_lag_bdays: int = 1,
+    publication_lag_bdays: Optional[int] = None,
 ) -> pd.DataFrame:
     """
     Empirical-Bayes shrunk annualized Sharpe ratios and premia from monthly OpenAP returns.
@@ -377,15 +408,18 @@ def openap_factor_momentum_prior(
     as_of: Optional[Any] = None,
     lookback_months: int = 12,
     min_months: int = 6,
-    publication_lag_bdays: int = 1,
-    max_stale_months: Optional[int] = 18,
+    publication_lag_bdays: Optional[int] = None,
+    max_stale_months: Optional[int] = 6,
 ) -> pd.Series:
     """
     Volatility-scaled trailing ``lookback_months`` calendar-month factor-momentum t-score
     clipped to ``[-1, 1]`` (Gupta and Kelly 2019; Ehsani and Linnainmaa 2022).
 
-    When ``as_of`` and ``max_stale_months`` are set, returns ``NaN`` if the latest available
-    OpenAP release month is older than ``max_stale_months`` calendar months before ``as_of``.
+    When ``as_of`` and ``max_stale_months`` are set, returns ``NaN`` if the latest month public on ``as_of``
+    is older than ``max_stale_months`` calendar months. The default of six months is where the momentum of
+    the themes stops carrying information (t-statistic 3.3 one month after the window, 0.9 at nine months,
+    -0.9 at twelve, 15 themes, 1965 to 2025). With the yearly releases that leaves the prior switched on for a
+    few months after an early release and off otherwise: it was last on in June 2022.
     """
     if int(lookback_months) < 2 or int(min_months) < 2:
         raise ValueError("lookback_months and min_months must be >= 2.")

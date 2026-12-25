@@ -21,27 +21,23 @@ returns a factor like any other: the value at date ``t`` uses data up to ``t`` o
     Kelly, Malamud and Pedersen (2023): estimate the whole matrix of who predicts whom,
     ``E[R(t+1) S(t)']``, and trade its singular vectors. Own-signal strategies (momentum in each asset from
     its own signal) are the diagonal of that matrix; the rest, which they ignore, is cross-predictability.
-:func:`cost_aware_sdf_combination`
-    Trade-canceling, covariance-shrunk characteristic Stochastic Discount Factor (synthesizing Kozak, Nagel
-    and Santosh 2020, *JFE*; DeMiguel, Martin-Utrera, Nogales and Uppal 2020, *RFS*; and Ehsani and Linnainmaa
-    2022, *JF*): solves in closed form for characteristic weights maximizing expected net-of-cost factor utility
-    with an explicit stock-level cost-weighted trade-cancellation penalty matrix ``Omega_{Delta Z}`` (rewarding
-    signals whose stock-level trades offset one another and penalizing standalone churn in high-spread / FTT
-    markets) and principal-component factor-momentum conditioning.
-:func:`nonlinear_rff_sdf_combination`
-    Cost-aware nonlinear Random Fourier Feature (RFF) characteristic-managed Stochastic Discount Factor
-    (synthesizing Didisheim, Ke, Kelly and Malamud 2024, "Complexity in Factor Pricing Models" / "APT or AIPT?",
-    and Jensen, Kelly, Malamud and Pedersen 2024, *RFS*, "Machine Learning and the Implementable Efficient
-    Frontier"): maps cross-sectional stock characteristics onto multi-scale ``(cos, sin)`` Random Fourier
-    Features to capture nonlinear characteristic interactions (e.g. Value x Momentum, Quality x Distress) and
-    solves the ridge- and turnover-penalized pricing kernel across the nonlinear managed portfolios strictly
-    causally in ``O(1)`` per refit via prefix-sum Gram and ``Omega_{Delta Phi}`` matrices.
+:func:`cost_aware_ridge_combination`
+    The ridge regression of :func:`walk_forward_combination` with three terms added: a penalty on the trades
+    the factors ask for, weighted by each stock's cost (after DeMiguel, Martin-Utrera, Nogales and Uppal 2020),
+    a prior on the published signs, and momentum in the main principal components (after Ehsani and Linnainmaa
+    2022). Released as ``cost_aware_sdf_combination``, a name that still works; it regresses ranks on ranks and
+    is not the SDF estimator of Kozak, Nagel and Santosh (2020).
+:func:`random_feature_ridge_combination`
+    The same regression on random Fourier features of the factor ranks (after Didisheim, Ke, Kelly and Malamud
+    2024) with the same trade penalty (after Jensen, Kelly, Malamud and Pedersen 2024). Released as
+    ``nonlinear_rff_sdf_combination``, a name that still works. One draw of features is noisy; ``n_draws``
+    averages several.
 
 :func:`oriented_ranks` and :func:`rank_factor_returns` are the building blocks.
 """
 from __future__ import annotations
 
-from typing import Any, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -55,6 +51,8 @@ __all__ = [
     "factor_momentum_composite",
     "walk_forward_combination",
     "principal_portfolios",
+    "cost_aware_ridge_combination",
+    "random_feature_ridge_combination",
     "cost_aware_sdf_combination",
     "nonlinear_rff_sdf_combination",
 ]
@@ -515,7 +513,7 @@ def principal_portfolios(
     return pd.DataFrame(positions, index=dates, columns=columns)
 
 
-def cost_aware_sdf_combination(
+def cost_aware_ridge_combination(
     factors: pd.DataFrame,
     returns: pd.Series,
     cost_bps: Union[float, pd.Series] = 10.0,
@@ -539,7 +537,19 @@ def cost_aware_sdf_combination(
     allow_closed_bars: int = 0,
 ) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
     """
-    Walk-forward trade-canceling, PC-shrunk cross-sectional characteristic SDF combiner.
+    Walk-forward ridge regression of return ranks on factor ranks, with a penalty on the trades the factors
+    ask for, a prior on the factors' published signs and a principal-component momentum term.
+
+    What it is, and what it is not. The function was released as ``cost_aware_sdf_combination``, a name that
+    still works. It is not an estimator of the stochastic discount factor in the sense of Kozak, Nagel and
+    Santosh (2020), who weight the portfolio of a characteristic by its mean return over its variance: a
+    characteristic with seven times the volatility of another gets a relative weight of 0.69 to 0.73 from
+    this regression of ranks on ranks, and 0.025 from the SDF estimator. It is
+    :func:`walk_forward_combination` with three terms added, and it reduces to it when they are switched off.
+    At realistic costs the trade penalty is small (5.5% of the trace of ``G_t`` with the costs of the S&P 500
+    example, scores 0.9988 rank-correlated with ``cost_aversion=0``). On the S&P 500 from 2016 to 2026, with
+    the 132 catalogue factors, its long-short portfolio lost 2.5% a year before costs and 3.6% after
+    (``docs/equity_factor_zoo.md``, section 4).
 
     At each causal refit date ``t`` (using only purged training days ``d + lag + horizon + embargo <= t``),
     solves the closed-form positive-definite linear system across all ``T x N`` stock-days:
@@ -790,7 +800,7 @@ def cost_aware_sdf_combination(
     return out
 
 
-def nonlinear_rff_sdf_combination(
+def _random_feature_ridge_one_draw(
     factors: pd.DataFrame,
     returns: pd.Series,
     horizon: int = 21,
@@ -811,36 +821,7 @@ def nonlinear_rff_sdf_combination(
     return_weights: bool = False,
     name: str = "nonlinear_rff_sdf",
 ) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
-    """
-    Cost-aware nonlinear Random Fourier Feature (RFF) characteristic-managed Stochastic Discount Factor.
-
-    Synthesizes two foundational machine-learning asset-pricing results into a closed-form, strictly causal
-    walk-forward cross-sectional combiner:
-
-    1. **Nonlinear Characteristic-Managed SDF ("Virtue of Complexity")** — Didisheim, Ke, Kelly and Malamud
-       (2024, NBER w31689 / w33012, *Complexity in Factor Pricing Models* / *APT or AIPT?*): maps
-       cross-sectionally rank-normalized stock characteristics ``X_{t, i} in [-0.5, +0.5]^K`` onto
-       ``P = 2 * n_rff`` multi-scale trigonometric Random Fourier Features
-       ``Phi_{t, i} = (1 / sqrt(n_rff)) * [cos(X_{t, i} W), sin(X_{t, i} W)]`` (demeaned across active
-       universe members on every session ``t`` so each feature defines a zero-cost dollar-neutral nonlinear
-       characteristic-managed portfolio ``f^{RFF}_{t, p} = (1 / N_t) * sum_i Phi_{t, i, p} * y_{t, i}``),
-       capturing arbitrary smooth nonlinear factor interactions (e.g. Value x Momentum, Quality x Distress,
-       Liquidity x Reversal) without tree-split instability.
-    2. **Implementable Efficient Frontier Turnover Penalty** — Jensen, Kelly, Malamud and Pedersen (2024,
-       *Review of Financial Studies*, *Machine Learning and the Implementable Efficient Frontier*): augments
-       the ridge-shrunk nonlinear factor Gram matrix ``G_t`` with a lagged-cost-weighted RFF rank-churn matrix
-       ``Omega_{Delta Phi, t}`` so high-frequency nonlinear interaction features that induce excessive stock
-       turnover in high-spread or European FTT jurisdictions are automatically shrunk toward slower-moving
-       implementable interaction modes:
-           ``(G_t + ridge * (tr(G_t) / P) * I + kappa_c * Omega_{Delta Phi, t}) w_t = m_t``.
-
-    Causality Invariant
-    -------------------
-    The random projection matrix ``W`` depends solely on ``(K, n_rff, gamma, random_state)``. At refit date
-    ``t``, only nonlinear managed-portfolio realizations ``d`` whose entire forward return window has closed
-    with embargo (``d + lag + horizon + embargo <= t``) enter ``G_t`` and ``m_t``, and ``Omega_{Delta Phi, t}``
-    uses strictly lagged per-stock costs ``c_{d-1}`` through ``om_last = t - 1 - embargo``.
-    """
+    """One draw of random features: see :func:`random_feature_ridge_combination`."""
     if horizon < 1 or lag < 0 or min_train < 2 or refit_every < 1:
         raise ValueError("horizon >= 1, lag >= 0, min_train >= 2 and refit_every >= 1 are required.")
     # the counts index arrays below: 21.0 is taken as 21, and one bandwidth may be given as a number
@@ -1068,3 +1049,99 @@ def nonlinear_rff_sdf_combination(
     return out
 
 
+def random_feature_ridge_combination(
+    factors: pd.DataFrame,
+    returns: pd.Series,
+    horizon: int = 21,
+    lag: int = 0,
+    min_train: int = 252,
+    window: Optional[int] = None,
+    refit_every: int = 21,
+    n_rff: int = 64,
+    gamma: Sequence[float] = (0.5, 1.0, 2.0),
+    ridge: float = 2.0,
+    cost_bps: Union[float, pd.Series] = 10.0,
+    cost_aversion: float = 1.0,
+    embargo: int = 1,
+    allow_closed_bars: int = 0,
+    universe: Optional[pd.Series] = None,
+    signs: Optional[Mapping[str, int]] = None,
+    random_state: int = 42,
+    return_weights: bool = False,
+    name: str = "nonlinear_rff_sdf",
+    n_draws: int = 1,
+) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
+    """
+    Walk-forward ridge regression of return ranks on random Fourier features of the factor ranks, with a
+    penalty on the trades the features ask for.
+
+    What it is, and what it is not. The function was released as ``nonlinear_rff_sdf_combination``, a name
+    that still works. Like :func:`cost_aware_ridge_combination` it regresses ranks on features and is not an
+    estimator of the stochastic discount factor. Three things were measured in December 2026:
+
+    * With many factors the features are close to linear in the ranks. At 132 factors the scores are 0.975
+      rank-correlated with their linear part, and an interaction planted in two factors is found when only
+      those two are given (IC 0.43) and lost among 132 (0.011). ``walk_forward_combination`` with scikit-learn's
+      ``RBFSampler`` in a pipeline gave the same out-of-sample IC in a simulation (0.678).
+    * One draw of features is noisy: the scores of two seeds were 0.61 to 0.75 rank-correlated at 132
+      factors, and reordering or dropping one column changes them as much. ``n_draws`` averages the scores of
+      several draws (seeds ``random_state``, ``random_state + 1``, ...), at ``n_draws`` times the cost.
+    * On the S&P 500 from 2016 to 2026, with the 132 catalogue factors and one draw, its long-short portfolio
+      lost 2.5% a year before costs and 3.5% after (``docs/equity_factor_zoo.md``, section 4).
+
+    It combines two ideas in a closed-form, strictly causal walk-forward combiner:
+
+    1. **Nonlinear Characteristic-Managed SDF ("Virtue of Complexity")** — Didisheim, Ke, Kelly and Malamud
+       (2024, NBER w31689 / w33012, *Complexity in Factor Pricing Models* / *APT or AIPT?*): maps
+       cross-sectionally rank-normalized stock characteristics ``X_{t, i} in [-0.5, +0.5]^K`` onto
+       ``P = 2 * n_rff`` multi-scale trigonometric Random Fourier Features
+       ``Phi_{t, i} = (1 / sqrt(n_rff)) * [cos(X_{t, i} W), sin(X_{t, i} W)]`` (demeaned across active
+       universe members on every session ``t`` so each feature defines a zero-cost dollar-neutral nonlinear
+       characteristic-managed portfolio ``f^{RFF}_{t, p} = (1 / N_t) * sum_i Phi_{t, i, p} * y_{t, i}``),
+       capturing arbitrary smooth nonlinear factor interactions (e.g. Value x Momentum, Quality x Distress,
+       Liquidity x Reversal) without tree-split instability.
+    2. **Implementable Efficient Frontier Turnover Penalty** — Jensen, Kelly, Malamud and Pedersen (2024,
+       *Review of Financial Studies*, *Machine Learning and the Implementable Efficient Frontier*): augments
+       the ridge-shrunk nonlinear factor Gram matrix ``G_t`` with a lagged-cost-weighted RFF rank-churn matrix
+       ``Omega_{Delta Phi, t}`` so high-frequency nonlinear interaction features that induce excessive stock
+       turnover in high-spread or European FTT jurisdictions are automatically shrunk toward slower-moving
+       implementable interaction modes:
+           ``(G_t + ridge * (tr(G_t) / P) * I + kappa_c * Omega_{Delta Phi, t}) w_t = m_t``.
+
+    Causality Invariant
+    -------------------
+    The random projection matrix ``W`` depends solely on ``(K, n_rff, gamma, random_state)``. At refit date
+    ``t``, only nonlinear managed-portfolio realizations ``d`` whose entire forward return window has closed
+    with embargo (``d + lag + horizon + embargo <= t``) enter ``G_t`` and ``m_t``, and ``Omega_{Delta Phi, t}``
+    uses strictly lagged per-stock costs ``c_{d-1}`` through ``om_last = t - 1 - embargo``.
+
+    Parameters
+    ----------
+    n_draws : int
+        Number of feature draws whose scores are averaged. With more than one, ``return_weights`` gives the
+        weights of all draws side by side, the columns labelled ``(draw, feature)``.
+    """
+    if int(n_draws) != n_draws or int(n_draws) < 1:
+        raise ValueError("n_draws must be a whole number >= 1.")
+    common = dict(horizon=horizon, lag=lag, min_train=min_train, window=window, refit_every=refit_every, n_rff=n_rff,
+                  gamma=gamma, ridge=ridge, cost_bps=cost_bps, cost_aversion=cost_aversion, embargo=embargo,
+                  allow_closed_bars=allow_closed_bars, universe=universe, signs=signs, name=name)
+    if int(n_draws) == 1:
+        return _random_feature_ridge_one_draw(factors, returns, random_state=random_state,
+                                              return_weights=return_weights, **common)
+    total: Optional[np.ndarray] = None
+    tables: Dict[int, pd.DataFrame] = {}
+    for draw in range(int(n_draws)):
+        scores, table = _random_feature_ridge_one_draw(factors, returns, random_state=int(random_state) + draw,
+                                                       return_weights=True, **common)
+        values = scores.to_numpy(dtype=float)
+        total = values.copy() if total is None else total + values          # a stock-day missing in one draw is missing
+        tables[draw] = table
+    out = pd.Series(total / float(int(n_draws)), index=factors.index, name=name)
+    if return_weights:
+        return out, pd.concat(tables, axis=1, names=["draw", "feature"])
+    return out
+
+
+cost_aware_sdf_combination = cost_aware_ridge_combination            # the names of the first release
+nonlinear_rff_sdf_combination = random_feature_ridge_combination

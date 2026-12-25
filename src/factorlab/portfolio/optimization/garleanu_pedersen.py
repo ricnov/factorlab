@@ -11,6 +11,7 @@ Reference:
 from __future__ import annotations
 
 from typing import Any, Dict, Optional, Tuple, Union
+from warnings import catch_warnings, simplefilter
 
 import numpy as np
 import pandas as pd
@@ -662,14 +663,16 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         alpha_unc_pen = 0.0
         if getattr(self, "alpha_uncertainty", 0.0) > 0.0 and n > 0:
             if getattr(self, "alpha_se", None) is not None:
-                se_vec = self._cost_vector(self.alpha_se, assets, as_of, "alpha_se")
+                with catch_warnings():                 # the aim solve has already warned about missing values
+                    simplefilter("ignore", RuntimeWarning)
+                    se_vec = self._alpha_se_vector(assets, as_of)
             else:
                 base_sd = (
                     estimators["factor_form"][1]
                     if estimators.get("factor_form") is not None
                     else np.sqrt(np.maximum(np.diag(cov), 0.0))
                 )
-                se_vec = (abs(float(self.ic)) * base_sd) if self.ic is not None else base_sd
+                se_vec = abs(float(self.ic)) * base_sd
             if se_vec is not None:
                 se2 = se_vec * se_vec
                 se2_sum = float(np.sum(se2))

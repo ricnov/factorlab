@@ -75,6 +75,7 @@ from factorlab.data.sources.industries import (
 )
 from factorlab.data.sources.jkp import (
     FACTORLAB_THEME_TO_JKP,
+    JKP_RELEASES,
     JKP_THEMES,
     JkpClient,
     jkp_available_from,
@@ -85,6 +86,7 @@ from factorlab.data.sources.massive import MASSIVE_API_KEY_ENV, MassiveClient, f
 from factorlab.data.sources.openap import (
     FACTORLAB_THEME_TO_OPENAP,
     OPENAP_BASE_URL,
+    OPENAP_RELEASES,
     OpenAssetPricingClient,
     openap_available_from,
     openap_factor_momentum_prior,
@@ -162,11 +164,13 @@ __all__ = [
     "parse_french_csv",
     "JkpClient",
     "JKP_THEMES",
+    "JKP_RELEASES",
     "FACTORLAB_THEME_TO_JKP",
     "jkp_available_from",
     "jkp_factor_momentum_prior",
     "jkp_long_run_premia",
     "OPENAP_BASE_URL",
+    "OPENAP_RELEASES",
     "FACTORLAB_THEME_TO_OPENAP",
     "OpenAssetPricingClient",
     "openap_file_url",
