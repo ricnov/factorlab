@@ -161,6 +161,8 @@
 - `trade_rate=` in `net_portfolio_returns`, `net_factor_returns` and `evaluate_factor_zoo`: trade only a share of the gap to the newest target portfolio on every bar (after Garleanu and Pedersen 2013) instead of all of it. An asset without a return on a bar is not traded unless it has no later return either. The default of 1 changes nothing.
 - `evaluate_factor_zoo`: a factor whose values end is no longer held on until the last return; the days after its last holding period count as not invested in `coverage`, the Sharpe ratios and the tests.
 - `examples/hedged_learning_real_prices.py` (new): ridge and boosted trees on the 132 factors, trained on return ranks and on hedged labels, through the design ladder and as a long-only top fifth, with `--offline`.
+- `factorlab.research.top_picks` (new), for an investor who only buys a few stocks: `buy_only_list` (a stock is sold when its rank has become bad, not when it leaves the top; weights, trades and returns net of costs), `multi_horizon_scores` (the average of walk-forward models trained on the hedged return over several horizons) and `compare_picks` (lists of several scores on random halves of the universe, against the average stock, stocks of the same beta and specific volatility, stocks with the same exposures to all factors of the risk model, an index, and lists sorted on beta and on volatility alone). Guide: `docs/top_picks.md`.
+- `examples/top_picks_real_prices.py` (new): lists of 10 and 20 stocks of the S&P 500 from four models, with `--panel` and `--offline`.
 
 ## v0.1.0 (05/10/2022)
 

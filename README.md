@@ -30,6 +30,7 @@ Built around a strict scikit-learn-style `fit()` / `transform()` pipeline contra
    - [5.15 Equity Factor Library, Factor Zoo Test & Combinations](#515-equity-factor-library-factor-zoo-test--combinations)
    - [5.16 Sharpe Inference, Selection Controls, Adaptive Covariance & Portfolio Shrinkage](#516-sharpe-inference-selection-controls-adaptive-covariance--portfolio-shrinkage)
    - [5.17 Hedged Labels & Hedged Portfolios for Machine Learning](#517-hedged-labels--hedged-portfolios-for-machine-learning)
+   - [5.18 Short Lists of Stocks to Buy](#518-short-lists-of-stocks-to-buy)
 6. [Quickstart Walkthroughs](#6-quickstart-walkthroughs)
 7. [Comprehensive End-to-End Showcases (`examples/`)](#7-comprehensive-end-to-end-showcases-examples)
 8. [Repository Structure & Test Suite](#8-repository-structure--test-suite)
@@ -1332,6 +1333,25 @@ ladder.table, ladder.steps
 
 On the point-in-time S&P 500 from 2016 to December 2026, after costs, a ridge regression on the 132 factors goes from a Sharpe ratio of -0.25 (return ranks, rank weights) to 0.25 (hedged label, hedged portfolio at constant risk, traded slowly; difference 0.50, standard error 0.24), boosted trees from 0.10 to 0.33 (0.23, standard error 0.23). On 195 Ken French portfolios the ridge regression goes from 0.77 to 1.87 since 1966 (standard error 0.12) and from 0.07 to 0.41 since 2000 (standard error 0.14). On the S&P 500 the hedged label and constant risk do most of it. On the long sample constant risk, the hedge and the size of the scores did it before 2005 and the label added nothing after 2000; since 2005 the one thing that helps and can be told from noise is trading less, by moving part of the way or by holding longer, and it is worth more the dearer the trading is. Sizing by specific risk costs 0.10 there and nothing on single stocks. It is not a strategy: every long-short version loses money on the S&P 500 after June 2021. For the 132 single factors the hedged portfolio finds more before costs (mean Sharpe ratio 0.11 against 0.03 for the quintile spread, standard error of the gain 0.03) and pays it away in turnover; traded slowly, at 2% of the gap a day, the means after costs are 0.04 and -0.01, a difference of 0.05 with a standard error of 0.03. No factor holds after the correction in any version.
 
+### 5.18 Short Lists of Stocks to Buy
+
+Guide: `docs/top_picks.md`, for an investor who only buys and holds ten or twenty stocks.
+
+| Function (`factorlab.research`) | What it does | Reference |
+| :--- | :--- | :--- |
+| `buy_only_list(scores, returns, n=20, exit_share=0.5)` | A list that sells a stock only when its rank has become bad and lets everything else run; returns, weights and trades net of costs | **Novy-Marx & Velikov (2019, *FAJ*)** |
+| `multi_horizon_scores(factors, returns, risk_model, horizons=(21, 63, 126))` | The average of walk-forward models trained on the hedged return over several horizons | **Blitz, Hanauer, Hoogteijling & Howard (2023, *JFDS*)** |
+| `compare_picks(scores, returns, risk_model, n=(10, 20))` | Lists of several scores on random halves of the universe, against the average stock, stocks of the same beta and volatility, stocks of the same industry and styles, an index, and lists sorted on beta and volatility alone | **Daniel, Grinblatt, Titman & Wermers (1997, *JF*)** |
+
+```python
+score = multi_horizon_scores(factors, panel["ret"], risk_model, universe=panel["in_universe"])
+picks = buy_only_list(score, panel["ret"], n=20, cost_bps=20, universe=panel["in_universe"])
+picks.weights.iloc[-1], picks.trades.tail()
+compare_picks({"usual": old_score, "long horizons": score}, panel["ret"], risk_model, universe=panel["in_universe"]).table
+```
+
+On the point-in-time S&P 500 from 2016 to December 2026 (standard errors in brackets), the solid result is to sell late: keeping a stock until it leaves the better half of the ranking is worth 4% to 7% a year against a monthly renewal when a trade costs 0.5% (1.3% to 2.2%), nearly all of it saved costs. The average of three horizons earned 5.2% (3.4%) and 4.7% (3.2%) a year above the average member with 10 and 20 stocks at 0.2% a trade, 3.9% (2.3%) and 4.3% (2.0%) more than the usual model trained on return ranks one month ahead. Most of that is other industries and styles: against stocks with the same exposures the difference is 0.9% (1.9%) and 1.1% (1.3%). It is no proof of stock picking, and a list sorted on beta alone did better in these years because of a few semiconductor companies. The guide has the other labels, boosted trees, the selling limits and 195 Ken French portfolios.
+
 ---
 
 ## 6. Quickstart Walkthroughs
@@ -1877,6 +1897,7 @@ factorlab/
 │   ├── factor_risk_model_real_prices.py      # The same scorecard and backtest on the point-in-time S&P 500 (or --offline)
 │   ├── factor_risk_model_industries_countries.py # Finer industries, folded thin industries and country factors against a known truth
 │   ├── equity_factor_zoo_real_prices.py      # 132 equity factors and eight combinations net of costs, judged together (or --offline)
+│   ├── top_picks_real_prices.py              # Lists of 10 and 20 stocks from four models, against stocks of the same risk and the index (or --offline)
 │   ├── hedged_learning_real_prices.py        # Ridge and boosted trees trained on hedged labels, six portfolios compared step by step (or --offline)
 │   ├── short_selling_factors_real_prices.py  # The five short selling factors on FINRA's data, net of costs, rules fixed first (or --offline)
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
@@ -1897,7 +1918,7 @@ factorlab/
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, TransactionTax, Composite
 │   │   └── optimization/                     # 17 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, ConstrainedMVO, EPO, GarleanuPedersen, ...)
-│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report), factor_zoo.py (factors net of costs, judged together), factor_combination.py (composites, cost-aware & nonlinear RFF SDF, walk-forward models, principal portfolios), hedged_learning.py (hedged labels and portfolios, design ladder)
+│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report), factor_zoo.py (factors net of costs, judged together), factor_combination.py (composites, cost-aware & nonlinear RFF SDF, walk-forward models, principal portfolios), hedged_learning.py (hedged labels and portfolios, design ladder), top_picks.py (buy-only lists, long horizons, comparison at the same risk)
 │   ├── risk/                                 # FactorRiskModel (industries, countries, styles, GARCH forecast of the market factor, specific risk around scheduled events), thin-group folding, style characteristics, scorecard, GARCH volatility, event calendar helpers, simulated factor panel
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
@@ -1957,6 +1978,8 @@ factorlab/
 │   ├── test_equity_factor_library.py         # Every equity factor (137): closed forms, no future data, filings, simulated market
 │   ├── test_factor_zoo.py                    # Planted factor found, noise not, costs, corrections, registry
 │   ├── test_factor_combination.py            # Composites, cost-aware & nonlinear RFF SDF, walk-forward models and principal portfolios against known answers
+│   ├── test_top_picks.py                     # The selling rule by hand, returns at given exposures, skill against beta, no future data
+│   ├── test_top_picks_example.py             # The top picks example offline
 │   ├── test_hedged_learning.py               # Label and portfolio identity, forecast risk, no future data, planted effect, costs of given weights
 │   ├── test_hedged_learning_example.py       # The hedged learning example offline
 │   ├── test_equity_factor_zoo_example.py     # The factor zoo example offline, its cost model, panel assembly without network

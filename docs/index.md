@@ -13,6 +13,7 @@ equity_factor_zoo.md
 selection_shrinkage_adaptive_risk.md
 short_selling_factors.md
 hedged_learning.md
+top_picks.md
 changelog.md
 contributing.md
 conduct.md

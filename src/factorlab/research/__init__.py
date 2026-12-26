@@ -100,6 +100,7 @@ from factorlab.research.sota import (
     romano_wolf_stepdown,
     tail_dependence_matrix,
 )
+from factorlab.research.top_picks import BuyOnlyList, PickComparison, buy_only_list, compare_picks, multi_horizon_scores
 
 __all__ = [
     "AnytimeTest",
@@ -155,6 +156,11 @@ __all__ = [
     "design_ladder",
     "hedged_labels",
     "hedged_portfolio_weights",
+    "BuyOnlyList",
+    "PickComparison",
+    "buy_only_list",
+    "compare_picks",
+    "multi_horizon_scores",
     "principal_portfolios",
     "cost_aware_ridge_combination",
     "random_feature_ridge_combination",
