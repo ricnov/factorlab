@@ -26,6 +26,7 @@ from factorlab.research.data_snooping import (
     empirical_bayes_shrinkage,
     rademacher_antiserum,
     rademacher_complexity,
+    simultaneous_bounds,
     storey_qvalues,
 )
 from factorlab.research.factor_zoo import FactorZooResult, bootstrap_draws, evaluate_factor_zoo, spanning_alpha
@@ -182,6 +183,7 @@ __all__ = [
     "sharpe_inference_table",
     "rademacher_complexity",
     "rademacher_antiserum",
+    "simultaneous_bounds",
     "empirical_bayes_shrinkage",
     "empirical_bayes_sharpe",
     "storey_qvalues",

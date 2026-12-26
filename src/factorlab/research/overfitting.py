@@ -997,6 +997,17 @@ class TrialRegistry:
         self._require(1)
         return rademacher_antiserum(self.returns_matrix("inner"), kind="sharpe", ann_factor=self.ann_factor, **kwargs)
 
+    def simultaneous_bounds(self, **kwargs: Any) -> pd.DataFrame:
+        """
+        Lower bounds on the Sharpe ratio of every trial that hold for all trials logged at once, from the distribution
+        of the largest error. Trials may cover different dates. The usable version of :meth:`rademacher`.
+        See `factorlab.research.data_snooping.simultaneous_bounds`.
+        """
+        from factorlab.research.data_snooping import simultaneous_bounds
+
+        self._require(1)
+        return simultaneous_bounds(self.returns_matrix(), kind="sharpe", ann_factor=self.ann_factor, **kwargs)
+
     def summary(self, method: str = "mc", n_boot: int = 500, random_state: int = 42) -> pd.DataFrame:
         """
         One row per trial, best Sharpe first: name, n_obs, sharpe, psr, dsr, p_val_romano_wolf,

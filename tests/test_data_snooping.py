@@ -13,8 +13,10 @@ from factorlab.research.data_snooping import (
     empirical_bayes_shrinkage,
     rademacher_antiserum,
     rademacher_complexity,
+    simultaneous_bounds,
     storey_qvalues,
 )
+from factorlab.research.overfitting import TrialRegistry
 from factorlab.research.sharpe_statistics import max_normal_moments
 
 
@@ -441,3 +443,95 @@ def test_registry_deflation_keeps_its_size_for_correlated_trials():
             reg.log(pd.Series(mat[:, i], index=idx), name=f"t{i}")
         passed += float(reg.sharpe_inference()["p_value"].min()) < 0.05
     assert passed / n_sims == pytest.approx(0.05, abs=0.035)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Simultaneous bounds from the distribution of the largest error
+# ---------------------------------------------------------------------------------------------------
+def _trials(seed, t_obs=1000, n=100, rho=0.5, sharpe=0.0, good=0):
+    rng = np.random.default_rng(seed)
+    x = np.sqrt(rho) * rng.standard_normal((t_obs, 1)) + np.sqrt(1.0 - rho) * rng.standard_normal((t_obs, n))
+    x[:, :good] += sharpe
+    return pd.DataFrame(x, columns=[f"s{i}" for i in range(n)])
+
+
+def test_bounds_hold_for_all_trials_at_once_and_find_what_the_antiserum_cannot():
+    held, found, found_ras = 0, [], []
+    truth = np.where(np.arange(60) < 10, 0.12, 0.0)
+    for seed in range(120):
+        x = _trials(seed, n=60, sharpe=0.12, good=10)
+        out = simultaneous_bounds(x, n_boot=500, random_state=seed)
+        held += bool((out["lower_bound"].to_numpy() <= truth).all())
+        found.append(out["significant"].iloc[:10].mean())
+        if seed < 5:
+            found_ras.append(rademacher_antiserum(x, n_sims=200)["significant"].iloc[:10].mean())
+    assert held / 120 >= 0.95 - 2.5 * np.sqrt(0.95 * 0.05 / 120)
+    assert np.mean(found) > 0.5
+    assert np.mean(found_ras) == 0.0
+
+
+def test_critical_value_runs_from_one_trial_to_many_unrelated_ones():
+    x = _trials(1, t_obs=2000, n=100, rho=0.0)
+    alone = simultaneous_bounds(x[["s0"]], n_boot=20000, block=1)
+    assert alone.attrs["critical_value"] == pytest.approx(norm.isf(0.05), abs=0.05)
+    assert alone["lower_bound"].iloc[0] == pytest.approx(alone["lower_bound_alone"].iloc[0], abs=0.002)
+    copies = pd.concat({i: x["s0"] * (1.0 + i) for i in range(50)}, axis=1)
+    assert simultaneous_bounds(copies, n_boot=20000, block=1).attrs["critical_value"] == pytest.approx(alone.attrs["critical_value"], abs=1e-9)
+    many = simultaneous_bounds(x, n_boot=20000, block=1)
+    assert many.attrs["critical_value"] == pytest.approx(norm.isf(1.0 - 0.95 ** (1.0 / 100.0)), abs=0.1)
+    # a p-value below delta and a positive bound are the same statement
+    assert ((many["p_value"] <= 0.05) == many["significant"]).mean() > 0.98
+
+
+def test_standard_errors_are_those_of_a_sharpe_ratio_and_of_a_dependent_mean():
+    rng = np.random.default_rng(3)
+    x = pd.DataFrame({"a": rng.standard_normal(20000) + 0.5})
+    out = simultaneous_bounds(x, block=1)
+    assert out["std_error"].iloc[0] == pytest.approx(np.sqrt((1.0 + 0.5 ** 2 / 2.0) / 20000), rel=0.03)
+    ann = simultaneous_bounds(x, block=1, ann_factor=252)
+    assert ann["lower_bound"].iloc[0] == pytest.approx(out["lower_bound"].iloc[0] * np.sqrt(252.0))
+    e = rng.standard_normal(20000)
+    y = np.empty(20000)
+    y[0] = e[0]
+    for t in range(1, 20000):
+        y[t] = 0.5 * y[t - 1] + e[t]
+    dep = simultaneous_bounds(pd.DataFrame({"y": y}), kind="mean")
+    assert dep.attrs["block"] > 5
+    assert dep["std_error"].iloc[0] == pytest.approx(2.0 / np.sqrt(20000), rel=0.12)     # 1 / (1 - 0.5)
+    assert simultaneous_bounds(pd.DataFrame({"y": y}), kind="mean", block=1)["std_error"].iloc[0] < 0.65 * 2.0 / np.sqrt(20000)
+
+
+def test_trials_with_different_histories_and_short_ones():
+    x = _trials(4, n=4)
+    x.loc[:399, "s1"] = np.nan
+    x.loc[100:, "s2"] = np.nan
+    x["flat"] = 0.001
+    out = simultaneous_bounds(x, block=1)
+    assert out["lower_bound"].isna().tolist() == [False, False, True, False, True]
+    assert out["std_error"]["s1"] == pytest.approx(out["std_error"]["s0"] * np.sqrt(1000 / 600), rel=0.05)
+    assert not out["significant"]["s2"]
+    assert out.attrs["n_trials"] == 3
+    assert (out["estimate"]["s1"] == pytest.approx(x["s1"].mean() / x["s1"].std()))
+
+
+def test_bounds_reject_bad_input():
+    x = _trials(5, n=3)
+    for kwargs in ({"kind": "median"}, {"delta": 1.5}, {"n_boot": 10}, {"block": 0}, {"kind": "mean", "ann_factor": 252}):
+        with pytest.raises(ValueError):
+            simultaneous_bounds(x, **kwargs)
+    with pytest.raises(ValueError):
+        simultaneous_bounds(x.iloc[:20])
+    with pytest.raises(ValueError):
+        simultaneous_bounds(x.iloc[:200])                     # fewer than min_periods
+    with pytest.warns(UserWarning, match="blocks"):
+        simultaneous_bounds(x, block=50)
+
+
+def test_registry_has_the_bounds():
+    x = _trials(6, n=3) / 100.0
+    x.index = pd.bdate_range("2020-01-01", periods=len(x))
+    registry = TrialRegistry()
+    for name in x:
+        registry.log(x[name], params={"name": name}, name=name)
+    out = registry.simultaneous_bounds()
+    assert len(out) == 3 and (out["lower_bound"] < out["estimate"]).all()
