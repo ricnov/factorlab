@@ -952,6 +952,7 @@ All **16** registered optimizers inherit from `PortfolioOptimizerBase` (supporti
 | `BlackLittermanOptimizer` | `"black_litterman"` | **Black & Litterman (1992)** / **He & Litterman (1999)** / **Idzorek (2005)** Bayesian factor-views optimizer combining equilibrium prior $\boldsymbol{\Pi} = \delta\boldsymbol{\Sigma}\mathbf{w}_{\text{eq}}$ with `"absolute"` or `"factor_characteristic"` views via singularity-free Woodbury/Kalman posterior $(\boldsymbol{\mu}_{\text{BL}}, \boldsymbol{\Sigma}_{\text{BL}})$. |
 | `MeanVarianceOptimizer` | `"mean_variance"` | Institutional MVO ($\max_{\mathbf{w}} \mathbf{w}^{\top}\boldsymbol{\mu} - \frac{\lambda}{2}\mathbf{w}^{\top}\boldsymbol{\Sigma}\mathbf{w} - \tau \lVert \mathbf{w} - \mathbf{w}_{t-1} \rVert_1$) with **Grinold-Kahn** implied return scaling ($\boldsymbol{\mu} = \text{IC} \cdot \boldsymbol{\sigma} \circ \mathbf{s}$), `fully_invested=True`, and `dollar_neutral=True`. |
 | `ConstrainedMeanVarianceOptimizer` | `"constrained_mean_variance"` | `MeanVarianceOptimizer` plus `benchmark`, `tracking_error` or `max_volatility` second-order cone, `factor_bounds`, multi-hierarchy `groups` (`{"sector": ..., "country": ...}`) and `group_bounds` (absolute or benchmark-relative), `max_active_weight`, hard `max_turnover`, asymmetric per-asset `buy_cost` (e.g. French/Italian/Spanish FTT) and `sell_cost` amortized over `holding_period`, and `FactorRiskModel` conic risk ($\lVert\mathbf{F}^{1/2}\mathbf{B}^{\top}\mathbf{x}\rVert^2 + \lVert\mathbf{D}^{1/2}\mathbf{x}\rVert^2$). Portfolios with few names (`max_names`, `min_position`, with a bound on how far from the best choice the result can be), `min_effective_holdings`, `names_frontier` for accounts that pay a fee per order, and `attribution()` of the portfolio to forecasts, constraints and costs: section 5.17. |
+| `TopPicksOptimizer` | (class only) | A short long-only list whose picks are replaced only when a replacement earns more than it costs (section 5.18). |
 | `EnhancedPortfolioOptimizer` | `"epo"` | **Pedersen, Babu & Levine (2021, *FAJ*)** Enhanced Portfolio Optimization: `MeanVarianceOptimizer` with every correlation multiplied by `1 - shrinkage` (0 is plain mean-variance, 1 ignores correlations), optional anchor portfolio (`"equal_weight"`, `"inverse_volatility"`, `"inverse_variance"` or a Series). The default 0.75 is the authors' value: `select_epo_shrinkage(signals, returns)` chooses it at each date from past results only. `epo_covariance` and `epo_weights` give the closed forms (section 5.16). |
 | `GarleanuPedersenOptimizer` | `"garleanu_pedersen"` | **Gârleanu & Pedersen (2013, *JF*)** multi-period dynamic optimal trading policy under mean-reverting predictors and transaction costs: solves the exact scalar Riccati partial trade rate $a^* \in (0, 1]$ and attenuates multi-horizon alpha sleeves (`sleeve_decays`) by $m(\phi_k) = (1 + \phi_k \rho \kappa a^* / \gamma)^{-1}$ inside a constrained conic aim portfolio ($\mathbf{w}_t = (1 - a^*)\mathbf{w}_{t-1} + a^*\mathbf{w}_t^{\text{aim}}$). |
 
@@ -1338,6 +1339,30 @@ report.summary, report.shadow_prices, report.transfer_coefficient
 ```
 
 On the point-in-time S&P 500 from 2016 to December 2026: the part of nine signals and two combinations of them outside the factors realises 1.12 to 1.66 times its predicted volatility under the model with 49 industries and 18 styles, against 1.02 for random signals. In twelve kinds of portfolio the realised active volatility is 1.06 to 1.84 times the forecast with the model alone and 1.00 to 1.28 with the correction, and closer to 1 in all twelve; the returns do not differ. With ten names the certified portfolio has 10% less active variance than keeping the ten largest weights and solving again (p 0.04); from twenty names up that shortcut is as good. An index portfolio of 20 to 50 names tracks with a third less variance than one of the largest companies.
+
+### 5.18 A Short List of Top Picks: When to Replace a Pick, How Many, and the Odds
+
+Guide: `docs/replacing_top_picks.md`, with the formula, its derivation in words, the results on real returns with a planted skill, and the limits.
+
+| Tool | What it does | Reference |
+| :--- | :--- | :--- |
+| `replacement_band(n_names, n_assets, round_trip_cost, payoff, half_life, look_every=...)` | How much more a year another stock has to promise before a pick is replaced, how far a pick may fall, what the list earns before and after costs, and a limit that no rule on the same scores can beat. Exact for scores that fade exponentially, with a correction for lists that are looked at only once in a while. | **Whittle (1988)**; **Dixit (1989, *JPE*)**; **Chernoff & Petkau (1986)** |
+| `plan_top_picks(...)` | By number of names, for an account of a given size and a fee per order: return, costs, tracking error, orders a year, the information coefficient at which the list only breaks even, the odds of being ahead after 1, 3 and 5 years. | **Ding & Martin (2017, *JEF*)** |
+| `TopPicksOptimizer` | The long-only list built with that rule: equal places, weights left to drift, risk measured against a benchmark, costs by stock or market, limits per group in one or several groupings. A missing score or a closed exchange is no reason to trade: the last score counts, faded, and `BacktestEngine` tells it which picks cannot be traded (`hold_fixed`). | |
+| `factorlab.research.PlantedSignals`, `skill_kept` | Scores with a known information coefficient on real returns, and the same noise without skill, so that two portfolio rules can be told apart where a backtest of a real signal cannot; paired differences with errors over the draws and over time. | |
+
+```python
+from factorlab.portfolio.optimization import TopPicksOptimizer, ic_per_bar, plan_top_picks
+
+plan_top_picks(n_assets=800, ic=0.02, half_life=90, volatility=0.28, capital=25_000, order_fee=3.4, cost_rate=0.002,
+               ic_volatility=0.03, ic_error=0.01, common_tracking_error=0.055)
+optimizer = TopPicksOptimizer(n_names=10, half_life=63, ic=ic_per_bar(0.02, 21, 63), round_trip_cost=cost_by_stock, look_every=5,
+                              risk_model=model, benchmark=benchmark, groups=sectors, max_group_weight=0.30)
+weights = optimizer.fit(returns).transform(scores, current_weights)
+optimizer.diagnostics_["swaps"]          # what was sold and bought, the gain a year and the hurdle it had to pass
+```
+
+With an information coefficient of 0.02 planted into the returns of the S&P 500 from 2016 to 2026 and the fees of an account of 25,000, ten names picked by this rule grow by 14.5% a year after costs of 1.7%, and by 6.4% after costs of 11.2% when any better stock replaces a pick; without skill the list grows by 9.6%, and the index grew by 14.2%. In simulation the rule earns 90% to 99% of what the limit allows. The scores of that test know the future: it compares rules and says nothing about the skill of a real signal.
 
 ---
 
@@ -1903,7 +1928,7 @@ factorlab/
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, TransactionTax, Composite
 │   │   └── optimization/                     # 17 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, ConstrainedMVO, EPO, GarleanuPedersen, ...), few names with a certified gap, constraint attribution
-│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report), factor_zoo.py (factors net of costs, judged together), factor_combination.py (composites, cost-aware & nonlinear RFF SDF, walk-forward models, principal portfolios)
+│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), planted_signals.py (scores of known skill), regime.py (SJM), signal_monitor.py (daily signal report), factor_zoo.py (factors net of costs, judged together), factor_combination.py (composites, cost-aware & nonlinear RFF SDF, walk-forward models, principal portfolios)
 │   ├── risk/                                 # FactorRiskModel (industries, countries, styles, GARCH forecast of the market factor, specific risk around scheduled events), thin-group folding, style characteristics, scorecard, GARCH volatility, event calendar helpers, alpha alignment, simulated factor panel
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
@@ -1934,6 +1959,8 @@ factorlab/
 │   ├── test_factor_risk_model.py             # Factor risk model against a simulated truth, scorecard, causality
 │   ├── test_constrained_mvo.py               # Tracking-error, factor, group and turnover constraints, relaxation, engine run
 │   ├── test_few_names.py                     # Few-names portfolios against every possible set, the bound, smallest positions, the fee frontier
+│   ├── test_top_picks_optimizer.py           # Replacement band against other bands and simulated lists, the plan, swaps worth what they say, costs by stock, engine run
+│   ├── test_planted_signals.py               # Scores with the information coefficient and memory asked for, the placebo, rules told apart
 │   ├── test_constraint_attribution.py        # Parts of a portfolio that add up, shadow prices against finite differences, transfer coefficient
 │   ├── test_risk_alignment.py                # Alignment test on markets with and without a missing factor, the corrected covariance, no later data
 │   ├── test_factor_risk_groups.py            # Country factors, folded thin industries, factors that leave and come back
@@ -2026,6 +2053,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Chen, A. Y. (2022).** *Most Claimed Statistical Findings in Cross-Sectional Return Predictability Are Likely True (`easy_fdr_bound`).* arXiv:2206.15365.
 - **Chen, A. Y., & Zimmermann, T. (2020).** *Publication Bias and the Cross-Section of Stock Returns (`empirical_bayes_shrinkage`).* Review of Asset Pricing Studies, 10(2), 249–289.
 - **Chen, N.-F., Roll, R., & Ross, S. A. (1986).** *Economic Forces and the Stock Market (`macro_sensitivities`).* Journal of Business, 59(3), 383–403.
+- **Chernoff, H., & Petkau, A. J. (1986).** *Numerical Solutions for Bayes Sequential Decision Problems (`replacement_band(look_every=...)`).* SIAM Journal on Scientific and Statistical Computing, 7(1), 46–59.
 - **Choueifaty, Y., & Coignard, Y. (2008).** *Toward Maximum Diversification.* Journal of Portfolio Management, 35(1), 40–51.
 - **Clarke, R., de Silva, H., & Thorley, S. (2002).** *Portfolio Constraints and the Fundamental Law of Active Management (`transfer_coefficient`).* Financial Analysts Journal, 58(5), 48–66.
 - **Cooper, M. J., Gulen, H., & Schill, M. J. (2008).** *Asset Growth and the Cross-Section of Stock Returns (`investment_quality`).* Journal of Finance, 63(4), 1609–1651.
@@ -2036,6 +2064,8 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Dichev, I. D. (1998).** *Is the Risk of Bankruptcy a Systematic Risk? (`ohlson_o_score`).* Journal of Finance, 53(3), 1131–1147.
 - **Diebold, F. X., & Mariano, R. S. (1995).** *Comparing Predictive Accuracy (`compare_risk_models(baseline=...)`).* Journal of Business & Economic Statistics, 13(3), 253–263.
 - **Diether, K. B., Lee, K.-H., & Werner, I. M. (2009).** *Short-Sale Strategies and Return Predictability (`short_volume_ratio`).* Review of Financial Studies, 22(2), 575–607.
+- **Ding, Z., & Martin, R. D. (2017).** *The Fundamental Law of Active Management: Redux (`plan_top_picks`).* Journal of Empirical Finance, 43, 91–114.
+- **Dixit, A. (1989).** *Entry and Exit Decisions under Uncertainty (`replacement_band`).* Journal of Political Economy, 97(3), 620–638.
 - **Dom, M. S., Howard, C., Jansen, M., & Lohre, H. (2025).** *Beyond GMV: The Relevance of Covariance Matrix Estimation for Risk-Based Portfolio Construction (`minimum_variance_test`).* Quantitative Finance, 25(3), 403–419.
 - **Dubinsky, A., Johannes, M., Kaeck, A., & Seeger, N. J. (2019).** *Option Pricing of Earnings Announcement Risks (`event_col`).* Review of Financial Studies, 32(2), 646–687.
 - **Engle, R., & Colacito, R. (2006).** *Testing and Valuing Dynamic Correlations for Asset Allocation (minimum-variance test in `evaluate_risk_model`).* Journal of Business & Economic Statistics, 24(2), 238–253.
@@ -2114,6 +2144,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Titman, S., Wei, K. C. J., & Xie, F. (2004).** *Capital Investments and Stock Returns (`capex_growth`).* Journal of Financial and Quantitative Analysis, 39(4), 677–700.
 - **Treynor, J. L., & Black, F. (1973).** *How to Use Security Analysis to Improve Portfolio Selection (Appraisal Ratio).* Journal of Business, 46(1), 66–86.
 - **Tzikas, A. E., Candès, E. J., Hastie, T., Boyd, S. P., Kochenderfer, M. J., & Kahn, R. N. (2026).** *Enhancing a Risk Model by Adding Transient Statistical Factors (section 5.7).* arXiv:2605.12977.
+- **Whittle, P. (1988).** *Restless Bandits: Activity Allocation in a Changing World (`replacement_band`).* Journal of Applied Probability, 25(A), 287–298.
 - **Yang, D., & Zhang, Q. (2000).** *Drift-Independent Volatility Estimation Based on High, Low, Open, and Close Prices.* Journal of Business, 73(3), 477–492.
 
 ---

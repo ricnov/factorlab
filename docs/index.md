@@ -12,6 +12,7 @@ anytime_valid_evidence.md
 equity_factor_zoo.md
 selection_shrinkage_adaptive_risk.md
 portfolio_alignment_few_names.md
+replacing_top_picks.md
 short_selling_factors.md
 changelog.md
 contributing.md

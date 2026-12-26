@@ -578,6 +578,17 @@ class BacktestEngine:
         row_pos = np.arange(n_dates, dtype=np.int32)[:, None]
         last_priced = np.maximum.accumulate(np.where(px_isna, np.int32(-1), row_pos), axis=0)
         stale_streak = np.where(px_isna, row_pos - last_priced, np.int32(0))
+        # An optimizer with `hold_fixed` sees the whole market of a day. What a closed exchange lists is taken from the last bar with
+        # a price (had a signal) and the last row of the panel (in the universe): its rows may be missing altogether
+        plans_ahead = callable(getattr(self.config.optimizer, "hold_fixed", None))
+        listed_m = member_m = None
+        if plans_ahead:
+            cols = np.arange(n_assets)
+            listed_m = (last_priced >= 0) & sig_notna[np.maximum(last_priced, 0), cols]
+            if tradable_m is not None:
+                told = np.maximum.accumulate(np.where(tradable_m | tradable_false_m, row_pos, np.int32(-1)), axis=0)
+                member_m = (told >= 0) & tradable_m[np.maximum(told, 0), cols]
+                del told
         del last_priced
         stale_any = px_isna.any(axis=1)
 
@@ -683,7 +694,23 @@ class BacktestEngine:
                         held_now = np.abs(w) > 1e-12
                         frozen_mask = exec_isna & held_now
                         sig_pos = prev - self.signal_lag
-                        if sig_pos >= 0:
+                        # With `hold_fixed`: also the assets whose exchange is closed (without a signal, so that risk and benchmark stay
+                        # whole) and held ones without a signal. The optimizer is told which positions cannot be traded, so that it does
+                        # not fill their places a second time
+                        if plans_ahead:
+                            closed = exec_isna | px_isna[prev]
+                            allowed = np.ones(n_assets, dtype=bool)
+                            if tradable_m is not None:
+                                allowed &= np.where(closed, member_m[prev], tradable_m[prev])
+                            if write_off is not None:
+                                allowed &= ~write_off
+                            frozen_mask |= held_now & closed & allowed
+                            recent = stale_streak[prev] <= max(self.holiday_hold_bars, 5)
+                            scored = sig_notna[sig_pos] if sig_pos >= 0 else np.zeros(n_assets, dtype=bool)
+                            shown = (allowed & recent & (scored | held_now | (closed & listed_m[prev]))) | frozen_mask
+                            decides = (shown & scored & ~closed).any() or (held_now & ~frozen_mask).any()
+                            active_pos = np.flatnonzero(shown) if decides else np.empty(0, dtype=np.intp)
+                        elif sig_pos >= 0:
                             tradable_mask = ~exec_isna & px_notna[prev] & sig_notna[sig_pos]
                             if ret_any_notna[prev]:
                                 tradable_mask &= ret_notna[prev]
@@ -720,7 +747,12 @@ class BacktestEngine:
                             tradable_cols = assets[active_pos]
                             lookback_returns = self.returns.loc[date_list[i - min_start_index] : date_prev]
                             active_lookback = lookback_returns[tradable_cols]
-                            active_signals = self.signals.loc[date_list[sig_pos]].reindex(tradable_cols)
+                            if plans_ahead:
+                                active_signals = pd.Series(np.nan, index=tradable_cols, dtype=float)
+                                if sig_pos >= 0:
+                                    active_signals = self.signals.loc[date_list[sig_pos]].reindex(tradable_cols).astype(float).mask(closed[active_pos])
+                            else:
+                                active_signals = self.signals.loc[date_list[sig_pos]].reindex(tradable_cols)
                             curr_active = w[active_pos]
                             if np.isnan(curr_active).any():
                                 curr_active = np.where(np.isnan(curr_active), 0.0, curr_active)
@@ -728,6 +760,8 @@ class BacktestEngine:
                             with warnings.catch_warnings(record=True) as caught:
                                 warnings.simplefilter("always")
                                 self.config.optimizer.fit(active_lookback)
+                                if plans_ahead:
+                                    self.config.optimizer.hold_fixed(pd.Series(w[frozen_mask], index=assets[frozen_mask], dtype=float))
                                 raw_tw = self.config.optimizer.transform(active_signals, active_curr_w)
                             if caught:
                                 opt_warnings[date_list[i]] = " | ".join(str(cw.message) for cw in caught)
@@ -783,7 +817,7 @@ class BacktestEngine:
                                             target[neg_mask] = 0.0
                                             if pos_sum > 1e-12:
                                                 target[pos_mask] *= min(1.0, rem_gross / pos_sum)
-                                else:
+                                elif not plans_ahead:
                                     avail_scale = max(0.0, 1.0 - frozen_gross)
                                     target = target * avail_scale
                                 target[frozen_mask] = frozen_weights
