@@ -514,6 +514,65 @@ the stored forecasts once 5 and 21 trading days have passed, next to the IC the 
 Under 60 invested days the numbers are a log, not evidence: the standard error of a yearly return is
 the yearly volatility divided by the square root of the years observed.
 
+**Evidence that may be read every day.** A record that is looked at daily needs tests that stay valid
+under daily reading: a t-statistic or a 95% band checked every day is passed by chance sooner or
+later (42% of ten-year records with no skill, in a simulation). The paper portfolio therefore keeps
+series that are new information each day and tests them by betting (`factorlab.research.anytime`,
+guide: `anytime_valid_evidence.md`):
+
+* "Forecast check": every day each score vector stored on the previous 21 trading days is turned into
+  a portfolio, long the stocks it favours and short those it disfavours with no market exposure, and
+  that portfolio's return on the day alone is measured in units of its own recent volatility. The
+  line gives the evidence against "these portfolios earn nothing" as odds; 20 to 1 is the 5% level and
+  holds whenever it is read. Next to it: the Sharpe ratio so far with a band valid on every day at
+  once, the Sharpe ratio the forecasts claim, and how many years a record needs to reach 20 to 1 if
+  the forecasts are right (`5.99 / SR^2`: 24 years at a Sharpe ratio of 0.5, which is what the
+  forecasts of the two 50-stock universes claim). The live record of a small universe can warn, it
+  cannot prove, and the report says so. A warning appears when the band lies wholly below what the
+  forecasts claim. The check is on returns and not on the daily rank IC, which is shown beside it: on
+  four years of out-of-sample history of both markets the rank IC counted calm days and wide days
+  alike and stood two to three times above what the scores earned (the guide has the table).
+* The same odds for the account itself: its daily return over the benchmark's, in units of the
+  tracking error predicted the day before, with the information ratio and its band.
+* "Risk check": the day's return and active return divided by the volatility and tracking error
+  predicted the day before. The warning that risk is under-predicted now comes from this test (about
+  100 days to flag a volatility 30% above the forecasts) and no longer from the band of the bias
+  statistic, which is shown for information.
+
+`latest.json["paper_portfolio"]["evidence"]` carries the numbers (`skill`, `active`, `risk_total`,
+`risk_active`); the ledger keeps the daily observations under `evidence`.
+
+**The same check on the forecast history ("Forecast history check").** A new ledger has no record, so
+every run also replays the check on the out-of-sample history of the composite score that the run
+itself produced (walk-forward: every model was trained on earlier data only). Each past day is scored
+as the paper portfolio scores a live day, with the same function
+(`factorlab.research.paper_portfolio.replay_evidence`); it needs no `--paper` and at least 120
+out-of-sample days. The line and the dashboard table "Forecast Evidence on the Out-of-Sample History"
+give the odds, the Sharpe ratio of the scores' long-short portfolio with its band, the Sharpe ratio
+that forecasts of today's size claim, the years a daily record needs, the mean daily rank IC for
+comparison, and the return of that portfolio by fifth of days sorted by how far stocks moved apart on
+the day (calm to wide). On the live histories of 22 December 2026 (about 1,080 days from September
+2022):
+
+| | Eurozone 50 | US 50 |
+|---|---|---|
+| Odds that the scores earn money | 2.7 to 1 | 1.0 to 1 |
+| Sharpe ratio of the long-short portfolio (band) | +0.75 (-0.8 to +2.4) | +0.30 (-1.2 to +1.9) |
+| Sharpe ratio the forecasts claim | +0.47 | +0.44 |
+| Return by fifth of days, calm to wide (bp a day) | +6.4, +10.0, +9.0, -1.9, -1.8 | +5.2, +12.0, -3.1, +4.2, -13.3 |
+
+Read it for two things. First, where the money is made and lost: in both markets the scores earn on
+calm and ordinary days and give it back on the days when stocks move furthest apart, so a good run in
+a calm market says less than it seems. Second, whether the size of the forecasts is in line with what
+the scores earned; the line warns when the band lies wholly below the claim. Do not read it as a
+track record. It is a backtest of today's code on today's universe (survivors, where the universe is
+a current member list), the code was written with this history in view, and the IC that sizes the
+forecasts was measured on the same days, so agreement between claim and record is expected and proves
+nothing. The live paper record is the only evidence that accumulates honestly, and it starts at zero.
+`latest.json["history_evidence"]` carries `skill` (same fields as the paper portfolio's),
+`by_dispersion` (five rows: `n`, `dispersion`, `ret`, `rank_ic`), `wide_fifth_ret` and
+`other_days_ret`.
+
 Limits: fills are at the close (no limit-price logic, no partial fills for liquidity), dividends are
 credited gross on the ex-date, short positions pay no borrow fee in the ledger, and the ledger cannot
 be rewound (a run dated before its last mark needs another `--report-dir`). The functions live in
@@ -522,7 +581,7 @@ be rewound (a run dated before its last mark needs another `--report-dir`). The 
 New outputs:
 
 * `paper_portfolio.json`, `paper_portfolio_history.csv` (with `--paper`): the ledger and the daily value of both accounts.
-* `latest.json`: `calibration`, `commission`, `sizing_guide`, `relaxed_constraints`, `long_only_no_view`, `long_only_guard`, `paper_portfolio`.
+* `latest.json`: `calibration`, `commission`, `sizing_guide`, `relaxed_constraints`, `long_only_no_view`, `long_only_guard`, `paper_portfolio`, `history_evidence`.
 * `latest_forecasts.csv`: new column `forecast_t` (standard errors between the composite forecast and zero).
 * `orders_<as_of>.md`: the broker ticket list.
 * `latest_orders.csv`: new columns `limit_price`, `rank`, `reason`, `status` (`OK` / `REVIEW`, empty for `HOLD`), `review_reason`.

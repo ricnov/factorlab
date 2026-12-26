@@ -15,6 +15,7 @@ import pandas as pd
 import pytest
 
 from factorlab.data import EUROZONE_LARGE_CAP, US_SECTOR_LEADERS_50
+from factorlab.research import paper_portfolio as paper_ledger
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
 US_SUBSET = ("AAPL", "MSFT", "JPM", "UNH", "AMZN", "PG", "CAT", "XOM", "GOOGL", "NEE", "LIN", "PLD")
@@ -127,6 +128,36 @@ def test_paper_portfolio_fills_previous_orders_and_starts_each_run_from_its_posi
     payload = json.loads(Path(paths["json"]).read_text(encoding="utf-8"))
     assert payload["paper_portfolio"]["nav"] == pytest.approx(card["nav"]) and payload["paper_portfolio"]["started_this_run"] is False
     assert payload["commission"]["min_commission"] == pytest.approx(1.0) and payload["calibration"]["ic_prior"] == "sceptical"
+
+    # Evidence that may be read every day: each day is scored against the forecasts stored before it (market
+    # betas and forecast returns are stored beside the scores), an invested day against the risk predicted for it
+    first_fc = ledgers[0]["forecasts"][0]
+    assert ledgers[0]["evidence"]["skill"] == [] and set(first_fc["betas"]) <= set(US_SUBSET)
+    assert set(first_fc["expected_returns"]) == set(first_fc["scores"])
+    assert [r[0] for r in ledgers[1]["evidence"]["skill"]] == [RUN_DAYS[1]]
+    rows = ledgers[2]["evidence"]["skill"]
+    assert [(r[0], r[3]) for r in rows] == [(RUN_DAYS[1], 1), (RUN_DAYS[2], 2)]
+    assert all(-1.0 <= r[1] <= 1.0 and r[4] == len(US_SUBSET) and -1.0 <= r[6] <= 1.0 for r in rows)
+    # The first observation, by hand: the beta-neutral portfolio of the first run's scores, its return on the
+    # second day over eight times its volatility in the 63 days before
+    weights = paper_ledger.score_portfolio_weights(pd.Series(first_fc["scores"]), pd.Series(first_fc["betas"]))
+    rets = second["panel"]["ret"].unstack(level=1)
+    day_pos = rets.index.get_loc(pd.Timestamp(RUN_DAYS[1]))
+    vol = float((rets.iloc[day_pos - 63: day_pos][weights.index].fillna(0.0) @ weights).std(ddof=1))
+    day_ret = float((weights * rets.iloc[day_pos][weights.index]).sum())
+    assert rows[0][5] == pytest.approx(day_ret, abs=1e-7) and rows[0][1] == pytest.approx(day_ret / (8.0 * vol), abs=1e-5)
+    claimed = float((weights * pd.Series(first_fc["expected_returns"])).sum()) / (8.0 * vol)
+    assert rows[0][2] == pytest.approx(claimed, abs=1e-5) and claimed >= 0.0
+    assert [r[0] for r in ledgers[2]["evidence"]["z_total"]] == [RUN_DAYS[2]]
+    assert [r[0] for r in ledgers[2]["evidence"]["z_active"]] == [RUN_DAYS[2]]
+    skill = card["evidence"]["skill"]
+    assert skill["n"] == 2 and skill["status"] == "open" and not skill["rejected"]
+    assert skill["sharpe_band"] is None  # two days settle nothing
+    assert 0.5 < skill["e_value"] < 2.0 and card["evidence"]["risk_total"]["n"] == 1 and card["evidence"]["active"]["n"] == 1
+    assert "Forecast check: evidence of skill so far" in md and "may be read every day" in md
+    assert "Evidence that the forecasts earn a return (decided at 20 to 1; valid under daily reading)" in html
+    assert "Evidence that the account beats its benchmark" in html
+    assert payload["paper_portfolio"]["evidence"]["skill"]["n"] == 2
 
 
 def test_paper_cannot_be_combined_with_a_holdings_file(daily_runner, tmp_path):
@@ -503,3 +534,102 @@ def test_euro_risk_free_fallback_needs_a_month_of_fund_returns(daily_runner):
     assert np.allclose(rate.iloc[:21], default)
     assert rate.iloc[21:].between(0.005, 0.035).all()
     assert rate.iloc[-1] == pytest.approx(0.019, abs=0.004)
+
+
+# ---------------------------------------------------------------------------
+# 7. The daily check replayed on the out-of-sample history of the composite score
+# ---------------------------------------------------------------------------
+
+
+def test_history_check_scores_the_walk_forward_composite_as_the_ledger_scores_a_live_day(daily_runner, paper_runs):
+    _, outs, _ = paper_runs
+    out = outs[2]
+    hist = out["forecasts"]["history_evidence"]
+    skill = hist["skill"]
+    assert skill["n"] >= daily_runner.HISTORY_EVIDENCE_MIN_DAYS and skill["horizon"] == 21
+    assert skill["to"] == RUN_DAYS[2] and skill["status"] in ("open", "short", "shown")
+
+    # The same record, rebuilt here from what the run returns: the composite score on the days the walk-forward
+    # models were live, inside the universe, with the betas of the risk stage and the returns of the panel
+    combs, risk = out["alphas"]["combinations"], out["risk"]
+    live = out["alphas"]["in_universe"] & combs["wf_cost_sdf_21d"].notna()
+    scores = combs["alpha_composite"].where(live).unstack(level=1).sort_index()
+    scores = scores.loc[scores.notna().sum(axis=1) >= 5]
+    returns = out["panel"]["ret"].unstack(level=1).sort_index()
+    betas = risk["risk_panel"]["beta"].unstack(level=1).sort_index().reindex(scores.index)
+    rebuilt = paper_ledger.replay_evidence(scores, returns, betas=betas)
+    obs = rebuilt["observations"]
+    assert skill["n"] == len(obs) == len(scores) - 1 and skill["from"] == str(obs.index[0].date())
+    assert skill["e_value"] == pytest.approx(rebuilt["skill"]["e_value"], rel=1e-6)
+    assert skill["sharpe"] == pytest.approx(rebuilt["skill"]["sharpe"], abs=1e-9)
+    assert skill["mean_rank_ic"] == pytest.approx(float(obs["rank_ic"].mean()), abs=1e-5)
+    # The claim is that of forecasts of today's size: a sceptical run that found no skill claims next to nothing
+    assert skill["assumed_sharpe"] is not None and rebuilt["skill"]["assumed_sharpe"] is None
+    assert 0.0 <= skill["assumed_sharpe"] < 1.5
+
+    # The last day by hand: the 21 score vectors before it, each a beta-neutral portfolio, on that day's returns
+    day = obs.index[-1]
+    pos = scores.index.get_loc(day)
+    day_returns = returns.loc[day]
+    earned = []
+    for k in range(pos - 21, pos):
+        vector = scores.iloc[k].dropna().round(4)
+        weights = paper_ledger.score_portfolio_weights(vector, betas.iloc[k].reindex(vector.index).round(3))
+        earned.append(float((weights * day_returns.reindex(weights.index).fillna(0.0)).sum()))
+    assert int(obs["n_forecasts"].iloc[-1]) == 21
+    assert float(obs["ret"].iloc[-1]) == pytest.approx(float(np.mean(earned)), abs=1e-9)
+
+    # Fifths of days by how far stocks moved apart: they partition the record, and the split the line quotes is theirs
+    fifths = hist["by_dispersion"]
+    assert [f["fifth"] for f in fifths] == [1, 2, 3, 4, 5] and sum(f["n"] for f in fifths) == skill["n"]
+    assert all(a["dispersion"] < b["dispersion"] for a, b in zip(fifths[:-1], fifths[1:]))
+    mean_ret = sum(f["ret"] * f["n"] for f in fifths) / skill["n"]
+    assert mean_ret == pytest.approx(float(obs["ret"].mean()), abs=1e-9)
+    assert hist["wide_fifth_ret"] == pytest.approx(fifths[4]["ret"])
+    rest = sum(f["ret"] * f["n"] for f in fifths[:4]) / sum(f["n"] for f in fifths[:4])
+    assert hist["other_days_ret"] == pytest.approx(rest, abs=1e-12)
+
+    # Report: status line, table and machine-readable block; the line says that it is a backtest
+    paths = out["paths"]
+    md = Path(paths["whats_new_md"]).read_text(encoding="utf-8")
+    assert f"Forecast history check (a backtest, {skill['from']} to {skill['to']}, {skill['n']} days)" in md
+    html = Path(paths["html"]).read_text(encoding="utf-8")
+    assert "Forecast Evidence on the Out-of-Sample History" in html
+    assert "Return of that portfolio by fifth of days, calm to wide (bp a day)" in html
+    payload = json.loads(Path(paths["json"]).read_text(encoding="utf-8"))
+    assert payload["history_evidence"]["skill"]["n"] == skill["n"]
+    assert len(payload["history_evidence"]["by_dispersion"]) == 5
+
+
+def test_history_check_is_left_out_of_a_short_history_and_worded_from_the_record(daily_runner):
+    dates = pd.bdate_range("2026-01-05", periods=daily_runner.HISTORY_EVIDENCE_MIN_DAYS - 1)
+    names = [f"S{i:02d}" for i in range(8)]
+    rng = np.random.default_rng(3)
+    index = pd.MultiIndex.from_product([dates, names])
+    combs = pd.DataFrame(
+        {"alpha_composite": rng.standard_normal(len(index)), "alpha_21d": rng.standard_normal(len(index))}, index=index
+    )
+    panel = pd.DataFrame({"ret": 0.01 * rng.standard_normal(len(index))}, index=index)
+    risk = {"spec_vol_daily": pd.Series(0.015, index=names)}
+    everywhere = pd.Series(True, index=index)
+    # One day under the minimum: no block, so the report says nothing instead of quoting a handful of days
+    assert daily_runner.replay_forecast_history(panel, combs, everywhere, risk, 0.02, 0.02, dates[-1]) is None
+
+    # A record that lies wholly below what the forecasts claim is worded as a warning
+    skill = {
+        "n": 900, "horizon": 21, "status": "short", "from": "2023-01-02", "to": "2026-12-11", "e_value": 0.4,
+        "max_e_value": 1.3, "p_value": 1.0, "rejected": False, "first_rejection": None, "sharpe": -0.8,
+        "sharpe_band": [-2.4, 0.3], "assumed_sharpe": 0.9, "years_to_decision": 7.4, "mean_return_ann": -0.05,
+        "mean_rank_ic": -0.004,
+    }  # fmt: skip
+    fifths = [{"fifth": i + 1, "n": 180, "dispersion": 0.01 + 0.002 * i, "ret": 1e-4 * (2 - i), "rank_ic": None} for i in range(5)]
+    hist = {"skill": skill, "by_dispersion": fifths, "wide_fifth_ret": -2e-4, "other_days_ret": 0.5e-4}
+    (kind, text), table = daily_runner._history_evidence_status_and_table(hist)
+    assert kind == "watch" and "The forecasts claim more than their own history supports." in text
+    assert "0.4 to 1 (20 to 1 is the 5% level)" in text and "it earned -2.0 bp a day, on the other days +0.5 bp" in text
+    values = table["Value"]
+    assert values["Days scored"] == "900 (2023-01-02 to 2026-12-11)"
+    assert values["Sharpe ratio that forecasts of today's size claim"] == "+0.90"
+    assert values["Years of daily record needed to decide, if the forecasts are right"] == "7"
+    assert values["Return of that portfolio by fifth of days, calm to wide (bp a day)"] == "+2.0, +1.0, +0.0, -1.0, -2.0"
+    assert values["Rank IC by the same fifths"] == "n/a, n/a, n/a, n/a, n/a"

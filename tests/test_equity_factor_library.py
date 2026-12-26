@@ -59,7 +59,18 @@ def make_panel(n_dates: int = 700, n_assets: int = 40, seed: int = 0) -> pd.Data
             "filing_delay_change": rng.normal(0, 2, n_dates).round(), "filing_benford_deviation": step(0.01, 0.1),
             "sec_red_flags": (rng.random(n_dates) > 0.97).astype(float),
         }))
-    return pd.concat(frames).set_index(["date", "ticker"]).sort_index()
+    panel = pd.concat(frames).set_index(["date", "ticker"]).sort_index()
+    # short selling columns (FINRA): their own random stream, so the columns above are what they were before
+    short_rng = np.random.default_rng(seed + 20011)
+    shape = (n_dates, n_assets)
+    off_exchange = panel["volume"].to_numpy().reshape(shape) * short_rng.uniform(0.25, 0.45, shape)
+    known = (np.arange(n_dates) - 8) // 10                         # a report every 10 bars, public 8 bars later
+    reports = short_rng.uniform(2e6, 3e7, n_assets) * np.exp(np.cumsum(short_rng.normal(0, 0.08, (n_dates // 10 + 1, n_assets)), axis=0))
+    panel["short_total_volume"] = off_exchange.reshape(-1)
+    panel["short_volume"] = (off_exchange * short_rng.uniform(0.2, 0.7, shape)).reshape(-1)
+    panel["short_interest"] = np.where((known >= 0)[:, None], reports[np.clip(known, 0, None)], np.nan).reshape(-1)
+    panel["short_interest_settlement"] = np.repeat(np.where(known >= 0, dates.to_numpy()[np.clip(known, 0, None) * 10], np.datetime64("NaT", "ns")), n_assets)
+    return panel
 
 
 @pytest.fixture(scope="module")
@@ -127,7 +138,7 @@ def test_no_factor_uses_future_data(name):
     changed = base.copy()
     after = changed.index.get_level_values(0) > cutoff
     rng = np.random.default_rng(11)
-    numeric = [c for c in changed.columns if c not in ("industry", "in_universe", "net_income_fiscal_period", "revenue_fiscal_period")]
+    numeric = [c for c in changed.columns if c not in ("industry", "in_universe", "net_income_fiscal_period", "revenue_fiscal_period", "short_interest_settlement")]
     changed.loc[after, numeric] = changed.loc[after, numeric].to_numpy() * rng.uniform(0.5, 1.5, size=(int(after.sum()), len(numeric)))
     changed.loc[after, "earnings_announcement"] = (rng.random(int(after.sum())) > 0.9).astype(float)
     changed.loc[after, "industry"] = "I0"

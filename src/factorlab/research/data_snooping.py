@@ -1,0 +1,503 @@
+"""
+Data-snooping controls that use the whole set of trials in FactorLab:
+    src/factorlab/research/data_snooping.py
+
+`factorlab.research.overfitting` answers "is the best trial significant after the search?" with
+error-rate controls (Deflated Sharpe Ratio, Romano-Wolf, Benjamini-Yekutieli). This module adds three
+tools that answer different questions about the same matrix of trials:
+
+  - `rademacher_complexity`, `rademacher_antiserum`: how well the set of trials can fit pure noise, and
+    a lower bound on the true performance of every trial that holds for all of them at once in finite
+    samples (Paleologo 2025). Correlated trials are penalised less than independent ones without any
+    estimate of an "effective number of trials".
+  - `empirical_bayes_shrinkage`, `empirical_bayes_sharpe`: instead of pass or fail, the expected true
+    performance of every trial after removing selection luck, from a prior fitted to the t-statistics
+    of everything that was tried (Chen & Zimmermann 2020; Jensen, Kelly & Pedersen 2023; Chen & Dim 2023).
+  - `storey_qvalues`, `easy_fdr_bound`: estimates of the false discovery rate (Storey 2002; Chen 2022),
+    as opposed to procedures that control it under worst-case dependence.
+
+References
+----------
+- Paleologo, G. A. (2025). The Elements of Quantitative Investing. Wiley. Section 8.3 (Rademacher
+  Anti-Serum).
+- Bartlett, P. L., & Mendelson, S. (2002). Rademacher and Gaussian Complexities: Risk Bounds and
+  Structural Results. Journal of Machine Learning Research 3.
+- Mohri, M., Rostamizadeh, A., & Talwalkar, A. (2018). Foundations of Machine Learning, 2nd ed.
+  MIT Press. Theorem 3.3 (the bound used for bounded performance measures).
+- Massart, P. (2000). Some Applications of Concentration Inequalities to Statistics. Annales de la
+  Faculte des Sciences de Toulouse 9(2). (Finite-class lemma.)
+- Chen, A. Y., & Zimmermann, T. (2020). Publication Bias and the Cross-Section of Stock Returns.
+  Review of Asset Pricing Studies 10(2).
+- Jensen, T. I., Kelly, B., & Pedersen, L. H. (2023). Is There a Replication Crisis in Finance?
+  Journal of Finance 78(5).
+- Chen, A. Y., & Dim, C. (2023). High-Throughput Asset Pricing. arXiv:2311.10685.
+- Chen, A. Y. (2022). Most Claimed Statistical Findings in Cross-Sectional Return Predictability Are
+  Likely True. arXiv:2206.15365. (The "easy bound" on the false discovery rate.)
+- Efron, B. (2011). Tweedie's Formula and Selection Bias. Journal of the American Statistical
+  Association 106(496).
+- Storey, J. D. (2002). A Direct Approach to False Discovery Rates. Journal of the Royal Statistical
+  Society B 64(3).
+- Storey, J. D., & Tibshirani, R. (2003). Statistical Significance for Genomewide Studies. PNAS 100(16).
+
+The sub-Gaussian (Sharpe ratio) constants of the Rademacher bound were cross-checked against the
+MIT-licensed `ml4t-diagnostic` package; no code was copied.
+"""
+
+import warnings
+from typing import Any, Dict, Optional, Union
+
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+__all__ = [
+    "rademacher_complexity",
+    "rademacher_antiserum",
+    "empirical_bayes_shrinkage",
+    "empirical_bayes_sharpe",
+    "storey_qvalues",
+    "easy_fdr_bound",
+]
+
+
+# ---------------------------------------------------------------------------------------------------
+# Rademacher Anti-Serum
+# ---------------------------------------------------------------------------------------------------
+def rademacher_complexity(
+    performance: Union[pd.DataFrame, np.ndarray],
+    n_sims: int = 2000,
+    random_state: int = 0,
+) -> float:
+    """
+    Empirical Rademacher complexity of a set of trials,
+
+        R_hat = E_s[ max_n (1 / T) * sum_t s_t * x[t, n] ],   s_t = +/-1 with equal probability,
+
+    estimated with `n_sims` random sign vectors. `performance` is a T x N matrix with one row per period
+    and one column per trial (standardized returns, or per-period information coefficients), without
+    missing values.
+
+    It measures how well the best trial can line up with pure noise: it is 0 for a single trial or for
+    identical trials and at most max_n ||x_n|| * sqrt(2 log N) / T (Massart) for unrelated ones.
+    """
+    x = np.asarray(performance, dtype=float)
+    if x.ndim != 2 or x.shape[0] < 2 or x.shape[1] < 1:
+        raise ValueError("performance must be a T x N matrix with T >= 2 and N >= 1.")
+    if not np.isfinite(x).all():
+        raise ValueError("performance contains missing or infinite values.")
+    if int(n_sims) < 10:
+        raise ValueError("n_sims must be >= 10.")
+    t_obs, n_trials = x.shape
+    rng = np.random.default_rng(int(random_state))
+    total, done = 0.0, 0
+    # antithetic pairs (s and -s) halve the Monte Carlo noise at no cost
+    chunk = max(1, min(256, int(4e7 // max(t_obs * n_trials, 1)) or 1))
+    half = (int(n_sims) + 1) // 2
+    while done < half:
+        m = min(chunk, half - done)
+        signs = rng.integers(0, 2, size=(m, t_obs)).astype(float) * 2.0 - 1.0
+        proj = signs @ x / t_obs
+        total += float(proj.max(axis=1).sum() + (-proj).max(axis=1).sum())
+        done += m
+    return float(total / (2.0 * half))
+
+
+def rademacher_antiserum(
+    performance: pd.DataFrame,
+    kind: str = "sharpe",
+    delta: float = 0.05,
+    bound: Optional[float] = None,
+    n_sims: int = 2000,
+    random_state: int = 0,
+    ann_factor: Optional[float] = None,
+) -> pd.DataFrame:
+    """
+    Rademacher Anti-Serum (Paleologo 2025): lower bounds on the true performance of every trial that
+    hold simultaneously with probability at least 1 - delta.
+
+        true_n >= estimate_n - 2 * R_hat - estimation_error
+
+    The data-snooping term 2 * R_hat is the price of having looked at all the trials; the estimation
+    error is what a single trial would pay anyway.
+
+    Parameters
+    ----------
+    performance : wide DataFrame, one row per period, one column per trial. Rows with any missing value
+        are dropped (the bound needs every trial on the same periods).
+    kind : {"sharpe", "bounded"}
+        "sharpe": `performance` holds returns. Each column is divided by its standard deviation, so its
+            mean is the per-period Sharpe ratio; estimation error
+            3 * sqrt(2 log(2 / delta) / T) + sqrt(2 log(2 N / delta) / T) (sub-Gaussian case).
+        "bounded": `performance` holds a per-period measure bounded by `bound` in absolute value, such
+            as daily information coefficients; estimation error 3 * bound * sqrt(2 log(2 / delta) / T).
+    bound : bound on |performance| for kind="bounded". Default: the largest absolute value in the data
+        (recorded in `.attrs["bound_from_data"]`; a bound known in advance is the rigorous choice).
+    ann_factor : if given with kind="sharpe", all columns are multiplied by sqrt(ann_factor).
+
+    Returns
+    -------
+    DataFrame indexed by trial with columns `estimate`, `data_snooping` (2 R_hat), `estimation_error`,
+    `lower_bound`, `haircut_only` (estimate minus the data-snooping term) and `significant`
+    (lower_bound > 0). `.attrs` holds `complexity`, `massart_bound`, `n_obs`, `n_trials`, `delta`.
+
+    Notes
+    -----
+    The guarantee assumes independent periods and is deliberately conservative: with daily returns the
+    estimation error alone is about 0.39 * sqrt(1000 / T) per period for 200 trials, so few real
+    strategies pass on Sharpe ratios. `haircut_only` (the estimate minus what the search can extract
+    from noise) is the less strict reading; the information-coefficient version is the practical one.
+    """
+    if kind not in {"sharpe", "bounded"}:
+        raise ValueError("kind must be 'sharpe' or 'bounded'.")
+    if not (0.0 < float(delta) < 1.0):
+        raise ValueError(f"delta must lie in (0, 1), got {delta}.")
+    if not isinstance(performance, pd.DataFrame) or performance.shape[1] < 1:
+        raise ValueError("performance must be a wide DataFrame with one column per trial.")
+    mat = performance.astype(float).replace([np.inf, -np.inf], np.nan).dropna(how="any")
+    t_obs, n_trials = mat.shape
+    if t_obs < 20:
+        raise ValueError(f"Need at least 20 periods without missing values, got {t_obs}.")
+    if t_obs < len(performance):
+        warnings.warn(
+            f"rademacher_antiserum dropped {len(performance) - t_obs} of {len(performance)} periods with missing values.",
+            stacklevel=2,
+        )
+    x = mat.to_numpy()
+    bound_from_data = False
+    if kind == "sharpe":
+        sd = x.std(axis=0, ddof=1)
+        if np.any(sd <= 1e-12):
+            raise ValueError("Every trial needs a positive return variance.")
+        x = x / sd
+        scale = float(np.sqrt(ann_factor)) if ann_factor is not None else 1.0
+        error = 3.0 * np.sqrt(2.0 * np.log(2.0 / delta) / t_obs) + np.sqrt(2.0 * np.log(2.0 * n_trials / delta) / t_obs)
+    else:
+        max_abs = float(np.abs(x).max())
+        if bound is None:
+            bound, bound_from_data = max_abs, True
+        elif float(bound) < max_abs:
+            raise ValueError(f"bound={bound} is below the largest absolute value in the data ({max_abs:.6g}).")
+        scale = 1.0
+        error = 3.0 * float(bound) * np.sqrt(2.0 * np.log(2.0 / delta) / t_obs)
+
+    complexity = rademacher_complexity(x, n_sims=n_sims, random_state=random_state)
+    estimate = x.mean(axis=0)
+    snooping = 2.0 * complexity
+    out = pd.DataFrame(
+        {
+            "estimate": estimate * scale,
+            "data_snooping": snooping * scale,
+            "estimation_error": float(error) * scale,
+            "lower_bound": (estimate - snooping - float(error)) * scale,
+            "haircut_only": (estimate - snooping) * scale,
+        },
+        index=mat.columns,
+    )
+    out["significant"] = out["lower_bound"] > 0.0
+    massart = float(np.sqrt((x ** 2).sum(axis=0).max()) * np.sqrt(2.0 * np.log(n_trials)) / t_obs) if n_trials > 1 else 0.0
+    out.attrs.update(
+        kind=kind,
+        complexity=complexity * scale,
+        massart_bound=massart * scale,
+        n_obs=int(t_obs),
+        n_trials=int(n_trials),
+        delta=float(delta),
+        bound=float(bound) if kind == "bounded" else None,
+        bound_from_data=bound_from_data,
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------
+# Empirical-Bayes shrinkage of t-statistics
+# ---------------------------------------------------------------------------------------------------
+def _fit_normal_mixture(t: np.ndarray, max_iter: int = 500, tol: float = 1e-9) -> Dict[str, Any]:
+    """
+    Maximum likelihood fit of t ~ w * N(m1, v1) + (1 - w) * N(m2, v2) with v1, v2 >= 1 by EM.
+
+    The variance floor is the model: each t-statistic is its true value plus unit-variance noise, so no
+    group of t-statistics can be less dispersed than the noise. Several deterministic starts are tried
+    and the best likelihood kept.
+    """
+    n = t.size
+    best: Optional[Dict[str, Any]] = None
+    order = np.sort(t)
+    starts = []
+    for share in (0.5, 0.8, 0.9, 0.2):
+        cut = order[min(n - 2, max(1, int(share * n)))]
+        lo, hi = t[t <= cut], t[t > cut]
+        if lo.size >= 2 and hi.size >= 2:
+            starts.append((lo.size / n, lo.mean(), max(lo.var(), 1.0), hi.mean(), max(hi.var(), 1.0)))
+    # a spike of nulls at zero plus a wide component
+    starts.append((0.7, 0.0, 1.0, float(t.mean()), max(float(t.var()) * 2.0, 1.5)))
+    for w, m1, v1, m2, v2 in starts:
+        ll_old = -np.inf
+        for _ in range(int(max_iter)):
+            d1 = w * norm.pdf(t, m1, np.sqrt(v1))
+            d2 = (1.0 - w) * norm.pdf(t, m2, np.sqrt(v2))
+            tot = np.maximum(d1 + d2, 1e-300)
+            ll = float(np.log(tot).sum())
+            r1 = d1 / tot
+            n1 = float(r1.sum())
+            n2 = n - n1
+            if n1 < 1e-8 or n2 < 1e-8:
+                break
+            w = float(np.clip(n1 / n, 1e-6, 1.0 - 1e-6))
+            m1 = float((r1 * t).sum() / n1)
+            m2 = float(((1.0 - r1) * t).sum() / n2)
+            v1 = max(float((r1 * (t - m1) ** 2).sum() / n1), 1.0)
+            v2 = max(float(((1.0 - r1) * (t - m2) ** 2).sum() / n2), 1.0)
+            if ll - ll_old < tol * (1.0 + abs(ll)):
+                break
+            ll_old = ll
+        d1 = w * norm.pdf(t, m1, np.sqrt(v1))
+        d2 = (1.0 - w) * norm.pdf(t, m2, np.sqrt(v2))
+        ll = float(np.log(np.maximum(d1 + d2, 1e-300)).sum())
+        if best is None or ll > best["loglik"]:
+            best = {"weight": w, "mean_1": m1, "var_1": v1, "mean_2": m2, "var_2": v2, "loglik": ll}
+    assert best is not None
+    return best
+
+
+def empirical_bayes_shrinkage(
+    t_stats: Union[pd.Series, np.ndarray],
+    prior: str = "normal",
+    prior_mean: str = "zero",
+) -> pd.DataFrame:
+    """
+    Expected true t-statistic of every trial given the t-statistics of all trials.
+
+    Model: t_i = mu_i + noise, noise ~ N(0, 1), with mu_i drawn from a prior that is estimated from the
+    cross-section of t-statistics. The best observed t-statistics are partly luck; the posterior mean
+    removes the expected luck.
+
+    Parameters
+    ----------
+    t_stats : one t-statistic per trial (of the mean return, ideally robust to serial correlation).
+    prior : {"normal", "mixture"}
+        "normal": mu ~ N(m, s^2). The posterior mean is m + (1 - 1 / Var[t]) * (t - m): one number, the
+            shrinkage factor, estimated from the dispersion of the t-statistics. Robust with few trials.
+        "mixture": mu ~ w * N(m1, s1^2) + (1 - w) * N(m2, s2^2), fitted by maximum likelihood (Chen &
+            Dim 2023). It can keep a small group of strong trials almost unshrunk while shrinking the
+            rest hard. Needs a few hundred trials; raises below 50.
+    prior_mean : {"zero", "estimate"}, for prior="normal"
+        "zero": the average tried strategy has no edge; Var[t] is the mean of t^2. Use it when trials
+            have a natural direction (a wrong-way strategy is simply a bad one) and also when every
+            trial was signed to have a positive in-sample mean: signing leaves the mean of t^2 as it is.
+        "estimate": m is the average t-statistic. For trials in their natural direction that share a
+            premium (long-only strategies that all earn the market's, say). Not for signed trials, and
+            neither is the mixture: the average of |t| is 0.8 for pure noise, and a prior mean fitted
+            to signed t-statistics hands that 0.8 to every trial as if it were an edge.
+
+    Returns
+    -------
+    DataFrame indexed like `t_stats` with `t_stat`, `posterior_mean`, `posterior_std`, `shrinkage`
+    (posterior_mean / t_stat: between 0 and 1 with a zero-mean normal prior; with an estimated prior mean or
+    the mixture it is only a ratio and can leave that range, so read `shrinkage_factor` in `.attrs` there)
+    and `prob_nonpositive` (posterior probability that the true value is <= 0).
+    `.attrs` holds the fitted prior and `shrinkage_factor`: the share of the average excess t-statistic
+    expected to survive out of sample (0 = everything is noise).
+
+    A prior mean that is estimated is known only to its standard error, and `posterior_std` and
+    `prob_nonpositive` carry that error: when the t-statistics are no more dispersed than noise every
+    trial gets the estimated mean with the standard error of that mean, not a certainty decided by its
+    sign. With the zero-mean prior the same case gives a posterior of exactly zero for every trial.
+
+    The t-statistics are treated as independent draws. Correlated trials make the estimate of their
+    dispersion noisier, and because the shrinkage factor is cut off at zero a noisier estimate is on
+    average a higher one: for 200 trials without any edge the factor averages 0.03 when they are
+    independent, 0.12 at a pairwise correlation of 0.6 and 0.15 at 0.9, and it exceeds one half in 0%,
+    10% and 15% of such sets. For a ledger of close variants read the factor as an upper estimate.
+    """
+    if prior not in {"normal", "mixture"}:
+        raise ValueError("prior must be 'normal' or 'mixture'.")
+    if prior_mean not in {"zero", "estimate"}:
+        raise ValueError("prior_mean must be 'zero' or 'estimate'.")
+    series = pd.Series(t_stats).astype(float).replace([np.inf, -np.inf], np.nan).dropna()
+    t = series.to_numpy()
+    n = t.size
+    if n < 5:
+        raise ValueError(f"Need at least 5 trials, got {n}.")
+
+    if prior == "normal":
+        if prior_mean == "zero":
+            m, var_t = 0.0, float(np.mean(t ** 2))
+        else:
+            m, var_t = float(t.mean()), float(t.var(ddof=1))
+        factor = float(max(1.0 - 1.0 / var_t, 0.0)) if var_t > 0.0 else 0.0
+        post_mean = m + factor * (t - m) + 0.0  # "+ 0.0" turns -0.0 into 0.0
+        # An estimated prior mean enters the posterior mean with weight (1 - factor) and is itself known
+        # only to its standard error; Var[t] is at least the noise variance of 1 under the model.
+        mean_var = (1.0 - factor) ** 2 * max(var_t, 1.0) / n if prior_mean == "estimate" else 0.0
+        post_std = np.full(n, np.sqrt(factor + mean_var))
+        attrs: Dict[str, Any] = {"prior": "normal", "prior_mean": m, "prior_var": max(var_t - 1.0, 0.0), "var_t": var_t}
+        with np.errstate(divide="ignore", invalid="ignore"):
+            prob_np = np.where(post_std > 0.0, norm.cdf(-post_mean / np.where(post_std > 0.0, post_std, 1.0)), (post_mean <= 0.0) * 1.0)
+    else:
+        if n < 50:
+            raise ValueError(f"The mixture prior needs at least 50 trials, got {n}; use prior='normal'.")
+        fit = _fit_normal_mixture(t)
+        w = np.array([fit["weight"], 1.0 - fit["weight"]])
+        means = np.array([fit["mean_1"], fit["mean_2"]])
+        var_marg = np.array([fit["var_1"], fit["var_2"]])
+        s2 = var_marg - 1.0
+        dens = w[None, :] * norm.pdf(t[:, None], means[None, :], np.sqrt(var_marg)[None, :])
+        resp = dens / np.maximum(dens.sum(axis=1, keepdims=True), 1e-300)
+        comp_mean = means[None, :] + (s2 / var_marg)[None, :] * (t[:, None] - means[None, :])
+        # Posterior variance within a component, plus the error of its fitted mean: the mean has weight
+        # 1 / var_marg in the posterior mean and variance var_marg / (trials in the component), so a
+        # component at the variance floor is not a point at a mean that is only estimated.
+        comp_var = s2 / var_marg + 1.0 / (var_marg * np.maximum(n * w, 1.0))
+        post_mean = (resp * comp_mean).sum(axis=1)
+        post_var = (resp * (comp_var[None, :] + comp_mean ** 2)).sum(axis=1) - post_mean ** 2
+        post_std = np.sqrt(np.maximum(post_var, 0.0))
+        comp_prob = norm.cdf(-comp_mean / np.sqrt(comp_var)[None, :])
+        prob_np = (resp * comp_prob).sum(axis=1)
+        prior_mean_fit = float((w * means).sum())
+        centred = t - prior_mean_fit
+        denom = float((centred ** 2).sum())
+        factor = float(((post_mean - prior_mean_fit) * centred).sum() / denom) if denom > 0.0 else 0.0
+        attrs = {"prior": "mixture", **fit, "prior_mean": prior_mean_fit}
+
+    with np.errstate(divide="ignore", invalid="ignore"):
+        ratio = np.where(np.abs(t) > 1e-12, post_mean / np.where(np.abs(t) > 1e-12, t, 1.0), np.nan)
+    out = pd.DataFrame(
+        {"t_stat": t, "posterior_mean": post_mean, "posterior_std": post_std, "shrinkage": ratio, "prob_nonpositive": prob_np},
+        index=series.index,
+    )
+    out.attrs.update(attrs, shrinkage_factor=factor, n_trials=int(n))
+    return out
+
+
+def _hac_t_stat(r: np.ndarray, lags: Optional[int]) -> Dict[str, float]:
+    """Mean, Newey-West standard error of the mean and t-statistic of one return series."""
+    t_obs = r.size
+    mu = float(r.mean())
+    d = r - mu
+    n_lags = int(lags) if lags is not None else int(np.floor(4.0 * (t_obs / 100.0) ** (2.0 / 9.0)))
+    n_lags = max(0, min(n_lags, t_obs - 2))
+    lrv = float(d @ d) / t_obs
+    for j in range(1, n_lags + 1):
+        lrv += 2.0 * (1.0 - j / (n_lags + 1.0)) * float(d[j:] @ d[:-j]) / t_obs
+    # a negative or tiny long-run variance estimate falls back to the plain variance
+    plain = float(d @ d) / t_obs
+    if lrv <= 1e-3 * plain:
+        lrv = plain
+    se = float(np.sqrt(lrv / t_obs))
+    return {"mean": mu, "std_error": se, "t_stat": mu / se if se > 0.0 else np.nan, "std": float(r.std(ddof=1))}
+
+
+def empirical_bayes_sharpe(
+    returns_matrix: pd.DataFrame,
+    ann_factor: float = 252,
+    prior: str = "normal",
+    prior_mean: str = "zero",
+    lags: Optional[int] = None,
+    min_periods: int = 60,
+) -> pd.DataFrame:
+    """
+    Expected out-of-sample Sharpe ratio of every trial after removing selection luck.
+
+    For each column of `returns_matrix` (one trial per column) the t-statistic of the mean return is
+    computed with a Newey-West standard error, the t-statistics are shrunk with
+    `empirical_bayes_shrinkage`, and the shrunk t-statistic is converted back:
+    shrunk mean = posterior t * standard error, shrunk Sharpe = shrunk mean / volatility.
+
+    Returns
+    -------
+    DataFrame indexed by trial with `n_obs`, `sharpe`, `t_stat`, `shrunk_t_stat`, `shrunk_sharpe`
+    (annualized), `shrinkage` and `prob_nonpositive`, sorted by `shrunk_sharpe` (ties by `sharpe`).
+    `.attrs` as in `empirical_bayes_shrinkage`. Trials with fewer than `min_periods` observations are
+    left out. A `shrinkage_factor` of 0 means the t-statistics are no more dispersed than noise alone
+    would make them: the data give no reason to expect any trial to earn its in-sample Sharpe ratio.
+    """
+    if not isinstance(returns_matrix, pd.DataFrame) or returns_matrix.shape[1] < 1:
+        raise ValueError("returns_matrix must be a wide DataFrame with one column per trial.")
+    mat = returns_matrix.sort_index().astype(float).replace([np.inf, -np.inf], np.nan)
+    rows: Dict[Any, Dict[str, float]] = {}
+    for col in mat.columns:
+        r = mat[col].dropna().to_numpy()
+        if r.size < int(min_periods) or r.std() <= 1e-12:
+            continue
+        stats = _hac_t_stat(r, lags)
+        stats["n_obs"] = float(r.size)
+        rows[col] = stats
+    if len(rows) < 5:
+        raise ValueError(f"Need at least 5 trials with {min_periods} observations, got {len(rows)}.")
+    base = pd.DataFrame.from_dict(rows, orient="index")
+    eb = empirical_bayes_shrinkage(base["t_stat"], prior=prior, prior_mean=prior_mean)
+    ann = float(np.sqrt(ann_factor))
+    out = pd.DataFrame(
+        {
+            "n_obs": base["n_obs"].astype(int),
+            "sharpe": base["mean"] / base["std"] * ann,
+            "t_stat": base["t_stat"],
+            "shrunk_t_stat": eb["posterior_mean"],
+            "shrunk_sharpe": eb["posterior_mean"] * base["std_error"] / base["std"] * ann,
+            "shrinkage": eb["shrinkage"],
+            "prob_nonpositive": eb["prob_nonpositive"],
+        }
+    ).sort_values(["shrunk_sharpe", "sharpe"], ascending=False, kind="stable")
+    out.attrs.update(eb.attrs)
+    return out
+
+
+# ---------------------------------------------------------------------------------------------------
+# False discovery rate estimates
+# ---------------------------------------------------------------------------------------------------
+def storey_qvalues(p_values: Union[pd.Series, np.ndarray], lam: float = 0.5) -> pd.Series:
+    """
+    Storey (2002) q-values: the estimated false discovery rate when every trial with a p-value at most
+    this one is called a discovery.
+
+    The share of true nulls is estimated from the p-values above `lam`, which true nulls fill uniformly:
+    pi0 = #{p > lam} / (m * (1 - lam)), capped at 1. The q-values are the Benjamini-Hochberg adjusted
+    p-values multiplied by pi0, so they are never larger and the gain is largest when many trials are true.
+
+    This estimates the rate under weak dependence between trials; it is not a guarantee under arbitrary
+    dependence (use `benjamini_yekutieli` for that). `.attrs["pi0"]` holds the estimated share of nulls.
+    """
+    if not (0.0 <= float(lam) < 1.0):
+        raise ValueError(f"lam must lie in [0, 1), got {lam}.")
+    series = pd.Series(p_values).astype(float)
+    valid = series.dropna()
+    p = valid.to_numpy()
+    if p.size < 1:
+        raise ValueError("No p-values.")
+    if np.any((p < 0.0) | (p > 1.0)):
+        raise ValueError("p-values must lie in [0, 1].")
+    m = p.size
+    pi0 = float(min(1.0, np.sum(p > lam) / (m * (1.0 - float(lam))))) if lam > 0.0 else 1.0
+    if pi0 <= 0.0:
+        pi0 = 1.0 / m  # no p-value above lam: keep the estimate strictly positive
+    order = np.argsort(p, kind="mergesort")
+    ranked = pi0 * m * p[order] / np.arange(1, m + 1)
+    q_sorted = np.minimum(np.minimum.accumulate(ranked[::-1])[::-1], 1.0)
+    q = np.empty(m)
+    q[order] = q_sorted
+    out = pd.Series(np.nan, index=series.index, name="q_value")
+    out.loc[valid.index] = q
+    out.attrs["pi0"] = pi0
+    return out
+
+
+def easy_fdr_bound(t_stats: Union[pd.Series, np.ndarray], threshold: float = 2.0) -> float:
+    """
+    Upper bound on the false discovery rate among trials with |t| above `threshold` (the "easy bound"
+    of Chen 2022): the probability that a null trial exceeds the threshold, divided by the share of trials
+    that did,
+
+        FDR(|t| > h) <= P(|Z| > h) / share(|t_i| > h),    capped at 1.
+
+    It needs the t-statistics of everything that was tried, not only of what was kept. Returns NaN when
+    no trial exceeds the threshold.
+    """
+    t = pd.Series(t_stats).astype(float).replace([np.inf, -np.inf], np.nan).dropna().to_numpy()
+    if t.size < 1:
+        raise ValueError("No t-statistics.")
+    if float(threshold) <= 0.0:
+        raise ValueError("threshold must be positive.")
+    share = float(np.mean(np.abs(t) > float(threshold)))
+    if share <= 0.0:
+        return float("nan")
+    return float(min(1.0, 2.0 * norm.sf(float(threshold)) / share))
