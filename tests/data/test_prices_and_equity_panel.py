@@ -1,7 +1,10 @@
 """Yahoo price panel, split-aware market cap, the S&P 500 history and the assembled panel."""
 from __future__ import annotations
 
+import gzip
+import socketserver
 import sys
+import threading
 import urllib.error
 import warnings
 
@@ -24,6 +27,7 @@ from factorlab.data.sources import (
     sp500_universe,
     yfinance_to_panel,
 )
+from factorlab.data.sources._http import _urllib_transport
 from factorlab.data.sources.sp500 import SP500_CHANGES_WIKIPEDIA_URL, SP500_WIKIPEDIA_URL
 from factorlab.data.universe import PointInTimeUniverse, SurvivorshipBiasError, SurvivorshipBiasWarning
 from tests.data.free_data_fixtures import (
@@ -356,3 +360,40 @@ def test_http_client_caches_retries_and_reports_errors(tmp_path):
     with pytest.raises(DataSourceError, match="valid JSON"):
         bad.get_json(url)
     assert not bad.cache_path(url).exists()                                    # a corrupt body is not kept
+
+
+@pytest.mark.parametrize("cut", ["chunked", "length", "gzip", "status"])
+def test_http_client_retries_an_answer_that_breaks_off(cut):
+    """A real socket, because each kind of cut surfaces as another exception of the standard library."""
+    body = b"KEY,TIME_PERIOD,OBS_VALUE\n" * 40
+    zipped = gzip.compress(body)
+    full = b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body)
+    broken = {
+        "chunked": b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n84\r\n" + body[:0x84] + b"\r\n",
+        "length": b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n%s" % (len(body), body[:132]),
+        "gzip": b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Encoding: gzip\r\n\r\n" + zipped[: len(zipped) // 2],
+        "status": b"garbage\r\n\r\n",
+    }[cut]
+    answers = []
+
+    class Portal(socketserver.BaseRequestHandler):
+        def handle(self):
+            request = b""
+            while b"\r\n\r\n" not in request:
+                request += self.request.recv(65536)
+            self.request.sendall(answers.pop(0))
+
+    with socketserver.TCPServer(("127.0.0.1", 0), Portal) as server:
+        threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+        address = "http://127.0.0.1:%d/data" % server.server_address[1]
+        http = HttpClient(cache_dir=False, backoff=0.0, max_retries=2, timeout=10.0,
+                          transport=lambda url, headers, timeout: _urllib_transport(address, headers, timeout))
+        try:
+            answers[:] = [broken, full]
+            assert http.get("https://example.com/data") == body and not answers       # the second answer is complete
+            answers[:] = [broken, broken]
+            with pytest.raises(DataSourceError, match="Could not reach .* after 2 attempts") as failure:
+                http.get("https://example.com/data")
+            assert not isinstance(failure.value.__cause__, OSError)
+        finally:
+            server.shutdown()

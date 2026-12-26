@@ -251,7 +251,8 @@ class HttpClient:
     timeout : float
         Per-request timeout in seconds.
     max_retries : int
-        Attempts made on transient failures (HTTP 429/5xx, connection errors).
+        Attempts made on transient failures (HTTP 429/5xx, connection errors, an
+        answer that breaks off before its end).
     backoff : float
         Base of the exponential backoff between attempts, in seconds.
     rate_limit : (int, float), optional
