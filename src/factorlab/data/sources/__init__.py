@@ -170,6 +170,7 @@ from factorlab.data.sources.sec_insiders import (
     classify_insider_trades,
     insider_panel,
     insider_silence_events,
+    join_insider_quarters,
     parse_insider_quarter,
 )
 
@@ -290,6 +291,7 @@ __all__ = [
     "fund_ownership_table",
     "insider_panel",
     "insider_silence_events",
+    "join_insider_quarters",
     "match_cusips",
     "parse_13f_set",
     "parse_fails_file",
