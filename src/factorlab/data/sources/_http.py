@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import ssl
@@ -21,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Mapping, Optional, Tuple, Union
@@ -34,6 +36,10 @@ __all__ = [
 ]
 
 CACHE_DIR_ENV = "FACTORLAB_CACHE_DIR"
+
+#: How the standard library reports an answer that broke off on the way: a body shorter than announced, a garbled
+#: status line, a gzip stream without its end. None of them is an ``OSError``.
+_CUT_OFF = (http.client.IncompleteRead, http.client.BadStatusLine, EOFError, zlib.error)
 
 #: ``transport(url, headers, timeout) -> bytes``. Tests inject one to run offline.
 Transport = Callable[[str, Mapping[str, str], float], bytes]
@@ -181,7 +187,8 @@ class HttpClient:
     timeout : float
         Per-request timeout in seconds.
     max_retries : int
-        Attempts made on transient failures (HTTP 429/5xx, connection errors).
+        Attempts made on transient failures (HTTP 429/5xx, connection errors, an
+        answer that breaks off before its end).
     backoff : float
         Base of the exponential backoff between attempts, in seconds.
     rate_limit : (int, float), optional
@@ -286,7 +293,7 @@ class HttpClient:
                 if exc.code not in self._RETRY_STATUS:
                     raise _with_status(DataSourceError(f"{url} answered HTTP {exc.code}."), exc.code) from exc
                 last_error = exc
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, *_CUT_OFF) as exc:
                 if _is_ssl_cert_error(exc):
                     raise DataSourceError(
                         f"TLS certificate verification failed for {url}: {exc!r}. "
