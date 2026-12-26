@@ -21,7 +21,7 @@ import numpy as np
 import pandas as pd
 
 from factorlab.portfolio.account.broker import BrokerFees
-from factorlab.portfolio.account.inputs import SAME_ISSUER, AccountData, AccountInputs, market_forecast
+from factorlab.portfolio.account.inputs import SAME_ISSUER, AccountData, AccountInputs, dividend_costs, market_forecast
 from factorlab.portfolio.account.optimizer import AccountPlan, optimize_account
 
 __all__ = ["STYLES", "decide", "index_rules", "pick_table", "top_list", "reasons", "picks_record"]
@@ -67,11 +67,9 @@ def decide(
     places = int(rules.get("max_stocks") or 10)
     most = float(rules.get("max_stock_weight", 1.1 / places))
     wealth = float(cash) + sum(float(table.at[t, "price"]) * float(n) for t, n in known.items())
-    ranking = pick_table(inputs, fees, max(wealth / places, 1.0))
+    size = max(wealth / places, 1.0)
+    ranking = pick_table(inputs, fees, size)
     fits = ranking[(ranking["price"] <= most * wealth * (1.0 - float(rules.get("cash_buffer", 0.0)))).to_numpy()]
-
-    def names(part: Optional[float], of: int) -> Optional[int]:
-        return None if part is None else max(int(math.floor(float(part) * of + 0.5)), 1)
 
     exposures, limits = [], {}
     kinds = table["is_fund"].astype(bool) & table["tactical"].astype(bool)
@@ -80,20 +78,24 @@ def decide(
     for part, group in ((max_sector_weight, sectors), (max_market_weight, markets), (max_fund_share, kinds.astype(float).rename(FUND_GROUP).to_frame())):
         if part is not None and len(group.columns) > (1 if group is markets else 0):
             exposures.append(group)
-            limits.update({c: max(float(part), names(part, places) * most) for c in group.columns})
+            limits.update({c: max(float(part), _places(part, places) * most) for c in group.columns})
     extra = {"exposures": pd.concat(exposures, axis=1), "limits": limits} if exposures else {}
     for of in (places, 2 * places, 4 * places):          # expensive shares leave money over: look further down the list
         listed = top_list(
-            fits, of, names(max_sector_weight, of), names(max_market_weight, of) if len(markets.columns) > 1 else None, names(max_fund_share, of)
+            fits, of, _places(max_sector_weight, of), _places(max_market_weight, of) if len(markets.columns) > 1 else None, _places(max_fund_share, of)
         )
         today = table.copy()
         today["can_buy"] = today["can_buy"].astype(bool) & today.index.isin(listed)
         plan = optimize_account(today, inputs.risk, fees, cash, known, **extra, **common)
         if plan.summary["min_share_met"]:
             break
-    listed = listed[:places]
     left_out: Dict[str, str] = {}
-    limits_of = (names(max_sector_weight, places), names(max_market_weight, places) if len(markets.columns) > 1 else None, names(max_fund_share, places))
+    limits_of = (_places(max_sector_weight, places), _places(max_market_weight, places) if len(markets.columns) > 1 else None, _places(max_fund_share, places))
+    # What is bought today is on the list, wherever the search had to go for it; the best of the others fill it up
+    bought = [str(t) for t in ranking.index if float(plan.shares.get(t, 0.0)) > known.get(str(t), 0.0) + 1e-9]
+    rest = top_list(pd.concat([fits[fits.index.isin(bought)], fits[~fits.index.isin(bought)]]), places, *limits_of)
+    chosen = {*bought, *[t for t in rest if t not in bought][: max(places - len(bought), 0)]}
+    listed = [str(t) for t in ranking.index if str(t) in chosen]
     top_list(ranking, places, *limits_of, left_out=left_out)
     last = max((ranking.index.get_loc(t) for t in listed), default=-1)
     dear = set(ranking.index) - set(fits.index)
@@ -104,14 +106,23 @@ def decide(
             left_out[t] = "one share costs more than a place"
         elif not bool(ranking.at[t, "can_buy"]):
             left_out[t] = _not_for_sale(str(t), bool(table.at[t, "is_fund"]), inputs)
-    plan.summary.update(style=style, listed=listed, left_out={t: v for t, v in left_out.items() if ranking.index.get_loc(t) < last})
+        elif t not in left_out:
+            left_out[t] = "whole shares of the others fill the account better"
+    plan.summary.update(style=style, place_size=size, listed=listed, left_out={t: v for t, v in left_out.items() if ranking.index.get_loc(t) < last})
     return plan
+
+
+def _places(part: Optional[float], of: int) -> Optional[int]:
+    """How many of ``of`` places a group may take when its part is limited: rounded down, but one place at least unless the part is zero."""
+    return None if part is None else max(int(math.floor(float(part) * of + 1e-9)), 1 if float(part) > 0.0 else 0)
 
 
 def _not_for_sale(ticker: str, fund: bool, inputs: AccountInputs) -> str:
     """Why a candidate of the ranking cannot be bought."""
     if fund:
         return "its price strays too far from the shares it should hold"
+    if ticker in set(inputs.info.get("young", ())):
+        return "listed for less than half a year"
     if ticker in set(inputs.info.get("wild", ())):
         return "swings more than twice as much as the middle share of its market"
     return "the same company is listed in euro" if ticker in SAME_ISSUER else "no longer in the index"
@@ -135,6 +146,20 @@ def _order_cost(fees: BrokerFees, ticker: str, value: float, row: Mapping[str, A
     return fee + value * (fx + float(row["half_spread"]) + (float(row["purchase_tax"]) if buy else 0.0))
 
 
+def chance_ahead(gain: Any, active_vol: Any, vol: Any, index_vol: Any, years: float) -> np.ndarray:
+    """
+    Probability of ending above the index after ``years``, when the expected return is ``gain`` more than that of the index.
+
+    ``active_vol`` is the annual volatility of the difference, ``vol`` and ``index_vol`` those of the asset and the
+    index. Returns compound, so the typical result lies below the expected one by half the variance: a share that swings
+    more than its index ends below it more often than above it, even when the forecast is right.
+    """
+    g, a, v, i = (np.asarray(x, dtype=float) for x in (gain, active_vol, vol, index_vol))
+    with np.errstate(divide="ignore", invalid="ignore"):
+        z = (g - 0.5 * (v**2 - i**2) * float(years)) / (np.where(a > 1e-9, a, np.nan) * math.sqrt(float(years)))
+    return _normal_cdf(z).reshape(z.shape)
+
+
 def _normal_cdf(x: np.ndarray) -> np.ndarray:
     return np.array([0.5 * math.erfc(-float(v) / math.sqrt(2.0)) if np.isfinite(v) else np.nan for v in np.ravel(x)])
 
@@ -148,7 +173,7 @@ def pick_table(inputs: AccountInputs, fees: BrokerFees, ticket: float, plan: Opt
     ``sector_part`` and ``own_part``; ``cost`` is what buying it now and selling it later takes, ``dividend_tax`` what
     its dividends cost against holding the index fund, and ``net`` what is left. ``break_even`` is how much the asset
     has to beat its market by for the idea to pay. ``chance`` is the probability that it beats the index fund of its
-    market after costs, if the forecast is right on average: ``net`` against ``active_vol``, its annual volatility
+    market after costs, if the forecast is right on average (:func:`chance_ahead`); ``active_vol`` is its annual volatility
     around that fund.
     """
     a = inputs.assets
@@ -167,8 +192,9 @@ def pick_table(inputs: AccountInputs, fees: BrokerFees, ticket: float, plan: Opt
         cost = (_order_cost(fees, str(t), value, r, inputs.spot, True, True) + _order_cost(fees, str(t), value, r, inputs.spot, False, False)) / value
         drag = float(r["drag"]) * years
         fund = core.get(str(r["market"]))
-        active = float("nan")
+        active, swing, base = float("nan"), float("nan"), float("nan")
         if fund is not None and t in cov.index:
+            swing, base = math.sqrt(max(float(diag[t]), 0.0)), math.sqrt(max(float(diag[fund]), 0.0))
             active = math.sqrt(max(float(diag[t]) - 2.0 * float(cov.at[t, fund]) + float(diag[fund]), 0.0))
         ccy = str(r["currency"]).upper()
         rows.append(
@@ -177,13 +203,13 @@ def pick_table(inputs: AccountInputs, fees: BrokerFees, ticket: float, plan: Opt
                 "country": r["country"], "price": price * inputs.spot.get(ccy, 1.0), "currency": ccy, "shares": n, "value": value,
                 "forecast": float(r["alpha"]), "market_part": float(r.get("alpha_market", 0.0)), "sector_part": float(r.get("alpha_sector", 0.0)),
                 "own_part": float(r.get("alpha_share", r["alpha"])), "cost": cost, "dividend_tax": drag, "break_even": cost + drag,
-                "net": float(r["alpha"]) - cost - drag, "active_vol": active, "dividend_yield": float(r["dividend_yield"]),
+                "net": float(r["alpha"]) - cost - drag, "active_vol": active, "vol": swing, "index_vol": base, "dividend_yield": float(r["dividend_yield"]),
                 "index_weight": float(r["index_weight"]), "can_buy": bool(r["can_buy"]), "held": float(held.get(t, 0.0)),
                 "weight": float(weight.get(t, 0.0)) if t in held.index else 0.0,
             }
         )
     out = pd.DataFrame(rows).set_index("ticker")
-    out.insert(out.columns.get_loc("active_vol") + 1, "chance", _normal_cdf((out["net"] / (out["active_vol"] * math.sqrt(years))).to_numpy(dtype=float)))
+    out.insert(out.columns.get_loc("active_vol") + 1, "chance", chance_ahead(out["net"], out["active_vol"], out.pop("vol"), out.pop("index_vol"), years))
     return out.sort_values(["net", "forecast"], ascending=False, kind="stable")
 
 
@@ -255,12 +281,13 @@ def picks_record(
     max_volatility: float = 2.0,
     longer: int = 50,
     score: Optional[Callable[[pd.Series], pd.Series]] = None,
+    plain: Sequence[str] = ("momentum", "beta"),
 ) -> Dict[str, Any]:
     """
     What the lists of the past have earned: one every ``step`` trading days, each held for ``holding_days``.
 
-    Every list is made as today's is: the shares of all markets ranked by the forecast of that day after costs,
-    within the limits for sectors, markets and volatility, in equal parts. It counts from the close of the next day,
+    Every list is made as today's is: the shares of all markets ranked by the forecast of that day after costs and the tax
+    on dividends, within the limits for sectors, markets and volatility, in equal parts. It counts from the close of the next day,
     each share against the index of its own market in the same currency, so that neither the market nor the dollar
     decides the result. On any day the result is the average of the lists that are running, which uses every list and
     does not depend on the day an account happened to start. Funds are left out: their history is that of the sectors.
@@ -269,19 +296,32 @@ def picks_record(
     which the largest companies lead, any list in equal parts falls behind an index. ``score`` changes the forecasts of
     each market before they are ranked, for tests against chance.
 
-    Returns ``daily`` (``gross``, ``net`` of costs, ``longer``, ``average``), ``lists`` (day -> tickers), ``table``
-    (one row per list with its return over the holding period) and ``summary``.
+    ``plain`` names lists that need no model, made under the same limits: ``"momentum"``, the shares that rose most from
+    twelve months to one month ago, and ``"beta"``, those that move most with their index. In a rising market either
+    can look like skill, so the result of a model has to be read beside them.
+
+    Returns ``daily`` (``gross``, ``net`` of costs, ``longer``, ``average`` and the plain lists after costs), ``lists``
+    (day -> tickers), ``table`` (one row per list with its return over the holding period) and ``summary``. The means of
+    the summary are those of ``daily``, for one holding period, and belong to its ``t_stat``; ``ahead``, ``worst`` and
+    ``best`` count the lists whose holding period is over.
     """
+    unknown = set(plain) - {"momentum", "beta"}
+    if unknown:
+        raise ValueError(f"plain may name 'momentum' and 'beta', not {sorted(unknown)}.")
     days = data.calendar()
     first = pd.Timestamp(start) if start is not None else days[min(504, len(days) // 2)]
     days = days[days >= first]
     spot = {str(c).upper(): float(data.fx[c].dropna().iloc[-1]) for c in data.fx.columns}
-    active, trip, sector, market, calm = {}, {}, {}, {}, {}
+    active, trip, sector, market, calm, simple = {}, {}, {}, {}, {}, {}
     for m in data.markets:
-        active[m.key] = m.ret.sub(m.index_ret, axis=0).reindex(days)
+        x = m.ret.sub(m.index_ret, axis=0).reindex(days)
+        closed = x.isna().all(axis=1)
+        x.loc[closed] = 0.0                             # a holiday of this market: its shares keep their part of the list
+        active[m.key] = x
         swing = m.ret.rolling(252, min_periods=120).std().ffill(limit=5)
         inside = m.member.reindex_like(swing).fillna(False).astype(bool)
         calm[m.key] = swing.le(float(max_volatility) * swing.where(inside).median(axis=1), axis=0)
+        simple[m.key] = {k: _plain_score(k, m.ret, m.index_ret) for k in plain}
         spread = m.half_spread.median() if m.half_spread is not None else pd.Series(dtype=float)
         for t in map(str, m.close.columns):
             half = float(spread.get(t, np.nan))
@@ -294,33 +334,40 @@ def picks_record(
     column = {str(t): i for i, t in enumerate(wide.columns)}
     hold, n = int(holding_days), len(days)
 
-    def places(part: Optional[float], of: int) -> Optional[int]:
-        return None if part is None else max(int(math.floor(float(part) * of + 0.5)), 1)
+    def pick(of: pd.DataFrame, size: int) -> List[str]:
+        return top_list(of, size, _places(max_sector_weight, size), _places(max_market_weight, size) if len(data.markets) > 1 else None)
 
     lists: Dict[pd.Timestamp, List[str]] = {}
-    running = {k: [np.zeros(n), np.zeros(n)] for k in ("gross", "longer", "average")}
+    running = {k: [np.zeros(n), np.zeros(n)] for k in ("gross", "longer", "average", *plain)}
     cost_sum = np.zeros(n)
     rows = []
     for d in days[:-2][:: int(step)]:
-        parts = []
+        parts: List[pd.Series] = []
+        taxes: List[pd.Series] = []
+        others: Dict[str, List[pd.Series]] = {k: [] for k in plain}
         tilt = dict(data.market_view(d)) if data.market_view is not None else {}
         for m in data.markets:
             f = market_forecast(m, d, "picks", tilt.get(m.key, 0.0))
             a = f["alpha"][f["member"].to_numpy(dtype=bool)]
+            px = m.close.loc[:d].iloc[-5:].ffill().iloc[-1]
+            taxes.append(dividend_costs(m, d, px, f["bench"], data.core_fund(m.key))[2] * hold / 252.0)
             quiet = calm[m.key].loc[:d].iloc[-1]
             a = a[[bool(quiet.get(t, False)) for t in a.index]]
             parts.append(a if score is None else score(a))
+            for k in plain:
+                x = simple[m.key][k].loc[:d].iloc[-1].reindex(a.index).astype(float).rename(k)
+                others[k].append((x - x.mean()) / x.std() if int(x.notna().sum()) > 2 else x * np.nan)
         a = pd.concat(parts)
         a = a[~a.index.duplicated()]
         a = a[[SAME_ISSUER.get(str(t)) not in a.index for t in a.index]]
         if not len(a) or not float(a.abs().max()) > 0.0:
             continue                                    # no forecast yet
-        table = pd.DataFrame({"net": a - pd.Series(trip).reindex(a.index), "can_buy": True, "kind": "share"})
+        drag = pd.concat(taxes)
+        load = pd.Series(trip).reindex(a.index) + drag[~drag.index.duplicated()].reindex(a.index)
+        table = pd.DataFrame({"net": a - load, "can_buy": True, "kind": "share"})
         table["sector"], table["market"] = [sector[t] for t in a.index], [market[t] for t in a.index]
         table = table.sort_values("net", ascending=False, kind="stable")
-        both = len(data.markets) > 1
-        best = top_list(table, top, places(max_sector_weight, top), places(max_market_weight, top) if both else None)
-        more = top_list(table, longer, places(max_sector_weight, longer), places(max_market_weight, longer) if both else None)
+        best, more = pick(table, top), pick(table, longer)
         begin = int(days.get_loc(d)) + 2                # bought at the close of the next day: earns from the day after
         end = min(begin + hold, n)
         path = {}
@@ -330,7 +377,12 @@ def picks_record(
         path["average"] = sum(
             float(w) * np.nan_to_num(_mean(values[begin:end][:, [column[t] for t in table.index[table["market"] == k]]])) for k, w in weight.items()
         )
-        cost = float(np.mean([trip[t] for t in best]))
+        cost = float(load[best].mean())
+        for k, x in others.items():
+            z = pd.concat(x)
+            order = table.assign(net=z[~z.index.duplicated()].reindex(table.index)).dropna(subset=["net"]).sort_values("net", ascending=False, kind="stable")
+            names = pick(order, top)
+            path[k] = np.nan_to_num(_mean(values[begin:end][:, [column[t] for t in names]])) - (float(load[names].mean()) / hold if names else 0.0)
         for name, x in path.items():
             running[name][0][begin:end] += x
             running[name][1][begin:end] += 1.0
@@ -350,16 +402,31 @@ def picks_record(
     se = float(monthly.std(ddof=1) / math.sqrt(len(monthly))) if len(monthly) > 5 else float("nan")
     te = float(daily["net"].rolling(5).sum().iloc[4:].std(ddof=1) * math.sqrt(252.0 / 5.0)) if len(daily) > 30 else float("nan")
     mean = float(daily["net"].mean() * 252.0)
+    period = {k: float(daily[k].mean() * hold) for k in daily.columns}
     summary = {
         "start": daily.index[0], "end": daily.index[-1], "years": len(daily) / 252.0, "names": int(top), "longer_names": int(longer), "lists": len(lists),
         "finished": len(done), "tracking_error": te, "net_ann": mean, "t_stat": float(monthly.mean() / se) if np.isfinite(se) and se > 0.0 else float("nan"),
-        **{k: float(done[k].mean()) if len(done) else float("nan") for k in ("gross", "longer", "average", "cost")},
+        **{k: period[k] for k in ("gross", "net", "longer", "average")}, "cost": period["gross"] - period["net"],
+        "plain": {k: period[k] for k in plain}, "fixed_lists": [m.key for m in data.markets if m.fixed_members],
         "ahead": float((done["gross"] > done["cost"]).mean()) if len(done) else float("nan"),
         "worst": float((done["gross"] - done["cost"]).min()) if len(done) else float("nan"),
         "best": float((done["gross"] - done["cost"]).max()) if len(done) else float("nan"),
         "years_to_prove": float((2.0 * te / mean) ** 2) if mean > 0.0 and np.isfinite(te) else float("inf"),
     }
     return {"daily": daily, "lists": lists, "table": table, "summary": summary}
+
+
+def _plain_score(kind: str, ret: pd.DataFrame, index_ret: pd.Series) -> pd.DataFrame:
+    """Day by share: the return from twelve months to one month ago, or the beta against the index over a year."""
+    if kind == "momentum":
+        path = np.log1p(ret.fillna(0.0)).cumsum()
+        return (path.shift(21) - path.shift(252)).where(ret.notna().rolling(252, min_periods=1).sum() >= 200)
+    x = index_ret.reindex(ret.index)
+
+    def mean(v: Any) -> Any:
+        return v.rolling(252, min_periods=120).mean()
+
+    return (mean(ret.mul(x, axis=0)) - mean(ret).mul(mean(x), axis=0)).div(x.rolling(252, min_periods=120).var(ddof=0), axis=0)
 
 
 def _mean(x: np.ndarray) -> np.ndarray:

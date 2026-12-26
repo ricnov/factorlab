@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from factorlab.portfolio.account import UCITS_FUNDS, fineco_fees
+from factorlab.portfolio.account import FINECO_PLANS, UCITS_FUNDS, fineco_fees
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
 DAY = "2026-12-10"
@@ -115,6 +115,12 @@ def test_the_other_style_is_an_account_of_index_funds(account):
     assert "Top picks" not in Path(out["paths"]["html"]).read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("plan", sorted(FINECO_PLANS))
+def test_every_price_list_gives_a_page(account, plan):
+    out = account(f"plan_{plan}", capital=20_000.0, fineco_plan=plan)
+    assert out["fees"].key == plan and len(out["day"].sheet) and out["blocking"] == ["the prices are simulated, not real."]
+
+
 def test_a_run_that_fails_leaves_no_orders_of_yesterday_behind(account, monkeypatch, capsys):
     before = account("broken", capital=20_000.0, paper=True)
     folder = Path(before["paths"]["html"]).parent
@@ -143,6 +149,7 @@ def test_the_rules_of_both_styles(account):
     rules = account.module.account_rules
     picks = rules()
     assert picks["max_stocks"] == 10 and picks["max_stock_weight"] == pytest.approx(0.11) and picks["min_stock_share"] == 0.9
+    assert picks["risk_aversion"] == 0.1 and picks["hurdle"] == 3.0  # picks are for their forecasts, not for the index
     assert rules(top=8)["max_stock_weight"] == pytest.approx(1.1 / 8) and rules(top=1)["max_stock_weight"] == 1.0
     assert rules(top=10, max_stocks=6)["max_stocks"] == 6 and rules(risk_aversion=0.0)["risk_aversion"] == 0.0
     core = rules("core")

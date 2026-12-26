@@ -17,6 +17,7 @@ import pandas as pd
 from factorlab.portfolio.account.broker import BrokerFees
 from factorlab.portfolio.account.inputs import AccountInputs
 from factorlab.portfolio.account.optimizer import AccountPlan
+from factorlab.portfolio.account.picks import chance_ahead
 from factorlab.portfolio.account.sessions import limit_price
 
 __all__ = ["order_sheet", "orders_markdown", "account_html", "to_json", "write_text_atomic"]
@@ -307,7 +308,7 @@ def _holdings_section(page: Any, plan: AccountPlan, inputs: AccountInputs, mix: 
         page.table(unresearched)
 
 
-def _ideas_section(page: Any, s: Mapping[str, Any], ideas: pd.DataFrame, my_ideas: Sequence[str], home: str) -> None:
+def _ideas_section(page: Any, s: Mapping[str, Any], ideas: pd.DataFrame, my_ideas: Sequence[str], home: str, own: Optional[pd.DataFrame] = None) -> None:
     picks = s.get("style") == "picks"
     page.heading("The whole ranking" if picks else "Investment ideas after all costs")
     page.paragraph(
@@ -315,10 +316,15 @@ def _ideas_section(page: Any, s: Mapping[str, Any], ideas: pd.DataFrame, my_idea
         f"{s['holding_days']:.0f} trading days. An idea of your own pays when you expect more than the column 'Needs' above the "
         "market of the share.",
     )
-    show = ideas[["name", "sector", "price", "currency", "forecast", "cost", "dividend_tax", "break_even", "net", "chance", "held"]].copy()
-    show["sector"] = [_sector(k) if k == k else "" for k in show["sector"]]
-    for c in ("forecast", "cost", "dividend_tax", "break_even", "net", "chance"):
-        show[c] = show[c] * 100.0
+
+    def table_of(ranking: pd.DataFrame) -> pd.DataFrame:
+        show = ranking[["name", "sector", "price", "currency", "forecast", "cost", "dividend_tax", "break_even", "net", "chance", "held"]].copy()
+        show["sector"] = [_sector(k) if k == k else "" for k in show["sector"]]
+        for c in ("forecast", "cost", "dividend_tax", "break_even", "net", "chance"):
+            show[c] = show[c] * 100.0
+        return show
+
+    show, priced = table_of(ideas), ideas if own is None else own
     fmt = {
         "price": "{:,.2f}", "forecast": "{:+.2f}%", "cost": "{:.2f}%", "dividend_tax": "{:+.2f}%", "break_even": "{:.2f}%", "net": "{:+.2f}%",
         "chance": "{:.0f}%", "held": "{:,.0f}",
@@ -329,9 +335,9 @@ def _ideas_section(page: Any, s: Mapping[str, Any], ideas: pd.DataFrame, my_idea
     }
     mine = [t for t in my_ideas if t in show.index]
     if mine:
-        table = show.loc[mine]
-        table.insert(0, "place", [int(ideas.index.get_loc(t)) + 1 for t in mine])
-        page.table(table, formats={**fmt, "place": "{:.0f}"}, rename={**names, "place": "Place"}, caption=f"Your ideas, with their place among {len(ideas)}")
+        table = table_of(priced.loc[mine])
+        table.insert(0, "place", [int(priced.index.get_loc(t)) + 1 for t in mine])
+        page.table(table, formats={**fmt, "place": "{:.0f}"}, rename={**names, "place": "Place"}, caption=f"Your ideas for an order of about {home}{float(priced['value'].median()):,.0f}, with their place among {len(priced)}")
     absent = [t for t in my_ideas if t not in show.index]
     if absent:
         page.paragraph(f"Not among the researched shares: {', '.join(absent)}.", muted=True)
@@ -359,7 +365,7 @@ def _picks_section(
         r = top.loc[t]
         led = past.get((MARKET_NAMES.get(str(r["market"]), str(r["market"])), str(r["sector"])), float("nan"))
         if r["kind"] == "ETF" and np.isfinite(led):
-            return f"its sector {'led' if led > 0 else 'trailed'} the market by {_pct(abs(led), 0)} in a year"
+            return f"its sector {'led' if led > 0 else 'trailed'} the market by {_pct(abs(led), 0)} over the past year, without the last month"
         if r["kind"] == "ETF":
             return "the forecasts of the shares inside"
         return str(why.get(t, "")) if why is not None else ""
@@ -385,19 +391,22 @@ def _picks_section(
         },
         index_label="Ticker",
         caption=(
-            f"Expected over {months:.0f} months after all costs and taxes, best first. Above index fund: against the fund of its own market, and the chance to end "
-            "above it (a coin has 50%). The place counts everything that was ranked. The total return includes "
-            f"what the whole market should earn: cash at {float(cash_rate) * 100:.1f}% and {float(s.get('equity_premium', 0.045)) * 100:.1f}% a year for owning shares."
+            f"Expected over {months:.0f} months, best first. Above index fund: against the fund of its own market, after buying, selling and the tax on dividends. "
+            "Chance: how likely it ends above that fund. A share that swings more than its index ends below it more often than above, even when the forecast is right. "
+            f"The place counts everything that was ranked. Total return adds what the whole market should earn, cash at {float(cash_rate) * 100:.1f}% and "
+            f"{float(s.get('equity_premium', 0.045)) * 100:.1f}% a year for owning shares; the 26% tax on a gain, which an index fund pays too, is not taken off."
         ),
     )
     paid = int((top["net"] > 0.0).sum())
     spread = float(s["te_after"]) * math.sqrt(years)
     u = s["utility"]
     gain = float(u["alpha"] + u["dividend_tax"] + u["costs_now"] + u["costs_later"])
+    middle = math.log1p(gain) - 0.5 * (float(s["vol_after"]) ** 2 - float(s["vol_reference"]) ** 2) * years
+    low, high = math.expm1(middle - spread), math.expm1(middle + spread)
     text = (
         f"{paid} of the {len(top)} should beat the index fund of their market after costs" + ("; the others fill the list. " if paid < len(top) else ". ")
-        + f"The account of the picks should end {_pct(gain, 1, True)} against the index funds in {months:.0f} months, and anything between {_pct(gain - spread, 0, True)} and "
-        f"{_pct(gain + spread, 0, True)} is a normal result. "
+        + f"The account of the picks should end {_pct(gain, 1, True)} against the index funds in {months:.0f} months, and anything between {_pct(low, 0, True)} and "
+        f"{_pct(high, 0, True)} is a normal result. "
     )
     market_risk = float(s.get("vol_reference", 0.0))
     if spread > 0.0 and market_risk > 0.0:
@@ -448,7 +457,7 @@ def _views_section(page: Any, inputs: AccountInputs, plan: AccountPlan, views: O
             table[[*first, "past", "view"]], formats={"past": "{:+.1f}%", "view": "{:+.2f}%"},
             rename={"past": "Past year against its market", "view": f"View for {plan.summary['holding_days'] / 21.0:.0f} months"}, index_label="Sector",
             caption=(
-                "Slightly favoured (above zero) or disfavoured sectors: those that led over the past 6 to 12 months tend to lead a little longer. The view is "
+                "The past year leaves out the last month, in which prices often turn back. Slightly favoured (above zero) or disfavoured sectors: those that led over the past 6 to 12 months tend to lead a little longer. The view is "
                 "small because this has not been statistically significant since 2000. It only adds to a pick what the signals of the single shares do not say already."
             ),
         )
@@ -465,32 +474,55 @@ def _views_section(page: Any, inputs: AccountInputs, plan: AccountPlan, views: O
         )
 
 
+def fixed_lists_text(markets: Sequence[str]) -> str:
+    """What is wrong with the past of a market whose members are the list of today, as the start of a sentence."""
+    if not len(markets):
+        return ""
+    names = " and ".join(MARKET_NAMES.get(str(m), str(m)) for m in markets).replace("euro area", "euro-area")
+    return f"The {names} shares are the index members of today, a list that already knows who did well"
+
+
 def _record_text(record: Mapping[str, Any], months: float) -> str:
     """What the lists of the past have earned, in words."""
     s = record.get("summary") or {}
     if not s or not float(s.get("years", 0.0)) > 0.0 or not int(s.get("finished", 0)):
         return "There is no record of earlier lists yet."
-    net = s["gross"] - s["cost"]
+    net, t = s["gross"] - s["cost"], float(s["t_stat"])
     out = (
         f"Since {pd.Timestamp(s['start']).date()} a new list of {s['names']} shares every month, each held for {months:.0f} months in equal "
-        f"parts, earned {_pct(s['gross'], 1, True)} on average against the indices of its markets before costs and {_pct(net, 1, True)} after them. "
+        f"parts, earned {_pct(s['gross'], 1, True)} per {months:.0f} months against the indices of its markets before costs and {_pct(net, 1, True)} after them. "
         f"{s['ahead'] * 100:.0f}% of the {s['finished']} finished lists were ahead after costs; the worst ended at {_pct(s['worst'], 0, True)}, the best at "
         f"{_pct(s['best'], 0, True)}. Lists of {s['longer_names']} shares earned {_pct(s['longer'], 1, True)} before costs, the average share of the same markets "
         f"{_pct(s['average'], 1, True)}. "
     )
-    if np.isfinite(s["t_stat"]):
-        out += f"The t statistic after costs is {s['t_stat']:+.1f}: " + ("above 2, which chance alone seldom gives" if s["t_stat"] >= 2.0 else "below 2 it cannot be told from luck")
-        if s["t_stat"] < 2.0 and np.isfinite(s.get("years_to_prove", np.inf)):
+    if np.isfinite(t):
+        out += f"The t statistic after costs is {t:+.1f}: " + (
+            "above 2, which chance alone seldom gives" if t >= 2.0 else "below -2, so the lists have done worse than chance explains" if t <= -2.0 else
+            "between -2 and 2 it cannot be told from luck"
+        )
+        if 0.0 < t < 2.0 and np.isfinite(s.get("years_to_prove", np.inf)):
             out += f", and with an advantage of this size it would take about {max(s['years_to_prove'], 1.0):,.0f} years to tell"
         out += ". "
+    plain = dict(s.get("plain") or {})
+    if set(plain) == {"momentum", "beta"} and all(np.isfinite(float(v)) for v in plain.values()):
+        out += (
+            f"Two lists that need no model, made under the same limits, earned after costs: the shares that rose most over the past year {_pct(plain['momentum'], 1, True)}, "
+            f"those that move most with their index {_pct(plain['beta'], 1, True)}. "
+            + ("The models did better than both. " if net > max(plain.values()) else "The models still have to show that they are better than such a simple rule. ")
+        )
+    known = fixed_lists_text(s.get("fixed_lists") or ())
+    out += f"{known}, so the true record is lower. " if known else ""
     us = record.get("us")
     if us and int(us.get("finished", 0)):
         out += (
-            "The euro-area shares are the index members of today, a list that already knows who did well, so the true record is lower. For US shares the members "
-            f"of each past day are known: lists of them alone earned {_pct(us['gross'], 1, True)} before and {_pct(us['gross'] - us['cost'], 1, True)} after costs "
-            f"(t statistic {us['t_stat']:+.1f})."
+            f"For US shares the members of each past day are known: lists of them alone earned {_pct(us['gross'], 1, True)} before and "
+            f"{_pct(us['gross'] - us['cost'], 1, True)} after costs (t statistic {us['t_stat']:+.1f})"
         )
-    return out
+        plain = dict(us.get("plain") or {})
+        if set(plain) == {"momentum", "beta"} and all(np.isfinite(float(v)) for v in plain.values()):
+            out += f", the two simple lists {_pct(plain['momentum'], 1, True)} and {_pct(plain['beta'], 1, True)}"
+        out += "."
+    return out.strip()
 
 
 def account_html(
@@ -515,13 +547,15 @@ def account_html(
     record: Optional[Mapping[str, Any]] = None,
     views: Optional[pd.DataFrame] = None,
     cash_rate: float = 0.02,
+    own: Optional[pd.DataFrame] = None,
 ) -> str:
     """
     The report as one self-contained HTML page.
 
     For an account of top picks (``plan.summary["style"] == "picks"``) the page opens with the list: ``listed`` are
     its tickers, ``why`` the words for each, ``record`` what the list earned in the past
-    (:func:`~factorlab.portfolio.account.picks.picks_record`) and ``views`` the forecasts for whole sectors.
+    (:func:`~factorlab.portfolio.account.picks.picks_record`) and ``views`` the forecasts for whole sectors. ``own`` is
+    the ranking for another order size, in which ``my_ideas`` are priced.
     """
     from factorlab.visualization.report import HtmlReport
 
@@ -541,7 +575,7 @@ def account_html(
         ("Orders", f"{int((sheet['side'] == 'SELL').sum())} sell, {int((sheet['side'] == 'BUY').sum())} buy", f"cost {home}{s['costs']:,.2f}"),
     ]
     if picks:
-        chance = _chance(gain, s["te_after"] * np.sqrt(s["holding_days"] / 252.0))
+        chance = float(chance_ahead(gain, s["te_after"], s["vol_after"], s["vol_reference"], s["holding_days"] / 252.0))
         figures_of_account += [
             ("In the picks", _pct(s["pick_share"], 0), f"{s['n_picks']} positions, {s['n_stocks']} of them single shares"),
             (
@@ -574,7 +608,7 @@ def account_html(
     _holdings_section(page, plan, inputs, mix, unresearched, home)
     if picks:
         _views_section(page, inputs, plan, views)
-    _ideas_section(page, s, ideas, my_ideas, home)
+    _ideas_section(page, s, ideas, my_ideas, home, own)
 
     if alternatives is not None and len(alternatives):
         page.heading("The same money in index funds" if picks else "What the fees decide")
@@ -604,11 +638,6 @@ def account_html(
     for fig, caption in figures:
         page.figure(fig, caption=caption)
     return page.to_html()
-
-
-def _chance(gain: float, spread: float) -> float:
-    """Probability that a normal result with this mean and standard deviation is above zero."""
-    return 0.5 * math.erfc(-float(gain) / (float(spread) * math.sqrt(2.0))) if float(spread) > 1e-9 else float("nan")
 
 
 def to_json(data: Any) -> str:

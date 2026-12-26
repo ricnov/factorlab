@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from factorlab.data.sources import DataSourceError
+from factorlab.data.sources import FORMER_MEMBER_SECTORS, DataSourceError
 from factorlab.data.universe import PointInTimeUniverse
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
@@ -164,6 +164,47 @@ def test_the_index_members_survive_an_outage_and_a_new_layout(runner, monkeypatc
     old = runner.read_index_universe("index", fetch, tmp_path / "index")
     assert "2020-09-13" in old.notes[0] and "more than a quarter old" in old.notes[0]
     assert runner.describe_data_gaps({"as_of": "2026-12-23", "members_from_copy": [old.notes[0]]}) == [old.notes[0]]
+
+
+def test_a_company_that_left_the_index_keeps_its_sector(runner, monkeypatch, tmp_path):
+    today = {"AAA": "Energy", "BBB": "Utilities"}
+
+    def fetch(http=None):
+        http.get_text("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", max_age=1.0)
+        universe = PointInTimeUniverse.static(["AAA", "BBB", "TWTR", "OLD"], name="index")
+        universe.metadata = pd.DataFrame({"gics_sector": [today.get(t) for t in ("AAA", "BBB", "TWTR", "OLD")]}, index=["AAA", "BBB", "TWTR", "OLD"])
+        return universe
+
+    monkeypatch.setattr(runner, "HttpClient", _Wikipedia)
+    monkeypatch.setattr(_Wikipedia, "down", False)
+    monkeypatch.setattr(_Wikipedia, "pages", {"https://en.wikipedia.org/wiki/List_of_S%26P_500_companies": "page"})
+    first = runner.read_index_universe("index", fetch, tmp_path / "index").metadata["gics_sector"]
+    assert first["TWTR"] == "Communication Services" and first["AAA"] == "Energy" and pd.isna(first["OLD"])
+    today.pop("BBB")                                    # leaves the index: the page has no sector for it any more
+    today["AAA"] = "Materials"
+    second = runner.read_index_universe("index", fetch, tmp_path / "index").metadata["gics_sector"]
+    assert second["BBB"] == "Utilities" and second["AAA"] == "Materials"
+    (tmp_path / "index" / "sectors.json").write_text("{cut off", encoding="utf-8")
+    assert runner.read_index_universe("index", fetch, tmp_path / "index").metadata.at["TWTR", "gics_sector"] == "Communication Services"
+    assert set(FORMER_MEMBER_SECTORS.values()) == {
+        "Communication Services", "Consumer Discretionary", "Consumer Staples", "Energy", "Financials", "Health Care", "Industrials", "Information Technology",
+        "Materials", "Real Estate", "Utilities",
+    }
+
+
+def test_a_missing_component_counts_as_average_and_not_as_a_vote(runner):
+    days, names = pd.bdate_range("2026-01-05", periods=2), [f"S{i}" for i in range(30)]
+    index = pd.MultiIndex.from_product([days, names], names=["date", "ticker"])
+    rng = np.random.default_rng(0)
+    big, small = pd.Series(rng.standard_normal(60), index=index), pd.Series(rng.standard_normal(60), index=index)
+    small.loc[(days[-1], "S0")] = 6.0
+    big.loc[(days[-1], "S0")] = np.nan                  # a stock listed for some weeks: only the weak signal knows it
+    out = runner._weighted_cs_blend([(big, 0.9), (small, 0.1)], index, None, "alpha")
+    assert abs(out[(days[-1], "S0")]) < 1.0 < out.loc[days[-1]].abs().max()
+    # where every stock lacks a component, the others are all there is
+    big.loc[days[0]] = np.nan
+    alone = runner._weighted_cs_blend([(big, 0.9), (small, 0.1)], index, None, "alpha").loc[days[0]]
+    pd.testing.assert_series_equal(alone, runner._weighted_cs_blend([(small, 1.0)], index, None, "alpha").loc[days[0]])
 
 
 def test_a_company_with_a_new_sec_number_keeps_the_accounts_filed_under_the_old_one(runner):

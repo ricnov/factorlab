@@ -33,7 +33,7 @@ def enumerate_best(prob, budget):
         n = np.array(combo, dtype=float)
         if (n * prob.p).sum() > budget or not (n <= prob.cap).all() or int(((n > 0) & ~prob.is_fund).sum()) > prob.max_stocks:
             continue
-        if prob.true_cash(n) < min(prob.reserve, prob.cash0) - 1e-6:
+        if prob.true_cash(n) < (prob.reserve if (n > prob.n0).any() else min(prob.reserve, prob.cash0)) - 1e-6:
             continue
         best = max(best, prob.true_utility(n))
     return best
@@ -323,3 +323,16 @@ def test_a_pick_that_is_a_fund_pays_its_sale_and_counts():
     assert plan.positions["weight"].max() <= 0.3
     with pytest.raises(KeyError, match="exposures"):
         optimize_account(table, risk, fineco_fees("band4"), 20_000.0, spot=SPOT, limits={"A": 0.3})
+
+
+def test_purchases_leave_the_cash_reserve_also_when_there_is_less_today():
+    table, risk = small_world(12, 8, 3, skill=0.08)
+    price = table["price"]
+    held = {"SPX.MI": int(20_000 / price["SPX.MI"])}
+    wealth = 10.0 + held["SPX.MI"] * price["SPX.MI"]
+    plan = optimize_account(table, risk, fineco_fees("band4"), 10.0, held, spot=SPOT, cash_buffer=0.01, risk_aversion=1.0)
+    assert (plan.orders["side"] == "BUY").any() and plan.cash >= 0.01 * wealth - 1e-6
+    # nothing worth buying: the account may stay as it is, short of the reserve
+    flat = table.assign(alpha=0.0)
+    plan = optimize_account(flat, risk, fineco_fees("standard"), 10.0, {"SPX.MI": held["SPX.MI"]}, spot=SPOT, cash_buffer=0.01, risk_aversion=1e-6)
+    assert not len(plan.orders) and plan.cash == pytest.approx(10.0)

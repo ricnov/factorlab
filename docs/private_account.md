@@ -3,8 +3,8 @@
 `examples/daily_alpha_forecast_and_portfolio.py` normally plans one portfolio in one market. With
 `--account fineco` it makes **one ranking and one account**: long only, in euro, over the S&P 500, the Nasdaq-100, the
 50 large euro-area companies and the UCITS ETFs on US sectors, the Nasdaq-100, euro-area countries and banks. Every
-share and ETF is compared by the return it is expected to have after every fee, currency spread and tax of an account
-at FinecoBank (Italy).
+share and ETF is compared by the return it is expected to have after the commissions, the currency spread and the taxes
+on purchases and dividends of an account at FinecoBank (Italy).
 
 The page opens with the **ten candidates with the highest expected return over the next six months** and then lists
 the orders, in whole shares, that bring the account there. Broad index funds are the yardstick, not a pick.
@@ -103,10 +103,10 @@ Update the file after every order that was really filled. The script never sees 
 | Part | What it tells you |
 |---|---|
 | `DO NOT TRADE` | Shown first, with exit code 3, when the data are not good enough: prices days old, an incomplete download, no exchange rate, a share split the file does not know, or a run that did not finish |
-| Top picks | The list, best first. *Above index fund* is what counts: how much the pick should beat the fund of its own market after buying, selling and tax. *Total return* adds what the whole market should earn and looks much better than it is. The text below says how many picks earn their costs, what the whole account should do against index funds, and the range that is normal |
+| Top picks | The list, best first. *Above index fund* is what counts: how much the pick should beat the fund of its own market after buying, selling and the tax on dividends. *Chance*: how likely it ends above that fund; a share that swings more than its index ends below it more often than above, even when the forecast is right. *Total return* adds what the whole market should earn and looks much better than it is; the 26% tax on a gain, which the index fund pays too, is not taken off. The text below says how many picks earn their costs, what the whole account should do against index funds, and the range that is normal |
 | Where each expected return comes from | Market, sector, the share's own signals, costs; and in words which groups of factors speak for and against it, and how many of the eight models agree |
 | Ranked higher, but not on the list | Who was kept out by a limit, and by which |
-| What such lists earned in the past | A list like today's for every month since late 2022, each held for six months. Read the sentence on US shares: only for them are the members of each past day known |
+| What such lists earned in the past | A list like today's for every month since late 2022, each held for six months. Beside it stand two lists that need no model: last year's winners, and the shares that move most with their index. Read the sentence on US shares: only for them are the members of each past day known (not with `--us-universe us_50`, a fixed list of today) |
 | Orders | Sales first, because they pay for the purchases. The limit is 1% beyond the last close, on the exchange's price step. The day of that close is shown |
 | Checks | What to look at before you place them, and what the data of the day lack |
 | What the account holds afterwards | Every position with its forecast, what it needs to pay for itself, and the difference |
@@ -134,19 +134,23 @@ sector returns since 2000 the rank correlation is 0.03 to 0.04 with a t statisti
 against the euro area, showed nothing that could be used and get no view.
 
 **After costs.** The ranking goes by the sector part plus the own part, less buying now, selling later, and the tax on
-dividends. No candidate gets credit for a high beta. US shares carry about 0.9% for a round trip of €2,500 with the
-cheap price lists, two thirds of it for changing euros into dollars and back; euro-area shares and ETFs about 0.3%. That,
-and not a view on the markets, is why euro-area shares and ETFs do well in the ranking.
+dividends. No candidate gets credit for a high beta. With the cheap price lists a round trip of €2,500 costs about 0.3% for
+ETFs and shares on Xetra, 0.3% to 0.5% in Milan, 0.9% for US shares (two thirds of it for changing euros into dollars
+and back), 0.8% to 1.0% in Amsterdam, Brussels, Helsinki and Madrid, and 1.2% in Paris, tax included. That, and not a view on the
+markets, is why German shares and ETFs do well in the ranking and French ones rarely reach the list.
 
-**The list** has ten names (`--top`), at most three of one sector, seven of one market and three ETFs. Shares that swing
+**The list** has ten names (`--top`), at most three of one sector, seven of one market and three ETFs. A share listed for
+less than half a year is not bought: neither its forecast nor its risk is known yet. Shares that swing
 more than twice as much as the middle share of their market stay out: a forecast grows with volatility, so without
 this limit the list would fill with the wildest shares whatever the signals say.
 
 **The account** holds the list in places of about the same size, at least 90% invested, in whole shares. It maximises
-forecast, less dividend tax, less a light charge for the distance from the index mix (`--risk-aversion`), less
-today's costs and the cost of selling later. ETFs are looked through to their shares and the dollar is a risk like any
-other. The search is checked against full enumeration in small cases. What is held stays until a better pick **earns
-the cost of the switch twice** (`--hurdle 2`). That gives about five orders a year, not a new list every month: a
+forecast, less dividend tax, less today's costs and the cost of selling later. The limits spread the risk; a very small
+charge for the distance from the index mix (`--risk-aversion 0.1`) only decides between forecasts that are nearly
+equal, because the aim is to beat the index and not to follow it. With `--risk-aversion 1` the account stays closer to
+the index and sometimes sells a good pick for that reason alone. ETFs are looked through to their shares, and the search
+is checked against full enumeration in small cases. What is held stays until a better pick **earns
+the cost of the switch three times** (`--hurdle 3`). That gives about four orders a year, not a new list every month: a
 place on yesterday's list is no reason to buy, and falling off it is no reason to sell.
 
 ### `--style core`
@@ -155,7 +159,7 @@ The other style is an account of index funds in which a single share or a sector
 account and forecasts like today's it holds mostly the two index funds. Choose it for money that must not fall behind
 the market.
 
-## How often to look, and why an order has to earn its costs twice
+## How often to look, and why an order has to earn its costs three times
 
 The forecasts move every day. An account that trades at the first gain that covers the fees will trade again before
 that gain has arrived. We measured it in simulated markets where the true skill of the forecasts is known (100
@@ -166,46 +170,50 @@ after fees, a year, in percentage points (an account of the `core` style):
 |---|---:|---:|---:|---:|---:|---:|
 | once | 5.0 | 4.5 | 3.7 | 0.7 | -0.6 | -1.7 |
 | 1.5 times | 5.4 | 5.8 | 4.8 | 1.5 | 1.1 | -0.1 |
-| **twice (default)** | 5.1 | **5.9** | 5.8 | 1.6 | **1.5** | 1.2 |
-| 3 times | 4.5 | 5.5 | 5.7 | 1.7 | 1.9 | 1.9 |
+| twice | 5.1 | 5.9 | 5.8 | 1.6 | 1.5 | 1.2 |
+| **3 times (default)** | 4.5 | **5.5** | 5.7 | 1.7 | **1.9** | 1.9 |
 | 4 times | 3.0 | 4.2 | 4.5 | 1.2 | 1.6 | 1.7 |
 
 The forecasts of this table are good: a daily rank correlation of 0.02 with the next day's returns, fading over 50
-days. With half of that (0.01) the account earns 0.4 to 0.7 points at the default, between -0.03 and 0.1 when even
-that is believed to be twice as good as it is, and holds mostly funds; at four times the costs it buys no share at all.
+days. With half of that (0.01) and twice the costs the account earned 0.4 to 0.7 points, between -0.03 and 0.1 when even
+that was believed to be twice as good as it is, and held mostly funds; at four times the costs it bought no share at all.
 
-- **Look once a week.** With the default, looking every day brings in nothing more than looking every week, and once a
+- **Look once a week.** With the default, looking every day brings in little more than looking every week, and once a
   month leaves good forecasts unused. A daily run does no harm as long as it only *shows* the orders.
 - The right half is the case to plan for: forecasts half as good as the script believes. Without the hurdle an account
-  that looks every week then loses money by trading.
+  that looks every week then loses money by trading, and three times is the best row.
 - These markets are a test bench for the rules, not a promise. The skill measured on real data is lower and
   uncertain; see the page's own table.
 
 ## What to expect
 
 **The list is the best guess of the models, and today that guess is weak.** On the prices of 24 December 2026, with the
-price list of €2.95 and $3.95, six of about 580 candidates were expected to beat the index fund of their
+price list of €2.95 and $3.95, five of about 580 candidates were expected to beat the index fund of their
 market after costs, the best by 0.6% over half a year. The account of ten picks was expected to end where the index
-funds end, with anything from 11% below to 12% above as a normal result.
+funds end, with anything from 10% below to 13% above as a normal result.
 
 | A new list every month, each held six months, December 2022 to December 2026 | Before costs | After costs | t statistic |
 |---|---:|---:|---:|
-| Both markets, ten names | +5.3% | +4.8% | +1.8 |
-| Both markets, fifty names | +2.2% | | |
-| US shares alone, ten names | +2.4% | +1.5% | +0.0 |
-| The same scores shuffled among the shares | -0.2% | | |
+| Both markets, ten names | +2.9% | +2.4% | +1.2 |
+| US shares alone, ten names | -1.5% | -2.3% | -0.9 |
+| Euro-area shares alone, ten names | +3.8% | +3.4% | +1.8 |
+| Both markets, the same scores shuffled among the shares | +1.2% | +0.6% | |
+| No model: the shares that rose most over the past year | | +5.5% | |
+| No model: the shares that move most with their index | | +2.7% | |
 
-The returns are against the indices of the markets, over six months. The first row looks good and is not proof: four
-years hold only eight half-years, two shares (Siemens Energy and Rheinmetall) made much of it, and the euro-area list
-contains only companies that are still in the index today. The US row has no such help, and there the lists have not
-beaten the index by more than chance.
+The returns are against the indices of the markets, over six months. None of them can be told from luck: four years hold
+only eight half-years. The euro-area list contains only companies that are in the index today, a list that already knows
+who did well (the average share on it beat the index by 1.9% every six months). For US shares the members of every past
+day are known, and **there the lists fell behind the index**. A simple list of last year's winners did better than the
+models in both markets; the page shows it beside the record every day.
 
 - **Put into picks only what you can leave behind the market for years.** For today's numbers the usual rule for mixing
   picks with an index fund (Treynor and Black) puts nearly nothing into picks; the page shows the figure of the day.
 - **Ten names are a preference, not an optimum.** In tests with a planted signal, 10 and 20 names did equally well after
   costs, 5 and 30 a little worse. Below €10,000 take `--top 8`: the fee of an order weighs more.
 - **The dollar exchange is the largest cost you can avoid.** With the Multicurrency service and `--multicurrency` a US
-  share needs about a third of the cost. The page shows what the same day would look like.
+  share bought with euros needs about two thirds of the cost, and about a third when it is paid with the dollars of an
+  earlier sale. The page shows what the same day would look like.
 - It takes years to tell skill from luck in one account. `--paper` keeps the record that would show it. It moves to a
   day only when every market open on that day has closed, so a run at 19:00 brings it to the day before.
 
@@ -235,19 +243,19 @@ beaten the index by more than chance.
 | `--us-universe` | `us_large` | S&P 500 and Nasdaq-100. `us_50`: fifty large companies, much faster |
 | `--style` | `picks` | `core`: index funds, and shares only where they pay for themselves |
 | `--top` | 10 | Number of picks, each about the same part of the account |
-| `--max-sector-weight` | 0.30 | Largest part of the picks in one sector, also through ETFs |
-| `--max-etf-share` | 0.30 | Largest part of the picks in ETFs |
+| `--max-sector-weight` | 0.30 | Part of the places that one sector may take, rounded down: 3 of 10. By weight up to a tenth more, because a place of whole shares may be a little larger. Counts what is inside ETFs too |
+| `--max-etf-share` | 0.30 | The same for ETFs; 0 for no ETF at all |
 | `--us-share` | 0.70 | US part of the yardstick |
 | `--holding-days` | 126 | Trading days over which an order has to pay |
-| `--hurdle` | 2 | How many times an order has to earn its costs |
-| `--risk-aversion` | 1 (core: 3) | Charge for the distance from the index mix |
+| `--hurdle` | 3 | How many times an order has to earn its costs |
+| `--risk-aversion` | 0.1 (core: 3) | Charge for the distance from the index mix |
 | `--max-stock-weight` | 1.1 / `--top` (core: 0.10) | Largest weight of a pick when it is bought |
 | `--max-stocks` | `--top` (core: none) | Largest number of picks |
 | `--stock-share` | 0.9 (core: 0) | Least part of the account in picks |
 | `--cash-buffer` | 0.01 | Part kept in cash |
 | `--fund-menu` | `all` | `core`: only the market funds |
 | `--free-etfs` | | ETFs whose purchase is free this month |
-| `--ideas`, `--ticket` | | Your own ideas, and the size of order they are costed at |
+| `--ideas`, `--ticket` | | Your own ideas, and the size of order they are costed at (default: one place of the account) |
 | `--shares-checked` | | Tickers whose number of shares is right although old prices changed (a spin-off) |
 | `--simulate` | off | Run the rules over the past |
 | `--paper` | off | Keep a hypothetical account |

@@ -349,8 +349,8 @@ class _Problem:
         return self.utility(n) + self.hurdle * (charged - paid) / self.C
 
     def feasible(self, n: np.ndarray, tol: float = 1e-6) -> bool:
-        # A portfolio short of the reserve is allowed when it already is today's
-        floor = min(self.reserve, self.cash0)
+        # An account that is short of the reserve today may stay so, but not buy: purchases need room for a worse price
+        floor = self.reserve if bool((n > self.n0 + 1e-9).any()) else min(self.reserve, self.cash0)
         return bool(
             (n >= 0.0).all() and (n <= self.cap + 1e-9).all() and self.cash(n) >= floor - tol
             and int(((n > 0) & self.pick).sum()) <= self.max_stocks
@@ -378,7 +378,7 @@ class _Problem:
         diag = np.diag(self.S)
         blocked = np.zeros(k, dtype=bool) if frozen is None else frozen
         cap = np.where(blocked, 0.0, self.cap)
-        floor_cash = min(self.reserve, self.cash0)
+        floor_cash = self.reserve                       # purchases only: a sale is never held back
         for _ in range(int(max_steps)):
             w = n * self.p / self.C
             r = self.S @ w - self.g
@@ -622,7 +622,7 @@ def optimize_account(
     if not math.isfinite(float(cash)) or float(cash) < 0.0:
         raise ValueError(f"cash must be finite and >= 0, got {cash!r}.")
     for name, value, low in (
-        ("holding_days", holding_days, 1.0), ("risk_aversion", risk_aversion, 1e-6), ("cash_reserve", cash_reserve, 0.0),
+        ("holding_days", holding_days, 1.0), ("risk_aversion", risk_aversion, 0.0), ("cash_reserve", cash_reserve, 0.0),
         ("max_stock_weight", max_stock_weight, 0.0), ("equity_premium", equity_premium, 0.0), ("hurdle", hurdle, 1.0),
     ):
         if not math.isfinite(float(value)) or float(value) < low:

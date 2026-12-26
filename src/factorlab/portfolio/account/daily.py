@@ -29,8 +29,9 @@ class AccountDay:
     Everything the report of one day needs.
 
     ``blocking`` lists what makes the orders unsafe to place; it is empty on a good day. ``warnings`` is worth
-    reading but stops nothing, ``notes`` says what the data of the day lack. ``splits`` has the share splits the holdings file does not show yet, ``listed`` the
-    top picks: the best candidates that fit the limits of the account.
+    reading but stops nothing, ``notes`` says what the data of the day lack. ``splits`` has the share splits the holdings
+    file does not show yet, ``listed`` the top picks: the best candidates that fit the limits of the account. ``ideas``
+    is the ranking for orders of the account's size, ``own`` the same for the order size asked for.
     """
 
     date: pd.Timestamp
@@ -46,6 +47,7 @@ class AccountDay:
     notes: List[str] = field(default_factory=list)
     splits: Dict[str, float] = field(default_factory=dict)
     listed: List[str] = field(default_factory=list)
+    own: Optional[pd.DataFrame] = None
 
     @property
     def status(self) -> List[Tuple[str, str]]:
@@ -322,9 +324,11 @@ def plan_day(
             "The account may be too small for the prices of the shares, or the limits for one share or for their number too low."
         )
     total = float(plan.summary["account_value"])
-    usual = 1.0 / float(rules.get("max_stocks") or 10) if style == "picks" else 0.05
-    size = float(ticket) if ticket is not None else max(min(usual * total, 5000.0), 500.0)
-    ideas = pick_table(inputs, fees, size, plan)
+    own = pick_table(inputs, fees, float(ticket), plan) if ticket is not None else None
+    if style == "picks":                                # the page shows the ranking that chose the picks
+        ideas = pick_table(inputs, fees, float(plan.summary["place_size"]), plan)
+    else:
+        ideas = own if own is not None else pick_table(inputs, fees, max(min(0.05 * total, 5000.0), 500.0), plan)
     sheet = order_sheet(plan, inputs, limit_buffer=limit_buffer, ranking=list(ideas.index))
     used = [*sheet.index, *(t for t in plan.positions.index if t not in sheet.index)]
     old = _old_prices(data, inputs, used)
@@ -341,7 +345,7 @@ def plan_day(
     )
     for country, first, old_rate, new_rate in data.taxes.next_change(day):
         warnings.append(f"The tax on buying shares of {country} goes from {old_rate * 100:.2g}% to {new_rate * 100:.2g}% on {first.date()}.")
-    return AccountDay(day, plan, inputs, sheet, ideas, alternatives, unresearched, blocking, warnings, good, [], splits, list(plan.summary["listed"]))
+    return AccountDay(day, plan, inputs, sheet, ideas, alternatives, unresearched, blocking, warnings, good, [], splits, list(plan.summary["listed"]), own)
 
 
 def run_state(day: AccountDay, data: AccountData, holdings: Holdings, last_run: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:

@@ -25,10 +25,13 @@ from factorlab.portfolio.account import (
     sector_view,
     top_list,
 )
+from factorlab.portfolio.account.inputs import dividend_costs
+from factorlab.portfolio.account.picks import _plain_score, chance_ahead
+from factorlab.portfolio.account.report import _record_text
 
 FEES = fineco_fees("band4")
 RULES = {
-    "style": "picks", "max_stocks": 10, "max_stock_weight": 0.11, "min_stock_share": 0.9, "risk_aversion": 1.0, "hurdle": 2.0, "cash_buffer": 0.01,
+    "style": "picks", "max_stocks": 10, "max_stock_weight": 0.11, "min_stock_share": 0.9, "risk_aversion": 0.1, "hurdle": 3.0, "cash_buffer": 0.01,
     "max_sector_weight": 0.3, "max_market_weight": 0.7, "max_fund_share": 0.3, "polish": False,
 }
 NEVER = pd.Timestamp("2099-01-01")
@@ -176,7 +179,19 @@ def test_the_ranking_is_what_is_left_after_costs(inputs):
     assert not set(broad) & set(ranking.index) and {"QDVE.DE", "XNAS.MI", "CSMIB.MI"} <= set(ranking.index)
     dollar, euro = ranking[(ranking["currency"] == "USD")], ranking[(ranking["currency"] == "EUR") & (ranking["kind"] == "ETF")]
     assert dollar["cost"].min() > euro["cost"].max()          # changing euros into dollars and back is the larger part
-    assert ((ranking["chance"] > 0.5) == (ranking["net"] > 0.0)).all()
+    assert ranking["chance"].between(0.0, 1.0).all() and not {"vol", "index_vol"} & set(ranking.columns)
+
+
+def test_a_share_that_swings_more_than_its_index_ends_below_it_more_often():
+    assert float(chance_ahead(0.0, 0.3, 0.2, 0.2, 0.5)) == pytest.approx(0.5)
+    calm, wild, better = chance_ahead([0.0, 0.0, 0.05], 0.4, [0.15, 0.45, 0.45], 0.2, 0.5)
+    assert calm > 0.5 > wild and better > wild and np.isnan(float(chance_ahead(0.01, 0.0, 0.2, 0.2, 0.5)))
+    # against simulated half-years: index 20%, share 45% a year with beta 1, expected to earn 1% more
+    rng, years = np.random.default_rng(1), 0.5
+    index, own = 0.2 * np.sqrt(years) * rng.standard_normal(400_000), np.sqrt((0.45**2 - 0.2**2) * years) * rng.standard_normal(400_000)
+    share = 1.01 * np.exp(index + own - 0.5 * 0.45**2 * years)
+    fund = np.exp(index - 0.5 * 0.2**2 * years)
+    assert float(chance_ahead(0.01, np.sqrt(0.45**2 - 0.2**2), 0.45, 0.2, years)) == pytest.approx(float((share > fund).mean()), abs=0.005)
 
 
 def test_the_list_respects_its_limits_and_says_who_was_left_out():
@@ -209,6 +224,16 @@ def test_a_new_account_buys_only_from_the_list_and_keeps_every_limit(inputs):
         assert t not in s["listed"] and ranking.index.get_loc(t) < max(ranking.index.get_loc(x) for x in s["listed"])
 
 
+def test_the_limits_are_never_wider_than_what_was_asked_for(inputs):
+    tight = orders_for(inputs, max_sector_weight=0.25, max_fund_share=0.0)
+    listed = inputs.assets.loc[tight.summary["listed"]]
+    assert not listed["is_fund"].any() and listed["sector"].value_counts().max() <= 2
+    held = tight.positions[tight.positions["shares"] > 0]
+    assert not held["is_fund"].any() and tight.summary["groups"]
+    for name, g in tight.summary["groups"].items():
+        assert g["weight"] <= g["limit"] + 1e-9 and (g["limit"] <= 0.25 + 1e-9 or name.startswith("market")), name
+
+
 def test_a_pick_stays_until_a_better_one_pays_for_the_switch(inputs):
     first = orders_for(inputs)
     held = {t: float(n) for t, n in first.shares.items() if n > 0}
@@ -222,6 +247,20 @@ def test_a_pick_stays_until_a_better_one_pays_for_the_switch(inputs):
     poor.loc[worst, "alpha"] -= 0.15
     plan = decide(poor, AccountInputs(**{**vars(inputs), "assets": poor}), FEES, cash, held, 126.0, **RULES)
     assert not float(plan.shares.get(worst, 0.0)) and plan.summary["pick_share"] >= 0.9
+
+
+def test_a_pick_is_exchanged_for_its_forecast_and_not_to_come_closer_to_the_index(inputs):
+    risky = inputs.assets.copy()
+    swing = pd.Series(np.sqrt(np.diag(inputs.risk.covariance)), index=inputs.risk.covariance.index).reindex(risky.index)
+    risky["alpha"] = np.where(risky["tactical"].astype(bool), 0.1 * swing, 0.0)              # the shares that swing most
+    first = decide(risky, AccountInputs(**{**vars(inputs), "assets": risky}), FEES, 25_000.0, {}, 126.0, **RULES)
+    held = {t: float(n) for t, n in first.shares.items() if n > 0}
+    flat = inputs.assets.copy()
+    flat["alpha"] = np.where(flat["tactical"].astype(bool), 0.02 + flat["drag"] * inputs.info["years"], 0.0)     # now all are equally good
+    now, cash = AccountInputs(**{**vars(inputs), "assets": flat}), float(first.summary["cash_after"])
+    assert not len(decide(flat, now, FEES, cash, held, 126.0, **RULES).orders)
+    near = decide(flat, now, FEES, cash, held, 126.0, **{**RULES, "risk_aversion": 5.0})
+    assert len(near.orders) and near.summary["te_after"] < near.summary["te_before"]           # what the charge for distance does
 
 
 def test_the_wildest_shares_and_former_members_are_not_bought(world, last):
@@ -243,6 +282,42 @@ def test_the_wildest_shares_and_former_members_are_not_bought(world, last):
     kept = account_inputs(data, last, keep=[gone], style="picks")
     assert not bool(kept.assets.at[gone, "can_buy"])
     assert bool(account_inputs(data, last).assets.at[wild, "can_buy"])        # an account of index funds has other limits
+
+
+def test_a_new_listing_is_not_bought_before_it_has_half_a_year_of_prices(world, last):
+    m, new = world.markets[1], "SAP.DE"
+    score = m.alpha(last) * 0.0
+    score[new] = 0.5
+    ret = m.ret.copy()
+    ret.loc[ret.index[:-119], new] = np.nan
+    data = replace(world, markets=[world.markets[0], replace(m, ret=ret, alpha=lambda day: score)])
+    out = account_inputs(data, last, style="picks")
+    assert out.info["young"] == [new] and not bool(out.assets.at[new, "can_buy"]) and not bool(account_inputs(data, last).assets.at[new, "can_buy"])
+    assert orders_for(out).summary["left_out"][new] == "listed for less than half a year"
+    ret.loc[ret.index[-120], new] = 0.0
+    assert not account_inputs(data, last, style="picks").info["young"]
+
+
+def test_the_page_prices_the_ranking_as_the_orders_are_made(world):
+    empty = Holdings(pd.Series(dtype=float), pd.Series(dtype=float))
+    for capital in (2_000.0, 200_000.0):
+        day = plan_day(world, FEES, empty, capital=capital, alternative_shares=(), **RULES)
+        assert float(day.ideas["value"].median()) == pytest.approx(capital / 10, rel=0.25) and day.own is None
+        ranks = [day.ideas.index.get_loc(t) for t in day.listed]
+        assert ranks == sorted(ranks)
+    other = plan_day(world, FEES, empty, capital=200_000.0, ticket=1_000.0, alternative_shares=(), **RULES)
+    assert other.listed == day.listed and float(other.own["value"].median()) == pytest.approx(1_000.0, rel=0.2)
+    pd.testing.assert_series_equal(other.ideas["net"], day.ideas["net"])
+
+
+def test_what_a_small_account_buys_is_on_its_list(world):
+    day = plan_day(world, FEES, Holdings(pd.Series(dtype=float), pd.Series(dtype=float)), capital=1_500.0, alternative_shares=(), **RULES)
+    bought = set(day.sheet.index)
+    assert bought and bought <= set(day.listed) and len(day.listed) == 10
+    order = {t: i for i, t in enumerate(day.ideas.index)}
+    last = max(order[t] for t in day.listed)
+    left = day.plan.summary["left_out"]
+    assert {t for t in day.ideas.index[:last] if t not in day.listed} == set(left) and all(left.values())
 
 
 def test_a_small_account_is_told_when_the_places_cannot_be_filled(world):
@@ -273,6 +348,76 @@ def test_past_lists_earn_a_planted_skill_and_chance_earns_nothing(world):
     ]
     assert np.mean(luck) - s["average"] < (s["gross"] - s["average"]) / 2
     assert {len(x) for x in record["lists"].values()} == {10}
+    # the means, the t statistic and the plain lists come from one series
+    daily = record["daily"]
+    assert s["net"] == pytest.approx(daily["net"].mean() * 126) and s["gross"] - s["cost"] == pytest.approx(s["net"]) and s["net_ann"] == pytest.approx(2 * s["net"])
+    assert set(s["plain"]) == {"momentum", "beta"} and s["plain"]["beta"] == pytest.approx(daily["beta"].mean() * 126)
+    assert s["net"] > max(s["plain"].values()) - 0.02
+    with pytest.raises(ValueError, match="plain"):
+        picks_record(skilled, FEES, plain=("size",))
+
+
+def test_a_holiday_of_one_market_does_not_give_its_places_to_the_other(world):
+    base = picks_record(world, FEES, ticket=2500.0, step=42)
+    day = base["daily"].index[60]
+    markets = list(world.markets)
+    m = markets[1]
+    ret, index = m.ret.copy(), m.index_ret.copy()
+    ret.loc[day] = np.nan
+    jump = markets[0].ret.copy()
+    jump.loc[day] += 0.10                               # every US share gains 10% more than its index that day
+    closed = replace(world, markets=[replace(markets[0], ret=jump), replace(m, ret=ret)])
+    for x, y in zip(closed.markets, (markets[0].index_ret, index)):
+        x.index_ret = y
+    other = picks_record(closed, FEES, ticket=2500.0, step=42)
+    running = [x for d, x in other["lists"].items() if d < day - pd.Timedelta(days=5)][-3:]
+    share = np.mean([np.mean([t in set(markets[0].close.columns) for t in x]) for x in running])
+    assert other["daily"].at[day, "gross"] == pytest.approx(0.10 * share, abs=0.02)
+
+
+def test_past_lists_pay_the_dividend_tax_as_todays_does(world):
+    m = world.markets[1]
+    rich = [str(t) for t in m.close.columns[:25]]
+    ret = m.ret.copy()
+    pays = ret.index[::63]
+    ret.loc[pays, rich] += 0.02                         # 8% a year in dividends that the close does not show
+    heavy = replace(world, markets=[world.markets[0], replace(m, ret=ret)])
+    day = heavy.calendar()[-3]
+    px = heavy.markets[1].close.loc[day]
+    bench = pd.Series(1.0 / len(px), index=px.index)
+    yields, index_yield, drag = dividend_costs(heavy.markets[1], day, px, bench, heavy.core_fund("eurozone"))
+    assert yields[rich].min() > 0.05 and index_yield == pytest.approx(float(yields.mean())) and drag[rich].min() > 0.01
+    assets = account_inputs(heavy, day, style="picks").assets
+    assert float(assets.at[rich[0], "drag"]) == pytest.approx(float(drag[rich[0]]), abs=2e-3)
+
+    def count(data):
+        lists = picks_record(data, FEES, ticket=2500.0, step=21)["lists"]
+        return sum(t in rich for d, x in lists.items() if d > data.calendar()[300] for t in x)
+    assert count(heavy) < count(world)
+
+
+def test_the_plain_lists_are_the_winners_and_the_shares_that_move_most(world):
+    ret = world.markets[0].ret
+    index = world.markets[0].index_ret
+    momentum, beta = _plain_score("momentum", ret, index).iloc[-1], _plain_score("beta", ret, index).iloc[-1]
+    expected = np.log1p(ret.fillna(0.0)).iloc[-252:-21].sum()
+    pd.testing.assert_series_equal(momentum, expected, check_names=False, atol=1e-9)
+    window = ret.iloc[-252:]
+    assert beta.iloc[0] == pytest.approx(np.cov(window.iloc[:, 0], index.iloc[-252:], bias=True)[0, 1] / index.iloc[-252:].var(ddof=0), rel=1e-6)
+
+
+def test_the_record_says_which_lists_know_who_did_well():
+    base = {
+        "start": pd.Timestamp("2023-01-02"), "years": 4.0, "names": 10, "longer_names": 50, "finished": 40, "gross": 0.03, "cost": 0.005, "ahead": 0.6, "worst": -0.1,
+        "best": 0.3, "longer": 0.01, "average": 0.0, "t_stat": 1.2, "years_to_prove": 9.0, "plain": {"momentum": 0.04, "beta": 0.01}, "fixed_lists": ["eurozone"],
+    }
+    text = _record_text({"summary": base, "us": {**base, "gross": 0.01, "t_stat": 0.2}}, 6.0)
+    assert "The euro-area shares are the index members of today" in text and "For US shares the members of each past day are known" in text
+    assert "+4.0%" in text and "still have to show" in text and "about 9 years" in text
+    text = _record_text({"summary": {**base, "fixed_lists": ["us", "eurozone"], "gross": 0.06}}, 6.0)
+    assert "The US and euro-area shares are the index members of today" in text and "each past day are known" not in text and "better than both" in text
+    text = _record_text({"summary": {**base, "fixed_lists": [], "t_stat": -2.5, "gross": -0.05}}, 6.0)
+    assert "worse than chance" in text and "luck" not in text and "years to tell" not in text and "members of today" not in text
 
 
 def test_a_past_list_does_not_change_when_the_future_does(world):

@@ -170,6 +170,7 @@ from factorlab.data.sources import (
     DEFAULT_CONCEPTS,
     EXTENDED_CONCEPTS,
     FACTORLAB_THEME_TO_JKP,
+    FORMER_MEMBER_SECTORS,
     FINNHUB_API_KEY_ENV,
     FINNHUB_PANEL_COLUMNS,
     MASSIVE_API_KEY_ENV,
@@ -251,7 +252,7 @@ from factorlab.portfolio.account import (
     write_text_atomic,
 )
 from factorlab.portfolio.account.holdings import parse_number
-from factorlab.portfolio.account.report import MARKET_NAMES, to_json
+from factorlab.portfolio.account.report import MARKET_NAMES, fixed_lists_text, to_json
 from factorlab.portfolio.cost_models import (
     CompositeCostModel,
     FixedCommissionModel,
@@ -301,7 +302,7 @@ MAX_MIN_COMMISSION_SHARE = 0.01
 PAPER_LEDGER_NAME = "paper_portfolio.json"           # --paper: positions, cash, pending orders, history, forecasts
 PAPER_HISTORY_NAME = "paper_portfolio_history.csv"   # --paper: daily value of the paper and benchmark accounts
 ACCOUNT_REPORT_DIR = "factorlab_account"             # --account fineco: default output folder
-ACCOUNT_HURDLE = 2.0                                 # --account: times an order has to earn its costs before it is placed
+ACCOUNT_HURDLE = 3.0                                 # --account: times an order has to earn its costs before it is placed
 ACCOUNT_LEAST_SKILL = 0.005                          # --account: rank correlation behind the list of picks while none has been measured
 #: Endings of Yahoo's tickers on exchanges that quote in euro
 EURO_LISTINGS = ("MI", "DE", "PA", "AS", "BR", "MC", "HE", "VI", "LS", "IR", "F", "AT")
@@ -1344,6 +1345,28 @@ def apply_commission_rate(panel: pd.DataFrame, commission_rate: float) -> None:
 COPY_IN_USE = "The index members could not be read from Wikipedia"
 
 
+def _sectors_of_leavers(universe: PointInTimeUniverse, file: Path, store: bool) -> None:
+    """
+    Gives the companies that have left the index the sector they had, which the page of today's members no longer says.
+
+    Left as "Unknown" the label tells every past date who was going to leave. The sectors of today's members are kept
+    in ``file``, so that a company that leaves from now on is known; :data:`FORMER_MEMBER_SECTORS` has the ones that left before.
+    """
+    meta = getattr(universe, "metadata", None)
+    if not isinstance(meta, pd.DataFrame) or "gics_sector" not in meta.columns:
+        return
+    known = {**FORMER_MEMBER_SECTORS}
+    try:
+        known.update(json.loads(file.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        pass                                            # first run, or a file that was cut off: the table is enough
+    given = meta["gics_sector"].where(meta["gics_sector"].notna(), "").astype(str).str.strip()
+    known.update(given[given != ""].to_dict())
+    meta["gics_sector"] = [value or known.get(str(t)) for t, value in given.items()]
+    if store:
+        write_text_atomic(file, json.dumps(known, indent=0, sort_keys=True))
+
+
 def read_index_universe(name: str, fetch: Callable[..., PointInTimeUniverse], folder: Optional[Path] = None) -> PointInTimeUniverse:
     """
     The members of an index through time, from the last pages that could be read when Wikipedia is down or has changed.
@@ -1384,11 +1407,13 @@ def read_index_universe(name: str, fetch: Callable[..., PointInTimeUniverse], fo
             f"{COPY_IN_USE} ({type(exc).__name__}); the copy of {day.date()} is used."
             + (" It is more than a quarter old: check that a stock is still in the index before you buy it." if age > 92 else ""),
         )
+        _sectors_of_leavers(universe, folder / "sectors.json", store=False)
         return universe
     try:
         folder.mkdir(parents=True, exist_ok=True)
         for url, text in pages.items():
             write_text_atomic(file_of(url), text)
+        _sectors_of_leavers(universe, folder / "sectors.json", store=True)
     except OSError as exc:
         warnings.warn(f"The index members could not be stored for later ({type(exc).__name__}: {exc}).")
     return universe
@@ -2466,7 +2491,13 @@ def _weighted_cs_blend(
     universe: Optional[pd.Series],
     name: str,
 ) -> pd.Series:
-    """Blend cross-sectionally standardized signals over the components available on each row."""
+    """
+    Blend cross-sectionally standardized signals.
+
+    A component that a stock lacks on a day on which others have it counts as zero, the average stock. Dividing by the
+    weight of what the stock does have would make a stock listed for some weeks, with one weak signal and no model
+    forecast yet, the most extreme of all.
+    """
     num = pd.Series(0.0, index=index, dtype=float)
     den = pd.Series(0.0, index=index, dtype=float)
     for ser, w in components:
@@ -2484,7 +2515,7 @@ def _weighted_cs_blend(
         ok = z.notna().to_numpy(dtype=bool)
         num = num + np.where(ok, w_arr * z.fillna(0.0).to_numpy(dtype=float), 0.0)
         den = den + np.where(ok, np.abs(w_arr), 0.0)
-    blended = (num / den.where(den > 0.0)).where(den > 0.0).rename(name)
+    blended = (num / den.groupby(level=0).transform("max").where(den > 0.0)).rename(name)
     return _cs_zscore_series(blended, universe=universe).rename(name)
 
 
@@ -9367,6 +9398,7 @@ def account_market_data(
         return best * float(ANN_FACTOR)
 
     company = {**dict(panel.attrs.get("company_names", {})), **dict(mkt.names)}
+    fixed = bool(research["ingested"]["universe"].is_survivor_only)      # today's list for every past day
     last = panel.groupby(level=1)[["sector", "country"]].last()
     data = MarketData(
         key="us" if mkt.edgar else "eurozone",
@@ -9386,6 +9418,7 @@ def account_market_data(
         nasdaq100=(indices or {}).get("nasdaq100") if mkt.edgar else None,
         index_members=(indices or {}).get("sp500") if mkt.edgar else None,
         detail=detail,
+        fixed_members=fixed,
         expected=tuple(str(t) for t in research["ingested"]["notes"].get("members_now") or ()),
     )
     groups = group_returns(data.ret, data.size, data.member, data.sectors)
@@ -9487,7 +9520,7 @@ def account_rules(
         raise ValueError(f"The number of picks must be at least 1, got {places}.")
     # A little more than an equal part: shares come in whole numbers
     return {
-        "style": "picks", "risk_aversion": pick(risk_aversion, 1.0), "max_stock_weight": pick(max_stock_weight, min(1.1 / places, 1.0)),
+        "style": "picks", "risk_aversion": pick(risk_aversion, 0.1), "max_stock_weight": pick(max_stock_weight, min(1.1 / places, 1.0)),
         "max_stocks": places, "min_stock_share": pick(stock_share, 0.9), "cash_buffer": float(cash_buffer), "hurdle": pick(hurdle, ACCOUNT_HURDLE),
         "max_sector_weight": pick(max_sector_weight, 0.30), "max_market_weight": float(max_market_weight), "max_fund_share": float(max_etf_share),
     }
@@ -9729,7 +9762,7 @@ def _private_account_day(
         last_run=last_run,
         other_prices=other_prices,
         shares_checked=shares_checked,
-        alternative_fees=None if fees.multicurrency else {"With the Multicurrency service": fees.with_multicurrency()},
+        alternative_fees=None if fees.multicurrency or fees.key == "trading" else {"With the Multicurrency service": fees.with_multicurrency()},
         **rules,
     )
     serious = [p for p in problems if COPY_IN_USE in p or p.startswith("No prices came back")]
@@ -9753,7 +9786,7 @@ def _private_account_day(
         )
         try:
             past = picks_record(data, fees, **same)
-            us = [m for m in data_by_market if m.key == "us"]
+            us = [m for m in data_by_market if m.key == "us" and not m.fixed_members]
             if us and len(data_by_market) > 1:          # the only market whose members of each past day are known
                 past["us"] = picks_record(AccountData(us, fund_close, fund_ret, fx, {"us": 1.0}, taxes=taxes), fees, **same)["summary"]
         except Exception as exc:  # the orders of today do not depend on it
@@ -9817,7 +9850,7 @@ def _private_account_day(
     html = account_html(
         day.plan, day.inputs, day.sheet, day.ideas, fees, as_of_by_market, mix, day.status, evidence=evidence, alternatives=day.alternatives,
         simulation=sim_block, unresearched=day.unresearched, my_ideas=[t.upper() for t in my_ideas], paper=paper_block, figures=figures,
-        title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate,
+        title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own,
     )
     orders_md = orders_markdown(day.sheet, day.plan, fees, as_of_by_market, day.blocking, day.warnings, day.inputs.spot)
     stamp = day.date.strftime("%Y-%m-%d")
@@ -9927,8 +9960,8 @@ def simulate_private_account(
             f"The account earned {gap['active_return_ann'] * 100:+.1f}% a year against the core funds alone (tracking error "
             f"{gap['tracking_error'] * 100:.1f}%, t statistic {gap['t_stat']:+.1f}). A t statistic below 2 in absolute value cannot tell skill from luck."
         )
-        if any(m.key == "eurozone" for m in data.markets):
-            text += " The euro-area shares are the index members of today, a list that already knows who did well, so the true figure is lower."
+        known = fixed_lists_text([m.key for m in data.markets if m.fixed_members])
+        text += f" {known}, so the true figure is lower." if known else ""
     return {
         "settings": dict(settings), "computed_for": end, "text": text, "comparison": gap, "account": a, "reference": r,
         "table": pd.DataFrame(rows, index=["Account", "Core funds only"]).T, "curve": curve.reset_index(drop=True),
@@ -10163,11 +10196,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="'picks' (default): the account holds the shares and ETFs with the highest expected return after costs. 'core': index funds, and single shares only where they pay for themselves.",
     )
     g_acc.add_argument("--top", type=int, default=10, help="Number of top picks, each about the same part of the account (default 10; 8 is better below 10,000 euro).")
-    g_acc.add_argument("--max-sector-weight", type=float, default=None, help="Largest part of the picks in one sector, also through ETFs (default 0.30).")
-    g_acc.add_argument("--max-etf-share", type=float, default=0.30, help="Largest part of the picks in sector, country and Nasdaq ETFs together (default 0.30).")
+    g_acc.add_argument("--max-sector-weight", type=float, default=None, help="Part of the places that one sector may take, rounded down (default 0.30: 3 of 10); counts what is inside ETFs.")
+    g_acc.add_argument("--max-etf-share", type=float, default=0.30, help="Part of the places that sector, country and Nasdaq ETFs may take together, rounded down (default 0.30: 3 of 10; 0: none).")
     g_acc.add_argument("--us-share", type=float, default=0.70, help="US part of the index mix the account is compared with (default 0.70; the rest is the euro area).")
     g_acc.add_argument("--holding-days", type=float, default=126.0, help="Trading days a position is expected to be kept: the fees are spread over them (default 126, half a year).")
-    g_acc.add_argument("--risk-aversion", type=float, default=None, help="Weight of the squared distance from the index mix (default 1 for picks, 3 for core; higher keeps closer to it).")
+    g_acc.add_argument("--risk-aversion", type=float, default=None, help="Weight of the squared distance from the index mix (default 0.1 for picks, which only decides between forecasts that are nearly equal; 3 for core; higher keeps closer to the index).")
     g_acc.add_argument("--max-stock-weight", type=float, default=None, help="Largest weight of one pick when it is bought (default 1.1 divided by --top; 0.10 for core).")
     g_acc.add_argument("--max-stocks", type=int, default=None, help="Largest number of single shares (core), or the same as --top.")
     g_acc.add_argument("--stock-share", type=float, default=None, help="Least part of the account in picks, whatever the fees (default 0.9 for picks, 0 for core).")
@@ -10177,7 +10210,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_acc.add_argument("--free-etfs", default=None, help="Comma-separated ETF tickers whose purchase is free this month (Fineco's list changes every month).")
     g_acc.add_argument("--multicurrency", action="store_true", help="The account keeps dollars (Fineco's Multicurrency service): the currency spread is paid only on the net amount changed. Put the dollars in a CASH.USD row of --holdings.")
     g_acc.add_argument("--ideas", default=None, help="Comma-separated tickers of your own ideas: the report shows forecast and break-even for each.")
-    g_acc.add_argument("--ticket", type=float, default=None, help="Order size in euro for the cost of each candidate (default: one place of the account, or 5%% of it for core; 500 to 5,000).")
+    g_acc.add_argument("--ticket", type=float, default=None, help="Order size in euro at which your own ideas are costed (default: one place of the account; for core 5%% of it, 500 to 5,000, and all candidates).")
     g_acc.add_argument("--shares-checked", default=None, help="Comma-separated tickers whose number of shares in --holdings is right although old prices changed (after a spin-off): lifts the share-split block once.")
     g_acc.add_argument("--simulate", action="store_true", help="Also run the account's rules over the past (takes a few minutes; the result stays in later reports).")
     return p

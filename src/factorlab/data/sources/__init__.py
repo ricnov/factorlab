@@ -137,6 +137,7 @@ from factorlab.data.sources.nasdaq100 import (
     nasdaq100_universe,
 )
 from factorlab.data.sources.sp500 import fetch_sp500_universe, read_sp500_tables, sp500_universe
+from factorlab.data.sources.former_members import FORMER_MEMBER_SECTORS
 from factorlab.data.sources.weights import SHARE_CLASSES, cap_weight_basis
 from factorlab.data.sources.synthetic import (
     SyntheticMarket,
@@ -222,6 +223,7 @@ __all__ = [
     "DEFAULT_PANEL_FIELDS",
     "build_equity_panel",
     "load_us_equity_panel",
+    "FORMER_MEMBER_SECTORS",
     "SHARE_CLASSES",
     "cap_weight_basis",
     "market_cap",
