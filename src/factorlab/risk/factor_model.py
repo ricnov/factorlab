@@ -2207,9 +2207,12 @@ class FactorRiskModel:
 
     def _locate(self, date: Any) -> int:
         self._check()
-        t = int(self.dates_.searchsorted(pd.Timestamp(date), side="right")) - 1
+        when = pd.Timestamp(date)
+        if pd.isna(when):                       # a missing date sorts last: it would return the newest forecast
+            raise ValueError(f"The date is missing ({date!r}); pass a date of the model or a later one.")
+        t = int(self.dates_.searchsorted(when, side="right")) - 1
         if t < 0:
-            raise ValueError(f"{pd.Timestamp(date).date()} is before the first date of the model ({self.dates_[0].date()}).")
+            raise ValueError(f"{when.date()} is before the first date of the model ({self.dates_[0].date()}).")
         return t
 
     def _select(self, t: int, assets: Optional[Sequence[Any]], on_missing: str) -> Tuple[pd.Index, np.ndarray]:

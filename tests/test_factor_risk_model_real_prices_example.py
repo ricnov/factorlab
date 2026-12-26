@@ -544,7 +544,7 @@ def test_new_factors_are_scored_next_to_a_placebo(example):
     for name in example.ACCOUNT_STYLES:
         panel[name] = pd.Series(rng.normal(size=assets.nunique()), index=assets.unique()).reindex(assets).to_numpy()
     result = example.new_factors(panel, styles + list(example.ACCOUNT_STYLES), truth["macro_shocks"], window=150,
-                                 sensitivity_window=100, return_bars=1, n_random=20, n_optimized=10)
+                                 sensitivity_window=100, return_bars=1, n_random=20, n_optimized=10, shuffles=99)
     macro = ["macro0_sensitivity", "macro1_sensitivity"]
     placebo = [f"placebo{k}_sensitivity" for k in (1, 2, 3)]
     sets = result.attrs["sets"]
@@ -593,10 +593,29 @@ def test_new_factors_are_scored_next_to_a_placebo(example):
     assert {"min_variance_realized_vol", "min_variance_var_ratio", "min_variance_var_t", "mahalanobis_mean"} <= set(precision.columns)
     assert np.isfinite(precision.loc[(example.WITH_MACRO, "all"), "min_variance_var_t"])
 
+    # what the specific returns still share (the mosaic permutation test): every model on the same split of the
+    # stocks, the returns after the first forecast date in whole tiles of two days
+    mosaic, setup = result.attrs["mosaic"], result.attrs["mosaic_setup"]
+    assert setup == {"groups": 2, "shuffles": 99, "batch": 2, "window": 252}
+    assert list(mosaic.index) == list(sets) and "mosaic_windows" not in result.attrs       # under two years of dates
+    assert (mosaic["n_dates"] == 268).all() and (mosaic["n_assets"] == 60).all()
+    # the models without the macro factors are refused with the lowest p-value 99 copies can give, and the model
+    # that has them is not (8 seeds: excess 0.10 to 0.22 before and 0.08 to 0.19 with noise styles, both with p
+    # of 0.01; -0.09 to 0.06 with the macro factors, p of 0.05 to 1; 0.04 to 0.11 with a placebo)
+    for name in (example.BEFORE, example.WITH_ACCOUNTS):
+        assert mosaic.loc[name, "p_value"] == pytest.approx(0.01)
+    assert mosaic.loc[example.BEFORE, "excess"] > 0.05 and abs(mosaic.loc[example.WITH_MACRO, "excess"]) < 0.09
+    assert mosaic.loc[example.WITH_MACRO, "p_value"] > 0.1                                  # 0.90
+    assert mosaic.loc[example.WITH_MACRO, "excess"] < mosaic.loc[example.WITH_PLACEBO, "excess"]
+    assert mosaic.loc[example.WITH_MACRO, "statistic"] < 0.85 * mosaic.loc[example.BEFORE, "statistic"]
+
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
         example.print_new_factors(result)
     text = printed.getvalue()
+    assert "the mosaic permutation test (2 groups of stocks, tiles of 2" in text and "over 99 copies" in text
+    assert "\n   first component " in text and "\n   shuffled copies " in text and "\n   by year " not in text
+    assert f"{mosaic.loc[example.BEFORE, 'excess']:+.1%} (p 0.010)" in text
     assert "7. New factors: 269 forecast dates (first half 134, second half 135)." in text
     assert f"The model '{example.BEFORE}' has 3 style factors." in text
     assert "slope of a stock's 1-bar returns on the shock of a series over 100 bars" in text
@@ -616,17 +635,20 @@ def test_new_factors_run_with_what_the_panel_has(example):
     rng = np.random.default_rng(1)
     assets = panel.index.get_level_values(1)
     panel["earnings_quality"] = pd.Series(rng.normal(size=assets.nunique()), index=assets.unique()).reindex(assets).to_numpy()
-    alone = example.new_factors(panel, styles + ["earnings_quality"], None, window=120, n_random=10, n_optimized=0)
+    alone = example.new_factors(panel, styles + ["earnings_quality"], None, window=120, n_random=10, n_optimized=0,
+                                shuffles=0)
     assert alone.attrs["sets"] == {example.BEFORE: [], example.WITH_ACCOUNTS: ["earnings_quality"]}
     assert alone.attrs["candidates"] == {"accounts": ["earnings_quality"], "macro": [], "placebo": []}
     assert alone.attrs["placebo_models"] == []
+    assert not {"mosaic", "mosaic_setup", "mosaic_windows", "mosaic_error"} & set(alone.attrs)     # no copies: no test
     printed = io.StringIO()
     with contextlib.redirect_stdout(printed):
         example.print_new_factors(alone)
     assert "placebo" not in printed.getvalue() and "earnings_quality" in printed.getvalue()
+    assert "mosaic" not in printed.getvalue()
     # series alone: the model with them and the placebo, here drawn three times
     series = example.new_factors(panel, styles, truth["macro_shocks"][["macro0"]], window=120, sensitivity_window=80,
-                                 n_placebo=1, placebo_draws=3, n_random=10, n_optimized=0)
+                                 n_placebo=1, placebo_draws=3, n_random=10, n_optimized=0, shuffles=49)
     second, third = f"{example.WITH_PLACEBO}, draw 2", f"{example.WITH_PLACEBO}, draw 3"
     assert series.attrs["sets"] == {example.BEFORE: [], example.WITH_MACRO: ["macro0_sensitivity"],
                                     example.WITH_PLACEBO: ["placebo1_sensitivity"],
@@ -643,7 +665,65 @@ def test_new_factors_run_with_what_the_panel_has(example):
     text = printed.getvalue()
     assert "The placebo drawn 3 times, 1 other series of random numbers each time" in text
     assert f"'{example.WITH_MACRO}': " in text and "draw 2" not in text         # the further draws get a line, no column
+    # every draw is tested for what its residuals still share, on the split of the model before
+    mosaic = series.attrs["mosaic"]
+    assert list(mosaic.index) == list(series.attrs["sets"]) and mosaic["p_value"].between(1 / 50, 1.0).all()
+    assert series.attrs["mosaic_setup"]["groups"] == 2 and series.attrs["mosaic_setup"]["shuffles"] == 49
+    excess = mosaic.loc[[example.WITH_PLACEBO, second, third], "excess"]
+    assert f"The placebo's excess over its 3 draws: {excess.min():+.1%} to {excess.max():+.1%}" in text
     assert all(len(line) == len(line.rstrip()) for line in text.splitlines())
+
+
+def test_new_factors_test_the_residuals_by_year(example, monkeypatch):
+    panel, styles, truth = _macro_panel(example, n_dates=680, n_assets=40, window=120)
+    result = example.new_factors(panel, styles, truth["macro_shocks"], window=120, sensitivity_window=80, return_bars=1,
+                                 n_random=10, n_optimized=0, shuffles=49)
+    models = [example.BEFORE, example.WITH_MACRO, example.WITH_PLACEBO]
+    mosaic, windows = result.attrs["mosaic"], result.attrs["mosaic_windows"]
+    assert result.attrs["mosaic_setup"] == {"groups": 2, "shuffles": 49, "batch": 2, "window": 252}
+    # 559 forecast dates: 558 days in whole tiles, and two windows of 252 days that do not overlap
+    assert list(mosaic.index) == models and (mosaic["n_dates"] == 558).all()
+    assert list(windows.index.names) == ["model", "date"] and list(windows.index.get_level_values("model").unique()) == models
+    assert (windows.groupby(level="model").size() == 2).all() and (windows["n_dates"] == 252).all()
+    days = panel.index.get_level_values(0).unique()
+    assert list(windows.xs(example.BEFORE, level="model").index) == [days[121 + 251], days[121 + 503]]
+    # 8 seeds: the model before is refused on all the dates (excess 0.08 to 0.19, p of 0.02 in each) and its
+    # excess is 0.05 to 0.18 in each year (p of 0.08 at most); the one with the series stands at -0.03 to 0.02
+    # (p of 0.22 to 0.88), and -0.06 to 0.04 by year
+    before, macro = windows.xs(example.BEFORE, level="model"), windows.xs(example.WITH_MACRO, level="model")
+    assert mosaic.loc[example.BEFORE, "p_value"] == pytest.approx(0.02) and mosaic.loc[example.BEFORE, "excess"] > 0.04
+    assert (before["p_value"] <= 0.05).all() and (before["excess"] > 0.03).all()             # 0.04 and 0.02
+    assert (macro["excess"].to_numpy() < before["excess"].to_numpy()).all()
+    assert mosaic.loc[example.WITH_MACRO, "excess"] < 0.5 * mosaic.loc[example.BEFORE, "excess"]
+    assert mosaic.loc[example.WITH_MACRO, "p_value"] > 0.1                                   # 0.70
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        example.print_new_factors(result)
+    text = printed.getvalue()
+    assert f"\n   by year                   {before['excess'].mean():+.1%}, 2 of 2" in text
+    assert "(by year: mean excess over windows of 252 days that do not overlap" in text
+    assert all(len(line) == len(line.rstrip()) for line in text.splitlines())
+
+    # a model with too many factors for the stocks of a group: no model is tested, and the output says why
+    real = example.mosaic_residuals
+
+    def too_few(returns, exposures, **kwargs):
+        if len(exposures.factors_) > len(styles) + 7:                   # the market, six industries, the styles
+            raise ValueError("A group needs at least 14 assets; use fewer groups, fewer factors or more assets.")
+        return real(returns, exposures, **kwargs)
+
+    monkeypatch.setattr(example, "mosaic_residuals", too_few)
+    short = panel.loc[days[:300]]
+    result = example.new_factors(short, styles, truth["macro_shocks"], window=120, sensitivity_window=80, return_bars=1,
+                                 n_random=10, n_optimized=0, shuffles=49)
+    assert "mosaic" not in result.attrs and "mosaic_setup" not in result.attrs
+    assert list(result.attrs["mosaic_error"]) == [example.WITH_MACRO, example.WITH_PLACEBO]
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        example.print_new_factors(result)
+    text = printed.getvalue()
+    assert f"The mosaic permutation test of the residuals was left out: '{example.WITH_MACRO}' cannot be tested." in text
+    assert "A group needs at least 14 assets" in text and "first component" not in text
 
 
 def test_new_factors_are_an_option_of_the_run(example, run):

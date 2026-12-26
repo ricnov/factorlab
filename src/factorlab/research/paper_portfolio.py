@@ -54,6 +54,7 @@ __all__ = [
     "realised_forecast_ic",
     "score_portfolio_weights",
     "evidence_summary",
+    "replay_evidence",
     "paper_scorecard",
 ]
 
@@ -335,6 +336,26 @@ def _fill_orders(
     return traded, costs, fills
 
 
+def _score_weights(z: np.ndarray, b: Optional[np.ndarray]) -> Optional[np.ndarray]:
+    """``score_portfolio_weights`` on arrays: ``z`` finite scores, ``b`` betas aligned with them (NaN = unknown)."""
+    n = int(len(z))
+    if n < 2:
+        return None
+    z = z - float(z.mean())
+    if b is not None:
+        known = np.isfinite(b)
+        if int(known.sum()) >= max(2, n // 2):
+            centre = float(b[known].mean())
+            dev = np.where(known, b, centre) - centre
+            norm = float(dev @ dev)
+            if norm > 1e-12:
+                z = z - dev * (float(z @ dev) / norm)
+    gross = float(np.abs(z).sum())
+    if not math.isfinite(gross) or gross <= 1e-12:
+        return None
+    return 2.0 * z / gross
+
+
 def score_portfolio_weights(scores: pd.Series, betas: Optional[pd.Series] = None) -> Optional[pd.Series]:
     """
     The portfolio a score vector stands for: one unit long and one unit short, each stock in proportion to
@@ -342,20 +363,37 @@ def score_portfolio_weights(scores: pd.Series, betas: Optional[pd.Series] = None
     them, so the portfolio carries no market exposure. ``None`` when all scores are equal.
     """
     z = pd.to_numeric(scores, errors="coerce").dropna().astype(float)
-    if len(z) < 2:
-        return None
-    z = z - float(z.mean())
-    if betas is not None:
-        b = pd.to_numeric(pd.Series(betas, dtype=float).reindex(z.index), errors="coerce")
-        if int(b.notna().sum()) >= max(2, len(b) // 2):
-            b = b.fillna(float(b.mean())) - float(b.mean())
-            norm = float((b * b).sum())
-            if norm > 1e-12:
-                z = z - b * (float((z * b).sum()) / norm)
-    gross = float(z.abs().sum())
-    if not math.isfinite(gross) or gross <= 1e-12:
-        return None
-    return 2.0 * z / gross
+    b = (
+        pd.to_numeric(pd.Series(betas, dtype=float).reindex(z.index), errors="coerce").to_numpy(dtype=float)
+        if betas is not None
+        else None
+    )
+    weights = _score_weights(z.to_numpy(dtype=float), b)
+    return None if weights is None else pd.Series(weights, index=z.index)
+
+
+def _names_and_values(stored: Any) -> Tuple[List[str], np.ndarray]:
+    """Names and float values of a stored cross-section (a ``dict`` in a ledger, a ``Series`` in a replay)."""
+    if isinstance(stored, pd.Series):
+        return [str(t) for t in stored.index], pd.to_numeric(stored, errors="coerce").to_numpy(dtype=float)
+    names = [str(t) for t in stored]
+    values = np.array([np.nan if v is None else v for v in stored.values()], dtype=float)
+    return names, values
+
+
+def _average_ranks(values: np.ndarray) -> np.ndarray:
+    """Ranks from 1, ties sharing their mean rank (what ``Series.rank`` gives)."""
+    order = np.argsort(values, kind="mergesort")
+    ranks = np.empty(len(values), dtype=float)
+    ranks[order] = np.arange(1, len(values) + 1, dtype=float)
+    sorted_vals = values[order]
+    start = 0
+    for stop in range(1, len(values) + 1):
+        if stop == len(values) or sorted_vals[stop] != sorted_vals[start]:
+            if stop - start > 1:
+                ranks[order[start:stop]] = 0.5 * (start + 1 + stop)
+            start = stop
+    return ranks
 
 
 def _daily_skill_observation(
@@ -390,8 +428,10 @@ def _daily_skill_observation(
     is the annual Sharpe ratio of the score portfolio. ``assumed`` is the same quantity for the return the
     forecasts expected (from the ``expected_returns`` stored with them).
     """
-    day_returns = total_returns.iloc[int(day_pos)]
     lo = max(0, int(day_pos) - int(EVIDENCE_VOL_WINDOW))
+    block = total_returns.iloc[lo: int(day_pos) + 1].to_numpy(dtype=float)
+    window, day_values = block[:-1], block[-1]
+    column_of = {str(c): i for i, c in enumerate(total_returns.columns)}
     xs: List[float] = []
     assumed: List[float] = []
     rets: List[float] = []
@@ -401,43 +441,58 @@ def _daily_skill_observation(
         f_pos = date_pos.get(str(fc.get("date")))
         if f_pos is None or not (1 <= int(day_pos) - int(f_pos) <= int(horizon)):
             continue
-        scores = pd.Series(fc.get("scores", {}), dtype=float)
-        both = pd.concat([scores, pd.to_numeric(day_returns.reindex(scores.index), errors="coerce")], axis=1).dropna()
-        if len(both) < int(min_names):
+        stored_scores = fc.get("scores")
+        if stored_scores is None or not len(stored_scores):
             continue
-        betas = pd.Series(fc["betas"], dtype=float) if fc.get("betas") else None
-        weights = score_portfolio_weights(both.iloc[:, 0], betas)
+        names, score = _names_and_values(stored_scores)
+        col = np.array([column_of.get(n, -1) for n in names], dtype=int)
+        y_all = np.where(col >= 0, day_values[np.clip(col, 0, None)], np.nan)
+        keep = np.isfinite(score) & np.isfinite(y_all)
+        if int(keep.sum()) < int(min_names):
+            continue
+        z, y, col = score[keep], y_all[keep], col[keep]
+        kept_names = [n for n, k in zip(names, keep) if k]
+        stored_betas = fc.get("betas")
+        beta: Optional[np.ndarray] = None
+        if stored_betas is not None and len(stored_betas):
+            b_names, b_values = _names_and_values(stored_betas)
+            lookup = dict(zip(b_names, b_values))
+            beta = np.array([lookup.get(n, np.nan) for n in kept_names], dtype=float)
+        weights = _score_weights(z, beta)
         if weights is None:
             continue
-        past = total_returns.iloc[lo: int(day_pos)].reindex(columns=weights.index)
-        past = past.loc[past.notna().sum(axis=1) >= max(int(min_names), len(weights) // 2)]
+        past = window[:, col]
+        past = past[np.isfinite(past).sum(axis=1) >= max(int(min_names), len(weights) // 2)]
         if len(past) < int(EVIDENCE_VOL_MIN):
             continue
-        vol = float((past.fillna(0.0).to_numpy(dtype=float) @ weights.to_numpy(dtype=float)).std(ddof=1))
+        vol = float((np.nan_to_num(past, nan=0.0) @ weights).std(ddof=1))
         if not math.isfinite(vol) or vol <= 1e-10:
             continue
-        y = both.iloc[:, 1]
-        day_ret = float((weights * y.reindex(weights.index)).sum())
+        day_ret = float(weights @ y)
         scale = float(EVIDENCE_CLIP_SIGMAS) * vol
         xs.append(min(max(day_ret / scale, -1.0), 1.0))
         rets.append(day_ret)
         n_names = max(n_names, int(len(weights)))
         expected = fc.get("expected_returns")
-        if expected:
-            mu = pd.Series(expected, dtype=float).reindex(weights.index)
-            if int(mu.notna().sum()) >= max(int(min_names), len(mu) // 2):
-                assumed.append(min(max(float((weights * mu.fillna(0.0)).sum()) / scale, -1.0), 1.0))
+        if expected is not None and len(expected):
+            m_names, m_values = _names_and_values(expected)
+            lookup = dict(zip(m_names, m_values))
+            mu = np.array([lookup.get(n, np.nan) for n in kept_names], dtype=float)
+            if int(np.isfinite(mu).sum()) >= max(int(min_names), len(mu) // 2):
+                assumed.append(min(max(float(weights @ np.nan_to_num(mu, nan=0.0)) / scale, -1.0), 1.0))
         # For comparison: the rank correlation of the same vector with the day's returns (beta taken out)
-        resid = y.to_numpy(dtype=float)
-        if betas is not None:
-            b = betas.reindex(both.index)
-            if int(b.notna().sum()) >= max(int(min_names), len(b) // 2) and b.nunique() > 1:
-                design = np.column_stack([np.ones(len(b)), b.fillna(float(b.mean())).to_numpy(dtype=float)])
+        resid = y
+        if beta is not None:
+            known = np.isfinite(beta)
+            if int(known.sum()) >= max(int(min_names), len(beta) // 2) and len(np.unique(beta[known])) > 1:
+                design = np.column_stack([np.ones(len(beta)), np.where(known, beta, float(beta[known].mean()))])
                 coef, *_ = np.linalg.lstsq(design, resid, rcond=None)
                 resid = resid - design @ coef
-        s_rank, y_rank = both.iloc[:, 0].rank(), pd.Series(resid, index=both.index).rank()
-        if s_rank.nunique() > 1 and y_rank.nunique() > 1:
-            ic = float(s_rank.corr(y_rank))
+        s_rank, y_rank = _average_ranks(z), _average_ranks(resid)
+        s_dev, y_dev = s_rank - s_rank.mean(), y_rank - y_rank.mean()
+        denom = math.sqrt(float(s_dev @ s_dev) * float(y_dev @ y_dev))
+        if denom > 0.0:
+            ic = float(s_dev @ y_dev) / denom
             if math.isfinite(ic):
                 ics.append(ic)
     if not xs:
@@ -870,6 +925,117 @@ def evidence_summary(ledger: Mapping[str, Any], alpha: float = EVIDENCE_ALPHA) -
             )
         out[label] = block
     return out
+
+
+def replay_evidence(
+    scores: pd.DataFrame,
+    total_returns: pd.DataFrame,
+    betas: Optional[pd.DataFrame] = None,
+    expected_returns: Optional[pd.DataFrame] = None,
+    horizon: int = IC_EVIDENCE_HORIZON,
+    alpha: float = EVIDENCE_ALPHA,
+    min_names: int = 5,
+) -> Dict[str, Any]:
+    """
+    The daily evidence a ledger would hold had it been run on every date of ``scores``.
+
+    A new paper portfolio starts with an empty record, while the forecasts behind it usually have an
+    out-of-sample history. This function reads that history with the same instrument as the live record:
+    each day of ``total_returns`` after the first score date is scored exactly as ``roll_forward`` scores a
+    live day (the score vectors of the ``horizon`` trading days before, each turned into its beta-neutral
+    portfolio and scored on that day's returns alone), and the result is tested as ``evidence_summary``
+    tests the ledger. The answer is conditional on what goes in: ``scores`` (dates x tickers) must be
+    walk-forward, each row computed from data up to its own date, or the replay tests a look-ahead. A replay
+    is also a backtest of today's code, so its e-value says how the check would have read, not that the
+    record is live: forecasts selected on this history have already used it once.
+
+    ``betas`` and ``expected_returns`` (optional, dates x tickers; ``expected_returns`` per day) play the
+    role they play in ``record_run``.
+
+    Returns
+    -------
+    dict
+        ``"observations"``: one row per scored day with ``x``, ``assumed``, ``n_forecasts``, ``n_names``,
+        ``ret`` (return of the score portfolios on the day), ``rank_ic`` and ``dispersion`` (cross-sectional
+        standard deviation of the day's returns over the stocks last scored);
+        ``"skill"``: the block ``evidence_summary`` reports for these observations;
+        ``"by_dispersion"``: the days sorted into fifths by ``dispersion``, calm to wide, with the mean
+        ``ret`` and ``rank_ic`` of each fifth. A portfolio earns the correlation between scores and returns
+        times the dispersion of the day, so a signal that ranks returns on calm days only shows here.
+    """
+    sc = scores.sort_index()
+    sc.index = pd.DatetimeIndex(sc.index).normalize()
+    sc.columns = sc.columns.astype(str)
+    tr = total_returns.sort_index()
+    tr.index = pd.DatetimeIndex(tr.index).normalize()
+    tr.columns = tr.columns.astype(str)
+
+    def _aligned(frame: Optional[pd.DataFrame]) -> Optional[pd.DataFrame]:
+        if frame is None:
+            return None
+        out = frame.sort_index()
+        out.index = pd.DatetimeIndex(out.index).normalize()
+        out.columns = out.columns.astype(str)
+        return out
+
+    be, mu = _aligned(betas), _aligned(expected_returns)
+    pos = {_iso(d): i for i, d in enumerate(tr.index)}
+    stored: List[Dict[str, Any]] = []
+    rows: List[List[Any]] = []
+    dispersion: Dict[str, float] = {}
+    last_names: Optional[pd.Index] = None
+    for d in tr.index:
+        day = _iso(d)
+        live = [f for f in stored if 1 <= pos[day] - pos[f["date"]] <= int(horizon)]
+        if live:
+            obs = _daily_skill_observation(live, pos, pos[day], tr, int(horizon), min_names=int(min_names))
+            if obs is not None:
+                rows.append([day, obs["x"], obs["assumed"], obs["n_forecasts"], obs["n_names"], obs["ret"], obs["rank_ic"]])
+                if last_names is not None:
+                    spread = pd.to_numeric(tr.loc[d].reindex(last_names), errors="coerce").dropna()
+                    if len(spread) >= int(min_names):
+                        dispersion[day] = float(spread.std(ddof=1))
+        if d in sc.index:
+            # Stored as a ledger stores them (scores to 4 decimals), so a replay and a live record agree
+            row = pd.to_numeric(sc.loc[d], errors="coerce").dropna().round(4)
+            if len(row) >= int(min_names) and row.nunique() > 1:
+                entry: Dict[str, Any] = {"date": day, "scores": {str(t): float(v) for t, v in row.items()}}
+                if be is not None and d in be.index:
+                    b_row = pd.to_numeric(be.loc[d].reindex(row.index), errors="coerce").dropna().round(3)
+                    if len(b_row):
+                        entry["betas"] = {str(t): float(v) for t, v in b_row.items()}
+                if mu is not None and d in mu.index:
+                    m_row = pd.to_numeric(mu.loc[d].reindex(row.index), errors="coerce").dropna().round(8)
+                    if len(m_row):
+                        entry["expected_returns"] = {str(t): float(v) for t, v in m_row.items()}
+                stored.append(entry)
+                del stored[: -(int(horizon) + 10)]
+                last_names = row.index
+    obs_frame = pd.DataFrame(rows, columns=["date", "x", "assumed", "n_forecasts", "n_names", "ret", "rank_ic"])
+    obs_frame["date"] = pd.to_datetime(obs_frame["date"])
+    obs_frame = obs_frame.set_index("date")
+    disp = pd.Series(dispersion, dtype=float)
+    disp.index = pd.to_datetime(disp.index)
+    obs_frame["dispersion"] = disp.reindex(obs_frame.index)
+    skill = evidence_summary(
+        {"evidence": {"ic_horizon": int(horizon), "skill": rows, "z_total": [], "z_active": []}}, alpha=alpha
+    )["skill"]
+    by_disp = pd.DataFrame(columns=["n", "dispersion", "ret", "rank_ic"])
+    usable = obs_frame.dropna(subset=["dispersion", "ret"])
+    if len(usable) >= 50 and usable["dispersion"].nunique() >= 5:
+        fifth = pd.qcut(usable["dispersion"].rank(method="first"), 5, labels=[1, 2, 3, 4, 5])
+        grouped = usable.groupby(fifth, observed=True)
+        by_disp = pd.DataFrame(
+            {
+                "n": grouped["ret"].size(),
+                "dispersion": grouped["dispersion"].mean(),
+                "ret": grouped["ret"].mean(),
+                "rank_ic": grouped["rank_ic"].mean(),
+            }
+        )
+        by_disp.index = [int(i) for i in by_disp.index]
+        by_disp.index.name = "fifth"
+    return {"observations": obs_frame, "skill": skill, "by_dispersion": by_disp}
 
 
 def _bias(returns: pd.Series, pred_ann: pd.Series) -> Tuple[float, int]:

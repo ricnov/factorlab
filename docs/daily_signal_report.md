@@ -542,6 +542,37 @@ guide: `anytime_valid_evidence.md`):
 `latest.json["paper_portfolio"]["evidence"]` carries the numbers (`skill`, `active`, `risk_total`,
 `risk_active`); the ledger keeps the daily observations under `evidence`.
 
+**The same check on the forecast history ("Forecast history check").** A new ledger has no record, so
+every run also replays the check on the out-of-sample history of the composite score that the run
+itself produced (walk-forward: every model was trained on earlier data only). Each past day is scored
+as the paper portfolio scores a live day, with the same function
+(`factorlab.research.paper_portfolio.replay_evidence`); it needs no `--paper` and at least 120
+out-of-sample days. The line and the dashboard table "Forecast Evidence on the Out-of-Sample History"
+give the odds, the Sharpe ratio of the scores' long-short portfolio with its band, the Sharpe ratio
+that forecasts of today's size claim, the years a daily record needs, the mean daily rank IC for
+comparison, and the return of that portfolio by fifth of days sorted by how far stocks moved apart on
+the day (calm to wide). On the live histories of 22 December 2026 (about 1,080 days from September
+2022):
+
+| | Eurozone 50 | US 50 |
+|---|---|---|
+| Odds that the scores earn money | 2.7 to 1 | 1.0 to 1 |
+| Sharpe ratio of the long-short portfolio (band) | +0.75 (-0.8 to +2.4) | +0.30 (-1.2 to +1.9) |
+| Sharpe ratio the forecasts claim | +0.47 | +0.44 |
+| Return by fifth of days, calm to wide (bp a day) | +6.4, +10.0, +9.0, -1.9, -1.8 | +5.2, +12.0, -3.1, +4.2, -13.3 |
+
+Read it for two things. First, where the money is made and lost: in both markets the scores earn on
+calm and ordinary days and give it back on the days when stocks move furthest apart, so a good run in
+a calm market says less than it seems. Second, whether the size of the forecasts is in line with what
+the scores earned; the line warns when the band lies wholly below the claim. Do not read it as a
+track record. It is a backtest of today's code on today's universe (survivors, where the universe is
+a current member list), the code was written with this history in view, and the IC that sizes the
+forecasts was measured on the same days, so agreement between claim and record is expected and proves
+nothing. The live paper record is the only evidence that accumulates honestly, and it starts at zero.
+`latest.json["history_evidence"]` carries `skill` (same fields as the paper portfolio's),
+`by_dispersion` (five rows: `n`, `dispersion`, `ret`, `rank_ic`), `wide_fifth_ret` and
+`other_days_ret`.
+
 Limits: fills are at the close (no limit-price logic, no partial fills for liquidity), dividends are
 credited gross on the ex-date, short positions pay no borrow fee in the ledger, and the ledger cannot
 be rewound (a run dated before its last mark needs another `--report-dir`). The functions live in
@@ -550,7 +581,7 @@ be rewound (a run dated before its last mark needs another `--report-dir`). The 
 New outputs:
 
 * `paper_portfolio.json`, `paper_portfolio_history.csv` (with `--paper`): the ledger and the daily value of both accounts.
-* `latest.json`: `calibration`, `commission`, `sizing_guide`, `relaxed_constraints`, `long_only_no_view`, `long_only_guard`, `paper_portfolio`.
+* `latest.json`: `calibration`, `commission`, `sizing_guide`, `relaxed_constraints`, `long_only_no_view`, `long_only_guard`, `paper_portfolio`, `history_evidence`.
 * `latest_forecasts.csv`: new column `forecast_t` (standard errors between the composite forecast and zero).
 * `orders_<as_of>.md`: the broker ticket list.
 * `latest_orders.csv`: new columns `limit_price`, `rank`, `reason`, `status` (`OK` / `REVIEW`, empty for `HOLD`), `review_reason`.
