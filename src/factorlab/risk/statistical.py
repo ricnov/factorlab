@@ -126,6 +126,8 @@ class StatisticalRiskModel:
     The short memory of stage 1 changes only how the specific risk is spread over the assets. The LEVEL of all variances
     follows ``slow_half_life``, because stage 2 divides the whole window by one number per asset and multiplies it back
     at the end. After a jump of the market's volatility this model is slow; :class:`~factorlab.risk.FactorRiskModel` is not.
+    The same holds for a single stock: one that has become calm, such as the target of a takeover, keeps a forecast of
+    about its old volatility for many months and can take a component for itself.
 
     The components are refitted on every date and have no fixed meaning: do not bound or attribute them one by one.
 
@@ -189,6 +191,8 @@ class StatisticalRiskModel:
             self._universe = None
         else:
             aligned = universe.reindex(index=self.dates_, columns=self.assets_)
+            if not aligned.notna().to_numpy().any():
+                raise ValueError("universe has no date and asset in common with returns (time zones?).")
             self._universe = aligned.where(aligned.notna(), False).astype(bool).to_numpy()
         self._first: Optional[int] = None
         self._cache: Dict[int, _Fit] = {}
@@ -200,6 +204,8 @@ class StatisticalRiskModel:
 
     def _locate(self, date: Any) -> int:
         self._check()
+        if date is None or pd.isna(date):  # a missing date sorts last: it would return the newest forecast
+            raise ValueError("The date is missing (None or NaT).")
         key = pd.Timestamp(date) if isinstance(self.dates_, pd.DatetimeIndex) else date
         t = int(self.dates_.searchsorted(key, side="right")) - 1
         if t < 0:
@@ -207,15 +213,20 @@ class StatisticalRiskModel:
         return t
 
     def _core(self, t: int) -> np.ndarray:
-        """Columns that make the factors on row ``t``: nearly complete in the window, seen lately, in the universe."""
-        seen = np.isfinite(self._returns[max(0, t - self.lookback + 1): t + 1])
-        ok = (seen.mean(axis=0) >= 0.97) & seen[-_RECENT:].any(axis=0)
+        """Columns that make the factors on row ``t``: nearly complete in the window, seen lately, moving, in the universe."""
+        window = self._returns[max(0, t - self.lookback + 1): t + 1]
+        seen = np.isfinite(window)
+        ok = (seen.mean(axis=0) >= 0.97) & seen[-_RECENT:].any(axis=0) & (np.abs(np.where(seen, window, 0.0)) > 0.0).any(axis=0)
         if self._universe is not None:
             ok &= self._universe[t]
         return np.flatnonzero(ok)
 
+    @property
+    def _needed(self) -> int:
+        return max(_MIN_ASSETS, 2 * self.n_factors)
+
     def _enough(self, t: int) -> bool:
-        return t + 1 >= max(self.lookback // 2, 2 * self.n_factors) and len(self._core(t)) >= max(_MIN_ASSETS, 2 * self.n_factors)
+        return t + 1 >= max(self.lookback // 2, 2 * self.n_factors) and len(self._core(t)) >= self._needed
 
     def first_date(self) -> Any:
         """First date with a forecast."""
@@ -225,7 +236,7 @@ class StatisticalRiskModel:
             self._first = next((t for t in range(start, len(self.dates_)) if self._enough(t)), -1)
         if self._first < 0:
             raise ValueError(
-                f"No date has {max(_MIN_ASSETS, 2 * self.n_factors)} assets with a complete window of {self.lookback} returns."
+                f"No date has {self._needed} assets with a complete window of {self.lookback} returns."
             )
         return self.dates_[self._first]
 
@@ -251,6 +262,8 @@ class StatisticalRiskModel:
         sigma = np.sqrt((rest ** 2).sum(axis=0) / np.maximum(fast @ m, 1e-12))
         moves = sigma > 1e-8  # a suspended share has no volatility and no place in the model
         core, r, m, sigma = core[moves], r[:, moves], m[:, moves], sigma[moves]
+        if len(core) < self._needed:
+            raise ValueError(f"No forecast on {self.dates_[t]}: only {len(core)} assets have returns that move, {self._needed} are needed.")
         sigma = np.maximum(sigma, 0.1 * np.median(sigma))
 
         # stage 2: factors of the standardized returns with a long memory
@@ -286,11 +299,15 @@ class StatisticalRiskModel:
                 if own <= 1e-8:
                     continue
                 gram = (f * ws[:, None]).T @ f / noise + np.diag(1.0 / spread)
-                for _ in range(3):
-                    u = y / own if self.clip is None else np.clip(y / own, -self.clip, self.clip)
+                common = np.zeros(len(y))          # the part of its returns that the factors explain
+                for _ in range(4):
+                    unit, rest = own, (y - common) / own
+                    # only what the factors do not explain is cut: the returns of a fund are large against its own part
+                    u = common / unit + (rest if self.clip is None else np.clip(rest, -self.clip, self.clip))
                     c = np.linalg.solve(gram, (f * ws[:, None]).T @ u / noise + mean / spread)
-                    own = max(float(np.sqrt(wf @ (y - own * (f @ c)) ** 2 / wf.sum())), 0.1 * own)
-                rows.append(c)
+                    common = unit * (f @ c)
+                    own = max(float(np.sqrt(wf @ (y - common) ** 2 / wf.sum())), 0.1 * unit)
+                rows.append(c * unit / own)        # the loadings are multiplied by ``own`` below
                 sizes.append(own)
                 keep.append(j)
             if keep:
@@ -495,8 +512,12 @@ class AveragedRiskModel:
         return [name for names in self._names({k: list(m.factors_) for k, m in self.models.items()}).values() for name in names]
 
     def first_date(self) -> Any:
-        """First date with a forecast from every model."""
-        return max(model.first_date() for model in self.models.values())
+        """First of ``dates_`` with a forecast from every model."""
+        first = max(model.first_date() for model in self.models.values())
+        later = self.dates_[self.dates_ >= first]
+        if len(later) == 0:
+            raise ValueError("The models have no date in common on which all of them have a forecast.")
+        return later[0]
 
     @staticmethod
     def _names(factors: Dict[str, List[Any]]) -> Dict[str, List[Any]]:

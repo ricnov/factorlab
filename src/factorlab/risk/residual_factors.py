@@ -69,6 +69,8 @@ class ResidualFactorOverlay:
       and 1.09; lists of momentum winners were then forecast slightly worse (QLIKE +0.011, adjusted p 0.20) and the
       minimum variance portfolio no longer gained significantly.
     * So it is a tool for judging and building concentrated lists, not a better default.
+    * A scheduled event (``event_col`` of the model) is the company's own: its variance stays with the stock, and only the
+      variance of an ordinary bar is shared with similar stocks.
     * Components are refitted on every date and have no fixed meaning: do not bound or attribute them one by one.
     """
 
@@ -92,6 +94,7 @@ class ResidualFactorOverlay:
         self._dates = pd.DatetimeIndex(z.index)
         self._columns = pd.Index(z.columns)
         self._cache: Tuple[Optional[int], Optional[pd.DataFrame]] = (None, None)
+        self._events: Optional[pd.DataFrame] = None
 
     # -------------------------------------------------------------------------- the model's own parts
     @property
@@ -171,13 +174,26 @@ class ResidualFactorOverlay:
         self._cache = (t, out)
         return out.copy()
 
+    def _event_multiple(self, date: Any, assets: pd.Index) -> pd.Series:
+        """How many times an ordinary bar's variance a coming event puts into each forecast; 1 without a calendar."""
+        inner = self.model
+        while not hasattr(inner, "event_multipliers") and hasattr(inner, "model"):
+            inner = inner.model
+        if getattr(inner, "event_multiplier_", None) is None:
+            return pd.Series(1.0, index=assets)
+        if self._events is None:
+            self._events = inner.event_multipliers()
+        t = int(self._events.index.searchsorted(pd.Timestamp(date), side="right")) - 1
+        return self._events.iloc[t].reindex(assets).fillna(1.0).clip(lower=1.0)
+
     def factor_structure(
         self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise"
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
         """``(B, F, d)`` with the components as further factors of variance one: exposures, factor covariance, own variances."""
         exposures, factor_cov, own = self.model.factor_structure(date, assets, on_missing)
         loadings = self.residual_loadings(date).reindex(exposures.index).fillna(0.0)
-        extra = loadings.mul(np.sqrt(own), axis=0)
+        ordinary = own / self._event_multiple(date, exposures.index)
+        extra = loadings.mul(np.sqrt(ordinary), axis=0)
         names = self._names()
         clash = [n for n in names if n in factor_cov.columns]
         if clash:
@@ -185,7 +201,7 @@ class ResidualFactorOverlay:
         joint = pd.DataFrame(0.0, index=[*factor_cov.index, *names], columns=[*factor_cov.columns, *names])
         joint.loc[factor_cov.index, factor_cov.columns] = factor_cov.to_numpy()
         joint.loc[names, names] = np.eye(len(names))
-        left = own * (1.0 - (loadings ** 2).sum(axis=1))
+        left = own - ordinary * (loadings ** 2).sum(axis=1)
         return pd.concat([exposures, extra], axis=1), joint, left.rename("specific_variance")
 
     def score_volatility(self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise") -> pd.DataFrame:

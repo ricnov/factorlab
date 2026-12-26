@@ -120,6 +120,50 @@ def test_assets_outside_the_universe_do_not_make_factors(market):
     assert np.median(ratio) == pytest.approx(1.0, abs=0.05) and np.all(np.abs(ratio - 1.0) < 0.2)
 
 
+@pytest.mark.parametrize("clip", [10.0, None])
+def test_a_fund_outside_the_universe_gets_the_risk_of_what_it_holds(market, clip):
+    returns, true = market
+    full = returns.iloc[:, 10:]
+    rng = np.random.default_rng(3)
+    cap = np.exp(rng.normal(0.0, 1.0, full.shape[1]))
+    holdings = pd.DataFrame({"all": np.ones(full.shape[1]), "cap": cap, "part": np.arange(full.shape[1]) < 30}, index=full.columns).astype(float)
+    holdings /= holdings.sum()
+    both = pd.concat([full, full @ holdings], axis=1)
+    universe = pd.DataFrame(True, full.index, full.columns)
+    model = StatisticalRiskModel(n_factors=6, n_first=3, clip=clip).fit(both, universe)
+    cov = model.covariance(full.index[-1])
+    for name, w in holdings.items():
+        inside = cov.loc[full.columns, full.columns] @ w
+        assert np.sqrt(cov.loc[name, name] / (w @ true.loc[full.columns, full.columns] @ w)) == pytest.approx(1.0, abs=0.12)
+        assert cov.loc[name, full.columns] @ w / (w @ inside) == pytest.approx(1.0, abs=0.15)          # moves with its shares
+
+
+def test_a_missing_date_and_too_few_moving_assets_are_refused(market, model):
+    returns, _ = market
+    for missing in (None, pd.NaT, np.nan):
+        with pytest.raises(ValueError, match="missing"):
+            model.covariance(missing)
+    still = returns.iloc[:, 10:50].copy()
+    still.iloc[:, :25] = 0.0                                                   # listed later, filled with zeros
+    dead = StatisticalRiskModel().fit(still)
+    with pytest.raises(ValueError, match="No date has 30 assets"):
+        dead.first_date()
+    with pytest.raises(ValueError, match="No forecast on"):
+        dead.covariance(still.index[-1])
+    with pytest.raises(ValueError, match="in common"):
+        StatisticalRiskModel().fit(returns, pd.DataFrame(True, returns.index.tz_localize("UTC"), returns.columns))
+
+
+def test_the_first_date_of_an_average_is_one_of_its_dates(market, model):
+    returns, _ = market
+    first = model.first_date()
+    gap = StatisticalRiskModel(n_factors=6, n_first=3, fast_half_life=252, lookback=200, min_obs=100).fit(returns.drop(index=first))
+    both = AveragedRiskModel([model, gap])
+    assert gap.first_date() < first and first not in both.dates_
+    assert both.first_date() == returns.index[returns.index.get_loc(first) + 1]
+    assert both.covariance(both.first_date(), on_missing="drop").notna().all().all()
+
+
 def test_the_first_half_life_moves_only_the_split_of_specific_risk(market):
     returns, _ = market
     wild = returns.iloc[:, 10:].copy()

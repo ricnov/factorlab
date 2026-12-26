@@ -480,7 +480,8 @@ def account_inputs(
                 parts[t] = {str(m.sectors.get(t, "") or "other"): 1.0}
         listed.update(px.index)
         behind = m.factors(day) if m.factors is not None and len(data.markets) > 1 else None
-        if behind is not None and not set(names) <= set(behind.exposures.index.astype(str)):
+        models = [behind] if isinstance(behind, MarketFactors) else list(behind or [])
+        if any(not set(names) <= set(f.exposures.index.astype(str)) for f in models):
             behind = None                                      # shares without exposures: join through the indices
         sleeves.append(
             Sleeve(m.key, ccy, float(data.mix.get(m.key, 0.0)), cov, bench, sleeve_funds, bases, behind)

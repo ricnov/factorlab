@@ -99,6 +99,22 @@ def test_a_score_is_worth_what_it_is_worth_with_the_model_alone(world):
     assert penalty["model"] == pytest.approx(1.0, rel=1e-6) and penalty["overlay"] == pytest.approx(1.0, rel=1e-6)
 
 
+def test_an_event_of_one_company_is_not_shared_with_its_peers():
+    panel, _ = simulate_factor_panel(n_assets=100, n_dates=700, n_industries=2, n_styles=2, seed=5, n_subindustries=4, subindustry_vol=0.012,
+                                     specific_vol=0.015, group_skew=0.0, event_every=63, event_multiple=16.0)
+    model = FactorRiskModel(style_factors=["style0", "style1"], industry_col="industry", weight_col="mkt_cap", eigen_simulations=5,
+                            market_vol=None, event_col="bars_to_event").fit(panel)
+    overlay, table = ResidualFactorOverlay(model, n_factors=8), model.event_multipliers()
+    day = table.iloc[-60:].max(axis=1).idxmax()                                               # a company reports on the next bar
+    multiple = table.loc[day]
+    b, _, left = overlay.factor_structure(day)
+    own, q = model.specific_variance(day), overlay.residual_loadings(day)
+    assert multiple.max() > 4.0 and (multiple < 1.05).sum() > 50 and (left > 0.0).all()
+    extra = b[q.columns]
+    assert np.allclose((extra**2).sum(axis=1) + left, own)                                    # the stock's own risk is the model's
+    assert np.allclose(extra, q.mul(np.sqrt(own / multiple.clip(lower=1.0)), axis=0))         # what it shares is that of an ordinary day
+
+
 def test_the_first_date_and_the_loadings_can_be_used_safely(world):
     _, _, model = world
     overlay = ResidualFactorOverlay(model, n_factors=8)
