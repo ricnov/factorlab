@@ -205,6 +205,7 @@ class _Problem:
         deferral: float,
         pockets: Optional[Mapping[str, float]] = None,
         exchange_price: float = 1.0,
+        hurdle: float = 1.0,
     ) -> None:
         self.names = [str(t) for t in tab.index]
         self.p = tab["price"].to_numpy(dtype=float)
@@ -255,6 +256,9 @@ class _Problem:
             if self.multi:
                 self.exit[3, i] = float(row["half_spread"])
             self.buy[3, i] += float(row["purchase_tax"])
+        # What today's orders weigh in the utility; ``buy`` and ``sell`` stay what leaves the account
+        self.hurdle = float(hurdle)
+        self.buy_u, self.sell_u = self.buy * self.hurdle, self.sell * self.hurdle
         self.buy_rest = self.spread + tab["purchase_tax"].to_numpy(dtype=float)
         self.can_buy = tab["can_buy"].to_numpy(dtype=bool)
         w0 = n0 * self.p / self.C
@@ -283,7 +287,7 @@ class _Problem:
         tax = np.where(d < 0.0, -d * self.gain_tax[i], 0.0)
         now = buy + sell + tax
         later = np.where(self.is_fund[i], 0.0, self._fee(self.exit, i, n * self.p[i]))
-        return buy + sell + self.deferral * tax + later, now
+        return self.hurdle * (buy + sell) + self.deferral * tax + later, now
 
     def cash(self, n: np.ndarray) -> float:
         i = np.arange(len(n))
@@ -325,7 +329,7 @@ class _Problem:
         if not self.multi:
             return self.utility(n)
         _, paid, charged = self.exchange(n)
-        return self.utility(n) + (charged - paid) / self.C
+        return self.utility(n) + self.hurdle * (charged - paid) / self.C
 
     def feasible(self, n: np.ndarray, tol: float = 1e-6) -> bool:
         # A portfolio short of the reserve is allowed when it already is today's
@@ -360,7 +364,7 @@ class _Problem:
             # One order against cash
             slope = self.m - self.lam * r
             targets = []
-            for table, sign in ((self.buy, 1.0), (self.sell, -1.0)):
+            for table, sign in ((self.buy_u, 1.0), (self.sell_u, -1.0)):
                 prop = sign * (table[3] + table[0]) + np.where(self.is_fund, 0.0, self.exit[3] + self.exit[0])
                 x = (slope - prop) / np.maximum(self.lam * diag, 1e-12)
                 t = n + x * self.C / self.p
@@ -405,17 +409,18 @@ class _Problem:
         if not len(held) or not (room > 0.0).any():
             return None
         later = np.where(self.is_fund, 0.0, self.exit[3] + self.exit[0])
-        prop_i = np.where(n < self.n0, -(self.sell[3] + self.sell[0]), self.buy[3] + self.buy[0]) + later
-        prop_j = np.where(n > self.n0, -(self.buy[3] + self.buy[0]), self.sell[3] + self.sell[0])[held] - later[held]
+        buy, sell = self.buy_u, self.sell_u
+        prop_i = np.where(n < self.n0, -(sell[3] + sell[0]), buy[3] + buy[0]) + later
+        prop_j = np.where(n > self.n0, -(buy[3] + buy[0]), sell[3] + sell[0])[held] - later[held]
         diff = (slope - prop_i)[None, :] - (slope[held] + prop_j)[:, None]
         curv = np.maximum(self.lam * (diag[None, :] + diag[held][:, None] - 2.0 * self.S[held]), 1e-12)
         limit = np.minimum(w[held][:, None], room[None, :])
         x = np.clip(diff / curv, 0.0, limit)
-        fixed = np.where(n == self.n0, self.buy[1], 0.0) + np.where((n <= 0) & ~self.is_fund, self.sell[1], 0.0)
-        saved = self.buy[1] + 2.0 * self.sell[1]
+        fixed = np.where(n == self.n0, buy[1], 0.0) + np.where((n <= 0) & ~self.is_fund, self.sell[1], 0.0)
+        saved = buy[1] + 2.0 * sell[1]
         # A minimum commission covers part of the proportional one, so the bound leaves that part out
-        slack = self.buy[0] * w * self.C + self.sell[0] * w * self.C
-        bound = diff * x - 0.5 * curv * x * x + ((saved + slack)[held][:, None] + np.where(n < self.n0, self.sell[1], 0.0)[None, :] - fixed[None, :]) / self.C
+        slack = buy[0] * w * self.C + sell[0] * w * self.C
+        bound = diff * x - 0.5 * curv * x * x + ((saved + slack)[held][:, None] + np.where(n < self.n0, sell[1], 0.0)[None, :] - fixed[None, :]) / self.C
         bound[np.arange(len(held)), held] = -np.inf
         bound = np.where(limit > 0.0, bound, -np.inf)
         flat = bound.ravel()
@@ -485,6 +490,7 @@ def optimize_account(
     deferral_years: float = 5.0,
     polish: bool = True,
     pockets: Optional[Mapping[str, float]] = None,
+    hurdle: float = 1.0,
 ) -> AccountPlan:
     """
     Whole-share orders that serve the account best over the next ``holding_days`` trading days.
@@ -529,6 +535,11 @@ def optimize_account(
     pockets : mapping, optional
         The part of ``cash`` that is held in foreign currency (currency -> value in the account's currency). Only with
         ``fees.multicurrency``.
+    hurdle : float
+        Number of times today's order costs count in the decision. At 1 an order is placed when it pays for itself
+        over the holding period. An account that is looked at every day can also wait: the forecasts change, and an
+        order placed at the first small gain is often followed by the next one before it has earned its fees. A
+        value above 1 asks for the gain that makes acting now better than waiting.
     """
     tab = _asset_table(assets)
     tab.index = tab.index.astype(str)
@@ -555,7 +566,7 @@ def optimize_account(
         raise ValueError(f"cash must be finite and >= 0, got {cash!r}.")
     for name, value, low in (
         ("holding_days", holding_days, 1.0), ("risk_aversion", risk_aversion, 1e-6), ("cash_reserve", cash_reserve, 0.0),
-        ("max_stock_weight", max_stock_weight, 0.0), ("equity_premium", equity_premium, 0.0),
+        ("max_stock_weight", max_stock_weight, 0.0), ("equity_premium", equity_premium, 0.0), ("hurdle", hurdle, 1.0),
     ):
         if not math.isfinite(float(value)) or float(value) < low:
             raise ValueError(f"{name} must be finite and >= {low}, got {value!r}.")
@@ -586,7 +597,7 @@ def optimize_account(
         risk=risk, cash=float(cash), n0=n0, fees=fees, spot=spot, capital=capital, reserve=float(cash_reserve),
         years=years, risk_aversion=float(risk_aversion), cash_shortfall=float(equity_premium) * years,
         max_stock_weight=float(max_stock_weight), max_stocks=max_stocks, gains_rate=float(gains_rate),
-        deferral=1.0 - (1.0 + growth) ** (-float(deferral_years)), pockets=pockets,
+        deferral=1.0 - (1.0 + growth) ** (-float(deferral_years)), pockets=pockets, hurdle=float(hurdle),
     )
     prices_of_exchange = (1.0, 0.5, 0.0, -1.0) if fees.multicurrency else (1.0,)
 

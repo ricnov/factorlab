@@ -140,7 +140,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import warnings
 
 import matplotlib
@@ -150,6 +150,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
+from threadpoolctl import threadpool_limits
 
 from factorlab.backtesting import BacktestEngine
 from factorlab.core.base_transform import BaseTransform
@@ -3117,21 +3118,23 @@ def combine_multi_horizon_alphas(
         l2_regularization=5.0,
         random_state=42,
     )
-    wf_gbdt_21d = walk_forward_combination(
-        raw_factors,
-        train_ret,
-        horizon=21,
-        estimator=gbdt_est,
-        universe=in_univ,
-        min_train=min_train,
-        refit_every=42,
-        train_step=5,
-        embargo=1,
-        lag=1,
-        min_features=min_fac_all,
-        allow_closed_bars=closed_bars,
-        name="wf_gbdt_21d",
-    )
+    # One thread: the fits are small, and on a busy computer waiting threads made them over a hundred times slower
+    with threadpool_limits(limits=1, user_api="openmp"):
+        wf_gbdt_21d = walk_forward_combination(
+            raw_factors,
+            train_ret,
+            horizon=21,
+            estimator=gbdt_est,
+            universe=in_univ,
+            min_train=min_train,
+            refit_every=42,
+            train_step=5,
+            embargo=1,
+            lag=1,
+            min_features=min_fac_all,
+            allow_closed_bars=closed_bars,
+            name="wf_gbdt_21d",
+        )
 
     # 4. Kelly-Malamud-Pedersen (2023) Principal Portfolios Cross-Predictability (singular-value shrunk)
     n_assets = int(full_idx.get_level_values(1).nunique())
@@ -4520,12 +4523,14 @@ def construct_optimal_portfolios(
             and abs(float(sh_curr_map.loc[t])) <= 1e-9
             and abs(float(w_curr_map.loc[t])) <= 1e-8
         ]
-        # As many names as it takes to invest the account under the cap per name, with some room (as the guard below)
-        min_pool_needed = max((int(max_names) + 2) if max_names else 8, 8, int(np.ceil(1.30 / max(float(mandate_kwargs["max_weight"]), 1e-6))))
-        if cand_unaff and (n_assets - len(cand_unaff)) >= min_pool_needed:
+        min_pool_needed = max((int(max_names) + 2) if max_names else 8, 8)
+        n_left = n_assets - len(cand_unaff)
+        if cand_unaff and n_left >= min_pool_needed:
             unaffordable_whole_share = sorted(cand_unaff)
             for t in unaffordable_whole_share:
                 base_asset_bounds[t] = (0.0, 0.0)
+            # The names that are left must be able to take the whole account, with some room
+            mandate_kwargs["max_weight"] = max(float(mandate_kwargs["max_weight"]), min(0.20, 1.30 / float(n_left)))
 
     # Long-only guard: open no new position in a stock the forecasts mark down, as long as the stocks left have
     # ample room across names, sectors and countries. Which stocks count as marked down is ``long_only_guard``:
@@ -5031,8 +5036,12 @@ def build_holdings_and_order_blotter(
         fresh = w_target.index[(w_target > 1e-6) & (sh_curr <= 0.0)].difference(list(frozen_holdings))
         total_w = float(w_target.sum())
         while len(fresh) > 1:
-            smallest = w_sized.reindex(fresh).idxmin()
-            if float(w_sized.loc[smallest]) * float(capital) >= min_trade_val:
+            order_value = w_sized.reindex(fresh) * float(capital)
+            if not fractional:                                 # 9.4 shares of 32 are an order of 288, not of 300
+                px_fresh = prices.reindex(fresh)
+                order_value = (np.round(order_value / px_fresh) * px_fresh).fillna(order_value)
+            smallest = order_value.idxmin()
+            if float(order_value.loc[smallest]) >= min_trade_val:
                 break
             w_sized.loc[smallest] = 0.0
             below_minimum.append(str(smallest))
@@ -5136,10 +5145,63 @@ def build_holdings_and_order_blotter(
     #     positive-alpha targets within per-name concentration bounds.
     # Names frozen by the no-trade band are never resized here.
     alpha_s = forecast_table["alpha_composite"].reindex(tickers).fillna(0.0).astype(float)
-    if is_cash_long_book:
-        exp_act_s = forecast_table["exp_active_21d_pct"].reindex(tickers).fillna(0.0).astype(float)
-        active_set = set(active_tickers) - frozen_set
+    exp_act_s = forecast_table["exp_active_21d_pct"].reindex(tickers).fillna(0.0).astype(float)
+    active_set = set(active_tickers) - frozen_set
 
+    def _deploy_idle_cash(shares: pd.Series, skip: Set[str]) -> None:
+        """Step B: buy the whole shares that rounding left out, when more than 4% of the target is still in cash."""
+        target_invest_budget = float(w_target.sum()) * float(capital)
+        if fractional or float((shares * prices).fillna(0.0).sum()) >= 0.96 * target_invest_budget:
+            return
+        for _ in range(max(len(active_tickers) * 4, 50)):
+            rem_cash = float(capital) - _total_cash_used(shares)
+            if rem_cash <= 1e-6:
+                break
+            tier1_cands: List[Tuple[float, str]] = []
+            tier2_cands: List[Tuple[float, str]] = []
+            for t in active_tickers:
+                if t not in active_set or t in skip or float(w_sized.loc[t]) <= 1e-4:
+                    continue
+                px_t = float(prices.loc[t])
+                if not np.isfinite(px_t) or px_t <= 0.0:
+                    continue
+                # Incremental cash required to hold 1 more share of t
+                going_from_sell_to_less_sell = float(shares.loc[t]) < float(sh_curr.loc[t])
+                inc_cash = px_t * (1.0 - float(sell_unit_rate.loc[t])) if going_from_sell_to_less_sell else px_t * (1.0 + float(buy_unit_rate.loc[t]))
+                if inc_cash > rem_cash + 1e-9:
+                    continue
+                new_sh_t = float(shares.loc[t]) + 1.0
+                # Ensure resulting trade (if non-zero) clears min_trade_val so dust suppression will not revert it
+                new_delta_notional = abs(new_sh_t - float(sh_curr.loc[t])) * px_t
+                if new_delta_notional > 0.0 and new_delta_notional < min_trade_val:
+                    continue
+                if ntb_val > 0.0 and new_delta_notional > 0.0 and new_delta_notional < ntb_val * float(capital):
+                    continue
+                post_w = (new_sh_t * px_t) / float(capital)
+                w_cap_t = max(
+                    float(w_sized.loc[t]),
+                    float(w_target.loc[t]) * 2.5,
+                    min(0.20, float(w_target.loc[t]) + 0.08),
+                    0.16 if (float(exp_act_s.loc[t]) > 0.0 and float(alpha_s.loc[t]) > 0.0) else 0.0,
+                )
+                if post_w > w_cap_t + 1e-9:
+                    continue
+                shortfall = float(exact_target_val.loc[t]) - float(shares.loc[t]) * px_t
+                if shortfall > 0.0:
+                    score1 = shortfall + 0.15 * float(alpha_s.loc[t]) * px_t
+                    tier1_cands.append((score1, t))
+                elif float(exp_act_s.loc[t]) > 0.0 or float(alpha_s.loc[t]) > 0.0:
+                    score2 = float(exp_act_s.loc[t]) + 0.25 * float(alpha_s.loc[t]) - 5.0 * max(post_w - float(w_target.loc[t]), 0.0)
+                    tier2_cands.append((score2, t))
+            # One more share of a position below its target is part of an order that is sent anyway; going above a
+            # target takes at least the cash of an order of its own
+            chosen_pool = tier1_cands if tier1_cands else (tier2_cands if rem_cash >= min_trade_val else [])
+            if not chosen_pool:
+                break
+            _, best_add = max(chosen_pool, key=lambda item: item[0])
+            shares.loc[best_add] += 1.0
+
+    if is_cash_long_book:
         if fractional:
             # Fractional shares: scale every buy down pro rata until notional + costs fit the cash budget
             for _ in range(8):
@@ -5183,54 +5245,7 @@ def build_holdings_and_order_blotter(
             else:
                 raw_target_shares.loc[best_trim] -= 1.0
 
-        # Step B: If whole-share granularity stranded >4% of target capital in cash, deploy into top affordable lots
-        target_invest_budget = float(w_target.sum()) * float(capital)
-        if not fractional and float((raw_target_shares * prices).fillna(0.0).sum()) < 0.96 * target_invest_budget:
-            for _ in range(max(len(active_tickers) * 4, 50)):
-                rem_cash = float(capital) - _total_cash_used(raw_target_shares)
-                if rem_cash < max(min_trade_val, 1e-6):
-                    break
-                tier1_cands: List[Tuple[float, str]] = []
-                tier2_cands: List[Tuple[float, str]] = []
-                for t in active_tickers:
-                    if t not in active_set or float(w_sized.loc[t]) <= 1e-4:
-                        continue
-                    px_t = float(prices.loc[t])
-                    if not np.isfinite(px_t) or px_t <= 0.0:
-                        continue
-                    # Incremental cash required to hold 1 more share of t
-                    going_from_sell_to_less_sell = float(raw_target_shares.loc[t]) < float(sh_curr.loc[t])
-                    inc_cash = px_t * (1.0 - float(sell_unit_rate.loc[t])) if going_from_sell_to_less_sell else px_t * (1.0 + float(buy_unit_rate.loc[t]))
-                    if inc_cash > rem_cash + 1e-9:
-                        continue
-                    new_sh_t = float(raw_target_shares.loc[t]) + 1.0
-                    # Ensure resulting trade (if non-zero) clears min_trade_val so dust suppression will not revert it
-                    new_delta_notional = abs(new_sh_t - float(sh_curr.loc[t])) * px_t
-                    if new_delta_notional > 0.0 and new_delta_notional < min_trade_val:
-                        continue
-                    if ntb_val > 0.0 and new_delta_notional > 0.0 and new_delta_notional < ntb_val * float(capital):
-                        continue
-                    post_w = (new_sh_t * px_t) / float(capital)
-                    w_cap_t = max(
-                        float(w_sized.loc[t]),
-                        float(w_target.loc[t]) * 2.5,
-                        min(0.20, float(w_target.loc[t]) + 0.08),
-                        0.16 if (float(exp_act_s.loc[t]) > 0.0 and float(alpha_s.loc[t]) > 0.0) else 0.0,
-                    )
-                    if post_w > w_cap_t + 1e-9:
-                        continue
-                    shortfall = float(exact_target_val.loc[t]) - float(raw_target_shares.loc[t]) * px_t
-                    if shortfall > 0.0:
-                        score1 = shortfall + 0.15 * float(alpha_s.loc[t]) * px_t
-                        tier1_cands.append((score1, t))
-                    elif float(exp_act_s.loc[t]) > 0.0 or float(alpha_s.loc[t]) > 0.0:
-                        score2 = float(exp_act_s.loc[t]) + 0.25 * float(alpha_s.loc[t]) - 5.0 * max(post_w - float(w_target.loc[t]), 0.0)
-                        tier2_cands.append((score2, t))
-                chosen_pool = tier1_cands if tier1_cands else tier2_cands
-                if not chosen_pool:
-                    break
-                _, best_add = max(chosen_pool, key=lambda item: item[0])
-                raw_target_shares.loc[best_add] += 1.0
+        _deploy_idle_cash(raw_target_shares, set())
 
     # Suppress tiny dust trades below min_trade_val unless closing an existing position completely
     proposed_delta = raw_target_shares - sh_curr
@@ -5238,6 +5253,11 @@ def build_holdings_and_order_blotter(
     closing_all = (raw_target_shares == 0.0) & (sh_curr != 0.0)
     keep_trade = (proposed_notional >= min_trade_val) | closing_all
     target_shares = pd.Series(np.where(keep_trade, raw_target_shares, sh_curr), index=tickers, dtype=float)
+    if is_cash_long_book and not fractional:
+        # The money of an order cancelled for its size goes to the orders that are sent
+        cancelled = {str(t) for t in target_shares.index[~keep_trade & (proposed_delta > 0.0)]}
+        if cancelled:
+            _deploy_idle_cash(target_shares, cancelled)
 
     # Post-dust cash-budget guard: if dust suppression cancelled small funding sells while keeping a buy,
     # trim unfrozen buys (dropping any buy whose remaining notional falls below min_trade_val) so cash_after >= 0.
@@ -9155,7 +9175,7 @@ def run_private_account(
     markets: Sequence[str] = ("us", "eurozone"),
     us_universe: str = "us_large",
     us_share: float = 0.70,
-    capital: float = 20_000.0,
+    capital: Optional[float] = None,
     holdings_path: Optional[str] = None,
     holding_days: float = 126.0,
     risk_aversion: float = 3.0,
@@ -9193,8 +9213,11 @@ def run_private_account(
     ``multicurrency=True`` is for an account that keeps dollars: a sale of a US share pays for the next one, and the
     ``CASH.USD`` row of the holdings file is used before euros are changed.
 
+    The account is what ``holdings_path`` says. Without a file it is a new one that starts with ``capital`` in cash.
+
     ``simulate=True`` also runs the same rules over the past; the result is kept in ``account_simulation.json`` and
-    shown on later days too. ``paper=True`` keeps a hypothetical account in ``paper_account.json``.
+    shown on later days too. ``paper=True`` keeps a hypothetical account in ``paper_account.json``; it starts with
+    ``capital``, or with what the account is worth on its first day.
     """
     fees = fineco_fees(fineco_plan, free_etfs)
     if multicurrency:
@@ -9204,11 +9227,25 @@ def run_private_account(
     if not 0.0 <= float(us_share) <= 1.0:
         raise ValueError(f"us_share must be in [0, 1], got {us_share!r}.")
     holdings = read_holdings(holdings_path) if holdings_path else Holdings(pd.Series(dtype=float), pd.Series(dtype=float))
+    if holdings.empty and not holdings.cash and capital is None:
+        raise ValueError("Say what the account holds: --holdings with a file (its CASH row is the money not invested), or --capital for a new account.")
     out_dir = Path(report_dir or ACCOUNT_REPORT_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
     simulated = yf_module is not None
     mix = {"us": float(us_share), "eurozone": 1.0 - float(us_share)}
     mix = {m: mix[m] if len(markets) > 1 else 1.0 for m in markets}
+    rules = {
+        "risk_aversion": float(risk_aversion), "max_stock_weight": float(max_stock_weight), "max_stocks": max_stocks,
+        "min_stock_share": float(stock_share), "cash_buffer": float(cash_buffer),
+    }
+    settings = {
+        "fees": fees.key, "holding_days": float(holding_days), "us_share": float(us_share), "markets": list(markets), "fund_menu": fund_menu,
+        "us_universe": us_universe, "multicurrency": bool(multicurrency), **rules,
+    }
+    ledger: Optional[PaperAccount] = None
+    paper_path = out_dir / PAPER_ACCOUNT_NAME
+    if paper:                                                     # refused here, not after minutes of work, when the rules have changed
+        ledger = PaperAccount.load(paper_path, capital, {**settings, "simulated": simulated})
 
     data_by_market: List[MarketData] = []
     skill: List[pd.DataFrame] = []
@@ -9271,10 +9308,6 @@ def run_private_account(
     last_run = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else None
     if last_run and (bool(last_run.get("simulated")) != simulated or pd.Timestamp(last_run["as_of"]) > latest):
         last_run = None
-    rules = {
-        "risk_aversion": float(risk_aversion), "max_stock_weight": float(max_stock_weight), "max_stocks": max_stocks,
-        "min_stock_share": float(stock_share), "cash_buffer": float(cash_buffer),
-    }
     day = plan_day(
         data,
         fees,
@@ -9298,10 +9331,6 @@ def run_private_account(
             day.warnings.append(f"{t} reports earnings on {when.date()}: expect a much larger move than usual on that day.")
 
     # The same rules in the past, on demand, and the last such run on every other day
-    settings = {
-        "fees": fees.key, "holding_days": float(holding_days), "us_share": float(us_share), "markets": list(markets), "fund_menu": fund_menu,
-        "us_universe": us_universe, "multicurrency": bool(multicurrency), **rules,
-    }
     sim_path = out_dir / ACCOUNT_SIMULATION_NAME
     simulation: Optional[Dict[str, Any]] = None
     if simulate:
@@ -9322,15 +9351,14 @@ def run_private_account(
         figures.append((_account_figure(curve, "The same rules in the past"), "The account against the same money in the core funds only, after all fees and taxes."))
 
     paper_block: Optional[Dict[str, Any]] = None
-    ledger: Optional[PaperAccount] = None
-    if paper:
-        paper_path = out_dir / PAPER_ACCOUNT_NAME
-        ledger = PaperAccount.load(paper_path, capital, {**settings, "capital": float(capital), "simulated": simulated})
+    if ledger is not None:
+        if ledger.last is None and capital is None:
+            ledger = PaperAccount(float(day.plan.summary["account_value"]), ledger.settings)
         ledger.advance(data, fees, latest, holding_days, fund_menu, **rules)
         write_text_atomic(paper_path, to_json(ledger.to_dict()))
         card = ledger.scorecard()
         text = (
-            f"Started on {card['start']} with {capital:,.0f} euro: now {card['value']:,.2f}, against {card['reference']:,.2f} in the core funds "
+            f"Started on {card['start']} with {ledger.capital:,.0f} euro: now {card['value']:,.2f}, against {card['reference']:,.2f} in the core funds "
             f"only, after {card['orders']} orders that cost {card['costs']:,.2f}."
         )
         if np.isfinite(card.get("t_stat", np.nan)):
@@ -9430,9 +9458,18 @@ def simulate_private_account(
     end = account.history.index[-1]
     text = (
         f"From {begin.date()} to {end.date()}, {capital:,.0f} euro at the start, one review of the orders every {step} trading days, all fees and "
-        f"taxes paid. The account earned {gap['active_return_ann'] * 100:+.1f}% a year against the core funds alone (tracking error "
-        f"{gap['tracking_error'] * 100:.1f}%, t statistic {gap['t_stat']:+.1f}). A t statistic below 2 in absolute value cannot tell skill from luck."
+        "taxes paid. "
     )
+    if float(gap["tracking_error"]) < 5e-4 or not np.isfinite(float(gap["t_stat"])):
+        text += (
+            "The account earned the same as the core funds alone, because it held nothing else: in these years no forecast was strong enough to "
+            "pay for the orders of a single share."
+        )
+    else:
+        text += (
+            f"The account earned {gap['active_return_ann'] * 100:+.1f}% a year against the core funds alone (tracking error "
+            f"{gap['tracking_error'] * 100:.1f}%, t statistic {gap['t_stat']:+.1f}). A t statistic below 2 in absolute value cannot tell skill from luck."
+        )
     return {
         "settings": dict(settings), "computed_for": end, "text": text, "comparison": gap, "account": a, "reference": r,
         "table": pd.DataFrame(rows, index=["Account", "Core funds only"]).T, "curve": curve.reset_index(drop=True),
@@ -9473,7 +9510,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="garleanu_pedersen",
         help="Primary optimizer driving the order blotter (both optimizers are solved and compared).",
     )
-    p.add_argument("--capital", type=float, default=100_000.0, help="Portfolio capital in the market's currency ($ or €).")
+    p.add_argument("--capital", type=float, default=None, help="Portfolio capital in the market's currency ($ or €; default 100000). With --account: the euros of a new account, not needed with --holdings.")
     p.add_argument(
         "--holdings",
         default=None,
@@ -9743,7 +9780,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         as_of=args.as_of,
         portfolio_mode=args.portfolio_mode,
         primary_optimizer=args.optimizer,
-        capital=args.capital,
+        capital=100_000.0 if args.capital is None else args.capital,
         holdings_path=args.holdings,
         fundamentals=args.fundamentals,
         yf_module=yf_mod,

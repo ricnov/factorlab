@@ -397,9 +397,11 @@ def walk_forward_combination(
             if not active_cols.any():
                 continue
             model = clone(estimator).fit(x[:, active_cols], y)
-            for s in range(t, stop):
-                if scored[s].any():
-                    scores[s, scored[s]] = model.predict(cube[s][scored[s]][:, active_cols].astype(float))
+            rows = scored[t:stop]
+            if rows.any():                                          # one call for all days: a call has a fixed cost
+                block = np.full(rows.shape, np.nan)
+                block[rows] = model.predict(cube[t:stop][rows][:, active_cols].astype(float))
+                scores[t:stop] = block
     out = grid.long(scores, name)
     if return_weights:
         table = pd.DataFrame.from_dict(weights, orient="index", columns=list(factors.columns)) if weights else \

@@ -110,16 +110,17 @@ def nasdaq100_universe(
     alias = {str(k): str(v) for k, v in dict(aliases or {}).items()}
     current: List[str] = [alias.get(str(m), str(m)) for m in members]
     pinned, now = _ts(members_as_of), _ts(as_of)
-    log = changes.dropna(subset=["date"]).sort_values("date", kind="mergesort")
+    log = changes.dropna(subset=["date"]).sort_values("date", kind="mergesort").reset_index(drop=True)
     later = log[(log["date"] > pinned) & (log["date"] <= now)]
     missed: List[str] = []
-    for _, row in later.iterrows():
+    for i, row in later.iterrows():
         gone, new = (None if pd.isna(row[c]) else alias.get(str(row[c]), str(row[c])) for c in ("removed", "added"))
         if gone is not None:
             if gone in current:
                 current.remove(gone)
             elif gone != new:
                 missed.append(f"{row['date'].date()}: '{gone}' was removed but is not in the pinned list; skipped.")
+                log.loc[i, "removed"] = None
         if new is not None and new not in current:
             current.append(new)
     if now < pinned:

@@ -15,7 +15,7 @@ from factorlab.portfolio.account.broker import BrokerFees
 from factorlab.portfolio.account.holdings import Holdings, split_suspects
 from factorlab.portfolio.account.inputs import AccountData, AccountInputs, account_inputs
 from factorlab.portfolio.account.optimizer import AccountPlan, optimize_account
-from factorlab.portfolio.account.report import idea_table, order_sheet
+from factorlab.portfolio.account.report import MARKET_NAMES, idea_table, order_sheet
 from factorlab.portfolio.account.sessions import last_completed_session, sessions_between
 from factorlab.portfolio.account.simulation import AccountBook, AccountPrices
 
@@ -64,23 +64,24 @@ def check_data(
     if simulated:
         blocking.append("the prices are simulated, not real.")
     for m in data.markets:
+        name = MARKET_NAMES.get(m.key, m.key)
         latest = pd.Timestamp(m.close.dropna(how="all").index[-1])
         if not simulated:
             due = last_completed_session(m.key, now)
             age = sessions_between(m.key, latest, due)
             if age > int(max_age):
-                blocking.append(f"the latest prices of the {m.key} market are of {latest.date()}, {age} trading days behind {due.date()}.")
+                blocking.append(f"the latest {name} prices are of {latest.date()}, {age} trading days behind {due.date()}.")
             elif age > 0:
-                warnings.append(f"The latest prices of the {m.key} market are of {latest.date()}; those of {due.date()} were not available yet.")
+                warnings.append(f"The latest {name} prices are of {latest.date()}; those of {due.date()} were not available yet.")
         member = m.member.loc[:latest].iloc[-1].reindex(m.close.columns).fillna(False).astype(bool)
         recent = m.close.loc[:latest].iloc[-4:]
         n = int(member.sum())
         fresh = int(m.close.loc[latest][member].notna().sum())
         known = int(recent.loc[:, member].notna().any().sum())
         if n == 0 or known < float(min_coverage) * n:
-            blocking.append(f"only {known} of {n} shares of the {m.key} market have a recent price; the download is incomplete.")
+            blocking.append(f"only {known} of {n} {name} shares have a recent price; the download is incomplete.")
         else:
-            good.append(f"{m.key}: {fresh} of {n} shares priced on {latest.date()}" + (f", {known - fresh} more in the three days before." if known > fresh else "."))
+            good.append(f"{fresh} of {n} {name} shares priced on {latest.date()}" + (f", {known - fresh} more in the three days before." if known > fresh else "."))
         core = data.core[m.key]
         s = data.fund_close[core].dropna()
         last = pd.Timestamp(s.index[-1]) if len(s) else None
@@ -262,6 +263,7 @@ class PaperAccount:
     VERSION = 1
 
     def __init__(self, capital: float, settings: Mapping[str, Any]):
+        self.capital = float(capital)
         self.account = AccountBook(float(capital))
         self.reference = AccountBook(float(capital))
         self.settings = dict(settings)
@@ -270,21 +272,27 @@ class PaperAccount:
         self.prices: Dict[str, float] = {}
 
     @classmethod
-    def load(cls, path: Union[str, Path], capital: float, settings: Mapping[str, Any]) -> "PaperAccount":
-        """Read the ledger at ``path``, or open a new one. A ledger kept under other settings is an error."""
+    def load(cls, path: Union[str, Path], capital: Optional[float], settings: Mapping[str, Any]) -> "PaperAccount":
+        """
+        Read the ledger at ``path``, or open a new one. A ledger kept under other settings is an error.
+
+        ``capital`` is the money it starts with; ``None`` takes a ledger with any start, and opens a new one with nothing.
+        """
         source = Path(path)
         if not source.exists():
-            return cls(capital, settings)
+            return cls(0.0 if capital is None else capital, settings)
         raw = json.loads(source.read_text(encoding="utf-8"))
         if raw.get("version") != cls.VERSION:
             raise ValueError(f"{source} was written by another version of the paper account.")
-        if raw["settings"] != json.loads(json.dumps(dict(settings))):
-            changed = sorted(k for k in {*raw["settings"], *settings} if raw["settings"].get(k) != json.loads(json.dumps(settings.get(k))))
+        changed = sorted(k for k in {*raw["settings"], *settings} if raw["settings"].get(k) != json.loads(json.dumps(settings.get(k))))
+        if capital is not None and abs(float(raw["capital"]) - float(capital)) > 0.005:
+            changed.append("capital")
+        if changed:
             raise ValueError(
                 f"The paper account in {source} was kept with other settings ({', '.join(changed)}). Run with the old ones, or move the "
                 "file away to start again: a record with changing rules proves nothing."
             )
-        out = cls(capital, settings)
+        out = cls(float(raw["capital"]), settings)
         out.account = AccountBook.from_dict(raw["account"])
         out.reference = AccountBook.from_dict(raw["reference"])
         out.history, out.last, out.prices = list(raw["history"]), raw["last"], dict(raw["prices"])
@@ -292,7 +300,7 @@ class PaperAccount:
 
     def to_dict(self) -> Dict[str, Any]:
         return {
-            "version": self.VERSION, "settings": self.settings, "last": self.last, "prices": self.prices,
+            "version": self.VERSION, "capital": self.capital, "settings": self.settings, "last": self.last, "prices": self.prices,
             "account": self.account.to_dict(), "reference": self.reference.to_dict(), "history": self.history,
         }
 

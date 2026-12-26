@@ -21,6 +21,8 @@ from factorlab.portfolio.account.sessions import limit_price
 __all__ = ["order_sheet", "idea_table", "orders_markdown", "account_html", "to_json", "write_text_atomic"]
 
 _SYMBOL = {"EUR": "€", "USD": "$", "GBP": "£", "CHF": "CHF "}
+#: What the page calls the markets.
+MARKET_NAMES: Mapping[str, str] = {"us": "US", "eurozone": "euro area"}
 
 
 def write_text_atomic(path: Union[str, Path], text: str) -> Path:
@@ -37,6 +39,14 @@ def write_text_atomic(path: Union[str, Path], text: str) -> Path:
             os.unlink(temp)
         raise
     return target
+
+
+def _dates(as_of: Mapping[str, str]) -> str:
+    """``US and euro area 2026-12-23``, or each market with its own day."""
+    days = {str(v) for v in as_of.values()}
+    if len(days) == 1:
+        return f"{' and '.join(MARKET_NAMES.get(k, k) for k in as_of)} of {days.pop()}"
+    return ", ".join(f"{MARKET_NAMES.get(k, k)} of {v}" for k, v in as_of.items())
 
 
 def _sym(currency: str) -> str:
@@ -144,7 +154,7 @@ def orders_markdown(
     s = plan.summary
     home = _sym(s["currency"])
     n_sell, n_buy = int((sheet["side"] == "SELL").sum()), int((sheet["side"] == "BUY").sum())
-    lines = [f"# Orders for the account, prices of {', '.join(f'{k} {v}' for k, v in as_of.items())}", ""]
+    lines = [f"# Orders for the account, prices {_dates(as_of)}", ""]
     if blocking:
         lines += ["## DO NOT TRADE ON THIS SHEET", "", *[f"- {_cell(b)}" for b in blocking], ""]
     lines += [
@@ -236,7 +246,7 @@ def account_html(
     months = s["holding_days"] / 21.0
     page = HtmlReport(
         title=title,
-        subtitle=f"Prices of {', '.join(f'{k} {v}' for k, v in as_of.items())}. {fees.name}. Long only, whole shares.",
+        subtitle=f"Prices {_dates(as_of)}. {fees.name}. Long only, whole shares.",
         footer=f"Fees: {fees.source}, {fees.as_of}. A model's output, not investment advice.",
     )
     page.key_figures(
@@ -260,17 +270,22 @@ def account_html(
     if sheet.empty:
         page.paragraph("No orders today. What the account holds is the best it can do after costs.")
     else:
+        shown = sheet.copy()
+        shown["limit"] = [f"{_sym(c)}{float(x):,.10g}" for c, x in zip(shown["currency"], shown["limit"])]
         page.table(
-            sheet[["name", "side", "shares", "limit", "currency", "value", "commission", "fx_cost", "tax", "spread", "cost_pct", "why"]],
-            formats={
-                "shares": "{:,.0f}", "limit": "{:,.2f}", "value": "{:,.2f}", "commission": "{:.2f}", "fx_cost": "{:.2f}",
-                "tax": "{:.2f}", "spread": "{:.2f}", "cost_pct": "{:.2f}%",
-            },
+            shown[["name", "side", "shares", "limit", "value", "total", "cost_pct", "why"]],
+            formats={"shares": "{:,.0f}", "value": "{:,.2f}", "total": "{:,.2f}", "cost_pct": "{:.2f}%"},
             rename={
-                "name": "Name", "side": "Side", "shares": "Shares", "limit": "Limit", "currency": "Quoted in", "value": f"Value ({home.strip()})",
-                "commission": "Commission", "fx_cost": "Currency", "tax": "Purchase tax", "spread": "Spread", "cost_pct": "Cost", "why": "Why",
+                "name": "Name", "side": "Side", "shares": "Shares", "limit": "Limit", "value": f"Value ({home.strip()})",
+                "total": f"Cost ({home.strip()})", "cost_pct": "Cost", "why": "Why",
             },
-            caption=f"Sales first. Costs in {home.strip()}; the limit is in the currency of the quotation.",
+            caption="Enter the sales first: they pay for the purchases.",
+        )
+        page.table(
+            sheet[["name", "commission", "fx_cost", "tax", "spread", "total"]],
+            formats={c: "{:.2f}" for c in ("commission", "fx_cost", "tax", "spread", "total")},
+            rename={"name": "Name", "commission": "Commission", "fx_cost": "Currency", "tax": "Purchase tax", "spread": "Spread", "total": "Together"},
+            caption=f"Costs in {home.strip()}.", collapsed="Show what each order costs",
         )
         if s["gains_tax"] > 0:
             page.paragraph(f"The sales realise gains: the bank withholds about {home}{s['gains_tax']:,.2f} of tax on them.", muted=True)
@@ -301,7 +316,7 @@ def account_html(
     total_mix = float(sum(mix.values())) or 1.0
     rows = []
     for key in mix:
-        rows.append({"market": key, "weight": float(weights.get(key, 0.0)) * 100, "mix": float(mix[key]) / total_mix * 100})
+        rows.append({"market": MARKET_NAMES.get(key, key), "weight": float(weights.get(key, 0.0)) * 100, "mix": float(mix[key]) / total_mix * 100})
     if rows:
         page.table(
             pd.DataFrame(rows).set_index("market"), formats={"weight": "{:.1f}%", "mix": "{:.1f}%"},
@@ -309,7 +324,7 @@ def account_html(
             caption="Where the money is, by market of the shares held (also through funds). Funds on US shares carry the dollar like the shares do.",
         )
     if split:
-        names = {k: ("own risk of shares and funds" if k == "own" else ("dollar" if k == "FX:USD" else f"{k} market")) for k in split}
+        names = {k: ("own risk of shares and funds" if k == "own" else ("dollar" if k == "FX:USD" else f"{MARKET_NAMES.get(k, k)} market")) for k in split}
         page.paragraph("Where the risk comes from: " + ", ".join(f"{names[k]} {_pct(v, 0)}" for k, v in split.items()) + ".", muted=True)
     if unresearched is not None and len(unresearched):
         page.heading("Held but not researched", level=3)
@@ -341,7 +356,11 @@ def account_html(
 
     if alternatives is not None and len(alternatives):
         page.heading("What the fees decide")
-        page.table(alternatives, caption="The same forecasts and the same account under other price lists or shares of single stocks.")
+        page.table(
+            alternatives,
+            caption="The same forecasts and the same account under other price lists or with more in single shares. The orders above are the best "
+            "after a charge for the distance from the index mix, so a row with a higher gain may only carry more risk.",
+        )
     if evidence is not None and len(evidence):
         page.heading("How much the forecasts can be trusted")
         page.table(evidence)

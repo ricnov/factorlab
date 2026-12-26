@@ -64,6 +64,17 @@ def test_zero_negative_and_infinite_capitalisations_count_as_unknown():
     assert row.to_dict() == {"A": 30.0, "B": 30.0, "C": 30.0, "D": 10.0, "E": 30.0, "F": 50.0}
 
 
+def test_two_share_classes_of_one_company_count_once():
+    # both rows of Alphabet hold the value of the whole company
+    panel, _ = _panel([{"GOOG": 100.0, "GOOGL": 100.0, "MSFT": 60.0, "NWS": 8.0}], ["GOOG", "GOOGL", "MSFT", "NWS"])
+    row = cap_weight_basis(panel).droplevel(0)
+    assert row.to_dict() == {"GOOG": 50.0, "GOOGL": 50.0, "MSFT": 60.0, "NWS": 8.0}      # one class alone keeps all of it
+    assert cap_weight_basis(panel, companies={}).droplevel(0)["GOOG"] == 100.0
+    # a class outside the universe does not take a part of the value
+    panel["in_universe"] = [t != "GOOG" for t in panel.index.get_level_values(1)]
+    assert cap_weight_basis(panel).droplevel(0)["GOOGL"] == 100.0
+
+
 def test_inputs_are_checked():
     panel, _ = _panel([{"A": 1.0}], list("AB"))
     with pytest.raises(ValueError, match="no 'cap'"):

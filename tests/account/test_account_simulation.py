@@ -152,6 +152,10 @@ def test_paper_account_day_by_day(world, tmp_path):
     assert card["value"] == pytest.approx(20000.0, rel=0.1)
     with pytest.raises(ValueError, match="other settings .fees"):
         PaperAccount.load(path, 20000.0, {**settings, "fees": "standard"})
+    # the money it starts with is a setting too, unless the caller leaves it to the file
+    with pytest.raises(ValueError, match="other settings .capital"):
+        PaperAccount.load(path, 30000.0, settings)
+    assert PaperAccount.load(path, None, settings).capital == 20000.0
 
 
 def test_plan_day_end_to_end(world):

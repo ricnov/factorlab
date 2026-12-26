@@ -505,6 +505,19 @@ def test_cdar_and_black_litterman_optimizers():
     assert np.allclose(mu_flat, bl_fc.prior_returns_.to_numpy(), atol=1e-14)
 
 
+def test_ipca_says_when_it_stopped_before_it_converged():
+    rng = np.random.default_rng(3)
+    idx = pd.MultiIndex.from_product([pd.bdate_range("2022-01-03", periods=60), [f"T{j:02d}" for j in range(20)]], names=["date", "ticker"])
+    panel = pd.DataFrame(rng.normal(size=(len(idx), 3)), index=idx, columns=["c1", "c2", "c3"])
+    panel["fwd_ret"] = rng.normal(size=len(idx)) * 0.02
+    kwargs = dict(feature_cols=["c1", "c2", "c3"], target_col="fwd_ret", n_factors=2, include_alpha=True)
+    with pytest.warns(RuntimeWarning, match="IPCA stopped after max_iter=2 steps"):
+        IPCA(max_iter=2, **kwargs).fit(panel)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        IPCA(max_iter=20_000, **kwargs).fit(panel)
+
+
 def test_ipca_rff_ic_combiner_and_backtest_horizon_purging():
     rng = np.random.default_rng(101)
     # 1. IPCA noiseless 2-factor DGP at realistic daily factor vol (sigma_f = 0.005)

@@ -28,6 +28,7 @@ from factorlab.data.sources import (
     fetch_yahoo_pit_fundamentals,
 )
 from factorlab.factors.library.equity import EQUITY_FACTORS, available_equity_factors, compute_equity_factors
+from factorlab.portfolio.account import price_tick
 from factorlab.portfolio.optimization import GarleanuPedersenOptimizer
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
@@ -864,7 +865,11 @@ def test_max_names_fractional_and_min_order_on_small_eurozone_account(daily_runn
     assert s["invested_notional"] + s["total_execution_cost"] <= 2500.0 + 1e-6
     assert s["cash_after"] == pytest.approx(s["cash_residual"], abs=1e-6) and s["cash_before"] == pytest.approx(2500.0)
     buys = b[b["action"] == "BUY"]
-    assert (buys["limit_price"] == (buys["price"] * 1.003).round(2)).all()
+    # 0.3% above the close, on the next price step the exchange accepts
+    room = buys["limit_price"] - buys["price"] * 1.003
+    steps = buys["limit_price"].map(price_tick)
+    assert (room >= -1e-9).all() and (room <= steps + 1e-9).all()
+    assert np.allclose(buys["limit_price"] / steps, (buys["limit_price"] / steps).round(), atol=1e-6)
     assert buys["reason"].str.contains("alpha z").all() and buys["reason"].str.contains("rank").all()
 
     frac = daily_runner.build_holdings_and_order_blotter(
@@ -1825,7 +1830,7 @@ def test_wave4_cost_aware_sdf_finnhub_pit_and_openap_prior_integration(daily_run
         sleeve_dict={"sleeve_value": combs["ew_all"], "sleeve_momentum": combs["fmom_all"]},
         full_idx=combs.index,
         in_univ=res["alphas"]["in_universe"],
-        market=daily_runner.EUROZONE_LARGE_CAP,
+        market=EUROZONE_LARGE_CAP,
         enabled=True,
         openap_client=_MockOpenAP(),
     )
@@ -1839,7 +1844,7 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
          unaffordable_whole_share before --max-names so they never waste slots rounding to 0 shares.
       2. long_only buys ZERO negative-alpha stocks when positive-alpha diversification capacity is ample.
       3. latest_forecasts.csv and latest_orders.csv agree on active_weight_pct, predicted_te_ann < predicted_vol_ann,
-         and market_exposure / market_hedge_overlay (EXW1.DE) are populated cleanly.
+         and market_exposure (EXW1.DE) is populated cleanly; a hedge is suggested only where selling short is allowed.
       4. US EDGAR ingestion resolves tickers via resolve_ciks into a {ticker: cik} mapping for sec_filing_panel.
     """
     ez_20 = (
@@ -1938,8 +1943,9 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
     buys = blot_b["blotter"][blot_b["blotter"]["action"] == "BUY"]
     assert len(buys) == 8  # All 8 --max-names slots execute as affordable whole-share BUYs!
     assert (buys["exp_active_21d_pct"] > 0.0).all() and (buys["alpha_composite"] > 0.0).all()
-    assert blot_b["summary"]["market_hedge_overlay"]["benchmark_etf"] == "EXW1.DE"
-    assert blot_b["summary"]["market_hedge_overlay"]["short_hedge_notional"] > 1000.0
+    # A long-only account cannot sell the index short: no hedge is suggested, though its size stays in the report
+    assert blot_b["summary"]["market_hedge_overlay"] is None
+    assert port_b["market_exposure"]["benchmark_etf"] == "EXW1.DE"
 
     paths = daily_runner.write_daily_alpha_dashboard_and_artifacts(
         report_dir=tmp_path / "ez_2500_rep",
@@ -1960,7 +1966,7 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
     common_idx = fc_csv.index.intersection(ord_csv.index)
     assert np.allclose(fc_csv.loc[common_idx, "active_weight_pct"], ord_csv.loc[common_idx, "active_weight_pct"], atol=1e-6)
     orders_md_txt = Path(paths["orders_md"]).read_text(encoding="utf-8")
-    assert "Optional Pure-Alpha Market Hedge Overlay" in orders_md_txt and "EXW1.DE" in orders_md_txt
+    assert "Hedge Overlay" not in orders_md_txt                       # a long-only account cannot sell short
 
     # Verify US EDGAR sec_filing_panel receives {ticker: cik} dictionary via client.resolve_ciks
     called_ciks: Dict[str, Any] = {}
@@ -2013,7 +2019,7 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
     all_px_with_etf = all_px.copy()
     all_px_with_etf.loc[mkt.benchmark] = float(ing["notes"]["benchmark_price"])
     blot_etf = daily_runner.build_holdings_and_order_blotter(
-        ft, port_b, curr_sh, curr_w, 2500.0, extra_prices=all_px_with_etf, market=mkt, no_trade_band=0.005, fractional=False
+        ft, {**port_b, "portfolio_mode": "benchmark_relative"}, curr_sh, curr_w, 2500.0, extra_prices=all_px_with_etf, market=mkt, no_trade_band=0.005, fractional=False
     )
     ov = blot_etf["summary"]["market_hedge_overlay"]
     assert ov["benchmark_etf_price"] is not None and ov["benchmark_etf_price"] > 0.0

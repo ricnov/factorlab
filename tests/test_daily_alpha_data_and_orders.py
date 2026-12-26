@@ -1,0 +1,294 @@
+"""
+Daily alpha example: what happens when the data has gaps (a missing bar, a missing capitalization, a closed exchange,
+a company with a new SEC number) and whether the orders written from it can be placed by a small account.
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
+
+
+@pytest.fixture(scope="module")
+def runner():
+    spec = importlib.util.spec_from_file_location("daily_alpha_data_and_orders", DAILY_SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["daily_alpha_data_and_orders"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+# ---------------------------------------------------------------------------
+# 1. Gaps in the data
+# ---------------------------------------------------------------------------
+
+
+def test_a_missing_close_of_the_benchmark_is_no_calm_day_followed_by_a_jump(runner):
+    days = pd.bdate_range("2026-12-01", periods=8)
+    price = pd.Series([100.0, 101.0, np.nan, np.nan, 104.0, 105.0, np.nan, np.nan], index=days)
+    stocks = pd.DataFrame({t: 50.0 * np.cumprod(np.r_[1.0, 1.0 + np.array([1, 2, -1, 1, 1, 0.5, -0.5]) / 100]) for t in "ABC"}, index=days)
+    ret, gaps = runner._fill_benchmark_gaps(price, stocks)
+    assert gaps == [days[2], days[3], days[6], days[7]]
+    # the filled days add up to what the next close of the fund shows, and follow the stocks inside the gap
+    assert np.prod(1.0 + ret.loc[days[2] : days[4]]) == pytest.approx(104.0 / 101.0)
+    assert ret[days[2]] > ret[days[4]] > ret[days[3]]
+    assert ret[days[5]] == pytest.approx(105.0 / 104.0 - 1.0)
+    # after the last close there is nothing to add up to: the average stock stands in
+    assert ret[days[6]] == pytest.approx(0.005) and ret[days[7]] == pytest.approx(-0.005)
+    whole, none = runner._fill_benchmark_gaps(price.ffill(), stocks)
+    assert none == [] and whole.iloc[1:].equals(price.ffill().pct_change().iloc[1:])
+
+
+def _bars(closes: pd.DataFrame) -> pd.DataFrame:
+    px = closes.stack().dropna().rename("close").to_frame()
+    for c in ("open", "high", "low"):
+        px[c] = px["close"]
+    px["raw_close"] = px["close"] * 2.0
+    px["volume"], px["dollar_volume"] = 1e6, 1e6 * px["raw_close"]
+    return px
+
+
+def test_a_stock_whose_last_bar_has_not_arrived_keeps_its_price_for_a_few_days(runner):
+    days = pd.bdate_range("2026-12-01", periods=12)
+    closes = pd.DataFrame({"AAA": np.arange(10.0, 22.0), "BBB": np.arange(30.0, 42.0), "OLD": np.arange(50.0, 62.0)}, index=days)
+    closes.loc[days[-2:], "BBB"] = np.nan        # two bars late
+    closes.loc[days[-6:], "OLD"] = np.nan        # gone for longer than the limit
+    panel = _bars(closes)
+    out, carried = runner._carry_last_bars(panel, days)
+    assert carried == {"BBB": days[-3]}
+    assert out.loc[(days[-1], "BBB"), "close"] == 39.0 and out.loc[(days[-1], "BBB"), "raw_close"] == 78.0
+    assert np.isnan(out.loc[(days[-1], "BBB"), "volume"]) and (days[-1], "OLD") not in out.index
+    assert out.loc[panel.index].equals(panel)                   # no known bar is changed
+    same, none = runner._carry_last_bars(panel, days, enabled=False)
+    assert none == {} and same is panel
+
+
+def test_a_missing_market_value_comes_from_the_public_float_moved_with_the_price(runner):
+    days = pd.bdate_range("2026-06-22", periods=10)
+    closes = pd.DataFrame({"VVV": np.linspace(100.0, 118.0, 10), "KKK": 10.0}, index=days)
+    panel = _bars(closes)
+    panel["raw_close"] = panel["close"]
+    vvv = panel.index.get_level_values(1) == "VVV"
+    panel["mkt_cap"] = np.where(vvv, np.nan, 5e9)
+    panel["public_float"] = np.where(vvv, 600e9, 4e9)
+    panel["public_float_period_end"] = days[4]                  # the float was measured at the close of this day
+    assert runner._fill_missing_caps(panel, closes) == ["VVV"]
+    cap = panel["mkt_cap"].unstack()
+    assert cap.loc[days[4], "VVV"] == pytest.approx(600e9)
+    assert cap.loc[days[-1], "VVV"] == pytest.approx(600e9 * 118.0 / closes.loc[days[4], "VVV"])
+    assert (cap["KKK"] == 5e9).all()                            # a known value is never replaced
+    assert runner._fill_missing_caps(panel.drop(columns="public_float"), closes) == []
+
+
+def test_a_company_with_a_new_sec_number_keeps_the_accounts_filed_under_the_old_one(runner):
+    new, old = next(iter(runner.PREDECESSOR_CIKS.items()))
+    days = pd.bdate_range("2026-06-01", periods=4)
+
+    class Client:
+        asked = None
+
+        def resolve_ciks(self, held, universe=None):
+            return {"XOM": new, "AAPL": "0000320193"}
+
+        def fundamentals(self, tickers, dates, **options):
+            Client.asked = list(tickers)
+            index = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
+            return pd.DataFrame({"net_income": [1.0, 2.0, 3.0, 4.0], "equity": 9.0}, index=index)
+
+    index = pd.MultiIndex.from_product([days, ["AAPL", "XOM"]], names=["date", "ticker"])
+    fund = pd.DataFrame({"net_income": [7.0, np.nan, 7.0, np.nan, 7.0, np.nan, 7.0, 40.0], "equity": 5.0}, index=index)
+    out, joined = runner._join_predecessor_accounts(Client(), fund, ["AAPL", "XOM"], days, None)
+    assert Client.asked == [old] and joined == ["XOM"]
+    assert out["net_income"].unstack()["XOM"].tolist() == [1.0, 2.0, 3.0, 40.0]     # the new filings win where they exist
+    assert out["net_income"].unstack()["AAPL"].tolist() == [7.0] * 4
+    assert list(out.columns) == list(fund.columns)
+
+
+def test_a_symbol_without_the_last_bar_is_asked_for_again(runner):
+    days = pd.bdate_range("2026-12-01", periods=6)
+    names = [f"S{i}" for i in range(8)]
+    raw = pd.concat({"Close": pd.DataFrame(10.0, index=days, columns=names), "Volume": pd.DataFrame(1e6, index=days, columns=names)}, axis=1)
+    raw.loc[days[-1], ("Close", "S3")] = np.nan
+    asked = []
+
+    class Source:
+        @staticmethod
+        def download(symbol, **kwargs):
+            asked.append(symbol)
+            return pd.DataFrame({"Close": 11.0, "Volume": 2e6}, index=days)
+
+    out, missing = runner._retry_missing_downloads(raw, names, "2026-12-01", "2026-12-09", Source)
+    assert asked == ["S3"] and missing == []
+    assert out.loc[days[-1], ("Close", "S3")] == 11.0
+    # most stocks without the last bar: the day is not published yet, one request for each would change nothing
+    asked.clear()
+    raw.loc[days[-1], ("Close", slice(None))] = np.nan
+    raw.loc[days[-1], ("Close", "S0")] = 10.0
+    runner._retry_missing_downloads(raw, names, "2026-12-01", "2026-12-09", Source)
+    assert asked == []
+
+
+def test_orders_use_the_close_of_an_exchange_that_traded_while_others_were_closed(runner):
+    later = pd.DataFrame({"ASML.AS": [101.0], "ENEL.MI": [np.nan], "OUT.PA": [55.0]}, index=[pd.Timestamp("2026-12-24")])
+    table = pd.DataFrame({"price": [100.0, 7.0]}, index=["ASML.AS", "ENEL.MI"])
+    fallback = pd.Series({"ASML.AS": 100.0, "ENEL.MI": 7.0})
+    assert runner._use_later_closes(table, fallback, later) == {"2026-12-24": ["ASML.AS"]}
+    assert table["price"].tolist() == [101.0, 7.0] and fallback.tolist() == [101.0, 7.0]
+    assert runner._use_later_closes(table, fallback, None) == {}
+
+
+def test_every_gap_is_told_in_plain_words(runner):
+    notes = {
+        "as_of": "2026-12-23", "members_without_price": ["AAA"], "carried_bars": {"BBB": "2026-12-22"},
+        "benchmark_days_without_price": ["2026-10-01", "2026-12-18"], "members_without_cap": ["CCC"], "members_without_accounts": ["DDD"],
+    }
+    text = runner.describe_data_gaps(notes)
+    assert len(text) == 5 and "BBB (last price of 2026-12-22)" in text[1]
+    assert "2026-12-18" in text[2] and "2026-10-01" not in text[2]            # an old gap changes nothing today
+    assert runner.describe_data_gaps({**notes, "simulated": True}) == [] and runner.describe_data_gaps({"as_of": "2026-12-23"}) == []
+
+
+def test_error_messages_do_not_show_api_keys(runner, monkeypatch):
+    monkeypatch.setenv("SOME_API_KEY", "abcdef0123456789")
+    shown = runner._without_keys("403 for https://api.example.com/v2?apiKey=qqqq1111&x=1 and Token abcdef0123456789")
+    assert "qqqq1111" not in shown and "abcdef0123456789" not in shown and "x=1" in shown
+
+
+# ---------------------------------------------------------------------------
+# 2. Orders
+# ---------------------------------------------------------------------------
+
+
+def _table(prices, forecasts=None):
+    names = list(prices)
+    n = len(names)
+    exp = np.asarray(forecasts if forecasts is not None else np.linspace(0.6, -0.6, n), dtype=float)
+    return pd.DataFrame(
+        {
+            "company": names, "sector": "Tech", "country": "US", "exchange": "NYSE", "price": list(prices.values()), "sell_cost_bps": 8.5,
+            "ftt_bps": 0.0, "exp_active_21d_pct": exp, "exp_active_ann_pct": exp * 12.0, "alpha_composite": exp * 2.0, "rank": range(1, n + 1),
+        },
+        index=pd.Index(names, name="ticker"),
+    )
+
+
+def _weights(table, w):
+    return {"target_weights": pd.Series(w, index=table.index), "benchmark_weights": pd.Series(1.0 / len(table), index=table.index)}
+
+
+def test_a_holding_without_a_price_today_is_kept_and_never_sold(runner):
+    table = _table({"AAA": 50.0, "BBB": 100.0})
+    held = pd.Series({"AAA": 20.0, "BBB": 0.0, "HALT": 30.0, "GONE": 5.0, "NOPX": 7.0})
+    extra = pd.Series({"HALT": 40.0, "GONE": 60.0})
+    capital = 5_000.0
+    now = (held * pd.concat([table["price"], extra]).reindex(held.index)).fillna(0.0) / capital
+    book = runner.build_holdings_and_order_blotter(
+        table, _weights(table, [0.5, 0.5]), held, now, capital=capital, extra_prices=extra, members=["AAA", "BBB", "HALT"]
+    )
+    b, s = book["blotter"], book["summary"]
+    # still in the universe but not trading, or no price at all: kept and marked; out of the universe with a price: sold
+    assert b.loc["HALT", "action"] == "HOLD" and b.loc["NOPX", "action"] == "HOLD" and b.loc["GONE", "action"] == "SELL"
+    assert set(s["frozen_holdings"]) == {"HALT", "NOPX"} and s["unpriced_holdings"] == ["NOPX"] and s["n_exited_liquidations"] == 1
+    # the kept 1,200 are not spent twice: the two targets share what is left of the account
+    spent = float((b.loc[["AAA", "BBB"], "target_shares"] * b.loc[["AAA", "BBB"], "price"]).sum())
+    assert spent <= capital - 1_200.0 + 1e-6 and s["cash_after"] >= -1e-6
+    # without the list of members the halted stock counts as one that left, as before
+    old = runner.build_holdings_and_order_blotter(table, _weights(table, [0.5, 0.5]), held, now, capital=capital, extra_prices=extra)
+    assert old["blotter"].loc["HALT", "action"] == "SELL"
+
+
+def test_targets_below_the_smallest_order_do_not_leave_the_money_idle(runner):
+    prices = {f"S{i:02d}": 20.0 + i for i in range(30)}
+    table = _table(prices)
+    w = np.linspace(2.0, 0.4, 30)
+    w = w / w.sum()                                              # 30 targets of 1% to 6% of 5,000: most are below 300
+    zero = pd.Series(0.0, index=table.index)
+    book = runner.build_holdings_and_order_blotter(table, _weights(table, w), zero, zero, capital=5_000.0, commission_rate=0.0005, min_commission=3.0)
+    b, s = book["blotter"], book["summary"]
+    orders = b[b["action"] == "BUY"]
+    assert s["min_order_value"] == pytest.approx(300.0) and (orders["trade_value"] >= 300.0 - 1e-9).all()
+    assert s["cash_after"] >= -1e-6 and s["cash_after"] < 0.05 * 5_000.0      # it used to keep most of the account in cash
+    assert float(orders["executed_weight_pct"].max()) <= 20.0 + 1e-6
+    # the money goes to the largest targets, and the page says why the others have no order
+    assert set(orders.index) <= set(table.index[:20])
+    assert "smallest order worth its commission" in b.loc["S29", "reason"]
+
+
+def test_a_purchase_at_the_limit_price_can_still_be_paid(runner):
+    table = _table({"AAA": 10.0, "BBB": 10.0}, [0.5, 0.4])
+    zero = pd.Series(0.0, index=table.index)
+    book = runner.build_holdings_and_order_blotter(table, _weights(table, [0.5, 0.5]), zero, zero, capital=10_000.0, limit_buffer_bps=50.0)
+    b = book["blotter"]
+    at_limit = float((b["trade_shares"] * b["limit_price"]).sum())
+    assert at_limit + book["summary"]["total_execution_cost"] <= 10_000.0 + 1.0
+    # limits lie on the price steps of the exchange: a cent in the US, wider steps in Europe
+    euro = _table({"ENEL.MI": 7.0123, "ASML.AS": 912.35}, [0.5, 0.4])
+    limits = runner.build_holdings_and_order_blotter(euro, _weights(euro, [0.5, 0.5]), pd.Series(0.0, index=euro.index), pd.Series(0.0, index=euro.index), capital=20_000.0)["blotter"]["limit_price"]
+    for price, tick in ((limits["ENEL.MI"], 0.001), (limits["ASML.AS"], 0.1)):
+        assert price / tick == pytest.approx(round(price / tick), abs=1e-6)
+
+
+def test_the_report_describes_what_the_orders_lead_to(runner):
+    table = _table({"AAA": 50.0, "BBB": 50.0, "CCC": 50.0}, [1.0, 0.0, -1.0])
+    names = list(table.index)
+    cov = pd.DataFrame(np.diag([4e-4, 4e-4, 4e-4]), index=names, columns=names)
+    blotter = pd.DataFrame({"executed_weight_pct": [60.0, 20.0, 0.0]}, index=names)
+    bundle = {"target_weights": pd.Series([0.4, 0.3, 0.3], index=names), "benchmark_weights": pd.Series(1.0 / 3.0, index=names), "portfolio_mode": "long_only"}
+    out = runner.describe_executed_portfolio(bundle, blotter, table, {"cov_latest": cov})
+    assert out["n_names"] == 2 and out["n_names_target"] == 3 and out["idle_cash_share"] == pytest.approx(0.2)
+    assert out["exp_portfolio_active_21d_pct"] == pytest.approx(0.6)          # (0.6 - 1/3) x 1 + (0 - 1/3) x -1
+    assert out["predicted_vol_ann"] == pytest.approx(0.02 * np.sqrt(0.36 + 0.04) * np.sqrt(252.0))
+    active = np.array([0.6, 0.2, 0.0]) - 1.0 / 3.0
+    assert out["predicted_te_ann"] == pytest.approx(0.02 * np.sqrt(float(active @ active)) * np.sqrt(252.0))
+
+
+def test_a_minimum_commission_raises_the_cost_used_for_sizing(runner):
+    orders = pd.DataFrame({"trade_value": [500.0, -500.0, 1_000.0, 2_000.0, 1_000.0]})
+    none = pd.Series(dtype=float)
+    # 3 an order on 5,000 traded is 30 bps, 5 of which the rate already counts
+    assert runner._commission_above_the_rate(orders, none, 10_000.0, 0.0005, 3.0) == pytest.approx(0.0025)
+    assert runner._commission_above_the_rate(orders, none, 10_000.0, 0.0005, 0.0) == 0.0
+    # few orders today: the positions of the portfolio show the usual order size
+    held = pd.Series([0.5, 0.5])
+    assert runner._commission_above_the_rate(orders.iloc[:1], held, 2_000.0, 0.0005, 3.0) == pytest.approx(0.0025)
+
+
+# ---------------------------------------------------------------------------
+# 3. The holdings file of the per-market mode
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture()
+def read(runner, tmp_path):
+    prices = pd.Series({"ENEL.MI": 7.0, "ASML.AS": 900.0})
+
+    def parse(text, name="h.csv"):
+        path = tmp_path / name
+        path.write_text(text, encoding="utf-8")
+        return runner.parse_current_holdings(str(path), prices, 1_000.0)
+
+    return parse
+
+
+def test_italian_numbers_and_one_row_for_each_purchase(read):
+    shares, _, capital = read("ticker;shares\nENEL.MI;1.250\nENEL.MI;250\nASML.AS;2\nCASH;3.456,78\n")
+    assert shares["ENEL.MI"] == 1_500.0 and shares["ASML.AS"] == 2.0
+    assert shares.attrs["cash_balance"] == pytest.approx(3_456.78)
+    assert capital == pytest.approx(1_500.0 * 7.0 + 2 * 900.0 + 3_456.78)
+
+
+@pytest.mark.parametrize("text, message", [
+    ("ticker,shares\nENEL.MI,abc\n", "ENEL.MI, column shares"),
+    ("ticker,shares\nENEL.MI,10\nCASH,\n", "CASH row has no amount"),
+    ("ticker,price\nENEL.MI,7\n", "must contain a 'shares'"),
+])
+def test_a_file_that_cannot_be_read_is_an_error_and_never_a_zero(read, text, message):
+    with pytest.raises(ValueError, match=message):
+        read(text)
