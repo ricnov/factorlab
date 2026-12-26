@@ -291,8 +291,9 @@ def test_edgar_fundamentals_are_used_when_a_client_is_given(example):
             self.requests = []
             self.with_assets = with_assets
 
-        def fundamentals(self, ids, dates, fields=None, period_end_for=()):
-            self.requests.append({"ids": list(ids), "fields": list(fields), "period_end_for": tuple(period_end_for)})
+        def fundamentals(self, ids, dates, fields=None, period_end_for=(), filed_for=()):
+            self.requests.append({"ids": list(ids), "fields": list(fields), "period_end_for": tuple(period_end_for),
+                                  "filed_for": tuple(filed_for)})
             dates = pd.DatetimeIndex(dates)
             index = pd.MultiIndex.from_product([dates, ["AAPL", "MSFT"]], names=["date", "ticker"])
             frame = pd.DataFrame(index=index).reset_index()
@@ -321,6 +322,7 @@ def test_edgar_fundamentals_are_used_when_a_client_is_given(example):
     assert panel.attrs["fundamentals_source"] == "edgar"
     assert edgar.requests[0]["ids"] == list(EQUITIES)
     assert "shares_outstanding" in edgar.requests[0]["period_end_for"]
+    assert "shares_outstanding" in edgar.requests[0]["filed_for"]
 
     apple = panel.xs("AAPL", level=1)
     assert apple.loc[:"2023-08-03", "mkt_cap"].isna().all() and apple.loc["2023-08-04":, "mkt_cap"].notna().all()

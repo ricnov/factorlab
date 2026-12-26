@@ -496,12 +496,13 @@ def _edgar_pit_fundamentals(
     (plus one business day) and a restatement only takes effect when it is filed.
 
     Market capitalisation is the traded price times the share count of the latest filing, with the
-    share count restated only for splits that happened after its own date. `spin_offs` is the product of
+    share count restated only for the splits that the filing does not include yet. `spin_offs` is the product of
     the later ratios in Yahoo's split column that are spin-offs and change no share count.
     """
     fields = ["shares_outstanding", "weighted_shares", "book_equity", "total_assets", "net_income", "revenue"]
     fund = edgar.fundamentals(
-        list(equities), trading_dates, fields=fields, period_end_for=("shares_outstanding", "weighted_shares")
+        list(equities), trading_dates, fields=fields, period_end_for=("shares_outstanding", "weighted_shares"),
+        filed_for=("shares_outstanding", "weighted_shares"),
     )
     out: Dict[str, Dict[str, pd.Series]] = {}
     if fund.empty:

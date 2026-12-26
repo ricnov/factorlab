@@ -816,7 +816,7 @@ def test_share_counts_filed_in_thousands_are_rescaled_and_wild_values_dropped(ex
     assert (rescaled, dropped) == (0, 1) and np.isnan(clean["FTI"].iloc[1])
 
 
-def test_a_panel_stored_before_share_factor_is_built_again(example, monkeypatch, tmp_path):
+def test_a_panel_stored_with_wrong_market_values_is_built_again(example, monkeypatch, tmp_path):
     monkeypatch.setenv("FACTORLAB_CACHE_DIR", str(tmp_path))
     store = tmp_path / "examples" / "sp500_risk_panel_2020-01-01_2024-12-31.pkl"
     store.parent.mkdir()
@@ -830,10 +830,11 @@ def test_a_panel_stored_before_share_factor_is_built_again(example, monkeypatch,
         raise Asked
 
     monkeypatch.setattr("factorlab.data.sources.fetch_sp500_universe", download)
-    pd.to_pickle((old, {}), store)
-    with pytest.raises(Asked):
-        example.build_panel("2020-01-01", "2024-12-31")
-    pd.to_pickle((old.assign(share_factor=1.0), {}), store)
+    for stored in (old, old.assign(share_factor=1.0)):               # spin-offs as splits; counts multiplied by a split twice
+        pd.to_pickle((stored, {}), store)
+        with pytest.raises(Asked):
+            example.build_panel("2020-01-01", "2024-12-31")
+    pd.to_pickle((old.assign(share_factor=1.0), {"counts_read_by": "filing date"}), store)
     assert "share_factor" in example.build_panel("2020-01-01", "2024-12-31")[0].columns
 
 

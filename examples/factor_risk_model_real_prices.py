@@ -975,7 +975,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     if store.exists() and not refresh:
         with open(store, "rb") as handle:
             stored = pickle.load(handle)
-        if "share_factor" in stored[0].columns:      # else from a version that took spin-offs for share splits
+        if stored[1].get("counts_read_by") == "filing date":   # else from a version with errors in `mkt_cap` around splits
             return stored
     started = time.time()
 
@@ -991,6 +991,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
                             for key, value in prices.attrs.items()
                             if key in ("price_sources", "source_counts", "missing_tickers", "recycled_tickers",
                                        "name_mismatches", "ticker_aliases", "not_fetched", "partial_tickers")}
+    info["counts_read_by"] = "filing date"
     splits = pd.DataFrame(prices.attrs.get("split_events"))
     splits.columns = ["date", "ticker", "ratio"][: splits.shape[1]]
     prices.attrs = {}
@@ -1019,7 +1020,8 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     edgar = EdgarClient(user_agent=os.environ.get("SEC_USER_AGENT") or GENERIC_AGENT, requests_per_second=5.0,
                         max_age_days=30.0)
     kept = [f for f in fiscal_period_of if f in fields]
-    wanted = dict(fields=fields, period_end_for=list(dict.fromkeys(["shares_outstanding", "weighted_shares", *kept])))
+    counts = ["shares_outstanding", "weighted_shares"]
+    wanted = dict(fields=fields, period_end_for=list(dict.fromkeys([*counts, *kept])), filed_for=counts)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         companies = sorted(set(cik_of))
@@ -1039,7 +1041,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
                     earlier.append(_by_ticker(piece, pd.Series({ticker: cik})))
         for piece in earlier:
             fundamentals = fundamentals.combine_first(piece.reindex(columns=fundamentals.columns))
-    # `build_equity_panel` drops the `_period_end` columns once the capitalization is computed
+    # `build_equity_panel` drops the `_period_end` and `_filed` columns once the capitalization is computed
     for name in kept:
         if f"{name}_period_end" in fundamentals.columns:
             fundamentals[f"{name}_fiscal_period"] = fundamentals[f"{name}_period_end"]

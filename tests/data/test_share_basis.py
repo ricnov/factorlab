@@ -342,8 +342,8 @@ def test_average_share_counts_settle_an_event_where_no_other_count_is_filed(rati
     assert np.allclose(market_cap(prices.join(empty).join(weighted)), truth, rtol=1e-12)
     # one ticker, one kind of count: the averages are left alone where the company files the number itself
     counts = filed_share_counts(prices.join(filings).join(weighted.assign(weighted_shares=5.0)))
-    assert (counts["shares"] > 5.0).all() and not counts["restated"].any()
-    assert filed_share_counts(prices.join(weighted))["restated"].all()
+    assert (counts["shares"] > 5.0).all()
+    assert filed_share_counts(prices.join(weighted))["shares"].tolist() == [1000.0, 1000.0 * shares_ratio * 0.98]
 
 
 def test_filed_counts_are_read_with_their_own_dates():
@@ -351,6 +351,32 @@ def test_filed_counts_are_read_with_their_own_dates():
     counts = filed_share_counts(prices.join(filings))
     assert counts["shares"].tolist() == [1000.0, 980.0] and counts["date"].tolist() == [DAYS[0], DAYS[NEXT_COUNT - 5]]
     assert filed_share_counts(prices) is None
+    # and with the day they became public: the filing date, else the first row that shows them
+    assert counts["known"].tolist() == [DAYS[0], DAYS[NEXT_COUNT]]
+    filed = np.where(np.arange(len(DAYS)) >= NEXT_COUNT, DAYS[NEXT_COUNT - 1], pd.Timestamp("2023-11-20"))
+    counts = filed_share_counts(prices.join(filings.assign(shares_outstanding_filed=pd.to_datetime(filed))))
+    assert counts["known"].tolist() == [pd.Timestamp("2023-11-20"), DAYS[NEXT_COUNT - 1]]
+
+
+def test_a_count_filed_after_an_event_is_no_proof_that_nothing_happened():
+    def settle(ratio, rows, more=()):
+        counts = pd.DataFrame(rows, columns=["date", "known", "shares"]).assign(ticker="ABC")
+        row = share_split_events([("2024-04-02", "ABC", ratio), *more], counts=counts).iloc[0]
+        return row["share_ratio"], row["source"]
+
+    before, late = ("2023-12-31", "2024-02-05", 1000.0), ("2024-03-31", "2024-04-26", 1100.0)
+    after = ("2024-06-30", "2024-07-26", 1100.0)
+    # a 10% stock dividend: the count of 31 March was filed after it and has the new shares, like the one of June
+    assert settle(1.1, [before, late, after]) == (1.1, "counts")
+    assert settle(1.1, [late, after]) == (1.0, "spin-off")                     # nothing to compare them with
+    assert settle(0.9, [late, after]) == (0.9, "assumed")
+    # the cover page of the same filing, still in old shares, shows the change as well
+    assert settle(1.1, [("2024-03-31", "2024-04-26", 1000.0), after]) == (1.1, "counts")
+    # a second split that the count before may or may not hold, or the count after
+    other = [("2024-01-15", "ABC", 2.0)]
+    assert settle(1.1, [("2023-12-31", "2024-01-10", 1000.0), ("2024-06-30", "2024-07-26", 2200.0)], other) == (1.1, "counts")
+    assert settle(1.1, [("2023-12-31", "2024-02-05", 2000.0), ("2024-06-30", "2024-07-26", 2200.0)], other) == (1.0, "spin-off")
+    assert settle(1.1, [before, ("2024-06-30", "2024-07-26", 2200.0)], [("2024-07-15", "ABC", 2.0)]) == (1.0, "spin-off")
 
 
 # ------------------------------------------------------------------------------------------------ share issuance

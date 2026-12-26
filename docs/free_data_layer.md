@@ -54,7 +54,15 @@ panel = EdgarClient().fundamentals(["AAPL", "MSFT"], dates, fields=["inventory",
 
 Yahoo's `close` is restated for every split up to the day you download it. A share count from a filing is as reported on its own date. Multiplying the two is wrong by the split ratio for every date before a split.
 
-`market_cap` first restates the reported share count for the splits that happened after the share count's own date, which puts price and shares on the same basis. The result equals traded price times shares outstanding on every date. It uses nothing that was unknown that day, with one exception: what kind of event a split entry stands for can be read from a later filing (rule 5 below). `fetch_yfinance_prices` downloads through today and adds `split_factor` so that `close * split_factor` is the price that actually traded.
+`market_cap` first restates the reported share count for the splits that the count does not include yet, which puts price and shares on the same basis. The result equals traded price times shares outstanding on every date. It uses nothing that was unknown that day, with one exception: what kind of event a split entry stands for can be read from a later filing (rule 5 below). `fetch_yfinance_prices` downloads through today and adds `split_factor` so that `close * split_factor` is the price that actually traded.
+
+### Which splits a share count already includes
+
+The date a count refers to does not tell. Accounts released after a split state all their share counts in new shares, also for a period that ended before the split (SEC Staff Accounting Bulletin Topic 4.C; ASC 260-10-55-12 for averages). Alphabet split 20 for 1 on 18 July 2022 and filed its June quarter eight days later: the count of 30 June has the new shares. Multiplied by 20 once more, it made Alphabet worth 28.8 trillion dollars instead of 1.44 until the next report. The count on the cover of a filing is the opposite case. It is dated a few days before the filing, and if a split falls in between it is in old shares.
+
+`market_cap` therefore reads a count as including every split up to the day it was filed. Where a split lies between the count's own date and the filing, it compares both readings with the company's previous report and takes the count's own date if that leaves less than half the change: a share count does not change by a factor of 20 from one quarter to the next.
+
+Ask for the filing dates together with the period ends: `EdgarClient.fundamentals(..., period_end_for=[...], filed_for=[...])` adds `<field>_period_end` and `<field>_filed`, `load_us_equity_panel` does it for you, and `build_equity_panel` drops the columns once they are used. Without a filing date a count is taken as filed when the first row shows it, with the same comparison. That is right except for a first report, which has nothing to be compared with.
 
 ### Spin-offs are listed as splits
 
