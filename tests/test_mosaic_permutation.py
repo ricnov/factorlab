@@ -304,6 +304,111 @@ def test_a_copy_that_equals_the_statistic_to_rounding_counts_as_reaching_it():
     assert mosaic_permutation_test(residuals, clearly_below, n_permutations=19)["p_value"].iloc[0] == pytest.approx(1 / 20)
 
 
+def test_a_part_of_the_residuals_is_tested_on_its_own_tiles():
+    # pandas keeps attrs on a slice: read by position, the tiles of the first assets would be shuffled in place of those
+    # of the assets that were kept, and a model that is right would be refused (24 times in 40 at the 5% level).
+    p_values = []
+    for seed in range(40):
+        returns, exposures = known_panel(seed)
+        residuals = mosaic_residuals(returns, exposures, batch=10, n_groups=3, seed=seed)
+        part = residuals[residuals.columns[30:]]
+        table = mosaic_permutation_test(part, n_permutations=99, seed=seed)
+        p_values.append(table["p_value"].iloc[0])
+        if seed < 3:
+            sliced = pd.DataFrame(part.to_numpy(), index=part.index, columns=part.columns)
+            sliced.attrs = dict(residuals.attrs, groups=residuals.attrs["groups"][part.columns])
+            pd.testing.assert_frame_equal(table, mosaic_permutation_test(sliced, n_permutations=99, seed=seed))
+    p_values = np.array(p_values)
+    assert 0.36 < p_values.mean() < 0.64 and (p_values <= 0.05).sum() <= 6                    # 0.48 and 3 of 40
+
+    # The order of the assets does not matter to which tile each is in.
+    backwards = mosaic_permutation_test(residuals[residuals.columns[::-1]], n_permutations=99, seed=1)
+    assert backwards["statistic"].iloc[0] == pytest.approx(mosaic_permutation_test(residuals, n_permutations=99, seed=1)["statistic"].iloc[0])
+    assert backwards["p_value"].iloc[0] == mosaic_permutation_test(residuals, n_permutations=99, seed=1)["p_value"].iloc[0]
+
+
+def test_a_stretch_of_the_dates_is_tested_on_its_own_batches():
+    returns, exposures = known_panel(6)
+    residuals = mosaic_residuals(returns, exposures, batch=10, n_groups=3, seed=0)
+    late = residuals.iloc[50:]
+    built = pd.DataFrame(late.to_numpy(), index=late.index, columns=late.columns)
+    built.attrs = {"bars": 10, "batch": residuals.attrs["batch"].iloc[50:] - 5,
+                   "groups": residuals.attrs["groups"].iloc[5:].reset_index(drop=True)}
+    expected = mosaic_permutation_test(built, n_permutations=49)
+    pd.testing.assert_frame_equal(mosaic_permutation_test(late, n_permutations=49), expected)
+    # a slice that begins or ends inside a batch leaves that batch out
+    cut = mosaic_permutation_test(residuals.iloc[43:], n_permutations=49)
+    pd.testing.assert_frame_equal(cut, expected)
+    assert mosaic_permutation_test(residuals.iloc[:57], n_permutations=49)["n_dates"].iloc[0] == 50
+    # a window counts from the first whole batch
+    assert list(mosaic_permutation_test(residuals.iloc[43:], n_permutations=9, window=30).index) == [residuals.index[79], residuals.index[109]]
+
+    with pytest.raises(ValueError, match="whole batches of 10 bars"):
+        mosaic_permutation_test(residuals.drop(index=residuals.index[35]), n_permutations=9)
+    with pytest.raises(ValueError, match="whole batches of 10 bars"):
+        mosaic_permutation_test(residuals.iloc[::-1], n_permutations=9)
+    with pytest.raises(ValueError, match="no whole batch"):
+        mosaic_permutation_test(residuals.iloc[12:19], n_permutations=9)
+    with pytest.raises(ValueError, match="dates that mosaic_residuals did not"):
+        mosaic_permutation_test(residuals.set_axis(residuals.index + pd.Timedelta(hours=1)), n_permutations=9)
+    with pytest.raises(ValueError, match="assets that mosaic_residuals did not"):
+        mosaic_permutation_test(residuals.rename(columns={"A000": "B000"}), n_permutations=9)
+
+
+def test_an_asset_the_exposures_fit_exactly_leaves_no_residual():
+    # Three assets with an exposure of their own (a stock alone in its industry): what the regression leaves of them is
+    # rounding, 1e-16 and different from machine to machine, and must not be scaled up to assets like the others.
+    returns, exposures = known_panel(7)
+    alone = {date: frame.assign(**{f"alone{i}": (frame.index == f"A00{i}").astype(float) for i in range(3)})
+             for date, frame in exposures.items()}
+    residuals = mosaic_residuals(returns, alone, batch=10, n_groups=2, seed=0)
+    assert (residuals[["A000", "A001", "A002"]] == 0.0).all().all()
+    assert (residuals.drop(columns=["A000", "A001", "A002"]).abs().max() > 1e-6).all()
+    table = mosaic_permutation_test(residuals, "top_eigenvalue", n_permutations=49)
+    assert table["n_assets"].iloc[0] == 57
+    without = mosaic_permutation_test(residuals.drop(columns=["A000", "A001", "A002"]), "top_eigenvalue", n_permutations=49)
+    pd.testing.assert_frame_equal(table, without)
+
+
+def test_a_tile_without_an_exposure_keeps_its_returns():
+    # numpy 2.2, the newest for Python 3.10, has no rank for a matrix without columns
+    returns, _ = known_panel(8)
+    nothing = mosaic_residuals(returns, pd.DataFrame(index=returns.columns), batch=10, n_groups=3)
+    pd.testing.assert_frame_equal(nothing, returns.iloc[1:121], check_freq=False)
+    assert set(nothing.attrs["tiles"]["rank"]) == {0}
+    sparse = pd.DataFrame({"few": (np.arange(60) < 2).astype(float)}, index=returns.columns)       # two assets, five groups
+    assert set(mosaic_residuals(returns, sparse, batch=10, n_groups=5).attrs["tiles"]["rank"]) == {0, 1}
+
+
+def test_a_statistic_no_p_value_can_be_read_from_is_refused():
+    returns, exposures = known_panel(9)
+    residuals = mosaic_residuals(returns, exposures, batch=10, n_groups=3, seed=0)
+
+    def fisher(correlations):
+        with np.errstate(divide="ignore"):
+            return float(np.arctanh(np.clip(np.abs(correlations), 0.0, 1.0)).max())                # the diagonal is 1
+
+    for broken in (fisher, lambda correlations: float("nan")):
+        with pytest.raises(ValueError, match="not finite"):
+            mosaic_permutation_test(residuals, broken, n_permutations=9)
+    calls = []
+
+    def fails_on_a_copy(correlations):
+        calls.append(1)
+        return float("nan") if len(calls) == 4 else 0.3
+
+    with pytest.raises(ValueError, match="not finite"):
+        mosaic_permutation_test(residuals, fails_on_a_copy, n_permutations=9)
+
+    # a count that is zero in every copy has no excess, and a negative statistic has one with the right sign
+    count = mosaic_permutation_test(residuals, lambda c: float((np.abs(c - np.diag(np.diag(c))) > 0.99).sum()), n_permutations=9)
+    assert np.isnan(count["excess"].iloc[0]) and count["p_value"].iloc[0] == 1.0
+    returns, exposures = known_panel(9, hidden=1.0)
+    residuals = mosaic_residuals(returns, exposures, batch=10, n_groups=3, seed=0)
+    fewer = mosaic_permutation_test(residuals, lambda c: -float(np.trace(c) ** 2 / (c ** 2).sum()), n_permutations=19)
+    assert fewer["statistic"].iloc[0] < 0.0 < fewer["excess"].iloc[0] and fewer["p_value"].iloc[0] == pytest.approx(0.05)
+
+
 def test_rolling_windows_and_a_statistic_of_ones_own():
     returns, exposures = known_panel(6, n_dates=241, hidden=1.0, hidden_until=121)        # the factor ends half way
     residuals = mosaic_residuals(returns, exposures, batch=10, n_groups=3, seed=0)
@@ -340,6 +445,10 @@ def test_inputs_that_cannot_be_tested_are_refused():
         mosaic_residuals(returns, {returns.index[30]: exposures[returns.index[30]]})
     with pytest.raises(TypeError, match="exposures must be"):
         mosaic_residuals(returns, 3.0)
+    # an asset listed twice would be in two tiles at once
+    static = exposures[returns.index[0]]
+    with pytest.raises(ValueError, match=r"list 2 asset\(s\) more than once: \['A000', 'A001'\]"):
+        mosaic_residuals(returns, pd.concat([static, static.iloc[:2]]))
     # a universe that is empty on the day the exposures of a batch are read: said as such, not as a group too small
     nobody = pd.DataFrame(True, index=returns.index, columns=returns.columns)
     nobody.iloc[40] = False

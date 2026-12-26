@@ -38,6 +38,7 @@ __all__ = ["MOSAIC_STATISTICS", "mosaic_residuals", "mosaic_permutation_test"]
 #: Names `mosaic_permutation_test(statistic=...)` accepts.
 MOSAIC_STATISTICS = ("mean_max_corr", "max_corr_quantile", "top_eigenvalue")
 _TIE = 1e-9          # relative margin within which a shuffled statistic equals the observed one
+_EXACT = 1e-10       # a residual this small next to the returns of its tile is the rounding of an exact fit
 
 Exposures = Union[pd.DataFrame, Mapping[Any, pd.DataFrame], Callable[[pd.Timestamp], pd.DataFrame], Any]
 
@@ -129,7 +130,8 @@ def mosaic_residuals(
     pd.DataFrame
         Residuals (dates x assets), ``nan`` where an asset is in no tile: it had no exposures at the
         start of the batch, it was outside the universe, or one of its returns in the batch is
-        missing. ``.attrs["tiles"]`` has one row per tile (``batch``, ``group``, ``first``, ``last``,
+        missing. Zero where the exposures fit an asset exactly, as they do a stock that is alone in its
+        industry within its group. ``.attrs["tiles"]`` has one row per tile (``batch``, ``group``, ``first``, ``last``,
         ``known``, ``n_assets``, ``rank``), ``.attrs["batch"]`` the batch number of every date,
         ``.attrs["groups"]`` the group of every asset in every batch (batches x assets, -1 for none)
         and ``.attrs["bars"]`` the batch length. :func:`mosaic_permutation_test` reads them.
@@ -138,7 +140,8 @@ def mosaic_residuals(
     ------
     ValueError
         If a group would have too few assets to leave residuals (fewer than two more than the rank of
-        its exposures). Use fewer groups, fewer factors or more assets.
+        its exposures): use fewer groups, fewer factors or more assets. If the exposures of a date list
+        an asset twice: its return would enter two tiles that the test takes as independent.
 
     Notes
     -----
@@ -175,6 +178,9 @@ def mosaic_residuals(
         lo = first + b * batch
         known = dates[lo - 1]
         frame = read(known)
+        if frame.index.has_duplicates:
+            twice = frame.index[frame.index.duplicated()].unique()
+            raise ValueError(f"The exposures of {known.date()} list {len(twice)} asset(s) more than once: {list(twice[:5])}.")
         pos = assets.get_indexer(frame.index)
         frame, pos = frame[pos >= 0], pos[pos >= 0]
         block = Y[lo:lo + batch][:, pos]
@@ -215,15 +221,50 @@ def mosaic_residuals(
                 coef = np.linalg.lstsq(Lg, Yg, rcond=None)[0]
             else:
                 coef = np.linalg.lstsq(Lg * w[sel, None], Yg * w[sel, None], rcond=None)[0]
-            resid[b * batch:(b + 1) * batch, pos[sel]] = (Yg - Lg @ coef).T
+            left = Yg - Lg @ coef
+            # An asset the exposures fit exactly (alone in its industry within the group) leaves no residual, only
+            # rounding of 1e-16 that differs from machine to machine. It is written as the zero it is, or the test
+            # would scale it up to an asset like any other.
+            exact = np.sqrt((left ** 2).mean(axis=1)) <= _EXACT * np.sqrt((Yg ** 2).mean())
+            left[exact] = 0.0
+            resid[b * batch:(b + 1) * batch, pos[sel]] = left.T
             tiles.append({"batch": b, "group": g, "first": dates[lo], "last": dates[lo + batch - 1], "known": known,
-                          "n_assets": len(sel), "rank": int(np.linalg.matrix_rank(Lg))})
+                          "n_assets": len(sel), "rank": int(np.linalg.matrix_rank(Lg)) if Lg.size else 0})
     out = pd.DataFrame(resid, index=dates[rows], columns=assets)
     out.attrs["tiles"] = pd.DataFrame(tiles)
     out.attrs["batch"] = pd.Series(np.repeat(np.arange(n_batches), batch), index=dates[rows], name="batch")
     out.attrs["groups"] = pd.DataFrame(groups, index=pd.Index(np.arange(n_batches), name="batch"), columns=assets)
     out.attrs["bars"] = batch
     return out
+
+
+def _whole_batches(residuals: pd.DataFrame) -> Tuple[pd.DataFrame, np.ndarray]:
+    """
+    The rows of ``residuals`` that make whole batches, and the group of every asset in each of these batches.
+
+    The tiles are found by label, not by position: pandas keeps ``attrs`` on a slice of a frame, so the frame may
+    hold some of the assets or some of the dates the tiles were made for.
+    """
+    bars, batch, groups = int(residuals.attrs["bars"]), residuals.attrs["batch"], residuals.attrs["groups"]
+    if residuals.columns.has_duplicates or not residuals.columns.isin(groups.columns).all():
+        raise ValueError("residuals has assets that mosaic_residuals did not put into tiles, or an asset twice.")
+    if residuals.index.has_duplicates or not residuals.index.isin(batch.index).all():
+        raise ValueError("residuals has dates that mosaic_residuals did not put into tiles, or a date twice.")
+    number = batch.reindex(residuals.index).to_numpy()
+    if len(number):
+        # a slice of the dates may begin and end inside a batch: that batch is left out
+        use = np.ones(len(number), dtype=bool)
+        for edge in (number[0], number[-1]):
+            if (number == edge).sum() < bars:
+                use[number == edge] = False
+        residuals, number = residuals.loc[use], number[use]
+    if len(number) == 0:
+        raise ValueError(f"residuals has no whole batch of {bars} bars.")
+    whole = len(number) % bars == 0 and bool((number == np.repeat(number[::bars], bars)).all())
+    if not whole or not bool((np.diff(number[::bars]) > 0).all()):
+        raise ValueError(f"the dates of residuals must be whole batches of {bars} bars in their order: a tile that lost some of "
+                         "its dates cannot be shuffled as one.")
+    return residuals, groups.loc[number[::bars], residuals.columns].to_numpy()
 
 
 def _correlations(Z: np.ndarray, pairs: np.ndarray, valid: np.ndarray) -> np.ndarray:
@@ -269,7 +310,9 @@ def mosaic_permutation_test(
     Parameters
     ----------
     residuals : pd.DataFrame
-        The frame :func:`mosaic_residuals` returned, with its ``attrs``.
+        The frame :func:`mosaic_residuals` returned, with its ``attrs``, or a part of it: some of the
+        assets (``residuals[names]``) or a stretch of the dates (``residuals.loc["2020":]``; a batch
+        that is cut at either end is left out).
     statistic : str or callable
         ``"mean_max_corr"`` (default): the mean over the assets of the largest absolute correlation
         each has with another asset, the paper's statistic, sensitive to pairs and small clusters
@@ -279,7 +322,8 @@ def mosaic_permutation_test(
         the residual variance on its first principal component, sensitive to a weak factor that
         touches many assets, which the pairwise statistics miss. Or a callable that takes the
         correlation matrix (assets x assets, zero where two assets share too few dates) and returns
-        a number that is larger when the residuals depend on each other more.
+        a number that is larger when the residuals depend on each other more. The number must be
+        finite: the diagonal of the matrix is 1, which Fisher's z, for one, turns into infinity.
     n_permutations : int
         Shuffled copies. The smallest p-value is ``1 / (n_permutations + 1)``.
         A copy whose statistic equals the observed one (to nine digits) counts as reaching it.
@@ -302,9 +346,10 @@ def mosaic_permutation_test(
     -------
     pd.DataFrame
         One row per window, indexed by its last date: ``statistic``, ``null_mean``, ``null_q95``
-        (mean and 95% quantile of the statistic on the shuffled copies), ``excess`` (the statistic
-        over ``null_mean``, less one: how far the residuals are from independent, in units that
-        compare across models of the same panel), ``p_value``, ``z_score`` (the normal quantile of
+        (mean and 95% quantile of the statistic on the shuffled copies), ``excess`` (how far the
+        statistic is above ``null_mean``, as a share of its size: how far the residuals are from
+        independent, in units that compare across models of the same panel; ``nan`` when
+        ``null_mean`` is zero), ``p_value``, ``z_score`` (the normal quantile of
         ``1 - p_value``, zero when the p-value is above a half), ``n_dates`` and ``n_assets``.
         ``.attrs["null"]`` holds the shuffled statistics (windows x copies).
 
@@ -331,7 +376,7 @@ def mosaic_permutation_test(
     if not 0.0 < float(min_share) <= 1.0:
         raise ValueError("min_share must be in (0, 1].")
     bars = int(residuals.attrs["bars"])
-    codes_all = residuals.attrs["groups"].to_numpy()
+    residuals, codes_all = _whole_batches(residuals)
     E_all = residuals.to_numpy(dtype=float)
     n_batches = codes_all.shape[0]
     per_window = n_batches if window is None else int(window) // bars
@@ -349,7 +394,8 @@ def mosaic_permutation_test(
         E = E_all[lo * bars:stop * bars]
         codes = codes_all[lo:stop]
         have = np.isfinite(E)
-        cols = np.flatnonzero(have.mean(axis=0) >= float(min_share))
+        # an asset whose residuals are all zero (the exposures fit it exactly) has no correlation with any other
+        cols = np.flatnonzero((have.mean(axis=0) >= float(min_share)) & (np.where(have, E, 0.0) != 0.0).any(axis=0))
         if len(cols) < 3:
             raise ValueError("Fewer than three assets have residuals on enough dates of a window.")
         E, have, codes = E[:, cols], have[:, cols], codes[:, cols]
@@ -375,12 +421,16 @@ def mosaic_permutation_test(
             source = np.concatenate([perms, identity], axis=1)[batch_index, ext]          # batches x assets x bars
             index = (source.transpose(0, 2, 1) + starts).reshape(per_window * bars, len(cols))
             null[r] = _statistic(statistic, _correlations(np.take_along_axis(Z, index, axis=0), pairs, valid), quantile)
+        if not (np.isfinite(observed) and np.isfinite(null).all()):
+            raise ValueError(f"The statistic is not finite in the window that ends on {pd.Timestamp(residuals.index[stop * bars - 1]).date()}: "
+                             "no p-value can be read from it. The diagonal of the correlation matrix is 1.")
+        null_mean = float(null.mean())
         # A copy that equals the statistic counts as reaching it. Rows in another order sum to the same number only up
         # to rounding, so equal is read with a margin far above rounding and far below any difference that matters.
         p_value = (1.0 + float((null >= observed - _TIE * abs(observed)).sum())) / (R + 1.0)
         records.append({
-            "date": residuals.index[stop * bars - 1], "statistic": observed, "null_mean": float(null.mean()),
-            "null_q95": float(np.quantile(null, 0.95)), "excess": observed / float(null.mean()) - 1.0,
+            "date": residuals.index[stop * bars - 1], "statistic": observed, "null_mean": null_mean,
+            "null_q95": float(np.quantile(null, 0.95)), "excess": (observed - null_mean) / abs(null_mean) if null_mean else np.nan,
             "p_value": p_value, "z_score": max(0.0, float(stats.norm.ppf(1.0 - p_value))),
             "n_dates": int(E.shape[0]), "n_assets": int(len(cols)),
         })
