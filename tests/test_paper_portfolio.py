@@ -386,3 +386,64 @@ def test_risk_evidence_is_recorded_on_invested_days_with_the_forecast_of_the_day
     hist = pp.history_frame(led)
     assert zt[d[2].strftime("%Y-%m-%d")] == pytest.approx(hist["ret"].loc[d[2]] / day_vol, abs=1e-4)
     assert za[d[4].strftime("%Y-%m-%d")] == pytest.approx((hist["ret"].loc[d[4]] - 0.01) / day_te, abs=1e-4)
+
+
+def test_replay_gives_the_record_a_ledger_run_every_day_would_hold():
+    d, names, rets, closes, rng = _evidence_market()
+    run_days = list(d[30:100])
+    scores = pd.DataFrame(rng.standard_normal((len(run_days), len(names))), index=run_days, columns=names).round(4)
+    scores.iloc[3, 2] = np.nan  # a stock without a score on one day
+    betas = pd.DataFrame(1.0 + 0.3 * rng.standard_normal((len(run_days), len(names))), index=run_days, columns=names)
+    expected = 0.0003 * scores
+    gappy = rets.copy()
+    gappy.loc[run_days[10], names[:3]] = np.nan  # three stocks without a return on one day (a closed exchange)
+
+    led = pp.new_ledger("us", "USD", 10_000.0, run_days[0])
+    for day in run_days:
+        pp.roll_forward(led, closes, gappy, None, day)
+        pp.record_run(led, day, scores=scores.loc[day], betas=betas.loc[day], expected_returns=expected.loc[day])
+    rows = led["evidence"]["skill"]
+
+    out = pp.replay_evidence(scores, gappy.loc[: run_days[-1]], betas=betas, expected_returns=expected)
+    obs = out["observations"]
+    assert [x.strftime("%Y-%m-%d") for x in obs.index] == [r[0] for r in rows]
+    for col, k, tol in (("x", 1, 2e-6), ("assumed", 2, 2e-6), ("ret", 5, 2e-8), ("rank_ic", 6, 2e-6)):
+        assert obs[col].to_numpy() == pytest.approx(np.array([r[k] for r in rows], dtype=float), abs=tol)
+    assert obs["n_forecasts"].tolist() == [r[3] for r in rows] and obs["n_names"].tolist() == [r[4] for r in rows]
+    # ... and the same verdict as the ledger's own summary
+    live, replayed = pp.evidence_summary(led)["skill"], out["skill"]
+    assert replayed["n"] == live["n"] == len(run_days) - 1
+    assert replayed["e_value"] == pytest.approx(live["e_value"], rel=1e-3)
+    assert replayed["sharpe"] == pytest.approx(live["sharpe"], abs=2e-3)
+    assert replayed["assumed_sharpe"] == pytest.approx(live["assumed_sharpe"], abs=2e-3)
+    # The day's dispersion is the spread of returns over the stocks last scored
+    day = run_days[20]
+    assert obs.loc[day, "dispersion"] == pytest.approx(float(gappy.loc[day, names].std(ddof=1)))
+    by = out["by_dispersion"]
+    assert list(by.index) == [1, 2, 3, 4, 5] and int(by["n"].sum()) == len(obs)
+    assert by["dispersion"].is_monotonic_increasing
+
+
+def test_replay_shows_a_signal_that_works_on_calm_days_only():
+    # Scores that rank the next day's returns when stocks move little, and rank them backwards when they move
+    # far apart: the mean rank IC is positive, the money is lost on the wide days
+    rng = np.random.default_rng(11)
+    d = pd.bdate_range("2023-01-02", periods=420)
+    names = [f"S{i:02d}" for i in range(20)]
+    wide = rng.random(len(d)) < 0.2
+    scale = np.where(wide, 0.04, 0.008)
+    rets = pd.DataFrame(scale[:, None] * rng.standard_normal((len(d), len(names))), index=d, columns=names)
+    sign = pd.Series(np.where(wide, -1.0, 1.0), index=d)
+    tomorrow = rets.shift(-1).mul(sign.shift(-1), axis=0)
+    scores = (tomorrow / tomorrow.std(axis=1).to_numpy()[:, None] + 2.0 * rng.standard_normal(rets.shape)).iloc[60:-1]
+    out = pp.replay_evidence(scores, rets, horizon=1)
+    obs, by = out["observations"], out["by_dispersion"]
+    assert len(obs) == len(scores) and out["skill"]["horizon"] == 1
+    assert obs["rank_ic"].mean() > 0.1  # four days in five are ranked correctly
+    assert by.loc[1, "ret"] > 0.0 and by.loc[5, "ret"] < 0.0 and by.loc[5, "rank_ic"] < 0.0
+    assert obs["ret"].mean() < 0.0 and out["skill"]["sharpe"] < 0.0  # and yet the scores lose money
+    assert not out["skill"]["rejected"] and out["skill"]["e_value"] < 1.0
+
+    # No scores, no observations
+    empty = pp.replay_evidence(scores.iloc[:0], rets)
+    assert empty["observations"].empty and empty["skill"]["n"] == 0 and empty["by_dispersion"].empty

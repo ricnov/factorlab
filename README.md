@@ -1133,6 +1133,8 @@ band = betting_confidence_sequence(x, -1.0, 1.0).iloc[-1]              # valid o
 
 `factorlab.research.paper_portfolio` (the ledger behind `--paper` of the daily alpha example) records the series these tests need and `evidence_summary` reports them: each day's return of the beta-neutral long-short portfolios of the scores stored on the previous 21 trading days (`score_portfolio_weights`), and each day's return and active return of the account over the risk predicted for it. The evidence is a return and not a rank IC for a measured reason: on four years of out-of-sample history of the US and Eurozone runs the composite ranked returns on calm days and failed on the fifth of days with the widest moves, so the t-statistic of the mean daily rank IC (3.9 and 1.6) stood two to three times above that of what the scores earned (1.6 and 0.7).
 
+`replay_evidence(scores, total_returns, betas=...)` runs the same daily step over a history of scores and returns the observations, the summary and the mean return by fifth of days from calm to wide; the daily alpha example prints it for its own walk-forward composite as "Forecast history check", so a new paper portfolio starts next to what a ledger kept through the backtest would hold. That number is a backtest of today's code on today's universe and no track record: it gives the units, the size check and the kind of days the scores earn on.
+
 ### 5.15 Equity Factor Library, Factor Zoo Test & Combinations
 
 Guide: `docs/equity_factor_zoo.md`. Three pieces that answer one question: which equity factors are still worth trading after costs, when many were tried?
@@ -1666,7 +1668,7 @@ Run of 23 December 2026 on the whole 132-factor catalogue with the 8 combination
 | positive, not significant | 44 |
 | net return at or below zero | 94 |
 
-The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.7% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.8% a year (ranks 103 and 108 of 140), below the ridge regression they extend (-1.7%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.22 on 132. These figures are those of the repeat of 25 December, made after `trend_factor` was redefined; the verdict counts are the same in both runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
+The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.8% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.8% a year (ranks 103 and 107 of 140), below the ridge regression they extend (-1.8%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.19 on 132. These figures are those of the last repeat of 25 December, made after `trend_factor` was redefined and eight statement factors of change over a year were corrected; the verdict counts are the same in all three runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
 
 ### 7.7 Finer Industries & Country Factors on Simulated Markets
 
