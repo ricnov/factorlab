@@ -156,6 +156,29 @@ def test_a_switch_has_to_bring_the_gain_of_the_rule_and_no_more(old, new, multi,
     assert plan.summary["hurdle"] is None
 
 
+@pytest.mark.parametrize("hurdle", [2.0, SWITCH])
+def test_the_worth_of_orders_does_not_depend_on_what_the_search_took_a_dollar_for(monkeypatch, hurdle):
+    table, risk = small_world(4, 4, 3, skill=0.03, price_range=(40.0, 60.0))
+    problems, original = [], opt._Problem
+
+    def spy(*args, **kwargs):
+        problems.append(original(*args, **kwargs))
+        return problems[-1]
+
+    monkeypatch.setattr(opt, "_Problem", spy)
+    held = {"U0": 40, "E0.DE": 40}
+    optimize_account(table, risk, fineco_fees("under30").with_multicurrency(), 3000.0, held, spot=SPOT, max_stock_weight=0.5, hurdle=hurdle, polish=False)
+    assert len(problems) == 4
+    at = {t: i for i, t in enumerate(table.index)}
+    for orders in ({"U0": -20, "U1": 45}, {"U0": -20, "U1": 10}, {"U0": -20, "E1.DE": 30}, {"E0.DE": -20, "U1": 15, "U2": 15}):      # dollars from a sale, and more
+        n = problems[0].n0.copy()
+        for t, change in orders.items():
+            n[at[t]] += change
+        worth = [prob.true_utility(n) for prob in problems]
+        assert worth == pytest.approx([worth[0]] * 4, abs=1e-12)
+        assert len({round(prob.utility(n), 9) for prob in problems}) > 1
+
+
 def test_a_cheap_share_replaces_a_dear_one_earlier_than_the_other_way_round():
     def first(new):
         return next(a for a in np.arange(0.0, 0.08, 0.001) if new in two_shares(0.01, 0.01 + a, new)[0].orders.index)
@@ -178,7 +201,7 @@ def test_a_sale_only_has_to_pay_for_itself():
 @pytest.mark.parametrize("cash", [220.0, 2000.0])
 def test_new_cash_buys_more_of_a_pick_for_what_the_rule_asks_of_an_order_of_that_size(cash):
     table, risk = small_world(3, 3, 8, skill=0.0, price_range=(4.0, 6.0))
-    table["can_buy"], table["drag"] = table.index == "E0.DE", 0.0
+    table["can_buy"], table["drag"] = table.index.isin(["E0.DE", "U2"]), 0.0
     table.loc["U2", "alpha"] = -0.5                       # the distance between the best and the worst forecast must not decide
     held, fees = {"E0.DE": 400}, fineco_fees("under30")
 
@@ -210,7 +233,8 @@ def test_an_infinite_gain_keeps_what_is_held_and_still_invests_free_cash():
     never = SwitchRule(places=6, candidates=12, place=2000.0, spread=0.02)
     assert np.isinf(never.gain(0.005))
     options = dict(spot=SPOT, max_stocks=6, max_stock_weight=0.2, risk_aversion=0.1, min_stock_share=0.9)
-    for days in (21.0, 63.0, 126.0):
+    hopeless = table.assign(alpha=table["alpha"].where(table.index != "U5", -0.5), can_buy=table.index != "U5")      # not for sale: does not count
+    for table, days in ((hopeless, 21.0), (table, 21.0), (table, 63.0), (table, 126.0)):
         plan = optimize_account(table, risk, fineco_fees("under30"), 12_000.0, {}, hurdle=never, holding_days=days, **options)
         assert plan.summary["min_share_met"] and plan.summary["pick_share"] >= 0.9
     held = {t: n for t, n in plan.shares.items() if n > 0}

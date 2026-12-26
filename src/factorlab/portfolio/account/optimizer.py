@@ -273,7 +273,7 @@ class _Problem:
         self.buy_u, self.sell_u = self.buy * self.hurdle, self.sell * self.hurdle
         # With a rule for switches a purchase also has to bring what the rule asks for beyond the costs: so much for
         # the order, and so much of its value
-        net = (self.m - float(cash_shortfall))[self.pick]
+        net = self.m[self.pick & ((n0 > 0) | tab["can_buy"].to_numpy(dtype=bool))]
         self.reach = float(net.max() - net.min()) if len(net) else 0.0
         self.more = self._beyond_costs(self.buy) if self.rule is not None else np.zeros((2, k))
         self.buy_u[[1, 3]] += self.more
