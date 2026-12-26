@@ -58,7 +58,7 @@ Yahoo's `close` is restated for every split up to the day you download it. A sha
 
 ### Spin-offs are listed as splits
 
-For US and Canadian stocks Yahoo puts spin-offs into the same column as splits. On 2 April 2024, when General Electric handed out GE Vernova, it says 1.253: older prices are divided by that number, but nobody's number of shares changed. Counting it as a split makes the share count 25% too high until the next filing. The members of the S&P 500 had about 90 such events since 2013, and the next filing came 47 trading days later at the median.
+For US and Canadian stocks Yahoo puts spin-offs into the same column as splits. On 2 April 2024, when General Electric handed out GE Vernova, it says 1.253: older prices are divided by that number, but nobody's number of shares changed. Counting it as a split makes the share count 25% too high until the next filing. The market values of S&P 500 members were wrong 87 times since 2013 for this reason, and the next filing came 47 trading days later at the median.
 
 Each event therefore has two numbers (CRSP keeps the same two apart):
 
