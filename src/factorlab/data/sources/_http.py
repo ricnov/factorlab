@@ -37,10 +37,6 @@ __all__ = [
 
 CACHE_DIR_ENV = "FACTORLAB_CACHE_DIR"
 
-#: How the standard library reports an answer that broke off on the way: a body shorter than announced, a garbled
-#: status line, a gzip stream without its end. None of them is an ``OSError``.
-_CUT_OFF = (http.client.IncompleteRead, http.client.BadStatusLine, EOFError, zlib.error)
-
 #: ``transport(url, headers, timeout) -> bytes``. Tests inject one to run offline.
 Transport = Callable[[str, Mapping[str, str], float], bytes]
 
@@ -293,7 +289,8 @@ class HttpClient:
                 if exc.code not in self._RETRY_STATUS:
                     raise _with_status(DataSourceError(f"{url} answered HTTP {exc.code}."), exc.code) from exc
                 last_error = exc
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError, *_CUT_OFF) as exc:
+            except (urllib.error.URLError, OSError, http.client.HTTPException, EOFError, zlib.error) as exc:
+                # The last three: a body that was cut on its way.
                 if _is_ssl_cert_error(exc):
                     raise DataSourceError(
                         f"TLS certificate verification failed for {url}: {exc!r}. "
