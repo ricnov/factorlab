@@ -39,6 +39,8 @@ CACHE_DIR_ENV = "FACTORLAB_CACHE_DIR"
 
 #: ``transport(url, headers, timeout) -> bytes``. Tests inject one to run offline.
 Transport = Callable[[str, Mapping[str, str], float], bytes]
+#: ``post_transport(url, headers, body, timeout) -> (bytes, response headers)``: the same for :meth:`HttpClient.post`.
+PostTransport = Callable[[str, Mapping[str, str], bytes, float], Tuple[bytes, Mapping[str, str]]]
 
 
 class DataSourceError(RuntimeError):
@@ -130,12 +132,57 @@ def _native_truststore_context() -> Optional[ssl.SSLContext]:
     return None
 
 
+_HARMLESS_HEADERS = frozenset({"user-agent", "accept", "accept-encoding", "accept-language"})
+
+
+def _headers_after_redirect(url: str, target: str, headers: Mapping[str, str]) -> Optional[Dict[str, str]]:
+    """What a GET takes along to the address it is redirected to: no key or token to another host, ``None`` without https."""
+    old, new = urllib.parse.urlsplit(url), urllib.parse.urlsplit(target)
+    if new.scheme.lower() != "https":
+        return None
+    same_host = new.netloc.lower() == old.netloc.lower()
+    return {name: value for name, value in headers.items() if same_host or name.lower() in _HARMLESS_HEADERS}
+
+
+class _CarefulRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect of a GET, over https only, and takes no key or token along to another host."""
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        allowed = _headers_after_redirect(req.full_url, newurl, {})
+        if allowed is None:
+            raise urllib.error.HTTPError(req.full_url, code, "redirect to an address without https refused", headers, fp)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            new.headers = _headers_after_redirect(req.full_url, newurl, new.headers)
+        return new
+
+
 def _read_urlopen(request: urllib.request.Request, timeout: float, context: ssl.SSLContext) -> bytes:
-    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:  # noqa: S310 (https only)
+    opener = urllib.request.build_opener(_CarefulRedirects(), urllib.request.HTTPSHandler(context=context))
+    with opener.open(request, timeout=timeout) as response:
         payload = response.read()
         if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
             payload = gzip.decompress(payload)
     return payload
+
+
+def _requests_transport(url: str, headers: Mapping[str, str], timeout: float) -> bytes:
+    """The same GET through ``requests``, with the same rule for redirects."""
+    import requests
+
+    sent: Dict[str, str] = dict(headers)
+    for _ in range(10):
+        answer = requests.get(url, headers=sent, timeout=timeout, verify=True, allow_redirects=False)
+        if answer.status_code >= 400:
+            raise urllib.error.HTTPError(url, answer.status_code, answer.reason, answer.headers, None)
+        if not answer.is_redirect:
+            return answer.content
+        target = urllib.parse.urljoin(url, answer.headers["location"])
+        allowed = _headers_after_redirect(url, target, sent)
+        if allowed is None:
+            raise urllib.error.HTTPError(url, answer.status_code, "redirect to an address without https refused", answer.headers, None)
+        url, sent = target, allowed
+    raise urllib.error.HTTPError(url, answer.status_code, "too many redirects", answer.headers, None)
 
 
 def _urllib_transport(url: str, headers: Mapping[str, str], timeout: float) -> bytes:
@@ -154,21 +201,42 @@ def _urllib_transport(url: str, headers: Mapping[str, str], timeout: float) -> b
                     raise
         # Final strictly verified fallback via requests (honors certifi & system/proxy settings, verify=True)
         try:
-            import requests
-
-            resp = requests.get(url, headers=dict(headers), timeout=timeout, verify=True)
-            if resp.status_code >= 400:
-                raise urllib.error.HTTPError(url, resp.status_code, resp.reason, resp.headers, None)
-            return resp.content
+            return _requests_transport(url, headers, timeout)
         except urllib.error.HTTPError:
             raise
         except Exception:
             raise exc
 
 
+class _NoRedirects(urllib.request.HTTPRedirectHandler):
+    """A POST carries a credential or a query: it is not repeated at another address the server names."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+def _urllib_post_transport(url: str, headers: Mapping[str, str], body: bytes, timeout: float) -> Tuple[bytes, Dict[str, str]]:
+    def send(context: ssl.SSLContext) -> Tuple[bytes, Dict[str, str]]:
+        request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
+        opener = urllib.request.build_opener(_NoRedirects(), urllib.request.HTTPSHandler(context=context))
+        with opener.open(request, timeout=timeout) as response:
+            payload = response.read()
+            if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
+                payload = gzip.decompress(payload)
+            return payload, {str(name).lower(): str(value) for name, value in response.headers.items()}
+
+    try:
+        return send(_default_ssl_context())
+    except urllib.error.URLError as exc:
+        native = _native_truststore_context() if _is_ssl_cert_error(exc) else None
+        if native is None:
+            raise
+        return send(native)
+
+
 class HttpClient:
     """
-    Cached, rate-limited, retrying HTTP GET client.
+    Cached, rate-limited, retrying HTTP client: :meth:`get`, and :meth:`post` without a cache.
 
     Parameters
     ----------
@@ -195,6 +263,9 @@ class HttpClient:
     transport : callable, optional
         ``transport(url, headers, timeout) -> bytes``. Replaces the network,
         which is how the test-suite runs offline.
+    post_transport : callable, optional
+        ``post_transport(url, headers, body, timeout) -> (bytes, response
+        headers)``. The same for :meth:`post`.
     """
 
     _RETRY_STATUS = frozenset({429, 500, 502, 503, 504})
@@ -209,6 +280,7 @@ class HttpClient:
         backoff: float = 1.0,
         transport: Optional[Transport] = None,
         rate_limit: Optional[Tuple[int, float]] = None,
+        post_transport: Optional[PostTransport] = None,
     ):
         if max_retries < 1:
             raise ValueError("max_retries must be >= 1.")
@@ -229,6 +301,7 @@ class HttpClient:
         self.backoff = float(backoff)
         self.rate_limit = (int(rate_limit[0]), float(rate_limit[1])) if rate_limit is not None else None
         self._transport: Transport = transport or _urllib_transport
+        self._post_transport: PostTransport = post_transport or _urllib_post_transport
         self._lock = threading.Lock()
         self._last_request = 0.0
         self._recent: Deque[float] = deque()  # times of the requests inside the rate-limit window
@@ -272,12 +345,12 @@ class HttpClient:
             self._last_request = time.monotonic()
             self.n_requests += 1
 
-    def _fetch(self, url: str, headers: Mapping[str, str]) -> bytes:
+    def _fetch(self, url: str, headers: Mapping[str, str], send: Optional[Callable[[], Any]] = None) -> Any:
         last_error: Optional[BaseException] = None
         for attempt in range(self.max_retries):
             self._throttle()
             try:
-                return self._transport(url, headers, self.timeout)
+                return self._transport(url, headers, self.timeout) if send is None else send()
             except urllib.error.HTTPError as exc:
                 if exc.code == 404:
                     raise _with_status(DataNotFoundError(f"Nothing found at {url} (HTTP 404)."), 404) from exc
@@ -347,6 +420,29 @@ class HttpClient:
             tmp.write_bytes(payload)
             os.replace(tmp, path)  # atomic, so a crash never leaves a half-written cache file
         return payload
+
+    def post(
+        self,
+        url: str,
+        data: bytes = b"",
+        headers: Optional[Mapping[str, str]] = None,
+    ) -> Tuple[bytes, Dict[str, str]]:
+        """
+        POST ``data`` to ``url`` and return the body and the response headers (names in lower case).
+
+        For queries that travel in the request body, so a repeated attempt is harmless. The pacing, the
+        retries and the errors are those of :meth:`get`. Nothing is cached (the caller knows what the answer
+        is worth keeping as) and a redirect is refused, because the request may carry a credential.
+        """
+        if not url.lower().startswith("https://"):
+            raise ValueError(f"Only https:// URLs are fetched, got {url!r}.")
+        request_headers: Dict[str, str] = {"Accept-Encoding": "gzip"}
+        if self.user_agent:
+            request_headers["User-Agent"] = self.user_agent
+        if headers:
+            request_headers.update(headers)
+        body, answered = self._fetch(url, request_headers, lambda: self._post_transport(url, request_headers, data, self.timeout))
+        return body, {str(name).lower(): str(value) for name, value in answered.items()}
 
     def get_text(self, url: str, encoding: str = "utf-8", errors: str = "replace", **kwargs: Any) -> str:
         return self.get(url, **kwargs).decode(encoding, errors=errors)
