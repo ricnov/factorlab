@@ -9927,6 +9927,8 @@ def simulate_private_account(
             f"The account earned {gap['active_return_ann'] * 100:+.1f}% a year against the core funds alone (tracking error "
             f"{gap['tracking_error'] * 100:.1f}%, t statistic {gap['t_stat']:+.1f}). A t statistic below 2 in absolute value cannot tell skill from luck."
         )
+        if any(m.key == "eurozone" for m in data.markets):
+            text += " The euro-area shares are the index members of today, a list that already knows who did well, so the true figure is lower."
     return {
         "settings": dict(settings), "computed_for": end, "text": text, "comparison": gap, "account": a, "reference": r,
         "table": pd.DataFrame(rows, index=["Account", "Core funds only"]).T, "curve": curve.reset_index(drop=True),

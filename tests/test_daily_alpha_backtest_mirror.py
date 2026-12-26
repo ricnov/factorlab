@@ -5,7 +5,6 @@ the broker's minimum commission, the live index (never an index of the few stock
 from __future__ import annotations
 
 import importlib.util
-import json
 import sys
 import warnings
 from pathlib import Path

@@ -181,13 +181,13 @@ that is believed to be twice as good as it is, and holds mostly funds; at four t
 ## What to expect
 
 **The list is the best guess of the models, and today that guess is weak.** On the prices of 24 December 2026, with the
-price list of €2.95 and $3.95, five or six of about 580 candidates were expected to beat the index fund of their
+price list of €2.95 and $3.95, six of about 580 candidates were expected to beat the index fund of their
 market after costs, the best by 0.6% over half a year. The account of ten picks was expected to end where the index
 funds end, with anything from 11% below to 12% above as a normal result.
 
 | A new list every month, each held six months, December 2022 to December 2026 | Before costs | After costs | t statistic |
 |---|---:|---:|---:|
-| Both markets, ten names | +5.2% | +4.7% | +1.8 |
+| Both markets, ten names | +5.3% | +4.8% | +1.8 |
 | Both markets, fifty names | +2.2% | | |
 | US shares alone, ten names | +2.5% | +1.6% | +0.1 |
 | The same scores shuffled among the shares | -0.2% | | |
@@ -254,8 +254,8 @@ beaten the index by more than chance.
 ## In Python
 
 `factorlab.portfolio.account` has the parts on their own: `fineco_fees`, `pick_table`, `top_list`, `decide`,
-`picks_record`, `sector_view`, `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`. Another broker is one more `BrokerFees`; the group `phone` holds for
-every exchange that is not named:
+`picks_record`, `sector_view`, `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`.
+Another broker is one more `BrokerFees`; the group `phone` holds for every exchange that is not named:
 
 ```python
 from factorlab.portfolio.account import BrokerFees, OrderFee

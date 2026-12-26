@@ -210,6 +210,7 @@ def test_the_rules_are_also_run_over_the_past(first):
     held_shares = sim["comparison"]["tracking_error"] >= 5e-4
     assert ("t statistic" in sim["text"]) == held_shares and ("held nothing else" in sim["text"]) == (not held_shares)
     assert "nan" not in sim["text"] and len(sim["curve"]) > 10
+    assert ("already knows who did well" in sim["text"]) == held_shares
     assert abs(sim["comparison"]["active_return_ann"]) < 0.25
 
 
