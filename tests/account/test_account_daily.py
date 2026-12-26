@@ -7,7 +7,7 @@ import pandas as pd
 import pytest
 from account_worlds import market_world
 
-from factorlab.portfolio.account import AccountBook, Holdings, PaperAccount, account_inputs, complete_through, fineco_fees, plan_day, run_state
+from factorlab.portfolio.account import AccountBook, Holdings, PaperAccount, account_inputs, check_data, complete_through, fineco_fees, plan_day, run_state
 from factorlab.portfolio.account.simulation import AccountPrices
 
 FEES = fineco_fees("band4")
@@ -170,3 +170,78 @@ def test_the_dividends_of_a_distributing_fund_are_taxed_in_the_plan(world):
     accumulating = {**data.funds, "LYXIB.MC": replace(data.funds["LYXIB.MC"], distributing=False)}
     other = account_inputs(replace(data, funds=accumulating), day).assets
     assert table.at["LYXIB.MC", "drag"] - other.at["LYXIB.MC", "drag"] == pytest.approx(0.26 * y * 0.9)
+
+
+# -- prices that are missing or old
+NOTHING = Holdings(pd.Series(dtype=float), pd.Series(dtype=float))
+
+
+def with_close(world, ticker, change):
+    """The data with the closes of one share or fund changed by ``change``."""
+    if ticker in world.fund_close.columns:
+        fund_close = world.fund_close.copy()
+        fund_close[ticker] = change(fund_close[ticker].copy())
+        return replace(world, fund_close=fund_close)
+    markets = [replace(m, close=m.close.assign(**{ticker: change(m.close[ticker].copy())})) if ticker in m.close.columns else m for m in world.markets]
+    return replace(world, markets=markets)
+
+
+def without_last(n):
+    def change(s):
+        s.iloc[-n:] = np.nan
+        return s
+
+    return change
+
+
+def test_a_download_that_left_shares_out_is_noticed(world):
+    day = world.markets[0].close.index[-1]
+    few = [replace(m, close=m.close.iloc[:, :30], member=m.member.iloc[:, :30], expected=tuple(m.close.columns)) if m.key == "us" else m for m in world.markets]
+    blocking, _, _ = check_data(replace(world, markets=few), evening(day))
+    assert any("only 30 of 50 US shares" in b for b in blocking)
+    one = [replace(m, expected=(*m.close.columns, "GONE")) if m.key == "us" else m for m in world.markets]
+    blocking, warnings, _ = check_data(replace(world, markets=one), evening(day))
+    assert not blocking and any("No recent price for 1 of the 51 US shares: GONE" in w for w in warnings)
+
+
+def test_a_core_fund_or_an_exchange_rate_that_stopped_is_reported(world):
+    day = world.markets[0].close.index[-1]
+    assert not check_data(with_close(world, "VUAA.MI", without_last(1)), evening(day))[0]
+    assert any("VUAA.MI has no price after" in b for b in check_data(with_close(world, "VUAA.MI", without_last(3)), evening(day))[0])
+    late = replace(world, fx=world.fx.iloc[:-1])
+    blocking, warnings, _ = check_data(late, evening(day))
+    assert not blocking and any("exchange rate of the USD" in w for w in warnings)
+    assert any("exchange rate of the USD" in b for b in check_data(replace(world, fx=world.fx.iloc[:-4]), evening(day))[0])
+
+
+def test_an_order_at_an_old_price_blocks_and_a_holding_without_one_too(world):
+    day = world.markets[0].close.index[-1]
+    rules = {**QUICK, "now": evening(day), "capital": 20_000.0}
+    fresh = plan_day(world, FEES, NOTHING, **rules)
+    ticker = next(t for t in fresh.sheet.index if t not in ("VUAA.MI", "CSSX5E.MI")) if len(fresh.sheet) > 2 else None
+    assert not fresh.blocking and str(fresh.sheet["price_date"].iloc[0]) == str(day.date())
+    if ticker is not None:
+        old = plan_day(with_close(world, ticker, without_last(3)), FEES, NOTHING, **rules)
+        assert (ticker not in old.sheet.index) or any("trading days old" in b for b in old.blocking)
+    kept = plan_day(with_close(world, "SAP.DE", without_last(8)), FEES, Holdings(pd.Series({"SAP.DE": 10.0}), pd.Series({"SAP.DE": 90.0}), {"EUR": 9000.0}), now=evening(day), **QUICK)
+    assert any("no recent price came back for SAP.DE" in b for b in kept.blocking)
+
+
+def test_a_fund_on_a_market_that_is_not_researched_is_no_missing_price(world):
+    day = world.markets[0].close.index[-1]
+    only_us = replace(world, markets=world.markets[:1], mix={"us": 1.0})
+    held = Holdings(pd.Series({"CSMIB.MI": 20.0, "VUAA.MI": 50.0}), pd.Series({"CSMIB.MI": 90.0, "VUAA.MI": 90.0}), {"EUR": 500.0})
+    out = plan_day(only_us, FEES, held, now=evening(day), **QUICK)
+    assert not out.blocking and "CSMIB.MI" in out.unresearched.index
+    assert out.unresearched.at["CSMIB.MI", "value"] == pytest.approx(20.0 * world.fund_close["CSMIB.MI"].iloc[-1])
+
+
+def test_the_paper_account_as_a_table(world):
+    paper = PaperAccount(20_000.0, {})
+    days = world.markets[0].close.index[-6:]
+    for d in days:
+        paper.advance(cut(world, d), FEES, d, 126.0, "all", risk_aversion=3.0, hurdle=1.0)
+    table = paper.holdings_table()
+    assert len(table) and set(table.index) >= set(paper.account.shares)
+    held = next(iter(paper.account.shares))
+    assert float(table.at[held, "Average cost"].replace(",", "")) == pytest.approx(paper.account.costs.average_cost(held), abs=0.006)

@@ -356,7 +356,7 @@ def _picks_section(
         r = top.loc[t]
         led = past.get((MARKET_NAMES.get(str(r["market"]), str(r["market"])), str(r["sector"])), float("nan"))
         if r["kind"] == "ETF" and np.isfinite(led):
-            return f"its sector {'led' if led > 0 else 'trailed'} the market by {_pct(abs(led), 0)} over the past year"
+            return f"its sector {'led' if led > 0 else 'trailed'} the market by {_pct(abs(led), 0)} in a year"
         if r["kind"] == "ETF":
             return "the forecasts of the shares inside"
         return str(why.get(t, "")) if why is not None else ""
@@ -377,12 +377,13 @@ def _picks_section(
         top[["place", "name", "where", "net", "chance", "expected", "weight"]],
         formats={"place": "{:.0f}", "expected": _signed, "net": _signed, "chance": "{:.0f}%", "weight": "{:.0f}%"},
         rename={
-            "place": "Place", "name": "Name", "where": "Market and sector", "net": "Above its index fund", "chance": "Chance to beat it",
-            "expected": f"Total in {months:.0f} months", "weight": "In the account",
+            "place": "Place", "name": "Name", "where": "Market and sector", "net": "Above index fund", "chance": "Chance",
+            "expected": "Total return", "weight": "In the account",
         },
         index_label="Ticker",
         caption=(
-            f"Expected over {months:.0f} months after all costs and taxes, best first. The place counts everything that was ranked. The total includes "
+            f"Expected over {months:.0f} months after all costs and taxes, best first. Above index fund: against the fund of its own market, and the chance to end "
+            "above it (a coin has 50%). The place counts everything that was ranked. The total return includes "
             f"what the whole market should earn: cash at {float(cash_rate) * 100:.1f}% and {float(s.get('equity_premium', 0.045)) * 100:.1f}% a year for owning shares."
         ),
     )

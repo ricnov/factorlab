@@ -228,7 +228,8 @@ def _split_forecast(
         x = pairs["view"] - pairs["view"].mean()
         there = float((x * pairs["mean"]).sum() / (x * x).sum()) if len(pairs) >= 3 and float((x * x).sum()) > 0.0 else 0.0
         top = mean + (1.0 - min(max(there, 0.0), 1.0)) * wanted
-    top = top - float((bench * top).sum())
+    # The index has no forecast of its own. In both parts together: a sector too small for an average is in the second one
+    top = top - float((bench * (top + own)).sum())
     return top + own, top, own
 
 

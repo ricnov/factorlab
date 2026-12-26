@@ -139,7 +139,6 @@ Usage Examples
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import gc
 import json
 import os
@@ -9730,7 +9729,7 @@ def _private_account_day(
         last_run=last_run,
         other_prices=other_prices,
         shares_checked=shares_checked,
-        alternative_fees=None if fees.multicurrency else {"With the Multicurrency service": dataclasses.replace(fees, multicurrency=True)},
+        alternative_fees=None if fees.multicurrency else {"With the Multicurrency service": fees.with_multicurrency()},
         **rules,
     )
     serious = [p for p in problems if COPY_IN_USE in p or p.startswith("No prices came back")]

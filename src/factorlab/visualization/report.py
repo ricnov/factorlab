@@ -196,7 +196,7 @@ class HtmlReport:
             for col in columns:
                 cls = ""
                 if is_text[col]:
-                    cls = ' class="text long"' if len(cells[col][i][0]) > 56 else ' class="text"'
+                    cls = ' class="text long"' if len(cells[col][i][0]) > 40 else ' class="text"'
                 row.append(f"<td{cls}>{_text(cells[col][i][0])}</td>")
             body.append("<tr>" + "".join(row) + "</tr>")
         block = '<div class="table-wrap"><table><thead><tr>' + "".join(head) + "</tr></thead><tbody>" + "".join(body) + "</tbody></table></div>"

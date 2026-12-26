@@ -206,11 +206,25 @@ def test_read_holdings_plain_and_italian(tmp_path):
         ("ticker,shares,weight\nAAPL,5,2\n", "unknown column"),
         ("ticker,shares,avg_cost\nAAPL,5,0\n", "positive"),
         ("ticker,shares\n,5\n", "no ticker"),
+        # "7,50" in a file with a column for notes: the 50 would become the note
+        ("ticker,shares,avg_cost,note\nENEL.MI,100,7,50\n", "only of digits"),
     ],
 )
 def test_read_holdings_refuses_what_it_does_not_understand(tmp_path, text, message):
     with pytest.raises(ValueError, match=message):
         read_holdings(write(tmp_path, text))
+
+
+def test_read_holdings_from_a_spreadsheet_in_an_older_encoding(tmp_path):
+    path = tmp_path / "h.csv"
+    path.write_bytes("Titolo;Quantità;PMC\nENEL.MI;100;7,125\nLIQUIDITÀ;1.500,00;\n".encode("cp1252"))
+    old = read_holdings(path)
+    assert old.shares.to_dict() == {"ENEL.MI": 100.0} and old.cash == {"EUR": 1500.0}
+    path.write_bytes("ticker;shares\nENEL.MI;100\n".encode("utf-16"))
+    with pytest.raises(ValueError, match="CSV UTF-8"):
+        read_holdings(path)
+    path.write_bytes("\ufeffticker,shares\nENEL.MI,100\n".encode("utf-8"))
+    assert read_holdings(path).shares.to_dict() == {"ENEL.MI": 100.0}
 
 
 def test_read_holdings_takes_points_that_can_only_be_read_one_way(tmp_path):

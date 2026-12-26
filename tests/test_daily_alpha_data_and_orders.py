@@ -6,12 +6,16 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
+
+from factorlab.data.sources import DataSourceError
+from factorlab.data.universe import PointInTimeUniverse
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
 
@@ -102,6 +106,65 @@ def test_a_missing_market_value_comes_from_the_public_float_moved_with_the_price
     assert cap.loc[days[-1], "VVV"] == pytest.approx(600e9 * 118.0 / closes.loc[days[4], "VVV"])
     assert (cap["KKK"] == 5e9).all()                            # a known value is never replaced
     assert runner._fill_missing_caps(panel.drop(columns="public_float"), closes) == []
+
+
+def test_a_public_float_in_the_wrong_unit_is_not_believed(runner):
+    days = pd.bdate_range("2026-01-05", periods=40)
+    closes = pd.DataFrame({"VVV": 100.0, "NEW": 50.0}, index=days)
+    panel = _bars(closes)
+    panel["raw_close"] = panel["close"]
+    vvv = panel.index.get_level_values(1) == "VVV"
+    late = panel.index.get_level_values(0) >= days[20]
+    # The first report was right and a share count was known then; the next one gives millions as if they were dollars
+    panel["mkt_cap"] = np.where(vvv & ~late, 25e9, np.nan)
+    panel["public_float"] = np.where(vvv, np.where(late, 0.3e6, 25e9), np.where(late, 6e9, 2e9))
+    panel["public_float_period_end"] = np.where(late, days[18], days[0]).astype("datetime64[ns]")
+    assert runner._fill_missing_caps(panel, closes) == ["NEW", "VVV"]
+    cap = panel["mkt_cap"].unstack()
+    assert cap["VVV"].iloc[-1] == pytest.approx(25e9)
+    assert cap["NEW"].iloc[0] == pytest.approx(2e9) and cap["NEW"].iloc[-1] == pytest.approx(6e9)      # three times as much can be true
+
+
+class _Wikipedia:
+    """Stands in for the HTTP client: serves pages, or fails."""
+
+    pages, down = {}, False
+
+    def __init__(self, *args, **options):
+        self.cache_dir = None
+
+    def get_text(self, url, **options):
+        if self.down:
+            raise DataSourceError("not reachable")
+        return self.pages[url]
+
+
+def test_the_index_members_survive_an_outage_and_a_new_layout(runner, monkeypatch, tmp_path):
+    def fetch(http=None):
+        text = http.get_text("https://en.wikipedia.org/wiki/List_of_S%26P_500_companies", max_age=1.0)
+        if not text.startswith("members:"):
+            raise DataSourceError("its layout has changed")
+        return PointInTimeUniverse.static(text.split(":")[1].split(","), name="index")
+
+    monkeypatch.setattr(runner, "HttpClient", _Wikipedia)
+    url = "https://en.wikipedia.org/wiki/List_of_S%26P_500_companies"
+    monkeypatch.setattr(_Wikipedia, "down", True)
+    with pytest.raises(DataSourceError):
+        runner.read_index_universe("index", fetch, tmp_path / "index")            # nothing stored: no guess
+    monkeypatch.setattr(_Wikipedia, "down", False)
+    monkeypatch.setattr(_Wikipedia, "pages", {url: "members:AAA,BBB"})
+    good = runner.read_index_universe("index", fetch, tmp_path / "index")
+    assert not any(n.startswith(runner.COPY_IN_USE) for n in good.notes)
+    monkeypatch.setattr(_Wikipedia, "pages", {url: "<html>new design</html>"})
+    for down in (False, True):
+        monkeypatch.setattr(_Wikipedia, "down", down)
+        copy = runner.read_index_universe("index", fetch, tmp_path / "index")
+        assert sorted(copy.ids) == ["AAA", "BBB"] and copy.notes[0].startswith(runner.COPY_IN_USE) and "quarter" not in copy.notes[0]
+    for p in (tmp_path / "index").glob("*.html"):
+        os.utime(p, (1.6e9, 1.6e9))
+    old = runner.read_index_universe("index", fetch, tmp_path / "index")
+    assert "2020-09-13" in old.notes[0] and "more than a quarter old" in old.notes[0]
+    assert runner.describe_data_gaps({"as_of": "2026-12-23", "members_from_copy": [old.notes[0]]}) == [old.notes[0]]
 
 
 def test_a_company_with_a_new_sec_number_keeps_the_accounts_filed_under_the_old_one(runner):
@@ -264,6 +327,10 @@ def test_the_report_describes_what_the_orders_lead_to(runner):
     assert out["predicted_vol_ann"] == pytest.approx(0.02 * np.sqrt(0.36 + 0.04) * np.sqrt(252.0))
     active = np.array([0.6, 0.2, 0.0]) - 1.0 / 3.0
     assert out["predicted_te_ann"] == pytest.approx(0.02 * np.sqrt(float(active @ active)) * np.sqrt(252.0))
+    assert out["unranked"] == [] and out["unranked_share"] == 0.0
+    halted = pd.concat([blotter, pd.DataFrame({"executed_weight_pct": [15.0, 5.0]}, index=["HALT", "CASH"])])
+    out = runner.describe_executed_portfolio(bundle, halted, table, {"cov_latest": cov})
+    assert out["unranked"] == ["HALT"] and out["idle_cash_share"] == pytest.approx(0.05) and out["invested_share"] == pytest.approx(0.95)
 
 
 def test_a_minimum_commission_raises_the_cost_used_for_sizing(runner):
