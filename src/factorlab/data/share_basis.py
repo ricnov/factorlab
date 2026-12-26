@@ -191,11 +191,16 @@ def calendar_days(dates: Any) -> pd.Series:
     if isinstance(dates.dtype, pd.PeriodDtype):
         dates = dates.dt.to_timestamp()
     elif not pd.api.types.is_datetime64_any_dtype(dates):
-        try:
-            days = pd.to_datetime(dates, errors="coerce") if pd.api.types.infer_dtype(dates, skipna=True) in ("string", "date", "empty") else None
-        except ValueError:                       # text with more than one offset
-            days = None
-        if days is None or (days.isna() & dates.notna()).any():          # one by one: more than one kind, zone or format
+        days = None
+        if pd.api.types.infer_dtype(dates, skipna=True) in ("string", "date", "empty"):
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", FutureWarning)
+                try:
+                    days = pd.to_datetime(dates, errors="coerce")
+                except ValueError:               # text with more than one offset: pandas 3 raises, pandas 2 leaves objects
+                    pass
+        if days is None or not pd.api.types.is_datetime64_any_dtype(days) or (days.isna() & dates.notna()).any():
+            # one by one: more than one kind, zone or format
             days = pd.Series(pd.DatetimeIndex([_one_day(date) for date in dates]), index=dates.index)
         dates = days
     days = pd.to_datetime(dates, errors="coerce")
