@@ -139,11 +139,13 @@ Usage Examples
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gc
 import json
 import os
 import re
 import tempfile
+import traceback
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 import warnings
@@ -175,9 +177,11 @@ from factorlab.data.sources import (
     PRICE_COLUMNS,
     SEC_USER_AGENT_ENV,
     TIINGO_API_KEY_ENV,
+    DataSourceError,
     EcbClient,
     EdgarClient,
     FinnhubClient,
+    HttpClient,
     JkpClient,
     MassiveClient,
     OpenAssetPricingClient,
@@ -204,7 +208,7 @@ from factorlab.data.sources import (
     yfinance_to_panel,
 )
 from factorlab.data.share_basis import add_share_factor, filed_share_counts, share_split_events
-from factorlab.data.share_checks import plausible_counts, repair_market_caps, shares_per_receipt
+from factorlab.data.share_checks import SHARES_PER_RECEIPT, plausible_counts, repair_market_caps, shares_per_receipt
 from factorlab.data.sources._prices import keep_needed_security, need_windows
 from factorlab.data.sources.delisted import _wrong_company_at_yahoo
 from factorlab.data.universe import PointInTimeUniverse, audit_survivorship
@@ -248,7 +252,7 @@ from factorlab.portfolio.account import (
     write_text_atomic,
 )
 from factorlab.portfolio.account.holdings import parse_number
-from factorlab.portfolio.account.report import to_json
+from factorlab.portfolio.account.report import MARKET_NAMES, to_json
 from factorlab.portfolio.cost_models import (
     CompositeCostModel,
     FixedCommissionModel,
@@ -299,6 +303,9 @@ PAPER_LEDGER_NAME = "paper_portfolio.json"           # --paper: positions, cash,
 PAPER_HISTORY_NAME = "paper_portfolio_history.csv"   # --paper: daily value of the paper and benchmark accounts
 ACCOUNT_REPORT_DIR = "factorlab_account"             # --account fineco: default output folder
 ACCOUNT_HURDLE = 2.0                                 # --account: times an order has to earn its costs before it is placed
+ACCOUNT_LEAST_SKILL = 0.005                          # --account: rank correlation behind the list of picks while none has been measured
+#: Endings of Yahoo's tickers on exchanges that quote in euro
+EURO_LISTINGS = ("MI", "DE", "PA", "AS", "BR", "MC", "HE", "VI", "LS", "IR", "F", "AT")
 ACCOUNT_STATE_NAME = "account_state.json"            # what the last run saw: tells a share split from a crash
 ACCOUNT_SIMULATION_NAME = "account_simulation.json"  # --simulate: the rules in the past, shown until the next run of it
 PAPER_ACCOUNT_NAME = "paper_account.json"            # --paper with --account
@@ -671,18 +678,23 @@ def _fill_missing_caps(panel: pd.DataFrame, closes: pd.DataFrame) -> List[str]:
     need = {"public_float", "public_float_period_end", "mkt_cap", "raw_close"}
     if not need.issubset(panel.columns):
         return []
-    gap = panel["mkt_cap"].isna() & panel["public_float"].gt(0.0) & panel["public_float_period_end"].notna()
+    known = panel["public_float"].gt(0.0) & panel["public_float_period_end"].notna()
+    gap = panel["mkt_cap"].isna() & known
     filled: List[str] = []
     for ticker in panel.index[gap].get_level_values(1).unique():
         if ticker not in closes.columns:
             continue
         px = pd.to_numeric(closes[ticker], errors="coerce").dropna()
-        rows = panel.index[gap & (panel.index.get_level_values(1) == ticker)]
+        mine = np.asarray(panel.index.get_level_values(1) == ticker)
+        rows = panel.index[known & mine]                    # every float of the company, so that the first one to be used has a past
         ends = pd.DatetimeIndex(pd.to_datetime(panel.loc[rows, "public_float_period_end"]))
         pos = np.clip(px.index.searchsorted(ends, side="right") - 1, 0, len(px) - 1)
         shares = pd.Series(panel.loc[rows, "public_float"].to_numpy(dtype=float) / px.to_numpy(dtype=float)[pos], index=rows.get_level_values(0))
-        shares, _ = plausible_counts(shares, patience=600)
-        panel.loc[rows, "mkt_cap"] = shares.to_numpy(dtype=float) * panel.loc[rows, "raw_close"].to_numpy(dtype=float)
+        # Right floats move by up to ten times in a year (Moderna, Carvana); wrong units are off by a thousand
+        shares, _ = plausible_counts(shares, limit=20.0, patience=600)
+        value = pd.Series(shares.to_numpy(dtype=float) * panel.loc[rows, "raw_close"].to_numpy(dtype=float), index=rows)
+        rows = panel.index[gap & mine]
+        panel.loc[rows, "mkt_cap"] = value.reindex(rows)
         if rows[-1][0] == panel.index.get_level_values(0).max():
             filled.append(str(ticker))
     return sorted(filled)
@@ -1330,6 +1342,59 @@ def apply_commission_rate(panel: pd.DataFrame, commission_rate: float) -> None:
     panel["sell_cost"] = float(commission_rate) + panel["half_spread"]
 
 
+COPY_IN_USE = "The index members could not be read from Wikipedia"
+
+
+def read_index_universe(name: str, fetch: Callable[..., PointInTimeUniverse], folder: Optional[Path] = None) -> PointInTimeUniverse:
+    """
+    The members of an index through time, from the last pages that could be read when Wikipedia is down or has changed.
+
+    After every good read the pages are stored apart from the download cache, in which a page of a new layout replaces
+    the old one. The first entry of the universe's ``notes`` then starts with :data:`COPY_IN_USE` and names the day of
+    the copy. Without a copy the error is raised: a list of today's members alone would put later winners into the past.
+    """
+    client = HttpClient(user_agent="python-factorlab")
+    folder = Path(folder if folder is not None else client.cache_dir / "index_members" / name)
+    pages: Dict[str, str] = {}
+
+    def file_of(url: str) -> Path:
+        return folder / (re.sub(r"[^A-Za-z0-9]+", "_", url.rsplit("/", 1)[-1]) + ".html")
+
+    class Live:
+        @staticmethod
+        def get_text(url: str, **options: Any) -> str:
+            pages[url] = client.get_text(url, **options)
+            return pages[url]
+
+    class Stored:
+        @staticmethod
+        def get_text(url: str, **options: Any) -> str:
+            return file_of(url).read_text(encoding="utf-8")
+
+    try:
+        universe = fetch(http=Live())
+    except DataSourceError as exc:
+        kept = sorted(folder.glob("*.html")) if folder.is_dir() else []
+        if not kept:
+            raise
+        day = pd.Timestamp(min(p.stat().st_mtime for p in kept), unit="s").normalize()
+        universe = fetch(http=Stored())
+        age = (pd.Timestamp.today().normalize() - day).days
+        universe.notes.insert(
+            0,
+            f"{COPY_IN_USE} ({type(exc).__name__}); the copy of {day.date()} is used."
+            + (" It is more than a quarter old: check that a stock is still in the index before you buy it." if age > 92 else ""),
+        )
+        return universe
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        for url, text in pages.items():
+            write_text_atomic(file_of(url), text)
+    except OSError as exc:
+        warnings.warn(f"The index members could not be stored for later ({type(exc).__name__}: {exc}).")
+    return universe
+
+
 def resolve_market_and_universe(
     market: Union[str, EquityMarket, None] = "us",
     universe_mode: str = "default",
@@ -1358,10 +1423,10 @@ def resolve_market_and_universe(
             univ = PointInTimeUniverse.static(clean, name="simulated S&P 500 stand-in (50 US sector leaders)")
             return US_SECTOR_LEADERS_50, univ, clean, univ.name
         if universe_mode == "us_large":
-            pit_univ = fetch_us_large_universe()
+            pit_univ = read_index_universe("us_large", fetch_us_large_universe)
             label_pit = "S&P 500 and Nasdaq-100 point-in-time membership (Wikipedia change logs)"
         else:
-            pit_univ = fetch_sp500_universe()
+            pit_univ = read_index_universe("sp500", fetch_sp500_universe)
             label_pit = "S&P 500 point-in-time membership (Wikipedia change log)"
         ever = tuple(sym for sym in pit_univ.ever_members(start=start, end=end_ts) if not sym.isdigit())
         return mkt, pit_univ, ever, label_pit
@@ -1805,7 +1870,7 @@ def ingest_market_and_pit_panel(
                 split_ev_rows = [
                     (day, sym_e, float(ratio))
                     for sym_e in full_splits.columns
-                    if sym_e in set(held)
+                    if sym_e in set(held) and sym_e not in SHARES_PER_RECEIPT      # a new receipt ratio leaves the shares alone
                     for day, ratio in pd.to_numeric(full_splits[sym_e], errors="coerce").dropna().items()
                     if ratio > 0.0 and ratio != 1.0
                 ]
@@ -2056,6 +2121,7 @@ def ingest_market_and_pit_panel(
         "benchmark_price": benchmark_price,
         "benchmark_days_without_price": [d.strftime("%Y-%m-%d") for d in benchmark_filled[-10:]],
         "members_now": members_now,
+        "members_from_copy": [n for n in getattr(pit_universe, "notes", []) if str(n).startswith(COPY_IN_USE)],
         "members_without_price": no_price_now,
         "members_without_cap": no_cap,
         "members_without_accounts": no_accounts,
@@ -5608,6 +5674,7 @@ def describe_data_gaps(notes: Mapping[str, Any]) -> List[str]:
     out: List[str] = []
     if notes.get("simulated"):
         return out
+    out += [str(x) for x in notes.get("members_from_copy") or []]
     n, txt = names("members_without_price")
     if n:
         out.append(f"No price today for {n} stock(s) of the universe, which are therefore not ranked: {txt}.")
@@ -5626,6 +5693,9 @@ def describe_data_gaps(notes: Mapping[str, Any]) -> List[str]:
     n, txt = names("caps_from_earlier_count")
     if n:
         out.append(f"The newest filing of {n} stock(s) gives no share count or one that cannot be right; an earlier count is used: {txt}.")
+    n, txt = names("caps_from_public_float")
+    if n:
+        out.append(f"{n} stock(s) report no single share count; the market value comes from the public float in the annual report: {txt}.")
     n, txt = names("members_without_accounts")
     if n:
         out.append(f"No earnings are known for {n} stock(s), whose score rests on prices alone: {txt}.")
@@ -6708,6 +6778,14 @@ def write_daily_alpha_dashboard_and_artifacts(
                 "watch",
                 f"After the orders {float(done['idle_cash_share']) * 100:.0f}% of the account stays in cash: {int(done['n_names'])} of "
                 f"{int(done['n_names_target'])} target positions are large enough to buy. A larger --capital, --max-names or an index fund fits this account better.",
+            )
+        )
+    if done and float(done.get("unranked_share", 0.0)) > 0.005:
+        status_items.append(
+            (
+                "watch",
+                f"{', '.join(done['unranked'])} ({float(done['unranked_share']) * 100:.0f}% of the account) has no price or forecast today and is kept. "
+                "The volatility, beta and tracking error leave it out.",
             )
         )
     if bsum.get("unpriced_holdings"):
@@ -8058,7 +8136,8 @@ def describe_executed_portfolio(
     # The forecasts are relative to the index, so idle cash falls short of it by the equity premium
     # A holding kept without a price or forecast today is not in the ranking, but it is no cash either
     kept = blotter["executed_weight_pct"].astype(float) / 100.0
-    unranked = float(kept[[str(t) not in set(names) and str(t).upper() != "CASH" for t in kept.index]].fillna(0.0).sum())
+    kept = kept[[str(t) not in set(names) and str(t).upper() != "CASH" for t in kept.index]].fillna(0.0)
+    unranked = float(kept.sum())
     idle = 0.0 if neutral else max(1.0 - float(w.sum()) - unranked, 0.0)
     e21 = float(active @ forecast_table["exp_active_21d_pct"].astype(float).fillna(0.0).to_numpy())
     ann = float(active @ forecast_table["exp_active_ann_pct"].astype(float).fillna(0.0).to_numpy())
@@ -8070,6 +8149,7 @@ def describe_executed_portfolio(
         "portfolio_market_beta": float(x @ cov @ bench) / bench_var if bench_var > 1e-16 else 0.0,
         "invested_share": float(w.sum()) + unranked,
         "unranked_share": unranked,
+        "unranked": [str(t) for t in kept.index[kept.abs() > 1e-9]],
         "idle_cash_share": idle,
         "n_names": int((w.abs() > 1e-9).sum()),
         "n_names_target": int((portfolio_bundle["target_weights"].abs() > 1e-4).sum()),
@@ -9061,24 +9141,34 @@ def run_daily_alpha_forecast_and_portfolio(
 # ---------------------------------------------------------------------------
 
 
-def nasdaq100_on_dates(simulated: bool = False) -> Callable[[pd.Timestamp], List[str]]:
-    """Date -> members of the Nasdaq-100 on it; the pinned list of today when the change log cannot be read."""
-    if not simulated:
+def index_members_on_dates(simulated: bool = False) -> Dict[str, Optional[Callable[[pd.Timestamp], List[str]]]]:
+    """
+    Date -> members of the Nasdaq-100 (``nasdaq100``) and of the S&P 500 (``sp500``) on it.
+
+    Without the change log of the Nasdaq-100 its pinned list of today is used; without the one of the S&P 500 the entry
+    is None and the whole universe counts as the index.
+    """
+    out: Dict[str, Optional[Callable[[pd.Timestamp], List[str]]]] = {"nasdaq100": lambda day: list(NASDAQ100_MEMBERS), "sp500": None}
+
+    def on_dates(universe: PointInTimeUniverse) -> Callable[[pd.Timestamp], List[str]]:
+        cache: Dict[pd.Timestamp, List[str]] = {}
+
+        def members(day: pd.Timestamp) -> List[str]:
+            key = min(pd.Timestamp(day).normalize(), pd.Timestamp(universe.known_through))
+            if key not in cache:
+                cache[key] = [str(t) for t in universe.members(key)]
+            return cache[key]
+
+        members(pd.Timestamp(universe.known_through))
+        return members
+
+    sources = {"nasdaq100": fetch_nasdaq100_universe, "sp500": fetch_sp500_universe}
+    for key, fetch in (sources if not simulated else {}).items():
         try:
-            universe = fetch_nasdaq100_universe()
-            cache: Dict[pd.Timestamp, List[str]] = {}
-
-            def members(day: pd.Timestamp) -> List[str]:
-                key = min(pd.Timestamp(day).normalize(), pd.Timestamp(universe.known_through))
-                if key not in cache:
-                    cache[key] = [str(t) for t in universe.members(key)]
-                return cache[key]
-
-            members(pd.Timestamp(universe.known_through))
-            return members
-        except Exception as exc:  # the fund on this index is one of many; its list of today is close enough
-            warnings.warn(f"The history of the Nasdaq-100 could not be read ({type(exc).__name__}: {exc}); using the list of today.")
-    return lambda day: list(NASDAQ100_MEMBERS)
+            out[key] = on_dates(read_index_universe(key, fetch))
+        except Exception as exc:  # the weights inside a few funds are then less exact, and the measured difference shows it
+            warnings.warn(f"The members of the index {key} could not be read ({type(exc).__name__}: {exc}).")
+    return out
 
 
 def daily_skill(score: pd.Series, forward: pd.Series, horizon: int, dates: pd.DatetimeIndex, live: pd.Series) -> Dict[str, Any]:
@@ -9178,7 +9268,7 @@ def account_market_data(
     research: Dict[str, Any],
     holding_days: float = 126.0,
     ic_prior: str = "sceptical",
-    nasdaq100: Optional[Callable[[pd.Timestamp], Iterable[str]]] = None,
+    indices: Optional[Mapping[str, Optional[Callable[[pd.Timestamp], Iterable[str]]]]] = None,
 ) -> Tuple[MarketData, Dict[str, Any]]:
     """
     One market's research as the account needs it, on any date and with nothing later than that date.
@@ -9187,6 +9277,7 @@ def account_market_data(
     volatility times the score, for 21 and for 63 days. Each is carried to the holding period of the account with the
     speed at which its score has faded so far (``blend_alpha``). The skill is read from the ``paths`` of the second
     result, the record of this market; :func:`pool_account_skill` fills them from the records of all markets.
+    ``indices`` is :func:`index_members_on_dates`.
     """
     panel: pd.DataFrame = research["ingested"]["panel"]
     mkt: EquityMarket = research["ingested"]["market"]
@@ -9284,7 +9375,8 @@ def account_market_data(
         close=close,
         ret=wide(panel["ret"]),
         size=wide(cap_weight_basis(panel)),
-        member=wide(panel["in_universe"]).fillna(False).astype(bool),
+        # A share without a bar is still a member when only its own exchange was closed
+        member=wide(panel["in_universe"]).astype(float).ffill(limit=3).fillna(0.0) > 0.5,
         alpha=alpha,
         covariance=covariance,
         half_spread=wide(panel["half_spread"]),
@@ -9292,7 +9384,8 @@ def account_market_data(
         # "Unknown" marks companies that have left the index: as a sector of its own it would tell the past who was going to leave
         sectors={str(t): "" if str(v) in ("Unknown", "nan", "None") else str(v) for t, v in last["sector"].items()},
         countries=last["country"].astype(str).to_dict(),
-        nasdaq100=nasdaq100 if mkt.edgar else None,
+        nasdaq100=(indices or {}).get("nasdaq100") if mkt.edgar else None,
+        index_members=(indices or {}).get("sp500") if mkt.edgar else None,
         detail=detail,
         expected=tuple(str(t) for t in research["ingested"]["notes"].get("members_now") or ()),
     )
@@ -9327,6 +9420,22 @@ def upcoming_reports(source: Any, tickers: Sequence[str], day: pd.Timestamp, wit
     return out
 
 
+def _record_figure(lines: pd.DataFrame) -> plt.Figure:
+    fig, ax = plt.subplots(figsize=(10, 3.4))
+    ax.plot(lines.index, lines["gross"], color="#8a8a8a", lw=1.3, label="before costs")
+    ax.plot(lines.index, lines["net"], color="#1f4e79", lw=1.6, label="after costs")
+    ax.axhline(0.0, color="#444444", lw=0.8)
+    ax.set_ylabel("Against the index, %")
+    ax.plot(lines.index, lines["average"], color="#b0413e", lw=1.1, ls="--", label="average share of the same markets")
+    ax.set_title("The lists of the past", loc="left", fontsize=11)
+    ax.legend(frameon=False, loc="upper left")
+    ax.grid(alpha=0.25)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    fig.tight_layout()
+    return fig
+
+
 def _account_figure(history: pd.DataFrame, title: str) -> plt.Figure:
     fig, axes = plt.subplots(2, 1, figsize=(10, 6.2), sharex=True, gridspec_kw={"height_ratios": [2, 1]})
     axes[0].plot(history.index, history["account"], color="#1f4e79", lw=1.6, label="Account")
@@ -9345,20 +9454,80 @@ def _account_figure(history: pd.DataFrame, title: str) -> plt.Figure:
     return fig
 
 
+def account_rules(
+    style: str = "picks",
+    top: int = 10,
+    risk_aversion: Optional[float] = None,
+    max_stock_weight: Optional[float] = None,
+    max_sector_weight: Optional[float] = None,
+    max_stocks: Optional[int] = None,
+    stock_share: Optional[float] = None,
+    cash_buffer: float = 0.01,
+    hurdle: Optional[float] = None,
+    max_etf_share: float = 0.30,
+    max_market_weight: float = 0.70,
+) -> Dict[str, Any]:
+    """
+    The rules of the private account, with the defaults of its style where nothing is given.
+
+    ``picks``: ``top`` places of about the same size, nearly all of the money in them, at most 30% in one sector, 30%
+    in funds and 70% in one market. ``core``: index funds, and single shares only where they pay for themselves.
+    """
+    def pick(value: Optional[float], default: float) -> float:
+        return float(default if value is None else value)
+
+    if style == "core":
+        return {
+            "style": "core", "risk_aversion": pick(risk_aversion, 3.0), "max_stock_weight": pick(max_stock_weight, 0.10), "max_stocks": max_stocks,
+            "min_stock_share": pick(stock_share, 0.0), "cash_buffer": float(cash_buffer), "hurdle": pick(hurdle, ACCOUNT_HURDLE),
+        }
+    if style != "picks":
+        raise ValueError(f"style must be 'picks' or 'core', got {style!r}.")
+    places = int(top if max_stocks is None else max_stocks)
+    if places < 1:
+        raise ValueError(f"The number of picks must be at least 1, got {places}.")
+    # A little more than an equal part: shares come in whole numbers
+    return {
+        "style": "picks", "risk_aversion": pick(risk_aversion, 1.0), "max_stock_weight": pick(max_stock_weight, min(1.1 / places, 1.0)),
+        "max_stocks": places, "min_stock_share": pick(stock_share, 0.9), "cash_buffer": float(cash_buffer), "hurdle": pick(hurdle, ACCOUNT_HURDLE),
+        "max_sector_weight": pick(max_sector_weight, 0.30), "max_market_weight": float(max_market_weight), "max_fund_share": float(max_etf_share),
+    }
+
+
+def _failed_account_run(out_dir: Path, exc: BaseException, simulated: bool) -> Dict[str, Any]:
+    """Replace the pages of the last run by one that says that there are no orders today, and why."""
+    reason = _without_keys(f"{type(exc).__name__}: {exc}")
+    now = pd.Timestamp.now().strftime("%Y-%m-%d %H:%M")
+    page = HtmlReport(title="Daily account report" + (" (SIMULATED DATA)" if simulated else ""), subtitle=f"The run of {now} did not finish.")
+    page.status_list([("warning", f"DO NOT TRADE: there are no orders from this run. {reason}")])
+    page.paragraph("The holdings, the paper account and what the last run saw are unchanged. Run the script again; the pages of earlier days are still in this folder.")
+    text = f"# DO NOT TRADE\n\nThe run of {now} did not finish, so there are no orders.\n\n- {reason}\n"
+    return {
+        "html": str(write_text_atomic(out_dir / "latest.html", page.to_html())),
+        "orders_md": str(write_text_atomic(out_dir / f"orders_{now[:10]}.md", text)),
+        "orders_csv": str(write_text_atomic(out_dir / "latest_orders.csv", "ticker,name,side,shares\nDO NOT TRADE,the run did not finish,,0\n")),
+        "json": str(write_text_atomic(out_dir / "latest.json", to_json({"as_of": None, "run": now, "trade": False, "blocking": [reason], "orders": []}))),
+    }
+
+
 def run_private_account(
     fineco_plan: str = "standard",
+    style: str = "picks",
+    top: int = 10,
     markets: Sequence[str] = ("us", "eurozone"),
     us_universe: str = "us_large",
     us_share: float = 0.70,
     capital: Optional[float] = None,
     holdings_path: Optional[str] = None,
     holding_days: float = 126.0,
-    risk_aversion: float = 3.0,
-    max_stock_weight: float = 0.10,
+    risk_aversion: Optional[float] = None,
+    max_stock_weight: Optional[float] = None,
+    max_sector_weight: Optional[float] = None,
     max_stocks: Optional[int] = None,
-    stock_share: float = 0.0,
+    max_etf_share: float = 0.30,
+    stock_share: Optional[float] = None,
     cash_buffer: float = 0.01,
-    hurdle: float = ACCOUNT_HURDLE,
+    hurdle: Optional[float] = None,
     fund_menu: str = "all",
     free_etfs: Sequence[str] = (),
     multicurrency: bool = False,
@@ -9379,13 +9548,19 @@ def run_private_account(
     **research_options: Any,
 ) -> Dict[str, Any]:
     """
-    Daily orders for one private account in euro: US and euro-area shares and index funds, long only, whole shares.
+    Top picks and daily orders for one private account in euro: US and euro-area shares and ETFs in one ranking.
 
-    Runs Stages 1 to 4 for each market, puts them together with the index funds and the exchange rate
-    (:mod:`factorlab.portfolio.account`) and asks which orders are worth the fees of the broker's price list. Writes
-    ``latest.html``, ``account_<date>.html``, ``orders_<date>.md``, ``latest_orders.csv``, ``latest_ideas.csv``,
-    ``latest_positions.csv`` and ``latest.json`` into ``report_dir``. ``result["exit_code"]`` is 0 when the orders can
-    be placed and 3 when a check says not to (``result["blocking"]``).
+    Runs Stages 1 to 4 for each market, puts them together with the funds and the exchange rate
+    (:mod:`factorlab.portfolio.account`) and ranks every share and every fund on a part of a market by its expected
+    return after the broker's fees and the taxes. With ``style="picks"`` the account holds up to ``top`` of the best in
+    places of about the same size, long only, in whole shares; index funds are the yardstick. ``style="core"`` is an
+    account of index funds in which single shares have to earn their place. :func:`account_rules` has the limits.
+
+    Writes ``latest.html``, ``account_<date>.html``, ``orders_<date>.md``, ``latest_picks.csv`` (the list),
+    ``latest_orders.csv``, ``latest_ideas.csv`` (the whole ranking), ``latest_positions.csv`` and ``latest.json`` into
+    ``report_dir``. ``result["exit_code"]`` is 0 when the orders can be placed and 3 when a check says not to
+    (``result["blocking"]``) or when data were missing. A run that does not finish replaces the pages of the last one
+    by a page that says so.
 
     ``multicurrency=True`` is for an account that keeps dollars: a sale of a US share pays for the next one, and the
     ``CASH.USD`` row of the holdings file is used before euros are changed.
@@ -9407,31 +9582,75 @@ def run_private_account(
         raise ValueError("markets must name 'us', 'eurozone' or both.")
     if not 0.0 <= float(us_share) <= 1.0:
         raise ValueError(f"us_share must be in [0, 1], got {us_share!r}.")
+    rules = account_rules(style, top, risk_aversion, max_stock_weight, max_sector_weight, max_stocks, stock_share, cash_buffer, hurdle, max_etf_share)
     holdings = read_holdings(holdings_path) if holdings_path else Holdings(pd.Series(dtype=float), pd.Series(dtype=float))
     if holdings.empty and not holdings.cash and capital is None:
         raise ValueError("Say what the account holds: --holdings with a file (its CASH row is the money not invested), or --capital for a new account.")
     out_dir = Path(report_dir or ACCOUNT_REPORT_DIR)
     out_dir.mkdir(parents=True, exist_ok=True)
     simulated = yf_module is not None
-    mix = {"us": float(us_share), "eurozone": 1.0 - float(us_share)}
-    mix = {m: mix[m] if len(markets) > 1 else 1.0 for m in markets}
-    rules = {
-        "risk_aversion": float(risk_aversion), "max_stock_weight": float(max_stock_weight), "max_stocks": max_stocks,
-        "min_stock_share": float(stock_share), "cash_buffer": float(cash_buffer), "hurdle": float(hurdle),
-    }
     settings = {
         "fees": fees.key, "holding_days": float(holding_days), "us_share": float(us_share), "markets": list(markets), "fund_menu": fund_menu,
         "us_universe": us_universe, "multicurrency": bool(multicurrency), **rules,
     }
     ledger: Optional[PaperAccount] = None
-    paper_path = out_dir / PAPER_ACCOUNT_NAME
     if paper:                                                     # refused here, not after minutes of work, when the rules have changed
-        ledger = PaperAccount.load(paper_path, capital, {**settings, "simulated": simulated})
+        ledger = PaperAccount.load(out_dir / PAPER_ACCOUNT_NAME, capital, {**settings, "simulated": simulated})
+    try:
+        return _private_account_day(
+            fees, rules, settings, holdings, ledger, out_dir, markets=markets, us_universe=us_universe, us_share=us_share, capital=capital,
+            holding_days=holding_days, fund_menu=fund_menu, my_ideas=my_ideas, ticket=ticket, shares_checked=shares_checked, start=start, as_of=as_of,
+            cache_dir=cache_dir, refresh=refresh, simulate=simulate, yf_module=yf_module, seed=seed, ic_prior=ic_prior, verbose=verbose,
+            research_options=research_options,
+        )
+    except Exception as exc:                                      # yesterday's orders must not look like today's
+        paths = _failed_account_run(out_dir, exc, simulated)
+        if not isinstance(exc, (RuntimeError, ValueError, KeyError, OSError)):
+            raise
+        traceback.print_exc()
+        reason = _without_keys(f"{type(exc).__name__}: {exc}")
+        print(f"\n[account] DO NOT TRADE: the run did not finish. {reason}", flush=True)
+        return {"blocking": [reason], "paths": paths, "settings": settings, "exit_code": 3}
 
+
+def _private_account_day(
+    fees: BrokerFees,
+    rules: Dict[str, Any],
+    settings: Dict[str, Any],
+    holdings: Holdings,
+    ledger: Optional[PaperAccount],
+    out_dir: Path,
+    *,
+    markets: Sequence[str],
+    us_universe: str,
+    us_share: float,
+    capital: Optional[float],
+    holding_days: float,
+    fund_menu: str,
+    my_ideas: Sequence[str],
+    ticket: Optional[float],
+    shares_checked: Sequence[str],
+    start: str,
+    as_of: Optional[str],
+    cache_dir: Optional[str],
+    refresh: bool,
+    simulate: bool,
+    yf_module: Any,
+    seed: int,
+    ic_prior: str,
+    verbose: bool,
+    research_options: Mapping[str, Any],
+) -> Dict[str, Any]:
+    """The work of :func:`run_private_account` once its settings have been checked."""
+    simulated = yf_module is not None
+    picks = rules["style"] == "picks"
+    mix = {"us": float(us_share), "eurozone": 1.0 - float(us_share)}
+    mix = {m: mix[m] if len(markets) > 1 else 1.0 for m in markets}
     data_by_market: List[MarketData] = []
-    skill: List[pd.DataFrame] = []
+    records: List[Dict[str, Any]] = []
     taxes = PurchaseTaxes()
     problems: List[str] = []
+    cash_rate = 0.02
     for key in markets:
         if verbose:
             print(f"[account] researching {key} ...", flush=True)
@@ -9451,17 +9670,21 @@ def run_private_account(
             evidence=False,
             **research_options,
         )
-        market_data, table = account_market_data(
-            research, holding_days, ic_prior, nasdaq100_on_dates(simulated) if key == "us" else None
-        )
+        market_data, record = account_market_data(research, holding_days, ic_prior, index_members_on_dates(simulated) if key == "us" else None)
         data_by_market.append(market_data)
-        skill.append(table)
+        records.append(record)
         mkt = research["ingested"]["market"]
-        problems += [f"{'US' if key == 'us' else 'Euro area'}: {gap}" for gap in describe_data_gaps(research["ingested"]["notes"])]
+        # The account names the shares without a price itself
+        gaps = [gap for gap in describe_data_gaps(research["ingested"]["notes"]) if not gap.startswith("No price today")]
+        problems += [f"{'US' if key == 'us' else 'Euro area'}: {gap}" for gap in gaps]
         if not mkt.edgar:
             taxes = PurchaseTaxes.of_market(mkt)
+            rates = pd.Series(research["ingested"]["rf_annual"]).dropna()
+            cash_rate = float(rates.iloc[-1]) if len(rates) else cash_rate
         del research
         gc.collect()
+    # One yardstick for one ranking; a list of picks needs an order even when no skill has been shown
+    skill = pool_account_skill(records, ic_prior, ACCOUNT_LEAST_SKILL if picks else 0.0)
 
     latest = max(pd.Timestamp(m.close.dropna(how="all").index[-1]) for m in data_by_market)
     if simulated:
@@ -9476,18 +9699,23 @@ def run_private_account(
         problems.append(f"No prices came back for {', '.join(missing)}: these funds are left out today.")
     data = AccountData(data_by_market, fund_close, fund_ret, fx, mix, taxes=taxes)
 
-    outside = [t for t in holdings.shares.index if t not in fund_close.columns and not any(t in m.close.columns for m in data_by_market)]
+    researched = {t for m in data_by_market for t in (*m.close.columns, *m.expected)}
+    outside = [t for t in holdings.shares.index if t not in fund_close.columns and t not in researched]
     other_prices = pd.Series(dtype=float)
     if outside and prices_source is not None:
         px, _ = fetch_closes(prices_source, outside, latest - pd.Timedelta(days=12), latest + pd.Timedelta(days=1), attempts=2)
         if len(px):
             rate = float(fx["USD"].dropna().iloc[-1]) if "USD" in fx.columns else np.nan
-            other_prices = px.ffill().iloc[-1]
-            other_prices = other_prices.where(["." in str(t) for t in other_prices.index], other_prices / rate)
+            ending = {str(t): str(t).rpartition(".")[2] if "." in str(t) else "" for t in px.columns}
+            # London quotes in pence, Zurich in francs: without their exchange rates the value in euro is not known
+            per_euro = pd.Series({t: 1.0 if e in EURO_LISTINGS else (rate if e == "" else np.nan) for t, e in ending.items()})
+            other_prices = px.ffill().iloc[-1] / per_euro.reindex(px.columns)
 
     state_path = out_dir / ACCOUNT_STATE_NAME
     last_run = json.loads(state_path.read_text(encoding="utf-8")) if state_path.exists() else None
-    if last_run and (bool(last_run.get("simulated")) != simulated or pd.Timestamp(last_run["as_of"]) > latest):
+    # Neither a trial with simulated prices nor a page for a day in the past may replace what the last real run saw
+    keep_state = last_run is not None and (bool(last_run.get("simulated")) != simulated or pd.Timestamp(last_run["as_of"]) > latest)
+    if keep_state:
         last_run = None
     day = plan_day(
         data,
@@ -9502,18 +9730,38 @@ def run_private_account(
         last_run=last_run,
         other_prices=other_prices,
         shares_checked=shares_checked,
+        alternative_fees=None if fees.multicurrency else {"With the Multicurrency service": dataclasses.replace(fees, multicurrency=True)},
         **rules,
     )
-    day.warnings[:0] = problems
+    serious = [p for p in problems if COPY_IN_USE in p or p.startswith("No prices came back")]
+    day.warnings[:0] = serious
+    day.notes += [p for p in problems if p not in serious]
     if as_of is not None and not simulated and pd.Timestamp(as_of) < last_completed_session("eurozone"):
         day.blocking.append(f"this page is for {pd.Timestamp(as_of).date()}, a day in the past.")
+    if ledger is not None and ledger.last is not None and holdings.empty and not holdings.cash:
+        day.warnings.insert(0, "The orders on this page are for a new account with the capital given. What the paper account holds is in its own section below.")
     if prices_source is not None:
         single = [t for t in day.plan.positions.index if not bool(day.plan.positions.at[t, "is_fund"])]
         for t, when in upcoming_reports(prices_source, single[:40], latest).items():
             day.warnings.append(f"{t} reports earnings on {when.date()}: expect a much larger move than usual on that day.")
 
+    # What the same list earned in the past: a few seconds, on every run
+    past: Optional[Dict[str, Any]] = None
+    if picks:
+        same = dict(
+            top=int(rules["max_stocks"]), ticket=float(day.plan.summary["capital"]) / int(rules["max_stocks"]),
+            max_sector_weight=rules["max_sector_weight"], max_market_weight=rules["max_market_weight"], holding_days=holding_days,
+        )
+        try:
+            past = picks_record(data, fees, **same)
+            us = [m for m in data_by_market if m.key == "us"]
+            if us and len(data_by_market) > 1:          # the only market whose members of each past day are known
+                past["us"] = picks_record(AccountData(us, fund_close, fund_ret, fx, {"us": 1.0}, taxes=taxes), fees, **same)["summary"]
+        except Exception as exc:  # the orders of today do not depend on it
+            day.warnings.append(f"The record of the list in the past could not be computed ({type(exc).__name__}: {exc}).")
+
     # The same rules in the past, on demand, and the last such run on every other day
-    sim_path = out_dir / ACCOUNT_SIMULATION_NAME
+    sim_path = out_dir / (ACCOUNT_SIMULATION_NAME.replace(".json", "_offline.json") if simulated else ACCOUNT_SIMULATION_NAME)
     simulation: Optional[Dict[str, Any]] = None
     if simulate:
         simulation = simulate_private_account(data, fees, float(day.plan.summary["account_value"]), settings, verbose=verbose)
@@ -9526,6 +9774,8 @@ def run_private_account(
 
     figures: List[Tuple[Any, str]] = []
     sim_block: Optional[Dict[str, Any]] = None
+    if past is not None and len(past["daily"]):
+        figures.append((_record_figure(past["daily"].cumsum() * 100.0), "The lists of every month, each held for the holding period, against the indices of their markets (sum of the daily differences)."))
     if simulation:
         sim_block = {"text": simulation["text"], "table": pd.DataFrame(simulation["table"]).set_index("ticker").rename_axis("")}
         curve = pd.DataFrame(simulation["curve"]).drop(columns="ticker")
@@ -9534,6 +9784,7 @@ def run_private_account(
 
     paper_block: Optional[Dict[str, Any]] = None
     if ledger is not None:
+        paper_path = out_dir / PAPER_ACCOUNT_NAME
         if ledger.last is None and capital is None:
             ledger = PaperAccount(float(day.plan.summary["account_value"]), ledger.settings)
         try:
@@ -9548,26 +9799,36 @@ def run_private_account(
         if card["days"] or ledger.history:
             text = (
                 f"Started on {card['start']} with {ledger.capital:,.0f} euro: on {ledger.last} {card['value']:,.2f}, against {card['reference']:,.2f} in "
-                f"the core funds only, after {card['orders']} orders that cost {card['costs']:,.2f}."
+                f"the core funds only, after {card['orders']} orders that cost {card['costs']:,.2f}. Cash {ledger.account.cash:,.2f} euro."
             )
         if np.isfinite(card.get("t_stat", np.nan)):
             text += f" The difference is {card['difference'] * 100:+.2f}% (t statistic {card['t_stat']:+.1f}; it takes years to tell skill from luck)."
-        paper_block = {"text": text}
+        paper_block = {"text": text, "table": ledger.holdings_table()}
 
     as_of_by_market = {m.key: str(pd.Timestamp(m.close.dropna(how="all").index[-1]).date()) for m in data_by_market}
-    evidence = pd.concat(skill, ignore_index=True).set_index("Market")
+    evidence = skill.set_index("Market")
+    held = list(day.plan.positions.index[day.plan.positions["shares"] > 0])
+    detail = pd.concat([m.detail(latest) for m in data_by_market if m.detail is not None]) if picks else None
+    why = reasons(detail[~detail.index.duplicated()], list(dict.fromkeys([*day.listed, *held]))) if detail is not None else None
+    views = (
+        pd.concat({MARKET_NAMES.get(m.key, m.key): r["sectors"](latest) for m, r in zip(data_by_market, records)}, names=["Market"]).reset_index().set_index("sector")
+        if picks else None
+    )
+    title = ("Top picks and account orders" if picks else "Daily account report") + (" (SIMULATED DATA)" if simulated else "")
     html = account_html(
         day.plan, day.inputs, day.sheet, day.ideas, fees, as_of_by_market, mix, day.status, evidence=evidence, alternatives=day.alternatives,
         simulation=sim_block, unresearched=day.unresearched, my_ideas=[t.upper() for t in my_ideas], paper=paper_block, figures=figures,
-        title="Daily account report" + (" (SIMULATED DATA)" if simulated else ""),
+        title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate,
     )
     orders_md = orders_markdown(day.sheet, day.plan, fees, as_of_by_market, day.blocking, day.warnings, day.inputs.spot)
     stamp = day.date.strftime("%Y-%m-%d")
+    listed = day.ideas.loc[day.listed].assign(place=[int(day.ideas.index.get_loc(t)) + 1 for t in day.listed], why=[(why if why is not None else {}).get(t, "") for t in day.listed])
     paths = {
         "html": write_text_atomic(out_dir / "latest.html", html),
         "html_dated": write_text_atomic(out_dir / f"account_{stamp}.html", html),
         "orders_md": write_text_atomic(out_dir / f"orders_{stamp}.md", orders_md),
         "orders_csv": write_text_atomic(out_dir / "latest_orders.csv", day.sheet.round(6).to_csv()),
+        "picks_csv": write_text_atomic(out_dir / "latest_picks.csv", listed.round(6).to_csv()),
         "ideas_csv": write_text_atomic(out_dir / "latest_ideas.csv", day.ideas.round(6).to_csv()),
         "positions_csv": write_text_atomic(out_dir / "latest_positions.csv", day.plan.positions.round(6).to_csv()),
         "json": write_text_atomic(
@@ -9575,12 +9836,14 @@ def run_private_account(
             to_json(
                 {
                     "as_of": stamp, "prices_of": as_of_by_market, "trade": not day.blocking, "blocking": day.blocking, "warnings": day.warnings,
-                    "settings": settings, "summary": day.plan.summary, "orders": day.sheet, "fund_basis": day.inputs.info["fund_basis"],
+                    "settings": settings, "summary": day.plan.summary, "orders": day.sheet, "picks": listed,
+                    "record": past["summary"] if past is not None else None, "fund_basis": day.inputs.info["fund_basis"],
                 }
             ),
         ),
     }
-    write_text_atomic(state_path, to_json({**run_state(day, data, holdings, last_run), "simulated": simulated}))
+    if not keep_state:
+        write_text_atomic(state_path, to_json({**run_state(day, data, holdings, last_run), "simulated": simulated}))
     if verbose:
         s = day.plan.summary
         print("=" * 100)
@@ -9588,6 +9851,13 @@ def run_private_account(
         print("=" * 100)
         for kind, text in day.status:
             print(f"  [{kind}] {text}")
+        if picks:
+            print("\n  Top picks, best first (percent over the holding period, against the index fund of their market):")
+            show = listed[["place", "name", "kind", "market", "forecast", "cost", "dividend_tax", "net", "weight"]].copy()
+            for c in ("forecast", "cost", "dividend_tax", "net", "weight"):
+                show[c] = show[c] * 100.0
+            print(show.round(2).to_string())
+            print()
         print(
             f"  Account {s['account_value']:,.2f} EUR | funds {s['fund_share']:.0%}, shares {s['stock_share']:.0%} | cost of the orders "
             f"{s['costs']:,.2f} EUR | tracking error {s['te_after']:.1%} | volatility {s['vol_after']:.1%}"
@@ -9599,7 +9869,7 @@ def run_private_account(
         print(f"  Report: {paths['html']}")
         print("=" * 100)
     return {
-        "day": day, "data": data, "fees": fees, "evidence": evidence, "simulation": simulation, "paper": ledger, "settings": settings,
+        "day": day, "data": data, "fees": fees, "evidence": evidence, "record": past, "simulation": simulation, "paper": ledger, "settings": settings,
         "blocking": day.blocking, "paths": {k: str(v) for k, v in paths.items()}, "exit_code": 3 if day.blocking else 0,
     }
 
@@ -9621,15 +9891,14 @@ def simulate_private_account(
     """
     calendar = data.calendar()
     begin = pd.Timestamp(first) if first is not None else calendar[min(504, len(calendar) // 2)]
-    rules = {k: settings[k] for k in ("risk_aversion", "max_stock_weight", "max_stocks", "min_stock_share", "cash_buffer", "hurdle")}
+    rules = {k: v for k, v in settings.items() if k not in ("fees", "holding_days", "us_share", "markets", "fund_menu", "us_universe", "multicurrency")}
     if verbose:
         print(f"[account] simulating the account since {begin.date()} ...", flush=True)
     account = simulate_account(
         data, fees, capital, begin, step=step, holding_days=settings["holding_days"], funds=settings["fund_menu"], **rules
     )
     reference = simulate_account(
-        data, fees, capital, begin, step=step, holding_days=settings["holding_days"], stocks=False, funds="core",
-        **{**rules, "min_stock_share": 0.0},
+        data, fees, capital, begin, step=step, holding_days=settings["holding_days"], stocks=False, funds="core", **index_rules(rules),
     )
     gap = compare_accounts(account, reference)
     a, r = account.summary(), reference.summary()
@@ -9866,8 +10135,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     g_acc = p.add_argument_group(
         "private account (--account fineco)",
-        "One euro account over US and euro-area shares and index funds at FinecoBank: long only, whole shares, every "
-        "commission, currency spread and tax counted. Uses --start, --as-of, --capital, --holdings, --report-dir, "
+        "One ranking and one euro account over US and euro-area shares and ETFs at FinecoBank: long only, whole shares, "
+        "every commission, currency spread and tax counted. Uses --start, --as-of, --capital, --holdings, --report-dir, "
         "--cache-dir, --fundamentals, --ic-prior and --paper; the portfolio options above do not apply.",
     )
     g_acc.add_argument("--account", choices=("fineco",), default=None, help="Plan the orders of one private account in euro instead of one market's portfolio.")
@@ -9884,19 +10153,28 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="us_large",
         help="US shares researched: 'us_large' the S&P 500 and the Nasdaq-100 (default, slow the first time), 'us_50' fifty large ones (fast).",
     )
-    g_acc.add_argument("--us-share", type=float, default=0.70, help="US part of the index mix the account is measured against (default 0.70; the rest is the euro area).")
+    g_acc.add_argument(
+        "--style",
+        choices=("picks", "core"),
+        default="picks",
+        help="'picks' (default): the account holds the shares and ETFs with the highest expected return after costs. 'core': index funds, and single shares only where they pay for themselves.",
+    )
+    g_acc.add_argument("--top", type=int, default=10, help="Number of top picks, each about the same part of the account (default 10; 8 is better below 10,000 euro).")
+    g_acc.add_argument("--max-sector-weight", type=float, default=None, help="Largest part of the picks in one sector, also through ETFs (default 0.30).")
+    g_acc.add_argument("--max-etf-share", type=float, default=0.30, help="Largest part of the picks in sector, country and Nasdaq ETFs together (default 0.30).")
+    g_acc.add_argument("--us-share", type=float, default=0.70, help="US part of the index mix the account is compared with (default 0.70; the rest is the euro area).")
     g_acc.add_argument("--holding-days", type=float, default=126.0, help="Trading days a position is expected to be kept: the fees are spread over them (default 126, half a year).")
-    g_acc.add_argument("--risk-aversion", type=float, default=3.0, help="Weight of the squared distance from the index mix (default 3; higher keeps closer to it).")
-    g_acc.add_argument("--max-stock-weight", type=float, default=0.10, help="Largest weight of one share when it is bought (default 0.10).")
-    g_acc.add_argument("--max-stocks", type=int, default=None, help="Largest number of single shares.")
-    g_acc.add_argument("--stock-share", type=float, default=0.0, help="Put at least this part of the account into single shares, whatever the fees (default 0: only shares that pay for themselves).")
+    g_acc.add_argument("--risk-aversion", type=float, default=None, help="Weight of the squared distance from the index mix (default 1 for picks, 3 for core; higher keeps closer to it).")
+    g_acc.add_argument("--max-stock-weight", type=float, default=None, help="Largest weight of one pick when it is bought (default 1.1 divided by --top; 0.10 for core).")
+    g_acc.add_argument("--max-stocks", type=int, default=None, help="Largest number of single shares (core), or the same as --top.")
+    g_acc.add_argument("--stock-share", type=float, default=None, help="Least part of the account in picks, whatever the fees (default 0.9 for picks, 0 for core).")
     g_acc.add_argument("--cash-buffer", type=float, default=0.01, help="Part of the account kept in cash (default 0.01).")
-    g_acc.add_argument("--hurdle", type=float, default=ACCOUNT_HURDLE, help=f"How many times an order has to earn its costs over the holding period before it is placed (default {ACCOUNT_HURDLE:g}; 1 trades more often and leaves less after fees, higher waits for clearer forecasts).")
+    g_acc.add_argument("--hurdle", type=float, default=None, help=f"How many times an order has to earn its costs over the holding period before it is placed (default {ACCOUNT_HURDLE:g}; 1 trades more often and leaves less after fees, higher waits for clearer forecasts).")
     g_acc.add_argument("--fund-menu", choices=("all", "core"), default="all", help="'all': also Nasdaq-100, sector and country funds; 'core': one fund for each market.")
     g_acc.add_argument("--free-etfs", default=None, help="Comma-separated ETF tickers whose purchase is free this month (Fineco's list changes every month).")
     g_acc.add_argument("--multicurrency", action="store_true", help="The account keeps dollars (Fineco's Multicurrency service): the currency spread is paid only on the net amount changed. Put the dollars in a CASH.USD row of --holdings.")
     g_acc.add_argument("--ideas", default=None, help="Comma-separated tickers of your own ideas: the report shows forecast and break-even for each.")
-    g_acc.add_argument("--ticket", type=float, default=None, help="Order size in euro for the cost of each idea (default: 5%% of the account, 500 to 5,000).")
+    g_acc.add_argument("--ticket", type=float, default=None, help="Order size in euro for the cost of each candidate (default: one place of the account, or 5%% of it for core; 500 to 5,000).")
     g_acc.add_argument("--shares-checked", default=None, help="Comma-separated tickers whose number of shares in --holdings is right although old prices changed (after a spin-off): lifts the share-split block once.")
     g_acc.add_argument("--simulate", action="store_true", help="Also run the account's rules over the past (takes a few minutes; the result stays in later reports).")
     return p
@@ -9912,6 +10190,8 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         account_markets = _csv(args.account_markets)
         return run_private_account(
             fineco_plan=args.fineco_plan or os.environ.get(FINECO_PLAN_ENV, "").strip() or "standard",
+            style=args.style,
+            top=args.top,
             markets=account_markets,
             us_universe=args.us_universe,
             us_share=args.us_share,
@@ -9920,7 +10200,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
             holding_days=args.holding_days,
             risk_aversion=args.risk_aversion,
             max_stock_weight=args.max_stock_weight,
+            max_sector_weight=args.max_sector_weight,
             max_stocks=args.max_stocks,
+            max_etf_share=args.max_etf_share,
             stock_share=args.stock_share,
             cash_buffer=args.cash_buffer,
             hurdle=args.hurdle,

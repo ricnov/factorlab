@@ -29,7 +29,7 @@ class AccountDay:
     Everything the report of one day needs.
 
     ``blocking`` lists what makes the orders unsafe to place; it is empty on a good day. ``warnings`` is worth
-    reading but stops nothing. ``splits`` has the share splits the holdings file does not show yet, ``listed`` the
+    reading but stops nothing, ``notes`` says what the data of the day lack. ``splits`` has the share splits the holdings file does not show yet, ``listed`` the
     top picks: the best candidates that fit the limits of the account.
     """
 
@@ -43,13 +43,17 @@ class AccountDay:
     blocking: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     good: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
     splits: Dict[str, float] = field(default_factory=dict)
     listed: List[str] = field(default_factory=list)
 
     @property
     def status(self) -> List[Tuple[str, str]]:
         """Rows for the report's status list, the serious ones first."""
-        return [*(("warning", f"DO NOT TRADE: {b}") for b in self.blocking), *(("watch", w) for w in self.warnings), *(("good", g) for g in self.good)]
+        return [
+            *(("warning", f"DO NOT TRADE: {b}") for b in self.blocking), *(("watch", w) for w in self.warnings), *(("good", g) for g in self.good),
+            *(("info", n) for n in self.notes),
+        ]
 
 
 def check_data(
@@ -255,9 +259,14 @@ def plan_day(
                 known[str(t)] = whole
         else:
             price = float(other_prices.get(t, np.nan)) if other_prices is not None else float("nan")
+            if t in data.funds:
+                recent = data.fund_close[t].loc[:day].iloc[-5:].dropna() if t in data.fund_close.columns else pd.Series(dtype=float)
+                if not len(recent):                     # planning without it would buy the same market a second time
+                    blocking.append(f"no recent price came back for the fund {t}, which the account holds.")
+                elif data.funds[t].market in {m.key for m in data.markets}:
+                    blocking.append(f"the shares inside the fund {t}, which the account holds, are not known today.")
+                price = float(recent.iloc[-1]) if len(recent) else price
             outside.append({"ticker": t, "shares": float(n), "price": price, "value": float(n) * price})
-            if t in data.funds:                         # planning without it would buy the same market a second time
-                blocking.append(f"no recent price came back for the fund {t}, which the account holds.")
     last_seen = dict((last_run or {}).get("prices") or {})
     for row in outside:
         t = row["ticker"]
@@ -332,7 +341,7 @@ def plan_day(
     )
     for country, first, old_rate, new_rate in data.taxes.next_change(day):
         warnings.append(f"The tax on buying shares of {country} goes from {old_rate * 100:.2g}% to {new_rate * 100:.2g}% on {first.date()}.")
-    return AccountDay(day, plan, inputs, sheet, ideas, alternatives, unresearched, blocking, warnings, good, splits, list(plan.summary["listed"]))
+    return AccountDay(day, plan, inputs, sheet, ideas, alternatives, unresearched, blocking, warnings, good, [], splits, list(plan.summary["listed"]))
 
 
 def run_state(day: AccountDay, data: AccountData, holdings: Holdings, last_run: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
@@ -457,6 +466,20 @@ class PaperAccount:
         self.dates = {**{t: d for t, d in self.dates.items() if t in held}, **dates_now}
         self.last = end.strftime("%Y-%m-%d")
         return trades
+
+    def holdings_table(self) -> pd.DataFrame:
+        """What the account holds, at the last prices it saw, and the orders that wait for the next close."""
+        waiting: Dict[str, float] = {}
+        for o in self.account.pending:
+            waiting[str(o["ticker"])] = waiting.get(str(o["ticker"]), 0.0) + float(o["shares"])
+        rows = [
+            {
+                "Ticker": t, "Shares": f"{float(self.account.shares.get(t, 0.0)):,.0f}", "Average cost": f"{self.account.costs.average_cost(t):,.2f}" if t in self.account.shares else "",
+                "Waiting order": f"{waiting[t]:+,.0f}" if t in waiting else "",
+            }
+            for t in sorted({*self.account.shares, *waiting})
+        ]
+        return pd.DataFrame(rows, columns=["Ticker", "Shares", "Average cost", "Waiting order"]).set_index("Ticker")
 
     def scorecard(self) -> Dict[str, Any]:
         """Return of both accounts since the start and what their difference is worth as evidence."""

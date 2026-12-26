@@ -18,13 +18,14 @@ import pandas as pd
 __all__ = ["SHARES_PER_RECEIPT", "shares_per_receipt", "plausible_counts", "repair_market_caps"]
 
 #: Ticker -> ((ordinary shares in one US-listed depositary receipt, last day of that ratio or None), ...). The filings
-#: count ordinary shares, the exchange quotes receipts.
+#: count ordinary shares, the exchange quotes receipts. A foreign company that joins an index with receipts for more or
+#: less than one share needs an entry, or its market value is wrong by that factor.
 SHARES_PER_RECEIPT: Mapping[str, Tuple[Tuple[float, Optional[str]], ...]] = MappingProxyType(
     {
         "PDD": ((4.0, None),),
         "JD": ((2.0, None),),
         "NTES": ((5.0, None),),
-        "BIDU": ((8.0, None),),
+        "BIDU": ((0.1, "2021-02-28"), (8.0, None)),
     }
 )
 

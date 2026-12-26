@@ -58,6 +58,9 @@ class MarketData:
         Labels of the shares.
     nasdaq100 : callable, optional
         Date -> tickers in the Nasdaq-100.
+    index_members : callable, optional
+        Date -> tickers in the index that the core fund and the sector funds follow, when the universe is wider: the
+        S&P 500 of a universe that also has the rest of the Nasdaq-100. Only these make up the index of the market.
     sector_view : callable, optional
         Date -> expected return of each sector (index: the labels of ``sectors``) above the market over the holding
         period, from the sectors themselves. Used for top picks, to top up what the shares of a sector say.
@@ -80,6 +83,7 @@ class MarketData:
     sectors: Mapping[str, str] = field(default_factory=dict)
     countries: Mapping[str, str] = field(default_factory=dict)
     nasdaq100: Optional[Callable[[pd.Timestamp], Iterable[str]]] = None
+    index_members: Optional[Callable[[pd.Timestamp], Iterable[str]]] = None
     sector_view: Optional[Callable[[pd.Timestamp], pd.Series]] = None
     detail: Optional[Callable[[pd.Timestamp], pd.DataFrame]] = None
     expected: Sequence[str] = ()
@@ -244,6 +248,9 @@ def market_forecast(
     if names is None:
         names = [str(t) for t in px.index if np.isfinite(px[t]) and px[t] > 0.0 and np.isfinite(size.get(t, np.nan))]
     in_index = [t for t in names if bool(member[t])]
+    if m.index_members is not None:
+        inner = {str(t) for t in m.index_members(day)}
+        in_index = [t for t in in_index if t in inner] or in_index
     if len(in_index) < 2:
         raise ValueError(f"Fewer than two shares of {m.key} have a price, a size and a risk estimate on {day.date()}.")
     bench = size.reindex(in_index).astype(float)
@@ -353,10 +360,13 @@ def account_inputs(
         members_now = set(m.nasdaq100(day)) if m.nasdaq100 is not None else set()
         sleeve_funds: Dict[str, pd.Series] = {core: bench[bench > 0.0]}
         bases: Dict[str, float] = {}
-        ret_eur = m.ret.loc[:day].iloc[-int(basis_window) - 5:]
+        ret_eur = m.ret.loc[:day].iloc[-int(basis_window) - 25:]
         if ccy != home:
             q = data.fx[ccy].reindex(data.fx.index.union(ret_eur.index)).ffill().reindex(ret_eur.index)
             ret_eur = (1.0 + ret_eur).mul(q.shift(1) / q, axis=0) - 1.0
+        everything = size.reindex(names).where(member.reindex(names)).fillna(0.0)
+        core_proxy = (ret_eur.reindex(columns=names).fillna(0.0) @ bench).rename("p")
+        core_ret = data.fund_ret[core].reindex(core_proxy.index) if core in data.fund_ret else None
         for ticker, fund in data.funds.items():
             if fund.market != m.key or ticker not in data.fund_close.columns or ticker == core:
                 continue
@@ -364,17 +374,18 @@ def account_inputs(
                 continue
             if fund.core and ticker not in held:
                 continue                                   # one market fund is enough
-            inside = look_through(fund, bench, m.sectors, m.countries, members_now)
+            inside = look_through(fund, everything if fund.rule == "nasdaq100" else bench, m.sectors, m.countries, members_now)
             if inside.empty or not np.isfinite(fund_px.get(ticker, np.nan)):
                 continue
             proxy = (ret_eur.reindex(columns=inside.index).fillna(0.0) @ inside).rename("p")
-            basis = fund_basis(data.fund_ret[ticker].reindex(proxy.index), proxy, window=basis_window) if ticker in data.fund_ret else np.nan
+            basis = np.nan
+            if ticker in data.fund_ret:
+                basis = fund_basis(data.fund_ret[ticker].reindex(proxy.index), proxy, core_ret, core_proxy, window=basis_window)
             info["fund_basis"][ticker] = basis
             sleeve_funds[ticker] = inside
             bases[ticker] = basis if np.isfinite(basis) else 0.10
-        core_proxy = (ret_eur.reindex(columns=names).fillna(0.0) @ bench).rename("p")
-        if core in data.fund_ret:
-            info["fund_basis"][core] = fund_basis(data.fund_ret[core].reindex(core_proxy.index), core_proxy, window=basis_window)
+        if core_ret is not None:
+            info["fund_basis"][core] = fund_basis(core_ret, core_proxy, window=basis_window)
 
         core_cost = index_yield * core_fund.dividend_leak + core_fund.expense
         for ticker, inside in sleeve_funds.items():
@@ -406,7 +417,7 @@ def account_inputs(
         info["wild"] += list(wild.index[wild])
         if stocks or held:
             for t in names:
-                if not stocks and t not in held:
+                if t not in held and not (stocks and member[t]):
                     continue
                 country = str(m.countries.get(t, "United States" if ccy == "USD" else ""))
                 double = SAME_ISSUER.get(t)

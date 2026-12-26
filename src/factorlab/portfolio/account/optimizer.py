@@ -672,9 +672,9 @@ def optimize_account(
             best = max(candidates, key=prob.utility)
             if polish and not least:
                 best = _polish(prob, best)
-            # The search does not see the true cost of an exchange, so no orders at all is always a candidate
-            for x in (best, n0.copy()) if pockets and not least else (best,):
-                if prob.true_cash(x) >= -1e-6:
+            # The search only knows a price for the exchange: at the true cost another candidate, or no order, can be better
+            for x in (best, *candidates, n0.copy()) if prob.multi else (best,):
+                if prob.true_cash(x) >= -1e-6 and prob.pick_share(x) >= least - 1e-9:
                     found.append((prob.true_utility(x), prob, x))
         if not found:
             return prob, n0.copy()
