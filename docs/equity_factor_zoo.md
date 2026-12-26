@@ -283,6 +283,8 @@ trees = walk_forward_combination(factors, panel["ret"], horizon=21, refit_every=
 positions = principal_portfolios(industry_momentum, industry_returns, horizon=21, window=756)   # dates x industries
 ```
 
+`walk_forward_combination(..., target=labels)` trains on a label of your own instead of the return rank. `hedged_labels` makes one with market and beta taken out, and `evaluate_factor_zoo(..., risk_model=model)` tests every factor through a hedged portfolio at constant forecast risk instead of the quintile spread; with `holding_bars=1, trade_rate=0.05` either portfolio trades a share of the gap every day instead of holding cohorts. [Teach the model what the portfolio earns](hedged_learning.md) shows what each of the two is worth.
+
 At a refit on day `t` the model sees only days `d` with `d + horizon + embargo <= t`. The tests change the future and compare the past for every method, and check the ridge against least squares on exactly the days it is allowed to use.
 
 ## 4. The S&P 500, 2016 to 2026
