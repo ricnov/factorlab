@@ -72,8 +72,12 @@ class BacktestEngine:
         max_participation : float, optional
             Caps each trade at this fraction of `adv_col` (dollar average daily volume). The unfilled
             remainder is retried on the next rebalance and reported in `results["unfilled_turnover"]`.
+            Purchases wait for sales that are cut short: see `min_trade_notional`.
         min_trade_notional : float, default 0.0
-            Trades smaller than this dollar amount are skipped (relevant for small accounts).
+            Trades smaller than this dollar amount are skipped (relevant for small accounts). When a limit
+            cuts or skips a sale of a long-only portfolio, its purchases are cut in proportion, so that it
+            does not hold more than its money; the smallest are left out until the others are at least this
+            large. Portfolios with short positions have no such budget: there each trade is limited by itself.
         refit_every : int, optional
             Walk-forward refit interval (in bars) for stateful pipelines. If None, a stateful
             pipeline is fitted once on the warm-up window (original behaviour).
@@ -485,7 +489,14 @@ class BacktestEngine:
     def _apply_trade_limits(
         self, target: np.ndarray, current: np.ndarray, adv_row: Optional[np.ndarray], market_value: float
     ) -> tuple:
-        """Applies ADV participation caps and the minimum trade size. Returns (weights, unfilled_turnover)."""
+        """
+        Applies ADV participation caps and the minimum trade size. Returns (weights, unfilled_turnover).
+
+        A long-only portfolio cannot spend what a held-back sale does not bring in: purchases are cut in proportion until the
+        weights add up to no more than in the held or the target portfolio, whichever holds more. With a minimum trade size the
+        smallest purchases are left out until the others, sharing the money, are large enough. With short positions there is no
+        such budget, and cutting one side could leave the portfolio one-sided, so there each trade is limited by itself.
+        """
         delta = target - current
         wanted = delta
         if self.max_participation is not None and adv_row is not None and market_value > 1e-12:
@@ -497,7 +508,22 @@ class BacktestEngine:
         if self.min_trade_notional > 0.0:
             small = (np.abs(delta) * market_value) < self.min_trade_notional
             delta = np.where(small, 0.0, delta)
-        return current + delta, self._skipna_sum(np.abs(wanted - delta))
+        weights = current + delta
+        # Long-only: a sale that is cut short or skipped does not bring the money for the purchases of the same day.
+        long_only = np.nansum(np.minimum(current, 0.0)) > -1e-6 and np.nansum(np.minimum(target, 0.0)) > -1e-6
+        over = np.nansum(weights) - max(np.nansum(target), np.nansum(current))
+        if long_only and over > 1e-9:
+            bought = np.where(delta > 0.0, delta, 0.0)
+            order = np.argsort(-bought, kind="stable")
+            ranked = bought[order]
+            # Share of each purchase that the money pays for when the k largest are made, for every k
+            share = np.minimum(1.0, (bought.sum() - over) / np.cumsum(ranked))
+            n = int(np.sum((ranked > 0.0) & (ranked * share * market_value >= self.min_trade_notional * (1.0 - 1e-9))))
+            delta = np.where(bought > 0.0, 0.0, delta)
+            if n > 0:
+                delta[order[:n]] = ranked[:n] * share[n - 1]
+            weights = current + delta
+        return weights, self._skipna_sum(np.abs(wanted - delta))
 
     def run_backtest(self) -> Dict[str, pd.DataFrame]:
         self._compute_pipeline()
