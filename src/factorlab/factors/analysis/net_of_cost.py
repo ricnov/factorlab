@@ -127,8 +127,9 @@ def _simulate(
     each of length T. `cost_per_unit[t]` is the fraction of capital paid at the rebalance of bar t; it equals the
     turnover when `cost` is None (unit cost). The initial build of the portfolio is not charged. `exposure[t]` and
     `short[t]` are the sums of the absolute and of the short weights that earned the return of bar t. With a
-    `trade_rate` below 1 only that share of the gap to the target is traded on every bar with a target; an asset
-    without a return on the bar is traded in full, so nothing is left behind in a delisted one.
+    `trade_rate` below 1 only that share of the gap to the target is traded on every bar with a target. An asset
+    without a return on the bar is then not traded (its exchange is closed), unless it has no later return either:
+    it is gone, and what is held of it is closed in full.
     """
     n_t, n_a = rets.shape
     gross = np.full(n_t, np.nan)
@@ -138,6 +139,9 @@ def _simulate(
     w = np.zeros(n_a)
     invested = False
     had_ret = np.zeros(n_a, dtype=bool)
+    if trade_rate < 1.0:
+        priced = np.isfinite(rets)
+        last_bar = np.where(priced.any(axis=0), n_t - 1 - priced[::-1].argmax(axis=0), -1)
     for t in range(n_t):
         r_t = rets[t]
         finite = np.isfinite(r_t)
@@ -155,7 +159,7 @@ def _simulate(
         if np.isfinite(tgt[0]):
             if invested:
                 if trade_rate < 1.0:
-                    tgt = np.where(finite, w + trade_rate * (tgt - w), tgt)
+                    tgt = np.where(finite, w + trade_rate * (tgt - w), np.where(t > last_bar, 0.0, w))
                 trade = np.abs(tgt - w)
                 turnover[t] = float(trade.sum())
                 cost_frac[t] = turnover[t] if cost is None else float((trade * cost[t]).sum())
@@ -243,6 +247,9 @@ def _account(
     trade_rate: float = 1.0,
 ) -> Dict[str, Any]:
     """Costs, simulation and statistics of the target weights `w` on the returns `wide_r` (same dates and assets)."""
+    rate = _rate(trade_rate)
+    if rate < 1.0:                                                  # towards the newest target on every bar, also between two of them
+        w = w.ffill()
     if np.isscalar(cost_bps):
         if not np.isfinite(float(cost_bps)) or float(cost_bps) < 0.0:
             raise ValueError("cost_bps must be finite and >= 0.")
@@ -257,6 +264,8 @@ def _account(
         # An asset trades on the dates it is held and on the date it leaves the portfolio. Missing costs
         # are always filled, so no trade is ever free by accident.
         held = w.ffill().fillna(0.0).ne(0.0)
+        if rate < 1.0:                                              # a position outlives its target: keep the asset's last known cost
+            held, c_wide = held.cummax(), c_wide.ffill()
         traded = held | held.shift(1, fill_value=False)
         n_missing = int((c_wide.isna() & traded).sum().sum())
         fill = float(np.nanmedian(c_wide.to_numpy(dtype=float)))
@@ -271,7 +280,7 @@ def _account(
 
     gross, turnover, cost_frac, exposure, short = _simulate(
         w.to_numpy(dtype=float), wide_r.to_numpy(dtype=float), cost_arr,
-        None if delisting_return is None else float(delisting_return), _rate(trade_rate),
+        None if delisting_return is None else float(delisting_return), rate,
     )
     cost_frac = cost_frac * unit
     net = _net_from(gross, cost_frac)
@@ -377,9 +386,11 @@ def net_portfolio_returns(
         Annual fee in basis points on the value of the short positions.
     trade_rate : float
         Share of the gap between the portfolio held and its target that is traded on every bar (Garleanu and Pedersen
-        2013: with trading costs, move part of the way). 1 trades all of it. With ``trade_rate=0.05`` and
-        ``holding_period=1`` half of a new position is built after 14 bars, and the daily drift of the weights is
-        hardly traded back.
+        2013: with trading costs, move part of the way). 1 trades all of it, on the bars that have a target. Below 1 the
+        newest target is pursued on every bar of ``returns`` until the next one comes, so the speed does not depend on
+        how often there is a new one: with ``trade_rate=0.05`` and ``holding_period=1`` half of a new position is built
+        after 14 bars. The daily drift of the weights is hardly traded back. An asset without a return on a bar is not
+        traded on it; one that has no later return either is closed in full.
     cost_bps, delisting_return, nw_lags
         See `net_factor_returns`.
 

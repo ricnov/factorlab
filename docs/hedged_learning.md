@@ -1,10 +1,10 @@
 # Teach the model what the portfolio earns
 
-A model that ranks stocks is trained on one thing and paid for another. The usual label is the rank of the stock's return over the next month, and part of that is beta: on a day when the market moves by 3%, beta explains about a quarter of the differences between the stocks of the S&P 500. The usual portfolio takes weights from the ranks of the scores, one dollar long and one short, and in a crisis it carries two or three times its normal risk. `factorlab.research.hedged_learning` puts label and portfolio on the same footing, with the exposures and risks of the library's own factor risk model, and measures which part of the change is worth something.
+A model that ranks stocks is trained on one thing and paid for another. The usual label is the rank of the stock's return over the next month, and part of that is beta: it explains 9% of the differences between the monthly ranks of the S&P 500 stocks on average, and about a quarter of the differences between their returns on a day when the market moves by 3%. The usual portfolio takes weights from the ranks of the scores, one dollar long and one short, and in a crisis it carries two or three times its normal risk. `factorlab.research.hedged_learning` puts label and portfolio on the same footing, with the exposures and risks of the library's own factor risk model, and measures which part of the change is worth something.
 
-On the S&P 500 from 2016 to 2026 the same ridge regression on the same 132 factors has a Sharpe ratio after costs of -0.25 with return ranks and rank weights, and of 0.25 with all the changes (difference 0.50, standard error 0.24, p 0.04). For boosted trees it is 0.10 and 0.33 (difference 0.23, standard error 0.23, not distinguishable from zero). On 195 portfolios of the Ken French library it is 0.77 and 1.87 since 1966 (standard error 0.12), but most of that is old: since 2000 it is 0.07 and 0.41 (standard error 0.14), and since 2005 the one step that can be told from noise is the slower trading.
+On the S&P 500 from 2016 to 2026 the same ridge regression on the same 132 factors has a Sharpe ratio after costs of -0.25 with return ranks and rank weights, and of 0.25 with all the changes (difference 0.50, standard error 0.24, p 0.04). For boosted trees it is 0.10 and 0.33 (difference 0.23, standard error 0.23, not distinguishable from zero). On 195 portfolios of the Ken French library it is 0.77 and 1.87 since 1966 (standard error 0.12), but most of that is old: since 2000 it is 0.07 and 0.41 (standard error 0.14), and since 2005 the one thing that helps and can be told from noise is trading less.
 
-So the changes add something on both benches and with both models, and they do not turn these factors into a strategy: from the middle of 2021 on every version loses money on the S&P 500. The rest of this page says where the gain comes from, how sure it is, and what did not work.
+So the changes help over the full length of both benches, less surely with the trees, and two things limit them. The new label has added nothing on the long bench since 2000: what speaks for it today is the ridge regression on the S&P 500. And these factors do not become a strategy: from the middle of 2021 on every long-short version loses money on the S&P 500. The rest of this page says where the gain comes from, how sure it is, and what did not work.
 
 ## 1. The two maps
 
@@ -21,7 +21,7 @@ The two maps are those of a generalised least squares regression in which stocks
 
 Resizing to a constant volatility follows Barroso and Santa-Clara (2015), with the forecast of the risk model in place of the portfolio's own past. Moreira and Muir (2017) scale by the inverse of the variance, which trades more.
 
-**Slow trading.** A portfolio can be held as overlapping cohorts: every day's portfolio is formed with that day's forecasts and held for 21 days, and the book is the average of the last 21. Or it can move towards the newest portfolio by a share of the gap every day (`trade_rate`), after Garleanu and Pedersen (2013), who show that with trading costs it is best to trade part of the way. With 5% a day half of a new position is built after 14 days, the weights that prices moved are hardly traded back, and turnover falls by about 40%. Baldi-Lanfranchi (2024, a working paper) trades published factors the same way, each at its own rate, and reports higher Sharpe ratios after costs for the usual factor models, though for fewer than half of the single factors significantly. Jensen, Kelly, Malamud and Pedersen (forthcoming) make the related point for machine learning: forecasts made without a thought for costs lean on fleeting characteristics. Here the forecasts are left as they are and only the trading is slowed.
+**Slow trading.** A portfolio can be held as overlapping cohorts: every day's portfolio is formed with that day's forecasts and held for 21 days, and the book is the average of the last 21. Or it can move towards the newest portfolio by a share of the gap every day (`trade_rate`), after Garleanu and Pedersen (2013), who show that with trading costs it is best to trade part of the way. With 5% a day half of a new position is built after 14 days, the weights that prices moved are hardly traded back, and turnover falls by about 40%. The rate counts days of the returns, also when there is a new target only once a week or month, and a stock whose exchange is closed waits. Holding the cohorts longer is the other way to trade less, and since 2000 it did as well (section 4). Baldi-Lanfranchi (2024, a working paper) trades published factors the same way, each at its own rate, and reports higher Sharpe ratios after costs for the usual factor models, though for fewer than half of the single factors significantly. Jensen, Kelly, Malamud and Pedersen (forthcoming) make the related point for machine learning: forecasts made without a thought for costs lean on fleeting characteristics. Here the forecasts are left as they are and only the trading is slowed.
 
 ```python
 from factorlab.factors.analysis import net_portfolio_returns
@@ -114,19 +114,19 @@ These are 34 tests. Three have a p-value below 0.05 and none is significant afte
 - **The label is the largest step for the ridge regression**: +0.22 to +0.41 with the same portfolio. For the trees, which can learn by themselves to look past beta, it adds little (+0.03 to +0.18, none significant).
 - **Constant risk adds more to a score trained on the hedged label** (+0.24 and +0.23) than to one trained on return ranks (+0.06 and +0.09).
 - **Hedging the portfolio adds nothing that can be seen here** once the label is hedged, and neither does sizing by specific risk or the size of the scores.
-- **Slow trading leaves the Sharpe ratio where it is and saves about 40% of the turnover.** These stocks cost 2.7 bp a trade, so the saving is worth 0.3% to 0.4% a year and the older positions lose as much or more before costs. By these point estimates slow trading breaks even at 3 to 11 bp a trade, depending on the score; where trading is dearer it pays (section 4).
+- **Slow trading leaves the Sharpe ratio about where it is and saves about 40% of the turnover.** These stocks cost 2.7 bp a trade, so the saving is worth 0.3% to 0.4% a year and the older positions lose as much or more before costs. By these point estimates slow trading breaks even at 3 to 11 bp a trade, depending on the score; where trading is dearer it pays (section 4).
 - **The profit is that of a few years.** The year 2020 alone brings 84% of the profit of the last ridge portfolio and nearly all of the trees'; without it all steps together are worth +0.29 for the ridge regression (standard error 0.24). All 24 portfolios lose money in 2016 and in the second half of the sample. There the last ridge portfolio is still ahead of the first (-0.05 against -0.29), the last portfolio of the trees is not (-0.18 against -0.09), and neither difference means anything (p 0.47 and 0.76). None of the Sharpe ratios in the table is significantly above zero: over eleven years the standard error of a Sharpe ratio is 0.3.
 
 For an investor who only buys, the top fifth of each score against all members in equal amounts, both after costs, 21-day cohorts:
 
-| Model | Label | Active return a year | Tracking error | Ratio | Turnover |
-| :--- | :--- | ---: | ---: | ---: | ---: |
-| ridge | return rank | -0.6% | 7.6% | -0.08 | 11x |
-| ridge | hedged label | +1.1% | 7.9% | 0.14 | 10x |
-| trees | return rank | +0.9% | 6.2% | 0.14 | 12x |
-| trees | hedged label | +1.6% | 6.6% | 0.25 | 11x |
+| Model | Label | Active return a year | Tracking error | Ratio | Turnover | Ratio, first half | second half |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| ridge | return rank | -0.6% | 7.6% | -0.08 | 11x | -0.05 | -0.11 |
+| ridge | hedged label | +1.1% | 7.9% | 0.14 | 10x | 0.17 | 0.11 |
+| trees | return rank | +0.9% | 6.2% | 0.14 | 12x | 0.45 | -0.06 |
+| trees | hedged label | +1.6% | 6.6% | 0.25 | 11x | 0.47 | 0.11 |
 
-The hedged label adds 0.22 to the ratio for the ridge regression (standard error 0.14, p 0.11) and 0.11 for the trees (standard error 0.17, p 0.53).
+The hedged label adds 0.22 to the ratio for the ridge regression (standard error 0.14, p 0.11) and 0.11 for the trees (standard error 0.17, p 0.53). With it the bought stocks stay ahead of the average member in the second half too, by 0.8% and 0.9% a year, which is far from significant.
 
 ## 3. Single factors through the hedged portfolio
 
@@ -137,12 +137,12 @@ The factor zoo test of the 132 catalogue factors with the quintile spread and wi
 | Mean Sharpe ratio before costs | 0.03 | 0.04 | 0.04 | 0.11 | 0.12 | 0.13 |
 | Factors with a profit before costs | 48% | 52% | 54% | 61% | 66% | 67% |
 | Median turnover a year | 12x | 8x | 6x | 22x | 13x | 9x |
-| Mean Sharpe ratio after costs | -0.08 | -0.03 | -0.02 | -0.06 | 0.00 | 0.04 |
-| Factors with a profit after costs | 32% | 39% | 39% | 44% | 51% | 55% |
+| Mean Sharpe ratio after costs (standard error 0.05) | -0.08 | -0.03 | -0.01 | -0.06 | 0.00 | 0.04 |
+| Factors with a profit after costs | 32% | 41% | 44% | 44% | 51% | 55% |
 | Significant alone after costs (t of 2 or more, expected direction) | 2 | 2 | 2 | 3 | 6 | 7 |
 | Hold after the correction for the number of trials | 0 | 0 | 0 | 0 | 0 | 0 |
 
-The hedge takes noise away from the average factor: before costs its mean Sharpe ratio is 0.08 higher (standard error 0.03, block bootstrap of the days). In overlapping cohorts the trading it needs costs as much as that is worth, and after costs 0.02 is left (0.03). Traded slowly it is worth having: after costs +0.06 at 5% a day and +0.10 at 2% a day over the hedged cohorts (standard errors 0.01 and 0.02), and +0.12 at 2% a day over the quintile spread in cohorts (0.03). The quintile spread gains +0.05 from slow trading (0.01 to 0.02). Nothing is lost before costs, so for the average single factor the slower position is as good as the fresh one, which was not so for the scores of the two models in section 2.
+The hedge takes noise away from the average factor: before costs its mean Sharpe ratio is 0.08 higher (standard error 0.03, block bootstrap of the days). In overlapping cohorts the trading it needs costs as much as that is worth, and after costs 0.02 is left (0.03). Slow trading helps both kinds of portfolio, and the hedged one more because it trades more: after costs +0.06 at 5% a day and +0.10 at 2% (standard errors 0.01 and 0.02), against +0.05 and +0.06 for the quintile spread (0.01 and 0.02). At the same speed the hedge is worth +0.03 at 5% and +0.05 at 2% (0.03 each), which cannot be told from nothing, and no version has a mean that can be told from zero. Nothing is lost before costs, so for the average single factor the slower position is as good as the fresh one, which was not so for the scores of the two models in section 2.
 
 About half of what the hedged portfolio gains before costs, and two thirds of its extra turnover, come from holding the risk constant and not from the hedge. That was measured from rank weights: a mean Sharpe ratio before costs of 0.03, 0.08 at constant risk and 0.12 hedged, with a median turnover of 5, 10 and 13 times a year.
 
@@ -166,10 +166,10 @@ Eleven years cannot settle a question about Sharpe ratios. The second bench is l
 | hedged label | constant risk | 1.87 | 1.25 | 66x | +0.45 | below 0.001 |
 | hedged label | hedged | 2.11 | 1.41 | 79x | +0.15 | 0.020 |
 | hedged label | specific risk | 2.11 | 1.36 | 82x | -0.05 | 0.020 |
-| hedged label | score size | 2.36 | 1.74 | 66x | +0.38 | below 0.001 |
+| hedged label | score size | 2.35 | 1.74 | 66x | +0.38 | below 0.001 |
 | hedged label | slow trading | 2.27 | 1.87 | 40x | +0.14 | below 0.001 |
 
-The hedged label adds +0.03, +0.10, +0.03, +0.01, +0.08 and +0.07 at the six portfolios (p 0.40, 0.04, 0.51, 0.82, 0.04, 0.06), and all steps together +1.11 with a standard error of 0.12.
+The hedged label adds +0.03, +0.10, +0.03, +0.01, +0.08 and +0.07 at the six portfolios (p 0.40, 0.04, 0.51, 0.82, 0.04, 0.06), all of it before 2000, and all steps together +1.11 with a standard error of 0.12.
 
 **The size of these numbers belongs to the last century.** After costs by decade:
 
@@ -182,7 +182,7 @@ The hedged label adds +0.03, +0.10, +0.03, +0.01, +0.08 and +0.07 at the six por
 | hedged label | hedged | 2.87 | 3.52 | 1.59 | 2.12 | 0.66 | -0.22 | 0.09 |
 | hedged label | specific risk | 2.96 | 3.49 | 1.46 | 2.03 | 0.62 | -0.34 | 0.02 |
 | hedged label | score size | 3.61 | 4.31 | 1.90 | 2.84 | 0.65 | -0.23 | 0.07 |
-| hedged label | slow trading | 3.61 | 4.32 | 2.16 | 2.91 | 0.80 | 0.07 | 0.23 |
+| hedged label | slow trading | 3.61 | 4.31 | 2.16 | 2.91 | 0.80 | 0.07 | 0.23 |
 
 And the steps for the hedged label, with standard errors, before and after the end of 2004:
 
@@ -193,11 +193,28 @@ And the steps for the hedged label, with standard errors, before and after the e
 | specific risk | -0.05 (0.02) | -0.06 (0.03) | -0.10 (0.03) |
 | score size | +0.38 (0.04) | +0.56 (0.07) | +0.06 (0.03) |
 | slow trading | +0.14 (0.03) | +0.11 (0.05) | +0.24 (0.05) |
+| the label, at `slow trading` | +0.07 (0.04) | +0.11 (0.06) | 0.00 (0.02) |
 | all together, with the label | +1.11 (0.12) | +1.38 (0.18) | +0.30 (0.16) |
 
-- **For the last two decades slow trading is the only step that can be told from noise.** The first four steps together, from the plain portfolio to `specific risk`, are worth +0.72 (0.17) to 2004 and -0.01 (0.15) from 2005. From 2000 on all steps together take the Sharpe ratio from 0.07 to 0.41 (+0.34, standard error 0.14, p 0.01).
+- **For the last two decades two steps can be told from noise.** Slow trading helps, and sizing by specific risk costs 0.10 (0.07 since 2000). The sizing stays on by default because it makes label and portfolio exact mirrors of each other and does no harm on single stocks (+0.01 and +0.03 on the S&P 500); `specific_risk=False` turns it off in both.
+- **The hedged label has earned nothing here since 2000**: -0.03 to 0.00 at the six portfolios (standard errors 0.02 to 0.03). In the years of the S&P 500 test, where it gives the ridge regression +0.22 to +0.41, it is worth -0.06 to +0.04 on these portfolios. They are averages of many stocks with less spread in beta than single stocks have, which may be the reason or not.
+- The first four steps together, from the plain portfolio to `specific risk`, are worth +0.72 (0.17) to 2004 and -0.01 (0.15) from 2005. From 2000 on all steps together take the Sharpe ratio from 0.07 to 0.41 (+0.34, standard error 0.14, p 0.01).
 - **Slow trading alone gets a good part of it.** The plain rank weights traded at 5% a day go from 0.07 to 0.20 since 2000; the last portfolio of the ladder is 0.21 above that, with a standard error of 0.13 (p 0.10).
 - What slow trading adds since 2005 is what it saves: 26 times the capital less in trades a year at 10 bp each is 2.6% a year, a quarter of the risk of the portfolio. The dearer the trading, the more it is worth.
+- **It is the lower turnover that helps, not the way to get it.** Holding the cohorts for longer than 21 days does as well since 2000:
+
+| Last portfolio of the ladder, held as | turnover | Sharpe after costs, from 1966 | from 2000 | from 2005 |
+| :--- | ---: | ---: | ---: | ---: |
+| cohorts of 21 days | 66x | 1.74 | 0.19 | -0.11 |
+| cohorts of 42 days | 38x | 1.74 | 0.40 | 0.13 |
+| cohorts of 63 days | 28x | 1.71 | 0.46 | 0.23 |
+| cohorts of 126 days | 19x | 1.72 | 0.48 | 0.29 |
+| 5% of the gap a day | 40x | 1.88 | 0.41 | 0.13 |
+| 3% | 27x | 1.88 | 0.49 | 0.25 |
+| 2% | 19x | 1.88 | 0.52 | 0.31 |
+| 1% | 10x | 1.89 | 0.53 | 0.35 |
+
+At the same turnover the two are within 0.04 of each other since 2000 (standard errors 0.03 to 0.05); over the full sample trading part of the way is better by 0.14 to 0.17 (0.03 to 0.04). These are prototype runs (section 5).
 - Part of the gain of constant risk over the full sample comes from carrying more exposure in the calm and profitable decades: of the +0.59 of the first four steps, 0.32 is left when the comparison is made within each decade. With all six steps it is 0.88 of 1.11.
 - These portfolios are not a strategy: a turnover of 40 to 80 times a year could not have been traded at 10 bp in the 1970s.
 
@@ -212,7 +229,7 @@ The main variants that were run on the two benches while this module was designe
 | Hedge: all 26 factors, styles included | destroys the gain on both benches: much of the expected return sits in the styles |
 | No hedge, or the dollar only, with the rank of the hedged label (S&P 500) | 0.44 for the ridge regression with constant risk, the best single number on that bench; within the noise of the others |
 | Ranks of the scores against standardized scores in the hedged portfolio | standardized is better: +0.31 and +0.38 on the long bench (standard error 0.03 and 0.04), +0.06 and +0.02 on the S&P 500 (0.03 and 0.02) |
-| Cohorts of 10, 21, 42, 63 and 126 days, trade rates of 20%, 10%, 5%, 3%, 2% and 1% a day | on the long bench every rate of 5% or less is better than any cohort (1.88 to 1.89 against 1.60 to 1.74), and since 2005 the slowest are the best (0.35 at 1%, 0.13 at 5%). A rate of 10%, whose positions are as old on average as those of 21-day cohorts, gains nothing since 2005: it is the slowness that helps. On the S&P 500 all lie between 0.22 and 0.28 |
+| Cohorts of 10, 21, 42, 63 and 126 days, trade rates of 20%, 10%, 5%, 3%, 2% and 1% a day | the table in section 4. A rate of 10%, whose positions are as old on average as those of 21-day cohorts, gains nothing since 2005. On the S&P 500 all lie between 0.22 and 0.28 |
 | The top fifth of the scores, bought only, at slower rates | better on the long bench (+0.06 at 5% a day, +0.15 at 2%), worse on the S&P 500 (-0.07 to -0.13, standard errors 0.04 to 0.12) |
 | Penalty of the ridge regression 0.1, 1 and 10 | the gain of the first four steps is the same: +0.58, +0.59 and +0.57 on the S&P 500 |
 | Label in units of own risk, or not | no difference (0.35 against 0.33 on the S&P 500, 2.22 against 2.21 before costs on the long bench) |
@@ -221,15 +238,15 @@ The main variants that were run on the two benches while this module was designe
 | Generalised least squares on daily moments with a prior on the largest Sharpe ratio (Kozak, Nagel and Santosh 2020), reverse regression for the horizon (Hodrick 1992) | no better than the ridge regression with the same portfolio |
 | Averaging those models with weights from their predictive likelihood | the likelihood rewards models that describe risk better, not models that forecast returns better; no gain |
 | Hedging and sizing the whole book again every day, instead of only the new portfolio | worse after costs: by 0.07 to 0.13 on the long bench (standard error 0.02) and by 0.01 to 0.07 on the S&P 500 (standard error 0.04); the realised volatility varies less from quarter to quarter, the turnover is higher by 13% to 28% |
-| Training on the last 2, 5 or 10 years | worse than all history on the long bench (0.42, 0.63 and 0.77 against 1.10), no order on the S&P 500 |
+| Training on the last 2, 5 or 10 years | worse than all history on the long bench (0.18, 0.35 and 0.50 against 0.73 after costs, for the quintile spread of a model of return ranks), no order on the S&P 500 |
 | Ridge regression first, boosted trees on what it leaves over | no better than the plain average of the two models |
 | Bayesian state-space filter for the premium of each factor (after Alti, Johnson and Titman 2026), on 153 published factors for the US and 139 for the world without the US | forecasts of the right size (slope 0.76 for the US and 1.04 for the world without the US, against 0.65 and 0.69 for the past mean), but a portfolio weighted by them earns a lower Sharpe ratio than one weighted by the past mean |
 
 ## 6. Limits
 
-- Eleven years of one market. All steps together have a p-value of 0.04 for the ridge regression on the S&P 500 and of 0.32 for the trees, before any correction for the variants in section 5. The long bench settles that the steps earned a great deal before 2005 and leaves open how much of that is left, slow trading apart. The case for the hedged label is the equal signs on both benches, not the size of one number.
+- Eleven years of one market. All steps together have a p-value of 0.04 for the ridge regression on the S&P 500 and of 0.32 for the trees, before any correction for the variants in section 5. The long bench settles that the steps earned a great deal before 2005 and leaves open how much of that is left, the lower turnover apart. The case for the hedged label is the ridge regression on the S&P 500 and the long bench before 2000; the trees and the long bench since 2000 do not add to it.
 - The result moves with details that should not matter. In the first version the labels of 2013 were made before beta could be measured and were only hedged against the market. Leaving them out lowered the fourth portfolio of the ridge regression from 0.31 to 0.26 on the same data.
-- The rate of 5% a day was not tuned, but it was chosen after seeing that rates from 1% to 5% do about the same. A slower rate does better since 2005 on the long bench, and nothing here says which one will be right.
+- The rate of 5% a day was not tuned, but it was chosen after seeing that rates from 1% to 5% do about the same. A slower rate and a longer hold do better since 2005 on the long bench, and nothing here says which one will be right.
 - Trading 5% of the gap every day means many small orders. That suits costs that are proportional to the trade. An account that pays a minimum commission per order should trade less often instead of a little every day.
 - A book that trades part of the way is neither exactly hedged nor exactly at its target risk: it carries what is left of older portfolios, as cohorts do.
 - The portfolios need leverage: 2.4 to 3.6 times the capital on the S&P 500, long and short together, for 10% of risk a year, and 5 to 7 times on the long bench, whose portfolios are diversified already. Financing beyond the borrow fee is not charged.

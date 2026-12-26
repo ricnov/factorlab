@@ -38,8 +38,8 @@ import numpy as np
 import pandas as pd
 
 from factorlab.factors.analysis.ic import _newey_west_se_mean
-from factorlab.factors.analysis.net_of_cost import net_factor_returns, net_portfolio_returns
-from factorlab.research.hedged_learning import _check_event_horizon, _fresh, _Snapshots, hedged_portfolio_weights
+from factorlab.factors.analysis.net_of_cost import factor_portfolio_weights, net_factor_returns, net_portfolio_returns
+from factorlab.research.hedged_learning import _check_event_horizon, _dates_with_values, _fresh, _Snapshots, hedged_portfolio_weights
 from factorlab.research.overfitting import TrialRegistry
 from factorlab.research.signal_monitor import cross_sectional_ic
 
@@ -274,12 +274,13 @@ def evaluate_factor_zoo(
         Share of the gap to the target portfolio traded on every bar
         (:func:`~factorlab.factors.analysis.net_of_cost.net_portfolio_returns`), for both kinds of portfolio. Give it
         with ``holding_bars=1`` to trade slowly towards the newest portfolio instead of holding overlapping cohorts.
+        The borrow fee is then charged on the short side actually held; with 1 the quintile spread pays it on a full one.
 
     Returns
     -------
     FactorZooResult
         ``table`` has, per factor: ``sign``, ``holding_bars``, ``coverage`` (share of test days with a
-        portfolio), ``ic`` and ``ic_t`` (rank correlation with the return over the holding period, in the
+        portfolio that is still being renewed: a factor whose values end is not held on), ``ic`` and ``ic_t`` (rank correlation with the return over the holding period, in the
         expected direction), ``ann_gross``, ``ann_net``, ``gross_sharpe``, ``net_sharpe``, ``net_t``
         (Newey-West), ``ann_turnover``, ``breakeven_bps``, ``alpha_ann`` and ``alpha_t`` against the
         controls, ``psr``, ``dsr``, ``p_romano_wolf``, ``q_bhy``, ``positive_periods`` and ``verdict``:
@@ -328,6 +329,7 @@ def evaluate_factor_zoo(
     if forecasts is not None:
         holds = list(hold_of.values())
         _check_event_horizon(forecasts, max(sorted(set(holds)), key=holds.count), "the holding period of most factors")
+    slow = float(trade_rate) != 1.0
     never, lapsed = [], {}
     gross, net, net_active, gross_active, rows = {}, {}, {}, {}, {}
     for name in names:
@@ -338,26 +340,35 @@ def evaluate_factor_zoo(
         weighting = "hedged" if risk_model is not None else "rank" if name in ties else "equal"
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            if risk_model is None:
+            given = _dates_with_values(values, 1 if risk_model is not None else quantiles if weighting == "equal" else 2)
+            formed = given
+            if risk_model is None and slow:                         # the short side varies: its fee is in the net return
+                weights = factor_portfolio_weights(values, quantiles=quantiles, weighting=weighting, holding_period=hold, lag=lag)
+                res = net_portfolio_returns(weights[weights.index.isin(all_dates)], returns, cost_bps=cost_bps,
+                                            borrow_bps=float(borrow_bps), ann_factor=ann_factor, delisting_return=delisting_return,
+                                            trade_rate=trade_rate)
+                fee = 0.0
+            elif risk_model is None:
                 res = net_factor_returns(values, returns, quantiles=quantiles, cost_bps=cost_bps, holding_period=hold,
-                                         weighting=weighting, lag=lag, ann_factor=ann_factor, delisting_return=delisting_return,
-                                         trade_rate=trade_rate)
+                                         weighting=weighting, lag=lag, ann_factor=ann_factor, delisting_return=delisting_return)
                 fee = float(borrow_bps) / 1e4 / ann_factor
             else:                                                   # the short side varies: its fee is in the net return
                 weights = hedged_portfolio_weights(values, forecasts, hedge=hedge, target_vol=target_vol, ann_factor=ann_factor,
                                                    transform="rank", min_assets=min_assets)
-                if not weights.notna().any(axis=None):
+                formed = weights.index[weights.notna().any(axis=1)]
+                if not len(formed):
                     never.append(name)
                 res = net_portfolio_returns(weights, returns, cost_bps=cost_bps, holding_period=hold, lag=lag,
                                             borrow_bps=float(borrow_bps), ann_factor=ann_factor, delisting_return=delisting_return,
                                             trade_rate=trade_rate)
                 fee = 0.0
-        if risk_model is not None:                                  # a book nobody renews is not a test of the factor
-            fresh = _fresh(weights, values, res["gross_series"].index, hold, lag)
-            left = int((res["gross_series"].reindex(window).notna() & ~fresh.reindex(window)).sum())
-            if left:
-                lapsed[name] = left
-            res["gross_series"] = res["gross_series"].where(fresh)
+        # a book nobody renews is not a test of the factor; one that trades slowly lives on its older targets for longer
+        fresh, passed_over = _fresh(formed, given, res["gross_series"].index, hold, lag, per_date=risk_model is None,
+                                    at_least=round(1.0 / float(trade_rate)))
+        left = int((res["gross_series"].reindex(window).notna() & passed_over.reindex(window)).sum())
+        if left:
+            lapsed[name] = left
+        res["gross_series"] = res["gross_series"].where(fresh)
         g = res["gross_series"].reindex(window)
         invested = g.notna()
         n_net = (res["net_series"].reindex(window) - fee).where(invested)

@@ -611,3 +611,78 @@ def test_the_same_hedged_trial_is_counted_once(market):
             warnings.simplefilter("ignore", RuntimeWarning)
             evaluate_factor_zoo(factors[["a"]], returns, risk_model=model, n_boot=50, quantiles=quantiles, registry=registry)
     assert len(registry) == 1
+
+
+def test_slow_trading_leaves_a_closed_exchange_alone_and_a_gone_stock_behind():
+    rng = np.random.default_rng(5)
+    dates, names = pd.bdate_range("2020-01-01", periods=300), [f"A{i}" for i in range(10)]
+    r = pd.DataFrame(rng.normal(0.0, 0.01, (300, 10)), index=dates, columns=names)
+    target = pd.DataFrame(np.tile(np.where(np.arange(10) < 5, 0.2, -0.2), (300, 1)), index=dates, columns=names)
+    target.iloc[150:] *= -1.0
+    full = net_portfolio_returns(target, r.stack(), cost_bps=10.0, lag=1, trade_rate=0.05)["turnover_series"]
+    closed = r.copy()
+    closed.iloc[155:290:9, :5] = np.nan                                       # five stocks on an exchange with its own holidays
+    closed.iloc[200] = np.nan                                                 # and a day on which nobody trades
+    out = net_portfolio_returns(target, closed.stack(future_stack=True), cost_bps=10.0, lag=1, trade_rate=0.05)["turnover_series"]
+    assert out.iloc[200] == 0.0 and out.max() < 1.1 * full.max()              # the whole gap was traded on such days before
+    assert out.iloc[155] == pytest.approx(full.iloc[155] / 2.0, rel=0.15)     # the other five stocks trade on
+    gone = r.copy()
+    gone.iloc[153:, 0] = np.nan                                               # held on, while its target has changed sides
+    held = net_portfolio_returns(target, gone.stack(future_stack=True), cost_bps=10.0, lag=1, trade_rate=0.05)
+    assert held["turnover_series"].iloc[153] == pytest.approx(full.iloc[153] * 0.9 + 0.17, abs=0.03)      # closed once, at what was left
+    assert held["exposure_series"].max() < 2.1
+
+
+def test_the_speed_of_slow_trading_does_not_depend_on_how_often_there_is_a_target(market):
+    factors, returns, model = market
+    daily = factor_portfolio_weights(factors["a"].unstack().rolling(21).mean().stack(future_stack=True), weighting="rank")
+    turnover = [net_portfolio_returns(daily.iloc[::k], returns, cost_bps=5.0, lag=1, trade_rate=0.05)["ann_turnover"] for k in (1, 5, 21)]
+    assert max(turnover) < 1.25 * min(turnover), turnover                     # a third and a tenth of it before
+    one = net_portfolio_returns(daily.iloc[[100, 101]].mul([1.0, -1.0], axis=0), returns, cost_bps=5.0, trade_rate=0.05)
+    assert (one["turnover_series"].iloc[101:150] > 0.0).all()             # the last target is pursued on days without a new one
+
+
+def test_a_position_that_outlives_its_target_keeps_its_own_cost():
+    dates, names = pd.bdate_range("2020-01-01", periods=60), ["dear", "cheap", "other"]
+    r = pd.DataFrame(0.0, index=dates, columns=names)
+    w = pd.DataFrame([[0.5, -0.5, 0.0]] * 10 + [[0.0, -0.5, 0.5]] * 50, index=dates, columns=names)
+    cost = pd.DataFrame({"dear": 50.0, "cheap": 2.0, "other": 2.0}, index=dates)
+    cost.iloc[10:, 0] = np.nan                                                # it left the universe: no cost data any more
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = net_portfolio_returns(w, r.stack(), cost_bps=cost.stack(), trade_rate=0.1)
+    sold = 0.5 * (1.0 - 0.9 ** 50)
+    assert out["cost_series"].sum() == pytest.approx(sold * (50.0 + 2.0) / 1e4, rel=1e-6)
+    cost["dear"] = np.nan
+    with pytest.warns(RuntimeWarning, match="no cost data"):
+        net_portfolio_returns(w, r.stack(), cost_bps=cost.stack(), trade_rate=0.1)
+
+
+@pytest.mark.parametrize("hedged", [False, True])
+def test_a_factor_that_ends_is_not_held_for_ever(market, hedged):
+    factors, returns, model = market
+    dates = model.dates_
+    ended = factors["a"].unstack().iloc[:200].stack()
+    ladder = design_ladder({"a": ended}, returns, model, holding_period=5, lag=1)
+    assert ladder.returns[("a", "hedged")].index[-1] == dates[199 + 5 + 1]
+    table = {}
+    for rate, hold in ((1.0, 5), (0.1, 1)):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            result = evaluate_factor_zoo(pd.DataFrame({"a": ended}), returns, risk_model=model if hedged else None, n_boot=50,
+                                         holding_bars=hold, trade_rate=rate, borrow_bps=100.0)
+        table[rate] = result
+        last = 199 + (5 if rate == 1.0 else 10) + 1
+        assert (result.net_returns["a"].loc[dates[last + 1]:] == 0.0).all() and result.net_returns["a"].loc[dates[last]] != 0.0
+
+
+def test_the_slow_quintile_spread_pays_the_borrow_fee_on_what_it_holds_short(market):
+    factors, returns, model = market
+    kw = dict(n_boot=50, holding_bars=1, trade_rate=0.05, cost_bps=0.0)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        free, dear = (evaluate_factor_zoo(factors[["a"]], returns, borrow_bps=b, **kw).net_returns["a"] for b in (0.0, 100.0))
+    paid = float((free - dear).iloc[50:].mean() * 252 * 1e4)
+    weights = factor_portfolio_weights(factors["a"], lag=1)
+    held = net_portfolio_returns(weights, returns, cost_bps=0.0, trade_rate=0.05)["exposure_series"].iloc[50:].mean() / 2.0
+    assert held < 0.95 and paid == pytest.approx(100.0 * held, rel=0.05)

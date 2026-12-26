@@ -2,10 +2,11 @@
 Teach a model what the portfolio will earn, and hold the portfolio the model was taught on.
 
 A model that ranks stocks is usually trained on one thing and paid for another. The label is the rank of the
-stock's raw return, part of which is the market acting through beta (a quarter of the differences between
-stocks on a day the market moves by 3%); the portfolio is a fifth of the list bought and a fifth sold, whose
-risk doubles in a crisis and whose beta drifts with the names in it. This module puts label and portfolio on the same footing, with the exposures and specific variances of a
-fitted :class:`~factorlab.risk.factor_model.FactorRiskModel`.
+stock's raw return, part of which is the market acting through beta (a tenth of the differences between the
+stocks in an average month, a quarter on a day the market moves by 3%); the portfolio is a fifth of the list
+bought and a fifth sold, whose risk doubles in a crisis and whose beta drifts with the names in it. This module
+puts label and portfolio on the same footing, with the exposures and specific variances of a fitted
+:class:`~factorlab.risk.factor_model.FactorRiskModel`.
 
 Write ``G`` for the exposures of the stocks to the factors to hedge (the market and beta by default), ``D``
 for their specific variances, and ``P`` for the projection that removes ``D^(-1/2) G``. Then
@@ -438,18 +439,48 @@ def hedged_portfolio_weights(
     return pd.DataFrame(out, index=grid.dates, columns=grid.assets)
 
 
-def _fresh(weights: pd.DataFrame, scores: pd.Series, dates: pd.Index, holding_period: int, lag: int) -> pd.Series:
+def _fresh(formed: pd.Index, given: pd.Index, dates: pd.Index, holding_period: int, lag: int,
+           per_date: bool = False, at_least: int = 1) -> Tuple[pd.Series, pd.Series]:
     """
-    True on the dates whose return is earned by a portfolio of the last ``holding_period`` bars up to the last date
-    with scores. The cost accounting goes on holding the last portfolio when no new one is formed: that is right
-    between two dates of a weekly score, and not a test of the method when there were scores and no portfolio came of
-    them, because the risk model ended or covered too few stocks.
+    Which returns are earned by a portfolio that is still being renewed.
+
+    The cost accounting goes on holding the last portfolio when no new one is formed. That is right between two dates
+    of a weekly score. It is not a test of the method when there were scores on later dates and no portfolio came of
+    them for ``holding_period`` bars (the risk model ended or covered too few stocks), nor long after the last score.
+
+    Parameters
+    ----------
+    formed, given : pd.Index
+        Dates with a portfolio, and dates with scores.
+    dates : pd.Index
+        All bars.
+    per_date : bool
+        ``holding_period`` counts dates with scores instead of bars.
+    at_least : int
+        Lower bound of the holding period in bars, for a book that trades slowly and lives on its older targets.
+
+    Returns
+    -------
+    fresh : pd.Series
+        True while the last portfolio is younger than the holding period, or than one and a half times the usual distance
+        between two dates with scores where that is longer, and was not passed over.
+    passed_over : pd.Series
+        True where scores existed for ``holding_period`` bars and no portfolio came of them.
     """
     bar = pd.Series(np.arange(len(dates), dtype=float), index=dates)
-    given = scores.index.get_level_values(0)[scores.notna().to_numpy()].unique()
-    formed = bar.where(weights.notna().any(axis=1).reindex(dates, fill_value=False)).ffill()
-    asked = bar.where(dates.isin(given)).ffill()
-    return (formed > asked - int(holding_period)).shift(int(lag) + 1, fill_value=False)
+    has_scores = dates.isin(given)
+    steps = np.diff(np.flatnonzero(has_scores))
+    gap = float(np.median(steps)) if len(steps) else 1.0
+    hold = max(int(holding_period * gap) if per_date else int(holding_period), int(at_least))
+    last, asked = bar.where(dates.isin(formed)).ffill(), bar.where(has_scores).ffill()
+    passed_over = last <= asked - hold
+    fresh = last.notna() & ~passed_over & (bar - last < max(hold, int(1.5 * gap)))
+    return tuple(x.shift(int(lag) + 1, fill_value=False) for x in (fresh, passed_over))
+
+
+def _dates_with_values(values: pd.Series, at_least: int = 1) -> pd.Index:
+    count = values.notna().groupby(level=0).sum()
+    return count.index[count >= at_least]
 
 
 def constant_risk_weights(
@@ -562,7 +593,7 @@ def design_ladder(
     ``hedged``         the same with the exposures to ``hedge`` taken out
     ``specific risk``  the same with every stock measured in units of its specific volatility
     ``score size``     the same from standardized scores, cut at three standard deviations, instead of ranks
-    ``slow trading``   the same target every day, without cohorts, trading ``trade_rate`` of the gap to it
+    ``slow trading``   no cohorts: ``trade_rate`` of the gap to the newest of these targets, traded on every bar
     =================  ===============================================================================
 
     With several scores, for example the same model trained on raw return ranks and on :func:`hedged_labels`,
@@ -570,7 +601,9 @@ def design_ladder(
 
     All but the last are held as overlapping cohorts of ``holding_period`` bars, traded ``lag`` bars after the score,
     and all series are compared on the dates on which every one of them is invested. A portfolio that was not formed
-    again for ``holding_period`` bars although there were scores is not counted as invested, and a warning says so.
+    again for ``holding_period`` bars although there were scores is not counted as invested, and a warning says so. The
+    comparison ends when the scores do: ``holding_period`` bars after the last one, or one and a half times the usual
+    distance between two dates with scores where that is longer.
     Each score at each rung is one trial: pass a ``registry`` to have them counted.
 
     Parameters
@@ -618,7 +651,7 @@ def design_ladder(
         }
         if trade_rate is not None:
             books["slow trading"] = books["score size"]
-        lapsed: Dict[str, int] = {}
+        given, lapsed = _dates_with_values(score), {}
         for rung, weights in books.items():
             slow = rung == "slow trading"
             results[(label, rung)] = net_portfolio_returns(
@@ -629,8 +662,8 @@ def design_ladder(
                                  f"{int(min_assets)} of its stocks, or a factor to hedge has no exposures, or the hedge factors "
                                  "explain the score completely.")
             res = results[(label, rung)]
-            fresh = _fresh(weights, score, res["net_series"].index, holding_period, lag)
-            left = int((res["net_series"].loc[lo:hi].notna() & ~fresh.loc[lo:hi]).sum())
+            fresh, passed_over = _fresh(weights.index[weights.notna().any(axis=1)], given, res["net_series"].index, holding_period, lag)
+            left = int((res["net_series"].loc[lo:hi].notna() & passed_over.loc[lo:hi]).sum())
             if left:
                 lapsed[rung] = left
             for key in ("net_series", "gross_series", "turnover_series", "exposure_series"):

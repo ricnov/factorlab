@@ -158,7 +158,8 @@
 - `walk_forward_combination(target=)`: trains the walk-forward ridge or any scikit-learn regressor on labels of your own instead of the forward return rank, with the same rule on which days a fit may see.
 - `evaluate_factor_zoo(risk_model=, hedge=, target_vol=, min_assets=)`: tests every factor through a hedged portfolio at constant forecast risk instead of the quintile spread. Without `risk_model` nothing changes.
 - `factorlab.factors.analysis.net_portfolio_returns` (new): the cost accounting of `net_factor_returns` (overlapping cohorts, lag, per-stock costs, delisting return) for any table of weights, with a borrow fee and the gross exposure.
-- `trade_rate=` in `net_portfolio_returns`, `net_factor_returns` and `evaluate_factor_zoo`: trade only a share of the gap to the target portfolio on every bar (after Garleanu and Pedersen 2013) instead of all of it. The default of 1 changes nothing.
+- `trade_rate=` in `net_portfolio_returns`, `net_factor_returns` and `evaluate_factor_zoo`: trade only a share of the gap to the newest target portfolio on every bar (after Garleanu and Pedersen 2013) instead of all of it. An asset without a return on a bar is not traded unless it has no later return either. The default of 1 changes nothing.
+- `evaluate_factor_zoo`: a factor whose values end is no longer held on until the last return; the days after its last holding period count as not invested in `coverage`, the Sharpe ratios and the tests.
 - `examples/hedged_learning_real_prices.py` (new): ridge and boosted trees on the 132 factors, trained on return ranks and on hedged labels, through the design ladder and as a long-only top fifth, with `--offline`.
 
 ## v0.1.0 (05/10/2022)
