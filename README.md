@@ -1781,10 +1781,10 @@ Run of 23 December 2026 on the whole 132-factor catalogue with the 8 combination
 | :--- | ---: |
 | holds (net return positive, q-value at most 10%, alpha against the styles) | 0 |
 | significant alone, not after correction | 2 (`rd_to_market` as above; `overnight_intraday_vol_ratio`: 7.7% a year net, Sharpe ratio 0.65, t 2.3) |
-| positive, not significant | 44 |
-| net return at or below zero | 94 |
+| positive, not significant | 43 |
+| net return at or below zero | 95 |
 
-The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.8% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.8% a year (ranks 103 and 107 of 140), below the ridge regression they extend (-1.8%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.19 on 132. These figures are those of the last repeat of 25 December, made after `trend_factor` was redefined and eight statement factors of change over a year were corrected; the verdict counts are the same in all three runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
+The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 24 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.8% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.8% a year (ranks 103 and 107 of 140), below the ridge regression they extend (-1.7%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.23 on 132. These figures are those of the repeat of 26 December, made after the market values had been corrected for spin-offs (section 7.5). The two repeats of 25 December, after `trend_factor` was redefined and eight statement factors of change over a year were corrected, had 44 positive and 94 failing candidates; no factor holds in any of the four runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
 
 The five short selling factors need FINRA's data and have a test of their own, `examples/short_selling_factors_real_prices.py` (run of 26 December 2026, February 2018 to December 2026). None holds: `days_to_cover` earns 4.6% a year net (Sharpe ratio 0.46, p = 0.18 among the three short interest factors tried), and the trading volume in it earns as much without the short selling data; the other two lose money, and the daily volume factors have one year of history, too short to judge. Guide: `docs/short_selling_factors.md`.
 
