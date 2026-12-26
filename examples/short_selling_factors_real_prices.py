@@ -122,7 +122,8 @@ def coverage(panel: pd.DataFrame) -> pd.DataFrame:
     """Per year: the share of member rows with short interest and with short volume."""
     members = panel[panel["in_universe"].astype(bool)]
     year = members.index.get_level_values(0).year
-    return members[["short_interest", "short_volume"]].notna().groupby(year).mean()
+    share = members[["short_interest", "short_volume"]].notna().groupby(year).mean()
+    return share[share.sum(axis=1).cumsum() > 0]
 
 
 # ====================================================================================================================

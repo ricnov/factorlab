@@ -1,0 +1,88 @@
+"""
+Tests of ``examples/short_selling_factors_real_prices.py`` without network: the whole study on a simulated market, the
+verdict on a planted effect, and what an investor who only buys gets, on a case small enough to work out by hand.
+"""
+from __future__ import annotations
+
+import contextlib
+import importlib.util
+import io
+import pickle
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from factorlab.factors.library.equity import EQUITY_FACTORS, simulate_equity_panel
+
+EXAMPLE_FILE = Path(__file__).resolve().parents[1] / "examples" / "short_selling_factors_real_prices.py"
+
+
+@pytest.fixture(scope="module")
+def example():
+    spec = importlib.util.spec_from_file_location("short_selling_factors_real_prices", EXAMPLE_FILE)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["short_selling_factors_real_prices"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_offline_study_runs_and_finds_nothing_in_noise(example, tmp_path):
+    printed = io.StringIO()
+    with contextlib.redirect_stdout(printed):
+        out = example.main(["--offline", "--n-boot", "1000", "--save", str(tmp_path / "study.pkl")])
+    assert list(out["interest"].index) == example.INTEREST_FACTORS and (out["interest"]["family_verdict"] == "not shown").all()
+    assert set(out["volume"]) == set(example.VOLUME_FACTORS)
+    assert "Main test" in printed.getvalue() and "described, not judged" in printed.getvalue()
+    with open(tmp_path / "study.pkl", "rb") as handle:
+        assert set(pickle.load(handle)) == set(out)
+
+
+def test_the_rules_are_those_of_the_catalogue(example):
+    for name in example.INTEREST_FACTORS + example.VOLUME_FACTORS:
+        assert EQUITY_FACTORS[name].sign == -1 and EQUITY_FACTORS[name].theme == "shorting"
+    assert {EQUITY_FACTORS[name].holding_bars for name in example.INTEREST_FACTORS} == {21}
+    assert {EQUITY_FACTORS[name].holding_bars for name in example.VOLUME_FACTORS} == {5}
+
+
+def test_a_planted_effect_holds_and_its_mirror_image_does_not(example):
+    panel = simulate_equity_panel(n_dates=700, n_assets=80, seed=5)
+    ahead = panel["ret"].groupby(level=1).transform(lambda x: x.rolling(21).sum().shift(-22))
+    noise = pd.Series(np.random.default_rng(1).normal(0.0, 1.0, len(panel)), index=panel.index)
+    rank = lambda x: x.groupby(level=0).rank(pct=True)
+    known = pd.DataFrame({"short_interest_ratio": -(rank(ahead) + 0.5 * noise), "days_to_cover": noise,
+                          "short_interest_change": rank(ahead) + 0.5 * noise})
+    start = panel.index.get_level_values(0).unique()[100]
+    costs = pd.Series(2.0, index=panel.index)
+    table, result = example.main_test(known, panel, costs, example.INTEREST_FACTORS, start, {}, n_boot=1000)
+    assert table["family_verdict"].to_dict() == {"short_interest_ratio": "holds", "days_to_cover": "not shown", "short_interest_change": "not shown"}
+    row = table.loc["short_interest_ratio"]
+    # the fee that takes the net return to zero: the fee charged plus what is left after it
+    left = result.net_returns["short_interest_ratio"].mean() * 252
+    assert row["borrow_breakeven"] == pytest.approx(30.0 + left * 1e4, rel=0.01)
+
+
+def test_buying_only_is_measured_against_the_equally_weighted_members(example):
+    days = pd.bdate_range("2024-01-01", periods=120)
+    names = [f"A{i}" for i in range(10)]
+    index = pd.MultiIndex.from_product([days, names], names=["date", "ticker"])
+    shorted = np.tile(np.arange(10.0), len(days))                       # A9 is the most shorted
+    ret = np.tile(np.where(np.arange(10) >= 8, -0.002, np.where(np.arange(10) < 2, 0.001, 0.0)), len(days))
+    panel = pd.DataFrame({"ret": ret, "in_universe": 1}, index=index)
+    out = example.without_short_selling(pd.Series(shorted, index=index), panel, pd.Series(0.0, index=index), -1, 21, days[30])
+    average = (2 * -0.002 + 2 * 0.001) / 10
+    assert out["least shorted"] == pytest.approx((0.001 - average) * 252)
+    assert out["without the most shorted"] == pytest.approx((2 * 0.001 / 8 - average) * 252)
+
+
+def test_a_saved_panel_is_read_back_with_its_dates_and_text_columns(example, tmp_path):
+    panel = simulate_equity_panel(n_dates=30, n_assets=4, seed=1)[["close", "ret"]].assign(cik="0000012345", revenue_fiscal_period=pd.Timestamp("2020-03-31"))
+    panel.index = panel.index.set_names(["date", "ticker"])
+    panel.reset_index().to_csv(tmp_path / "panel.csv.gz", index=False)
+    panel.to_pickle(tmp_path / "panel.pkl")
+    for name in ("panel.csv.gz", "panel.pkl"):
+        back = example.read_panel(str(tmp_path / name))
+        assert back["cik"].iloc[0] == "0000012345" and back["revenue_fiscal_period"].iloc[0] == pd.Timestamp("2020-03-31")
+        np.testing.assert_allclose(back["close"], panel["close"])
