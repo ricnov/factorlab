@@ -118,7 +118,9 @@ four cores once the panel is cached, about as long again for section 5 and 8 min
 `factor model, own market variance` are the model without that forecast (`market_vol=None`); the rule for short
 histories of earlier versions (`specific_structural=False`) is the first model of section 6. Section 1 is the
 panel as it was assembled on 13 December 2026: every departed ticker has been through the company-name check at
-Tiingo; none was left unfetched.
+Tiingo; none was left unfetched. Sections 1 to 4 were repeated on 26 December 2026 after the market values had been
+corrected for spin-offs that Yahoo lists as splits; sections 5 to 7 are from the runs before. No bias statistic moved
+by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the 50 days of the Covid crash.
 
     1. Survivorship since 04 January 2016
        724 companies were in the index, 221 have left it. 24 of those have no price at all and 35 lack some of their member
@@ -160,16 +162,16 @@ Tiingo; none was left unfetched.
        Bias statistic, minimum-variance portfolio
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
        factor model, regime 42d               1.01           0.95         2.01           1.06    1.10           0.97          1.21         0.90
-       factor model, regime 21d               1.01           0.95         1.87           1.06    1.10           0.97          1.17         0.90
-       factor model, regime 10d               1.00           0.95         1.74           1.06    1.10           0.96          1.13         0.89
-       factor model, own market variance      0.97           0.96         2.26           0.88    1.05           0.91          1.44         0.79
+       factor model, regime 21d               1.01           0.95         1.87           1.06    1.09           0.97          1.17         0.90
+       factor model, regime 10d               1.00           0.95         1.74           1.06    1.10           0.96          1.14         0.89
+       factor model, own market variance      0.97           0.95         2.26           0.88    1.05           0.90          1.44         0.79
        sample covariance                    126.92          46.83       220.86          79.75   96.57         108.55        157.60       264.09
        Ledoit-Wolf                            2.78           2.65         8.46           1.91    2.92           2.79          3.70         2.07
        QIS shrinkage                          2.05           1.68         6.93           1.59    2.01           1.62          3.30         2.38
 
        QLIKE loss, random long-short portfolios (lower is better)
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d              1.428          1.414        2.102          1.427   1.381          1.404         1.517        1.436
+       factor model, regime 42d              1.428          1.414        2.102          1.427   1.381          1.404         1.517        1.437
        factor model, regime 21d              1.417          1.407        1.881          1.408   1.372          1.401         1.521        1.436
        factor model, regime 10d              1.404          1.397        1.688          1.385   1.360          1.394         1.529        1.433
        factor model, own market variance     1.421          1.408        2.024          1.412   1.374          1.401         1.543        1.434
@@ -179,13 +181,13 @@ Tiingo; none was left unfetched.
 
        QLIKE loss, capitalization-weighted index (lower is better)
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d              1.626          1.751        1.561          1.443   1.434          1.569         2.663        1.592
-       factor model, regime 21d              1.626          1.751        1.560          1.443   1.434          1.569         2.664        1.591
-       factor model, regime 10d              1.626          1.751        1.559          1.444   1.434          1.569         2.666        1.589
-       factor model, own market variance     1.807          1.907        3.759          1.716   1.361          1.593         3.606        1.792
-       sample covariance                     2.155          2.144       10.246          1.945   1.554          1.802         6.387        1.807
-       Ledoit-Wolf                           2.169          2.156       10.969          1.913   1.575          1.794         6.705        1.784
-       QIS shrinkage                         2.164          2.152       10.627          1.930   1.580          1.789         6.722        1.789
+       factor model, regime 42d              1.625          1.751        1.561          1.442   1.434          1.567         2.663        1.592
+       factor model, regime 21d              1.625          1.751        1.560          1.443   1.434          1.567         2.664        1.592
+       factor model, regime 10d              1.625          1.751        1.559          1.443   1.434          1.567         2.667        1.590
+       factor model, own market variance     1.807          1.907        3.754          1.715   1.361          1.591         3.605        1.792
+       sample covariance                     2.154          2.144       10.244          1.944   1.554          1.800         6.387        1.807
+       Ledoit-Wolf                           2.169          2.156       10.967          1.912   1.575          1.793         6.705        1.784
+       QIS shrinkage                         2.164          2.152       10.625          1.929   1.580          1.788         6.722        1.789
 
        Whole test period: realised and predicted volatility of the minimum-variance portfolio, Mahalanobis
        distance (1 is ideal), and the share of calendar quarters with a bias statistic between 0.8 and 1.2 (Q).
@@ -193,7 +195,7 @@ Tiingo; none was left unfetched.
        factor model, regime 42d                        0.120              0.111        1.093         0.932    0.818      0.818
        factor model, regime 21d                        0.120              0.112        1.091         0.955    0.818      0.818
        factor model, regime 10d                        0.119              0.114        1.091         0.977    0.795      0.818
-       factor model, own market variance               0.122              0.127        1.091         0.955    0.455      0.568
+       factor model, own market variance               0.122              0.128        1.091         0.955    0.455      0.568
        sample covariance                               0.744              0.010      146.124         0.818    0.227      0.000
        Ledoit-Wolf                                     0.129              0.049        2.770         0.818    0.227      0.000
        QIS shrinkage                                   0.121              0.061        1.367         0.818    0.227      0.068
@@ -201,34 +203,34 @@ Tiingo; none was left unfetched.
     3. Backtest: tracking-error limit 3%, industries within 3% and names within 1% of the benchmark, turnover cap
     10% per rebalance.
 
-       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.09, 72s
+       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.10, 76s
                              days  predicted TE  realised TE   bias
-       all                   2751         2.95%        2.98%   1.01
+       all                   2751         2.95%        2.99%   1.01
        2016-Feb 2020         1039         2.86%        2.83%   0.99
-       Covid crash             50         3.32%        4.03%   1.19
-       May 2020-2021          422         3.01%        3.18%   1.05
+       Covid crash             50         3.32%        4.17%   1.22
+       May 2020-2021          422         3.01%        3.17%   1.05
        2022                   251         2.99%        2.87%   0.96
        2023-Mar 2025          562         2.98%        3.07%   1.03
        Tariff shock            42         2.97%        3.24%   1.12
        Jun 2025 on            385         3.00%        2.87%   0.96
 
-       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.05, 73s
+       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.07, 94s
                              days  predicted TE  realised TE   bias
        all                   2751         2.94%        3.00%   1.02
-       2016-Feb 2020         1039         2.84%        2.82%   1.00
-       Covid crash             50         3.29%        3.61%   1.06
-       May 2020-2021          422         3.02%        3.31%   1.10
+       2016-Feb 2020         1039         2.84%        2.82%   0.99
+       Covid crash             50         3.28%        3.85%   1.13
+       May 2020-2021          422         3.02%        3.30%   1.09
        2022                   251         2.99%        2.87%   0.96
        2023-Mar 2025          562         2.98%        3.07%   1.02
-       Tariff shock            42         2.96%        3.25%   1.13
+       Tariff shock            42         2.96%        3.25%   1.14
        Jun 2025 on            385         3.00%        2.88%   0.96
 
-       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.03, 73s
+       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.05, 85s
                              days  predicted TE  realised TE   bias
        all                   2751         2.94%        3.00%   1.02
-       2016-Feb 2020         1039         2.82%        2.82%   1.00
-       Covid crash             50         3.25%        3.14%   0.94
-       May 2020-2021          422         3.03%        3.34%   1.10
+       2016-Feb 2020         1039         2.82%        2.83%   1.00
+       Covid crash             50         3.24%        3.31%   0.98
+       May 2020-2021          422         3.03%        3.32%   1.10
        2022                   251         2.99%        2.91%   0.97
        2023-Mar 2025          562         2.98%        3.09%   1.03
        Tariff shock            42         2.94%        3.37%   1.20
@@ -240,7 +242,7 @@ Tiingo; none was left unfetched.
        MRAD by test portfolio
                                              index  long-short  eigen low  optimized  min-var
        factor model, regime 42d              0.079       0.084      0.094      0.071    0.081
-       factor model, regime 21d              0.079       0.080      0.093      0.065    0.076
+       factor model, regime 21d              0.079       0.080      0.093      0.065    0.077
        factor model, regime 10d              0.079       0.079      0.094      0.062    0.073
        factor model, own market variance     0.144       0.081      0.093      0.065    0.119
        sample covariance                     0.336       0.125        nan    100.117  100.267
@@ -249,27 +251,27 @@ Tiingo; none was left unfetched.
 
        Lowest rolling bias statistic
                                              index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d              0.740       0.880      0.991      0.857    0.801
-       factor model, regime 21d              0.740       0.919      0.998      0.893    0.794
-       factor model, regime 10d              0.740       0.951      0.999      0.926    0.790
-       factor model, own market variance     0.608       0.911      0.998      0.893    0.702
+       factor model, regime 42d              0.740       0.880      0.988      0.857    0.800
+       factor model, regime 21d              0.740       0.919      0.995      0.893    0.794
+       factor model, regime 10d              0.740       0.951      0.997      0.926    0.790
+       factor model, own market variance     0.608       0.911      0.995      0.893    0.702
        sample covariance                     0.447       0.763        nan     22.327   22.266
        Ledoit-Wolf                           0.459       0.747        nan      1.289    1.479
        QIS shrinkage                         0.453       0.755        nan      1.074    1.240
 
        Highest rolling bias statistic
                                              index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d              1.190       1.191      1.214      1.186    1.328
-       factor model, regime 21d              1.191       1.169      1.197      1.153    1.296
+       factor model, regime 42d              1.190       1.191      1.218      1.186    1.329
+       factor model, regime 21d              1.191       1.169      1.199      1.153    1.297
        factor model, regime 10d              1.192       1.145      1.194      1.117    1.260
-       factor model, own market variance     1.267       1.182      1.196      1.153    1.325
+       factor model, own market variance     1.266       1.182      1.198      1.153    1.324
        sample covariance                     1.750       1.424        nan    304.440  314.765
        Ledoit-Wolf                           1.801       1.393        nan      2.605    4.476
-       QIS shrinkage                         1.780       1.409        nan      3.453    3.536
+       QIS shrinkage                         1.779       1.409        nan      3.453    3.536
 
        Bias statistic, portfolios optimized on random alphas (minimum risk for a unit of alpha)
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d               1.02           1.04         1.59           0.91    1.01           1.04          0.96         0.98
+       factor model, regime 42d               1.02           1.04         1.59           0.91    1.02           1.04          0.96         0.98
        factor model, regime 21d               1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
        factor model, regime 10d               1.02           1.04         1.24           0.95    1.01           1.04          0.96         0.99
        factor model, own market variance      1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
@@ -286,7 +288,7 @@ Tiingo; none was left unfetched.
        all factors                21      1.029            0.031   0.060
        industry pairs             66      1.022            0.023   0.054
        Furthest from 1: residual_volatility 1.07, beta 1.06, Telcm 1.05, Durbl 1.05, liquidity 1.05
-       GARCH of the market factor, latest of 156 estimates: alpha 0.169, beta 0.795, persistence 0.965, long-run volatility 16.9% a year.
+       GARCH of the market factor, latest of 156 estimates: alpha 0.170, beta 0.795, persistence 0.965, long-run volatility 16.9% a year.
 
        Specific risk by decile of predicted specific volatility (1: the calmest stocks). The robust statistic
        uses the median absolute standardized return, which a few extreme returns do not move.
@@ -301,7 +303,7 @@ Tiingo; none was left unfetched.
        columns weight each window by the variance of the benchmark, as a covariance does.
                                              slope  weighted slope  rank corr.   error  weighted error  predicted spread  realised spread
        factor model                          1.230           1.006       0.709   0.282           0.293             0.305            0.522
-       factor model, own market variance     1.217           0.998       0.708   0.283           0.294             0.309            0.522
+       factor model, own market variance     1.218           0.998       0.708   0.283           0.294             0.309            0.522
        historical, 252 days                  0.972           0.792       0.726   0.269           0.314             0.399            0.522
        historical, 504 days                  1.063           0.836       0.709   0.283           0.317             0.351            0.522
 
@@ -537,7 +539,7 @@ What it shows, in short (the full reading is in README section 7.5):
 - The market factor's GARCH forecast, the default since this run. The yearly windows of the index run from
   0.74 to 1.19 instead of 0.61 to 1.27 (MRAD 0.079 instead of 0.144), and its QLIKE is lower in six of the
   seven periods (1.63 against 1.81 overall; 2022 is the exception). The minimum-variance portfolio reads
-  1.01 instead of 0.97 with an MRAD of 0.076 instead of 0.119, and realises 12.0% instead of 12.2%. Random
+  1.01 instead of 0.97 with an MRAD of 0.077 instead of 0.119, and realises 12.0% instead of 12.2%. Random
   long-short portfolios change only in the Covid crash (1.33 instead of 1.39) and the style factor `beta`
   reads 1.06 instead of 1.03; optimized portfolios, the other factors and predicted betas stay within 0.01.
   With `--horizon 21` (131 monthly forecasts) the index reads 0.95 instead of 0.91 with a QLIKE of 1.08
@@ -546,7 +548,7 @@ What it shows, in short (the full reading is in README section 7.5):
   `examples/factor_risk_model_calibration.py` (README sections 5.7 and 7.4).
 - `regime_half_life` moves the long-short and minimum-variance rows and no longer the index. 21 or 10 days
   instead of 42 gives a lower or an equal QLIKE for long-short portfolios in every period but the tariff
-  shock, where the three are within 0.012. In the backtest 21 days brings the Covid crash from 4.0% to 3.6%
+  shock, where the three are within 0.012. In the backtest 21 days brings the Covid crash from 4.2% to 3.9%
   against the 3% limit and costs 0.1 points in the twenty months after it. 21 is the library default since
   the run of 13 December 2026; it was 42 before.
 - The eigenfactor adjustment, on by default, moves only the minimum-variance rows. Measured on 13 and 14
