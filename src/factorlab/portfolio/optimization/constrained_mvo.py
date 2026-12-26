@@ -438,6 +438,26 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             raise ValueError(f"{self.name}: {what} must be >= 0.")
         return vec
 
+    def _benchmark_weights(self, assets: Sequence[Any], as_of: Any) -> Tuple[np.ndarray, float]:
+        """Benchmark restricted to ``assets`` and rescaled to the budget, and the share of the benchmark they cover."""
+        n = len(assets)
+        bench = np.zeros(n)
+        coverage = np.nan
+        if self.benchmark is not None:
+            if isinstance(self.benchmark, str):
+                raw = pd.Series(1.0, index=assets)
+            else:
+                raw = self._by_asset(self.benchmark, as_of, "benchmark weights").astype(float)
+            total = float(raw.abs().sum())
+            bench = raw.reindex(assets).fillna(0.0).to_numpy(dtype=float)
+            if total <= 0.0 or float(np.abs(bench).sum()) <= 0.0:
+                raise ValueError(f"{self.name}: the benchmark has no weight on the optimized assets on {pd.Timestamp(as_of).date()}.")
+            if self.dollar_neutral and abs(float(bench.sum())) > 1e-8:
+                raise ValueError(f"{self.name}: dollar_neutral=True cannot be combined with a non-zero-sum benchmark.")
+            coverage = float(np.abs(bench).sum()) / total
+            bench = bench / bench.sum() * self.budget if abs(bench.sum()) > 1e-12 else bench
+        return bench, coverage
+
     def _require_alpha_se(self) -> None:
         """
         The robust term needs a standard error in the units of the alphas. With ``ic`` the signals are scores
@@ -586,21 +606,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         lb, ub = self._effective_bounds(n)
 
         # benchmark, restricted to the optimized assets and rescaled to the budget
-        bench = np.zeros(n)
-        coverage = np.nan
-        if self.benchmark is not None:
-            if isinstance(self.benchmark, str):
-                raw = pd.Series(1.0, index=assets)
-            else:
-                raw = self._by_asset(self.benchmark, as_of, "benchmark weights").astype(float)
-            total = float(raw.abs().sum())
-            bench = raw.reindex(assets).fillna(0.0).to_numpy(dtype=float)
-            if total <= 0.0 or float(np.abs(bench).sum()) <= 0.0:
-                raise ValueError(f"{self.name}: the benchmark has no weight on the optimized assets on {pd.Timestamp(as_of).date()}.")
-            if self.dollar_neutral and abs(float(bench.sum())) > 1e-8:
-                raise ValueError(f"{self.name}: dollar_neutral=True cannot be combined with a non-zero-sum benchmark.")
-            coverage = float(np.abs(bench).sum()) / total
-            bench = bench / bench.sum() * self.budget if abs(bench.sum()) > 1e-12 else bench
+        bench, coverage = self._benchmark_weights(assets, as_of)
         ref = bench if self.relative else np.zeros(n)
 
         # risk in "root" form: variance(w - center) = |root(center)|^2, scaled so that it is O(1)

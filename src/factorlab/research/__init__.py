@@ -45,6 +45,7 @@ from factorlab.research.overfitting import (
     expected_max_sharpe,
     sharpe_difference_test,
 )
+from factorlab.research.planted_signals import PlantedSignals, skill_kept
 from factorlab.research.portfolio_shrinkage import (
     WALK_FORWARD_METHODS,
     ThreeFundResult,
@@ -197,4 +198,6 @@ __all__ = [
     "three_fund_rule",
     "upsa_weights",
     "walk_forward_portfolios",
+    "PlantedSignals",
+    "skill_kept",
 ]
