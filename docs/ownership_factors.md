@@ -4,7 +4,7 @@ None of the catalogue's 137 factors held on the S&P 500 from 2016 to 2026 after 
 
 **Result: none of the ten passes.** The factors, their signs, the holding periods and the pass marks were written down on 26 December 2026 before any return was computed.
 
-- **`abnormal_fund_ownership` comes closest**: buy the stocks that hedge-fund-like managers hold more of than they used to, sell those they hold less of. It earned 3.3% a year after costs, Sharpe ratio 0.68, with an alpha against the market and eight styles at t = 3.0. Among the eight factors tried in its window, luck alone gives a result this good about one time in 16 (p = 0.06; the pass mark was 0.04). Across the 147 factors tried on these stocks so far, luck alone would give a best Sharpe ratio of 0.80.
+- **`abnormal_fund_ownership` comes closest**: buy the stocks that hedge-fund-like managers hold more of than they used to, sell those they hold less of. It earned 3.1% a year after costs, Sharpe ratio 0.64, with an alpha against the market and eight styles at t = 2.8. Among the eight factors tried in its window, luck alone gives a result this good about one time in 12 (p = 0.08; the pass mark was 0.04). Across the 147 factors tried on these stocks so far, luck alone would give a best Sharpe ratio of 0.80.
 - The other nine are further away. Insiders' purchases and sales, broken selling habits and the breadth of ownership earn 1% to 2% a year with t-statistics below 1. The size of a position in the managers' books and the returns of companies with a similar business lose money.
 - With 1.03 as the smallest true Sharpe ratio that this test finds with 80% certainty, "does not pass" means "not shown here".
 
@@ -37,16 +37,16 @@ FOCUSED managers stand in for hedge funds, of which there is no free list: manag
 
 | Factor | Window | Gross | Net | Sharpe | t | Alpha t | IC (t) | Turnover | p | Verdict |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `insider_opportunistic_trading` | A | 2.4% | 1.7% | 0.24 | 0.9 | 1.1 | 0.009 (1.4) | 14x | 0.65 | not shown |
-| `insider_silence` | A | 2.4% | 1.7% | 0.29 | 0.9 | 0.2 | 0.016 (2.5) | 13x | 0.61 | not shown |
-| `abnormal_fund_ownership` | A | 3.9% | 3.3% | 0.68 | 2.4 | 3.0 | 0.024 (3.7) | 12x | 0.06 | not shown |
-| `fund_conviction` | A | -1.3% | -1.9% | -0.23 | -0.8 | -2.2 | 0.006 (0.5) | 11x | 0.95 | not shown |
-| `ownership_breadth_change` | A | 2.1% | 1.3% | 0.10 | 0.4 | 0.7 | 0.012 (0.7) | 15x | 0.79 | not shown |
-| `asymmetric_residual_reversal` | A | 3.0% | 0.3% | 0.03 | 0.1 | -0.1 | 0.007 (1.8) | 77x | 0.86 | not shown |
-| `text_peer_momentum` | A | -1.8% | -3.0% | -0.28 | -1.0 | -0.7 | -0.008 (-1.1) | 30x | 0.95 | not shown |
-| `unshared_peer_momentum` | A | -1.6% | -2.8% | -0.27 | -1.0 | -0.7 | -0.008 (-1.1) | 30x | 0.95 | not shown |
-| `net_arbitrage_trading` | B | 2.1% | 1.3% | 0.21 | 0.6 | 1.2 | 0.014 (1.7) | 13x | 0.81 | not shown |
-| `informed_agreement` | B | 3.0% | 2.3% | 0.49 | 1.4 | 1.8 | 0.024 (3.5) | 14x | 0.41 | not shown |
+| `insider_opportunistic_trading` | A | 2.5% | 1.8% | 0.26 | 1.0 | 1.2 | 0.009 (1.5) | 14x | 0.67 | not shown |
+| `insider_silence` | A | 2.3% | 1.6% | 0.27 | 0.9 | 0.1 | 0.016 (2.5) | 13x | 0.67 | not shown |
+| `abnormal_fund_ownership` | A | 3.8% | 3.1% | 0.64 | 2.3 | 2.8 | 0.024 (3.9) | 12x | 0.08 | not shown |
+| `fund_conviction` | A | -0.6% | -1.3% | -0.15 | -0.6 | -1.8 | 0.006 (0.5) | 11x | 0.90 | not shown |
+| `ownership_breadth_change` | A | 1.9% | 1.1% | 0.08 | 0.3 | 0.5 | 0.013 (0.8) | 15x | 0.81 | not shown |
+| `asymmetric_residual_reversal` | A | 2.9% | 0.2% | 0.02 | 0.1 | -0.1 | 0.007 (1.8) | 77x | 0.86 | not shown |
+| `text_peer_momentum` | A | -1.8% | -3.0% | -0.28 | -1.0 | -0.7 | -0.008 (-1.1) | 30x | 0.90 | not shown |
+| `unshared_peer_momentum` | A | -1.6% | -2.8% | -0.27 | -1.0 | -0.7 | -0.008 (-1.1) | 30x | 0.90 | not shown |
+| `net_arbitrage_trading` | B | 2.3% | 1.6% | 0.24 | 0.7 | 1.3 | 0.015 (1.7) | 13x | 0.81 | not shown |
+| `informed_agreement` | B | 3.1% | 2.3% | 0.50 | 1.4 | 1.9 | 0.026 (3.7) | 14x | 0.39 | not shown |
 
 Returns are per year. `IC` is the mean daily rank correlation of the value with the return that follows.
 
@@ -54,16 +54,16 @@ Returns are per year. `IC` is the mean daily rank correlation of the value with 
 
 | Factor | 2016 to Feb 2020 | Covid crash | May 2020 to 2021 | 2022 | 2023 to Mar 2025 | Tariff shock | From Jun 2025 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `insider_opportunistic_trading` | 0.23 | 0.11 | 0.44 | 0.40 | 0.14 | -0.34 | 0.17 |
-| `insider_silence` | 0.66 | 4.09 | 0.09 | -0.96 | 0.64 | 3.51 | -0.30 |
-| `abnormal_fund_ownership` | 0.89 | -0.47 | 0.17 | 1.56 | 0.31 | -1.22 | 1.15 |
-| `fund_conviction` | -0.50 | 0.75 | -0.71 | -0.76 | 0.77 | 3.45 | -0.42 |
-| `ownership_breadth_change` | 0.08 | 2.75 | -0.53 | -0.09 | 0.73 | 5.84 | -0.24 |
-| `asymmetric_residual_reversal` | 0.65 | 0.32 | 0.46 | -0.04 | -0.13 | -1.94 | -0.80 |
+| `insider_opportunistic_trading` | 0.26 | 0.07 | 0.46 | 0.35 | 0.28 | -0.33 | 0.14 |
+| `insider_silence` | 0.66 | 4.10 | 0.09 | -0.98 | 0.53 | 3.51 | -0.31 |
+| `abnormal_fund_ownership` | 0.77 | -0.74 | -0.35 | 1.64 | 0.40 | -1.49 | 1.44 |
+| `fund_conviction` | -0.29 | 0.28 | -0.86 | -0.63 | 0.95 | 3.36 | -0.35 |
+| `ownership_breadth_change` | -0.02 | 2.91 | -0.47 | -0.11 | 0.73 | 5.71 | -0.24 |
+| `asymmetric_residual_reversal` | 0.65 | 0.32 | 0.45 | -0.04 | -0.13 | -1.94 | -0.80 |
 | `text_peer_momentum` | -0.22 | 0.37 | -1.23 | 0.00 | -0.51 | -0.82 | 0.25 |
 | `unshared_peer_momentum` | -0.18 | 0.37 | -1.22 | -0.03 | -0.52 | -0.80 | 0.24 |
-| `net_arbitrage_trading` | 1.20 | -0.39 | -0.71 | 1.90 | 0.41 | 0.03 | 0.08 |
-| `informed_agreement` | 0.72 | 1.06 | -0.73 | 2.92 | 0.68 | -1.14 | 0.20 |
+| `net_arbitrage_trading` | 0.77 | 0.23 | -0.80 | 2.16 | 0.42 | 0.37 | 0.27 |
+| `informed_agreement` | 0.90 | 1.06 | -0.98 | 3.30 | 0.57 | -1.13 | 0.41 |
 
 The Covid crash and the tariff shock last about two months each, so their Sharpe ratios are rough.
 
@@ -73,18 +73,18 @@ Return a year above the equally weighted members:
 
 | Factor | Buy the best fifth, after costs | Leave out the worst fifth, before costs |
 | :--- | ---: | ---: |
-| `insider_opportunistic_trading` | +0.6% (t 0.3) | +0.6% (t 1.9) |
-| `insider_silence` | +1.4% (t 1.0) | +0.2% (t 0.7) |
-| `abnormal_fund_ownership` | +1.6% (t 1.7) | +0.5% (t 2.2) |
-| `fund_conviction` | -0.8% (t -0.7) | -0.2% (t -0.5) |
-| `ownership_breadth_change` | +2.5% (t 1.2) | -0.2% (t -0.4) |
+| `insider_opportunistic_trading` | +0.6% (t 0.3) | +0.6% (t 2.0) |
+| `insider_silence` | +1.4% (t 1.0) | +0.1% (t 0.6) |
+| `abnormal_fund_ownership` | +1.7% (t 1.9) | +0.4% (t 1.8) |
+| `fund_conviction` | -0.4% (t -0.3) | -0.1% (t -0.3) |
+| `ownership_breadth_change` | +2.4% (t 1.1) | -0.2% (t -0.4) |
 | `asymmetric_residual_reversal` | +1.1% (t 0.8) | +0.2% (t 0.4) |
 | `text_peer_momentum` | -2.0% (t -1.2) | 0.0% (t -0.1) |
 | `unshared_peer_momentum` | -1.9% (t -1.2) | 0.0% (t -0.1) |
-| `net_arbitrage_trading` | +1.3% (t 1.1) | +0.1% (t 0.4) |
-| `informed_agreement` | +1.2% (t 1.3) | +0.4% (t 1.7) |
+| `net_arbitrage_trading` | +1.2% (t 1.1) | +0.2% (t 0.5) |
+| `informed_agreement` | +1.6% (t 1.8) | +0.5% (t 1.9) |
 
-No line reaches t = 2 after costs. Avoiding the fifth that the focused managers have sold was worth 0.5% a year before costs.
+No line reaches t = 2 after costs. The best fifth by `abnormal_fund_ownership` comes closest.
 
 ## 3. A closer look at `abnormal_fund_ownership`
 
@@ -92,16 +92,16 @@ These checks were made after the result was known. They describe it and can't ch
 
 | Long-short portfolio | Return | Sharpe |
 | :--- | ---: | ---: |
-| Focused managers (the factor) | 3.9% | 0.82 |
-| All managers that file Form 13F | 0.4% | 0.07 |
-| The managers that are not focused | -2.5% | -0.45 |
-| The factor known a quarter later than it was | 4.0% | 0.86 |
-| Change relative to the usual holding, in place of the difference | 3.9% | 0.85 |
+| Focused managers (the factor) | 3.8% | 0.78 |
+| All managers that file Form 13F | 1.4% | 0.25 |
+| The managers that are not focused | -0.3% | -0.05 |
+| The factor known a quarter later than it was | 3.8% | 0.82 |
+| Change relative to the usual holding, in place of the difference | 4.3% | 0.95 |
 
-- **It matters who buys.** The same measure on everybody else (index houses, banks, wealth managers) loses money. Chen, Da and Huang also find that other institutions trade the other way. This is the main reason to keep an eye on the factor.
+- **It matters who buys.** The same measure on everybody else (index houses, banks, wealth managers) earns nothing. This is the main reason to keep an eye on the factor.
 - **It is slow.** With values a quarter older it earns the same, so the 45 days until the reports are public cost nothing here.
-- **By calendar year** the net return ranges from -2.3% (2021) to +7.1% (2018 and 2022); two years of eleven are negative.
-- **A second program**, written without the library's factor and backtest code, gives the same return before costs (3.95%).
+- **By calendar year** the net return ranges from -3.9% (2021) to +7.2% (2022 and 2026); four years of eleven are negative.
+- **A second program**, written without the library's factor and backtest code, gives the same return before costs (3.80%).
 
 What would settle it is time: the rule is fixed since 26 December 2026, and every quarter from now on is a test nobody has looked at.
 
@@ -118,9 +118,17 @@ In preparation.
 
 ## 6. Corrections and limits
 
-- **Market values after spin-offs.** Yahoo lists spin-offs as share splits, and the panel's market values were wrong for a few months after 87 of them. The first run used those values; the tables here use the corrected ones. The first run gave the same ten verdicts (`abnormal_fund_ownership`: 3.1%, Sharpe ratio 0.64, p = 0.08).
-- **CUSIPs.** Two of 732 tickers have no CUSIP and no fund data. The factors have a value on at least 98% of the member rows from 2016 on (the two factors with short interest: 95% in 2019).
-- **Insider forms are typed by hand.** 887 of 386,000 trades had a price more than a factor of two away from that day's close and were left out.
+- **Three runs, one verdict.** The definitions never changed, the data was repaired twice after a result was known. None of the ten passed in any run:
+
+  | Run | `abnormal_fund_ownership`, net | Sharpe | p |
+  | :--- | ---: | ---: | ---: |
+  | First | 3.1% | 0.64 | 0.08 |
+  | Market values corrected after 87 spin-offs, which Yahoo lists as share splits | 3.3% | 0.68 | 0.06 |
+  | Mistakes in the SEC's reports repaired after an independent review (the tables here) | 3.1% | 0.64 | 0.08 |
+
+- **Mistakes in the reports.** Form 13F is typed by hand: 73,622 of 31 million positions had a number of shares that contradicts their value (one manager "held" 43% of Nike) and are left out. 3,235 corrected reports filed in time replace the first ones. For 117 stocks and quarters the number of shares outstanding was too old after a merger paid in shares; 44 use the number of the reporting deadline, 73 are missing.
+- **CUSIPs.** Two of 732 tickers have no CUSIP and no fund data. The factors have a value on at least 98% of the member rows from 2016 on (the two factors with short interest: 95% in 2019). The insider columns end on 1 October 2026, with the SEC's latest file.
+- **Insider forms are typed by hand.** About 900 trades had a price more than a factor of two away from that day's close and were left out, 2,408 lines were the same trade on the forms of several related owners, and 11,343 trades since 2013 name their trading plan only in the remarks. First Republic and Signature Bank have no form in the SEC's files, so their insiders are missing.
 - **One index, 10.9 years.** One standard error of a yearly Sharpe ratio is 0.30 in window A and 0.36 in window B. The test says nothing about smaller companies.
 - **Focused managers are not hedge funds.** Citadel and Millennium hold too many stocks to be in the group, Berkshire trades too little.
 

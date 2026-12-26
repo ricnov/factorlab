@@ -18,7 +18,8 @@ from factorlab.data.sources.sec_13f import (
 )
 from factorlab.data.sources.sec_fails import SecFailsClient, match_cusips, parse_fails_file
 from factorlab.data.sources.sec_insiders import (
-    INSIDER_TRADE_COLUMNS, SecInsiderClient, classify_insider_trades, insider_panel, insider_silence_events, parse_insider_quarter,
+    INSIDER_TRADE_COLUMNS, SecInsiderClient, classify_insider_trades, insider_panel, insider_silence_events, join_insider_quarters,
+    parse_insider_quarter,
 )
 
 ACME, OTHER = "0000000111", "0000000222"
@@ -36,26 +37,28 @@ def archive(tables: dict, folder: str = "") -> bytes:
 # ----------------------------------------------------------------------------------------------------- insiders' forms
 def insider_zip(**changes) -> bytes:
     tables = {
-        "SUBMISSION": (["ACCESSION_NUMBER", "FILING_DATE", "DOCUMENT_TYPE", "ISSUERCIK", "ISSUERTRADINGSYMBOL", "AFF10B5ONE"], [
-            ["a1", "05-MAR-2024", "4", "111", "acme", "0"],
-            ["a2", "06-MAR-2024", "4", "111", "ACME", "true"],
-            ["a3", "07-MAR-2024", "4/A", "111", "ACME", "0"],
-            ["a4", "08-MAR-2024", "4", "222", "OTH", ""],
-            ["a5", "11-MAR-2024", "4", "111", "ACME", "0"],
+        "SUBMISSION": (["ACCESSION_NUMBER", "FILING_DATE", "DOCUMENT_TYPE", "ISSUERCIK", "ISSUERTRADINGSYMBOL", "AFF10B5ONE", "REMARKS"], [
+            ["a0", "02-JAN-2024", "3", "333", "NEW", "", ""],                          # a first form, without trades
+            ["a1", "05-MAR-2024", "4", "111", "acme", "0", "Signed by a lawyer."],
+            ["a2", "06-MAR-2024", "4", "111", "ACME", "true", ""],
+            ["a3", "07-MAR-2024", "4/A", "111", "ACME", "0", ""],
+            ["a4", "08-MAR-2024", "4", "222", "OTH", "", ""],
+            ["a5", "11-MAR-2024", "4", "111", "ACME", "0", "All sales were made under a Rule 10b5-1 trading plan."],
         ]),
         "REPORTINGOWNER": (["ACCESSION_NUMBER", "RPTOWNERCIK", "RPTOWNER_RELATIONSHIP"], [
             ["a1", "9", "Director"], ["a1", "10", "TenPercentOwner"], ["a2", "11", "Officer,Director"], ["a3", "11", "Officer"],
             ["a4", "12", "Officer"], ["a5", "13", "TenPercentOwner"],
         ]),
-        "NONDERIV_TRANS": (["ACCESSION_NUMBER", "SECURITY_TITLE", "TRANS_DATE", "TRANS_CODE", "TRANS_SHARES", "TRANS_PRICEPERSHARE"], [
-            ["a1", 'Common "A" Stock', "04-MAR-2024", "P", "100", "10.5"],
-            ["a1", "Common Stock", "04-MAR-2024", "M", "500", "1"],                    # an option exercise
-            ["a2", "Common Stock", "04-MAR-2024", "S", "200", "11"],
-            ["a3", "Common Stock", "04-MAR-2024", "S", "999", "11"],                   # an amendment
-            ["a4", "Common Stock", "05-MAR-2024", "S", "300", "20"],
-            ["a5", "Series B Preferred Stock", "05-MAR-2024", "P", "50", "25"],
-            ["a5", "Common Stock", "05-MAR-0024", "P", "50", "10"],                    # a mistyped year
-            ["a5", "Common Stock", "06-MAR-2024", "S", "70", "10"],
+        "NONDERIV_TRANS": (["ACCESSION_NUMBER", "SECURITY_TITLE", "TRANS_DATE", "TRANS_CODE", "TRANS_SHARES", "TRANS_PRICEPERSHARE",
+                            "SHRS_OWND_FOLWNG_TRANS"], [
+            ["a1", 'Common "A" Stock', "04-MAR-2024", "P", "100", "10.5", "1100"],
+            ["a1", "Common Stock", "04-MAR-2024", "M", "500", "1", "1600"],                    # an option exercise
+            ["a2", "Common Stock", "04-MAR-2024", "S", "200", "11", ""],
+            ["a3", "Common Stock", "04-MAR-2024", "S", "999", "11", ""],                   # an amendment
+            ["a4", "Common Stock", "05-MAR-2024", "S", "300", "20", ""],
+            ["a5", "Series B Preferred Stock", "05-MAR-2024", "P", "50", "25", ""],
+            ["a5", "Common Stock", "05-MAR-0024", "P", "50", "10", ""],                    # a mistyped year
+            ["a5", "Common Stock", "06-MAR-2024", "S", "70", "10", ""],
         ]),
         "FOOTNOTES": (["ACCESSION_NUMBER", "FOOTNOTE_TXT"], [
             ["a4", "Sold under a trading plan pursuant to Rule 10b5-1."], ["a1", "Held by a trust."],
@@ -73,8 +76,15 @@ def test_an_insider_file_is_read_line_by_line():
     assert (first["cik"], first["owner"], first["code"], first["shares"], first["price"], first["symbol"]) == (ACME, "0000000009", "P", 100.0, 10.5, "ACME")
     assert first["director"] and first["ten_percent_owner"] and not first["officer"]
     assert first["filed"] == pd.Timestamp("2024-03-05") and first["traded"] == pd.Timestamp("2024-03-04")
-    assert table["planned"].tolist() == [False, True, True, False]                    # the box, and the footnote
-    assert parse_insider_quarter(insider_zip(), ciks=["222"])["accession"].tolist() == ["a4"]
+    assert first["held_after"] == 1100.0 and table["held_after"].isna().tolist() == [False, True, True, True]
+    assert table["planned"].tolist() == [False, True, True, True]                     # the box, the footnote and the remark
+    assert table.attrs["first_form"] == {ACME: pd.Timestamp("2024-03-05"), OTHER: pd.Timestamp("2024-03-08"), "0000000333": pd.Timestamp("2024-01-02")}
+    only = parse_insider_quarter(insider_zip(), ciks=["222"])
+    assert only["accession"].tolist() == ["a4"] and list(only.attrs["first_form"]) == [OTHER]
+    later = only.assign(filed=pd.Timestamp("2024-05-02"))
+    later.attrs["first_form"] = {OTHER: pd.Timestamp("2024-04-02"), "0000000444": pd.Timestamp("2024-04-05")}
+    both = join_insider_quarters([later, only])
+    assert len(both) == 2 and both.attrs["first_form"] == {OTHER: pd.Timestamp("2024-03-08"), "0000000444": pd.Timestamp("2024-04-05")}
 
 
 def test_an_insider_file_with_another_layout_is_refused():
@@ -90,7 +100,7 @@ def trades_of(rows, cik: str = ACME) -> pd.DataFrame:
     """Trades from ``(owner, traded, filed, code)``, each of 100 shares at 10 by an officer."""
     table = pd.DataFrame([{"owner": o, "traded": pd.Timestamp(t), "filed": pd.Timestamp(f), "code": c} for o, t, f, c in rows])
     return table.assign(accession=[f"x{i}" for i in range(len(table))], cik=cik, symbol="ACME", officer=True, director=False, ten_percent_owner=False,
-                        shares=100.0, price=10.0, title="Common Stock", planned=False)[list(INSIDER_TRADE_COLUMNS)]
+                        shares=100.0, price=10.0, held_after=np.arange(len(table), dtype=float), title="Common Stock", planned=False)[list(INSIDER_TRADE_COLUMNS)]
 
 
 def test_an_insider_is_routine_after_three_years_of_the_same_month():
@@ -117,11 +127,15 @@ def test_silence_is_a_missing_third_trade():
     rows = [("ann", "2015-05-10", "2015-05-12", "S"), ("ann", "2016-05-20", "2016-05-23", "S"),                 # silent in May 2017
             ("bob", "2015-06-10", "2015-06-12", "P"), ("bob", "2016-06-20", "2016-06-23", "P"),                 # a buyer, silent in June 2017
             ("cat", "2015-05-10", "2015-05-12", "S"), ("cat", "2016-05-20", "2016-05-23", "S"), ("cat", "2017-05-02", "2017-05-04", "S"),
-            ("dan", "2015-05-10", "2015-05-12", "S"), ("dan", "2016-05-20", "2016-05-23", "P")]                 # not the same trade twice
+            ("dan", "2015-05-10", "2015-05-12", "S"), ("dan", "2016-05-20", "2016-05-23", "P"),                 # not the same trade twice
+            ("eve", "2018-12-01", "2018-12-03", "P")]                                                           # the table lasts to the end of 2018
     events = insider_silence_events(trades_of(rows), sessions)
     got = {(e.owner, e.code, e.month.strftime("%Y-%m")): e.known for e in events.itertuples()}
     assert set(got) == {("ann", "S", "2017-05"), ("bob", "P", "2017-06"), ("cat", "S", "2018-05")}
     assert got[("ann", "S", "2017-05")] == pd.Timestamp("2017-06-07")                                           # the fifth session of June
+    # a table that ends in May cannot know who sold in May, nor what happened later
+    assert len(insider_silence_events(trades_of(rows), sessions, through="2017-05-31")) == 0
+    assert set(insider_silence_events(trades_of(rows), sessions, through="2017-06-30")["owner"]) == {"ann"}
     # a sale filed after the month was judged does not undo the silence
     slow = trades_of(rows[:2] + [("ann", "2017-05-30", "2017-07-20", "S")])
     assert ("ann", pd.Timestamp("2017-06-07")) in set(zip(insider_silence_events(slow, sessions)["owner"], insider_silence_events(slow, sessions)["known"]))
@@ -183,6 +197,35 @@ def test_former_numbers_belong_to_the_company_and_missing_numbers_stay_missing()
         insider_panel(panel, trades[trades["filed"] > "2017-01-01"], former_ciks={"111": ["999"]})
 
 
+def test_a_company_whose_insiders_never_filed_is_missing_not_quiet():
+    panel = company_panel(tickers=("ACME", "OTH", "NEW"), ciks=("111", "222", "333"))
+    trades = trades_of([("old", "2014-02-03", "2014-02-04", "S"), ("ann", "2018-02-01", "2018-02-02", "P")])
+    assert insider_panel(panel, trades)["insider_buys"].unstack().loc[:"2018-04-02"].notna().all().all()          # nothing said about it
+    first = {ACME: "2010-01-01", "333": pd.Timestamp("2018-03-05")}
+    trades.attrs["first_form"] = first
+    out = insider_panel(panel, trades)
+    seen = out["insider_buys"].unstack().loc[:"2018-04-02"].notna()
+    assert seen["ACME"].all() and not seen["OTH"].any() and seen.index[seen["NEW"]].min() == pd.Timestamp("2018-03-06")
+    assert out.attrs["insiders"]["companies without a form"] == 1
+    trades.attrs = {}
+    pd.testing.assert_frame_equal(insider_panel(panel, trades, first_form=first), out)
+    moved = insider_panel(panel, trades, first_form={"999": "2010-01-01"}, former_ciks={"222": ["999"]})          # the forms of a predecessor count
+    assert moved["insider_buys"].unstack().loc[:"2018-04-02"].notna().all().tolist() == [False, False, True]
+
+
+def test_a_trade_on_several_forms_counts_once():
+    history = ("old", "2014-02-03", "2014-02-04", "S")
+    trades = trades_of([history, ("fund", "2018-02-01", "2018-02-02", "S"), ("manager", "2018-02-01", "2018-02-05", "S"), ("ann", "2018-02-01", "2018-02-02", "S")])
+    trades["held_after"] = [0.0, 500.0, 500.0, 900.0]                                                            # ann's own trade of the same size
+    out = insider_panel(company_panel(), trades)
+    sales = out["insider_sales"].unstack()["ACME"]
+    assert sales[sales > 0].to_dict() == {pd.Timestamp("2018-02-05"): pytest.approx(2e-4)} and out.attrs["insiders"]["reported on several forms"] == 1
+    twins = trades.assign(accession=["x0", "x1", "x1", "x3"], filed=trades["filed"].where(trades["owner"] != "manager", pd.Timestamp("2018-02-02")))
+    assert insider_panel(company_panel(), twins)["insider_sales"].unstack()["ACME"].sum() == pytest.approx(3e-4)       # two lines of one form
+    unknown = trades.assign(held_after=np.nan)                                                                    # nothing to tell them apart: kept
+    assert insider_panel(company_panel(), unknown)["insider_sales"].unstack()["ACME"].sum() == pytest.approx(3e-4)
+
+
 def test_insider_columns_do_not_change_when_later_filings_are_added():
     rng = np.random.default_rng(0)
     days = pd.bdate_range("2013-01-01", "2018-06-15")
@@ -215,7 +258,7 @@ def test_the_insider_client_reads_the_page_and_asks_for_the_quarters_it_needs():
     client = SecInsiderClient(http=http)
     assert [str(q) for q in client.quarters()] == ["2023Q4", "2024Q1"]
     assert len(client.trades("2024-02-01", ciks=[111])) == 3 and len(asked) == 2
-    assert len(client.trades("2020-01-01")) == 8
+    assert len(client.trades("2020-01-01")) == 8 and set(client.trades("2020-01-01").attrs["first_form"]) == {ACME, OTHER, "0000000333"}
     with pytest.raises(DataSourceError, match="2022Q1"):
         client.quarter("2022Q1")
     with pytest.raises(DataSourceError, match="No quarterly file"):
@@ -283,7 +326,8 @@ def fund_zip() -> bytes:
         "SUBMISSION": (["ACCESSION_NUMBER", "FILING_DATE", "SUBMISSIONTYPE", "CIK", "PERIODOFREPORT"], [
             ["f1", "14-FEB-2024", "13F-HR", "71", "31-DEC-2023"], ["f2", "20-FEB-2024", "13F-HR/A", "71", "31-DEC-2023"],
             ["f3", "10-FEB-2024", "13F-NT", "72", "31-DEC-2023"]]),
-        "COVERPAGE": (["ACCESSION_NUMBER", "FILINGMANAGER_NAME"], [["f1", "FUND ONE"], ["f2", "FUND ONE"], ["f3", "FUND TWO"]]),
+        "COVERPAGE": (["ACCESSION_NUMBER", "AMENDMENTTYPE", "FILINGMANAGER_NAME"], [["f1", "", "FUND ONE"], ["f2", "Restatement", "FUND ONE"],
+                                                                                  ["f3", "", "FUND TWO"]]),
         "INFOTABLE": (["ACCESSION_NUMBER", "CUSIP", "VALUE", "SSHPRNAMT", "SSHPRNAMTTYPE", "PUTCALL"], [
             ["f1", "00011122", "600", "60", "SH", ""], ["f1", "000011122", "400", "40", "SH", ""],               # two lines of one stock (two funds)
             ["f1", "222333444", "1000", "10", "SH", ""], ["f1", "222333444", "5000", "50", "SH", "Put"],         # a put
@@ -300,6 +344,7 @@ def test_a_13f_file_is_read_and_the_whole_book_is_measured():
     lines = holdings[holdings["accession"] == "f1"].set_index("cusip")
     assert lines["shares"].to_dict() == {"000011122": 100.0, "222333444": 10.0} and lines.loc["000011122", "value"] == 1000
     assert np.isnan(filings.set_index("accession").loc["f3", "positions"])
+    assert filings["amendment"].tolist() == ["", "RESTATEMENT", ""]
 
 
 def test_the_deadline_moves_past_weekends_and_holidays():
@@ -324,9 +369,9 @@ def fund_market(positions: dict, quarters: int = 7, late=(), extra_positions: in
             held = {c: float(shares(q, k)) for k, c in enumerate(CUSIPS.values())}
             held = {c: s for c, s in held.items() if s > 0}
             filed = filing_deadline_13f(end) + pd.Timedelta(days=3 if (manager, q) in late else 0)
-            filings.append((name, filed, manager, end, "13F-HR", manager.upper(), 10.0 * sum(held.values()), float(extra_positions + len(held))))
+            filings.append((name, filed, manager, end, "13F-HR", "", manager.upper(), 10.0 * sum(held.values()), float(extra_positions + len(held))))
             holdings += [(name, c, s, 10.0 * s) for c, s in held.items()]
-    filings = pd.DataFrame(filings, columns=["accession", "filed", "cik", "period", "form", "manager", "book_value", "positions"])
+    filings = pd.DataFrame(filings, columns=["accession", "filed", "cik", "period", "form", "amendment", "manager", "book_value", "positions"])
     holdings = pd.DataFrame(holdings, columns=["accession", "cusip", "shares", "value"])
     days = pd.bdate_range("2020-01-02", ends[-1] + pd.Timedelta(days=80))
     panel = pd.DataFrame({"mkt_cap": 10_000.0, "close_unadj": 10.0}, index=pd.MultiIndex.from_product([days, list(CUSIPS)], names=["date", "ticker"]))
@@ -362,7 +407,7 @@ def test_a_split_is_not_a_trade():
     filings, holdings, cusip_map, panel, ends = fund_market({"m2": holder})
     after = filings.set_index("accession")["period"].reindex(holdings["accession"]).to_numpy() >= ends[3]
     split = after & (holdings["cusip"] == CUSIPS["AAA"]).to_numpy()
-    holdings.loc[split, "shares"] *= 4
+    holdings.loc[split, "shares"] *= 4                                                                          # each worth a quarter
     days = panel.index.get_level_values(0)
     panel.loc[(days > ends[2]) & (panel.index.get_level_values(1) == "AAA"), "close_unadj"] /= 4
     churn = fund_books(filings, holdings, cusip_map, panel).churn()
@@ -378,8 +423,67 @@ def test_late_amended_and_doubled_reports():
     more = pd.concat([holdings, pd.DataFrame({"accession": ["new", "amended"], "cusip": CUSIPS["AAA"], "shares": [70.0, 90.0], "value": [700.0, 900.0]})])
     two = fund_books(pd.concat([filings, again]), more, cusip_map, panel)
     assert two.ownership[ends[0]].toarray()[0].tolist() == [0.07, 0.0, 0.0]                                   # the later of two reports of one day
-    amended = fund_books(pd.concat([filings, again.assign(accession="amended", form="13F-HR/A")]), more, cusip_map, panel)
-    np.testing.assert_allclose(amended.ownership[ends[0]].toarray()[0], [0.02, 0.04, 0.02])
+    change = again.assign(accession="amended", form="13F-HR/A")
+    more_holdings = fund_books(pd.concat([filings, change.assign(amendment="NEW HOLDINGS")]), more, cusip_map, panel)
+    np.testing.assert_allclose(more_holdings.ownership[ends[0]].toarray()[0], [0.02, 0.04, 0.02])
+    assert more_holdings.counts["other amendments"] == 1 and more_holdings.counts["corrected"] == 0
+    corrected = fund_books(pd.concat([filings, change.assign(amendment="RESTATEMENT")]), more, cusip_map, panel)
+    np.testing.assert_allclose(corrected.ownership[ends[0]].toarray()[0], [0.09, 0.0, 0.0])                    # the whole report anew
+    assert corrected.counts["corrected"] == 1
+    too_late = change.assign(amendment="RESTATEMENT", filed=filing_deadline_13f(ends[0]) + pd.Timedelta(days=1))
+    np.testing.assert_allclose(fund_books(pd.concat([filings, too_late]), more, cusip_map, panel).ownership[ends[0]].toarray()[0], [0.02, 0.04, 0.02])
+
+
+def test_wrong_numbers_of_shares_are_found_by_the_value():
+    filings, holdings, cusip_map, panel, ends = fund_market({f"m{i}": trader for i in range(4)})
+    clean = fund_books(filings, holdings, cusip_map, panel)
+    thousands = holdings.assign(value=np.where(holdings["accession"].str.startswith("m1"), holdings["value"] / 1000, holdings["value"]))
+    same = fund_books(filings.assign(book_value=np.where(filings["cik"] == "m1", filings["book_value"] / 1000, filings["book_value"])), thousands, cusip_map, panel)
+    for end in ends:                                                                                            # the unit is that of each report
+        np.testing.assert_array_equal(same.ownership[end].toarray(), clean.ownership[end].toarray())
+    # one digit too many in one position: left out, the rest of the report stays
+    typo = holdings.copy()
+    typo.loc[(typo["accession"] == "m2-3") & (typo["cusip"] == CUSIPS["AAA"]), "shares"] *= 10
+    books = fund_books(filings, typo, cusip_map, panel)
+    assert books.counts["positions with a wrong value or number of shares"] == 1 and books.filed.all().all()
+    want = clean.ownership[ends[3]].toarray()
+    want[2, 0] = 0.0
+    np.testing.assert_array_equal(books.ownership[ends[3]].toarray(), want)
+    # the value typed in the column of the shares, for the whole report: as if it had not been filed
+    wrong = holdings.assign(shares=np.where(holdings["accession"] == "m2-3", holdings["value"], holdings["shares"]))
+    books = fund_books(filings, wrong, cusip_map, panel)
+    assert books.counts["reports with mostly wrong positions"] == 1 and books.filed["m2"].tolist() == [True] * 3 + [False] + [True] * 3
+    assert books.ownership[ends[3]].toarray()[2].sum() == 0.0
+    # nobody's value fits the panel's price of one stock: that stock is missing for the quarter
+    days = panel.index.get_level_values(0)
+    odd = panel.copy()
+    odd.loc[(days == days[days <= ends[3]].max()) & (panel.index.get_level_values(1) == "BBB"), "close_unadj"] = 55.0
+    books = fund_books(filings, holdings, cusip_map, odd)
+    assert books.cap.isna().stack().loc[lambda x: x].index.tolist() == [(ends[3], "BBB")] and books.counts["stocks with a wrong price"] == 1
+    with pytest.raises(ValueError, match="price_band"):
+        fund_books(filings, holdings, cusip_map, panel, price_band=1.0)
+
+
+def test_an_old_number_of_shares_outstanding_is_replaced_or_missing():
+    # everybody holds 40% of a company that has just doubled its shares to pay for another one: 160% of the old number
+    filings, holdings, cusip_map, panel, ends = fund_market({f"m{i}": (lambda q, k: 400.0 if (k == 0 and q == 3) else 200.0) for i in range(4)})
+    days, tickers = panel.index.get_level_values(0), panel.index.get_level_values(1)
+    late = panel.copy()
+    late.loc[(tickers == "AAA") & (days > ends[3]), "mkt_cap"] *= 2
+    books = fund_books(filings, holdings, cusip_map, late)
+    np.testing.assert_allclose(books.ownership[ends[3]].toarray()[:, 0], 0.2)                                   # over 2000 shares, known at the deadline
+    assert books.cap.loc[ends[3], "AAA"] == 20_000.0 and books.counts["stocks with a late number of shares"] == 1
+    never = fund_books(filings, holdings, cusip_map, panel)
+    assert np.isnan(never.cap.loc[ends[3], "AAA"]) and never.counts["stocks above the largest total"] == 1
+    assert np.isnan(fund_ownership_table(never).loc[(ends[4], "AAA"), "ownership_breadth_change"])
+
+
+def test_the_first_report_of_a_manager_is_not_a_purchase():
+    filings, holdings, cusip_map, panel, ends = fund_market({"m1": holder, "m2": holder})
+    new = filings["accession"].isin([f"m2-{q}" for q in range(5)])
+    books = fund_books(filings[~new], holdings, cusip_map, panel)
+    everyone = fund_ownership_table(books, books.filed)
+    assert (everyone.loc[ends[5], ["fund_ownership", "fund_ownership_usual"]] == 0.03).all().all()                # m2 reports for the first time
 
 
 def test_what_the_table_says_about_a_stock():

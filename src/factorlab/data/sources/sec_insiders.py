@@ -25,7 +25,10 @@ Only the codes P and S (purchases and sales in the open market or in private) ar
 gifts and tax withholdings say little about what an insider thinks. Amended forms (4/A) are left out, because the
 data sets do not say which row they replace. Preferred shares, notes and warrants are left out by their title. Since
 April 2023 the form has a box for trades under a Rule 10b5-1 plan (a schedule fixed months ahead); before that, plans
-are recognised by a footnote that names the rule, which is common practice but was not required.
+are recognised by a footnote or a remark that names the rule, which is common practice but was not required.
+
+A trade that several related filers report, each on a form of their own (a fund, its manager and the director who runs it),
+is counted once. A company for which the files hold no form of any kind, or none yet, is missing and not "without news".
 
 References
 ----------
@@ -56,6 +59,7 @@ __all__ = [
     "INSIDER_TRADE_COLUMNS",
     "SecInsiderClient",
     "parse_insider_quarter",
+    "join_insider_quarters",
     "classify_insider_trades",
     "insider_silence_events",
     "insider_panel",
@@ -67,7 +71,7 @@ FIRST_QUARTER = pd.Period("2006Q1", freq="Q")
 #: Columns of the table of trades: one row per transaction line of a form.
 INSIDER_TRADE_COLUMNS = (
     "accession", "filed", "cik", "symbol", "owner", "officer", "director", "ten_percent_owner", "traded", "code",
-    "shares", "price", "title", "planned",
+    "shares", "price", "held_after", "title", "planned",
 )
 #: Columns that :func:`insider_panel` adds to a panel.
 INSIDER_PANEL_COLUMNS = ("insider_buys", "insider_sales", "insider_silent_sellers", "insider_silent_buyers")
@@ -122,20 +126,25 @@ def parse_insider_quarter(source: Union[bytes, str, Path, BinaryIO], ciks: Optio
     pd.DataFrame
         One row per transaction with the columns :data:`INSIDER_TRADE_COLUMNS`. ``owner`` is the SEC number of the
         first person on the form; ``officer``, ``director`` and ``ten_percent_owner`` are true when any person on it is
-        one. ``planned`` marks a trade under a Rule 10b5-1 plan (the box, or a footnote that names the rule).
+        one. ``held_after`` is the number of shares owned after the trade; ``planned`` marks a trade under a Rule 10b5-1 plan
+        (the box, or a footnote or remark that names the rule).
+
+        ``.attrs["first_form"]`` gives, by SEC number, the day of the first form of ANY kind filed for each company in the
+        file: whether its insiders can be seen at all.
     """
     opened = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
     with zipfile.ZipFile(opened) as archive:
         forms = _table(archive, "SUBMISSION", ("ACCESSION_NUMBER", "FILING_DATE", "DOCUMENT_TYPE", "ISSUERCIK",
-                                               "ISSUERTRADINGSYMBOL", "AFF10B5ONE"),
+                                               "ISSUERTRADINGSYMBOL", "AFF10B5ONE", "REMARKS"),
                        ("ACCESSION_NUMBER", "FILING_DATE", "DOCUMENT_TYPE", "ISSUERCIK"))
-        forms = forms[forms["DOCUMENT_TYPE"].astype(str).str.strip().isin(["4", "5"])]
         forms = forms.assign(cik=forms["ISSUERCIK"].astype(str).str.strip().str.zfill(10))
         if ciks is not None:
             forms = forms[forms["cik"].isin({normalize_cik(c) for c in ciks})]
+        first_form = _sec_dates(forms["FILING_DATE"]).groupby(forms["cik"]).min().dropna().to_dict()
+        forms = forms[forms["DOCUMENT_TYPE"].astype(str).str.strip().isin(["4", "5"])]
         forms = forms.drop_duplicates("ACCESSION_NUMBER")
         trades = _table(archive, "NONDERIV_TRANS", ("ACCESSION_NUMBER", "SECURITY_TITLE", "TRANS_DATE", "TRANS_CODE",
-                                                    "TRANS_SHARES", "TRANS_PRICEPERSHARE"),
+                                                    "TRANS_SHARES", "TRANS_PRICEPERSHARE", "SHRS_OWND_FOLWNG_TRANS"),
                         ("ACCESSION_NUMBER", "TRANS_DATE", "TRANS_CODE", "TRANS_SHARES", "TRANS_PRICEPERSHARE"))
         code = trades["TRANS_CODE"].astype(str).str.strip().str.upper()
         trades = trades[code.isin(["P", "S"]) & trades["ACCESSION_NUMBER"].isin(forms["ACCESSION_NUMBER"])]
@@ -146,8 +155,11 @@ def parse_insider_quarter(source: Union[bytes, str, Path, BinaryIO], ciks: Optio
         notes = _table(archive, "FOOTNOTES", ("ACCESSION_NUMBER", "FOOTNOTE_TXT"), ("ACCESSION_NUMBER", "FOOTNOTE_TXT"))
         notes = notes[notes["ACCESSION_NUMBER"].isin(used)]
 
-    named = notes["FOOTNOTE_TXT"].fillna("").map(lambda text: _PLAN.search(text) is not None).astype(bool)
-    with_plan = set(notes["ACCESSION_NUMBER"][named])
+    def names_the_rule(text: pd.Series) -> pd.Series:
+        return text.map(lambda words: isinstance(words, str) and _PLAN.search(words) is not None).astype(bool)
+
+    with_plan = set(notes["ACCESSION_NUMBER"][names_the_rule(notes["FOOTNOTE_TXT"])])
+    with_plan |= set(forms["ACCESSION_NUMBER"][names_the_rule(forms["REMARKS"])])
     role = owners["RPTOWNER_RELATIONSHIP"].fillna("").astype(str).str.lower()
     people = pd.DataFrame({"accession": owners["ACCESSION_NUMBER"], "owner": owners["RPTOWNERCIK"].astype(str).str.strip().str.zfill(10),
                            "officer": role.str.contains("officer"), "director": role.str.contains("director"),
@@ -163,12 +175,30 @@ def parse_insider_quarter(source: Union[bytes, str, Path, BinaryIO], ciks: Optio
         "traded": _sec_dates(out["TRANS_DATE"]), "code": out["TRANS_CODE"].astype(str).str.strip().str.upper(),
         "shares": pd.to_numeric(out["TRANS_SHARES"], errors="coerce").astype("float64"),
         "price": pd.to_numeric(out["TRANS_PRICEPERSHARE"], errors="coerce").astype("float64"),
+        "held_after": pd.to_numeric(out["SHRS_OWND_FOLWNG_TRANS"], errors="coerce").astype("float64"),
         "title": out["SECURITY_TITLE"].fillna("").astype(str).str.strip(),
         "planned": box | out["ACCESSION_NUMBER"].isin(with_plan),
     })
     table = table[table["filed"].notna() & (table["traded"] <= table["filed"]) & (table["shares"] > 0.0)]
     table = table[~table["title"].map(lambda text: _NOT_COMMON.search(text) is not None).astype(bool)]
-    return table.reset_index(drop=True)[list(INSIDER_TRADE_COLUMNS)]
+    table = table.reset_index(drop=True)[list(INSIDER_TRADE_COLUMNS)]
+    table.attrs["first_form"] = first_form
+    return table
+
+
+def join_insider_quarters(tables: Iterable[pd.DataFrame]) -> pd.DataFrame:
+    """Tables of :func:`parse_insider_quarter` as one, with the day of each company's first form in any of them."""
+    first: Dict[str, pd.Timestamp] = {}
+    parts = []
+    for table in tables:
+        for number, day in table.attrs.get("first_form", {}).items():
+            first[number] = min(day, first.get(number, day))
+        part = table.copy(deep=False)
+        part.attrs = {}
+        parts.append(part)
+    out = pd.concat(parts, ignore_index=True)
+    out.attrs["first_form"] = first
+    return out
 
 
 class SecInsiderClient:
@@ -214,7 +244,7 @@ class SecInsiderClient:
         Trades of all forms filed from the quarter of ``start`` to that of ``end`` (default: the latest offered).
 
         :func:`classify_insider_trades` needs three years, and :func:`insider_silence_events` two years, before the first
-        day you want to use.
+        day you want to use. ``.attrs["first_form"]`` as in :func:`parse_insider_quarter`, over all the files.
         """
         wanted = None if ciks is None else sorted({normalize_cik(c) for c in ciks})
         first = max(pd.Period(pd.Timestamp(start), freq="Q"), FIRST_QUARTER)
@@ -222,7 +252,7 @@ class SecInsiderClient:
         periods = [p for p in self.quarters() if first <= p <= last]
         if not periods:
             raise DataSourceError(f"The SEC has no insider file between {first} and {last}.")
-        return pd.concat([self.quarter(p, wanted) for p in periods], ignore_index=True)
+        return join_insider_quarters(self.quarter(p, wanted) for p in periods)
 
 
 # ------------------------------------------------------------------------------------------------- who trades by habit
@@ -283,13 +313,25 @@ def classify_insider_trades(trades: pd.DataFrame, years: int = 3) -> pd.Series:
     return pd.Series(routine & (trades["owner"].to_numpy() != ""), index=trades.index, name="routine")
 
 
-def insider_silence_events(trades: pd.DataFrame, sessions: pd.DatetimeIndex, wait: int = 5) -> pd.DataFrame:
+def _last_filing_day(trades: pd.DataFrame, through: Any) -> pd.Timestamp:
+    """The last filing day a table covers: as told, or the end of the calendar quarter of its last filing."""
+    return pd.Timestamp(through) if through is not None else trades["filed"].max() + pd.offsets.QuarterEnd(0)
+
+
+def _covered_to(sessions: pd.DatetimeIndex, end: pd.Timestamp) -> pd.Timestamp:
+    """The last session whose news a table that ends on ``end`` holds: the first one after that day."""
+    return sessions[-1] if pd.isna(end) else sessions[min(sessions.searchsorted(end, side="right"), len(sessions) - 1)]
+
+
+def insider_silence_events(trades: pd.DataFrame, sessions: pd.DatetimeIndex, wait: int = 5, through: Any = None) -> pd.DataFrame:
     """
     Months in which an insider broke a habit: the same trade in this calendar month of the two years before, and none now.
 
     Following Hong and Li (2019), an insider who SOLD in the same month two years running and does not sell in it in the
     third year has gone silent, which the paper finds to be good news (they hold back a sale because they expect a better
-    price or fear to be asked about it); silence after two years of BUYING is bad news, with weaker evidence.
+    price or fear to be asked about it); silence after two years of BUYING is bad news, with weaker evidence. As in the paper,
+    insiders who left the company are not told apart: of the sellers who went silent in 2018 at S&P 500 companies, about three
+    in ten filed no form for that company again until the end of 2019.
 
     Parameters
     ----------
@@ -298,6 +340,9 @@ def insider_silence_events(trades: pd.DataFrame, sessions: pd.DatetimeIndex, wai
     sessions : pd.DatetimeIndex
         Trading days. A month is judged on the ``wait``-th session after it has ended, when every trade made in it should
         have been filed (the limit is two business days); the forms filed before that day decide.
+    through : date-like, optional
+        Last filing day the table covers (default: the end of the calendar quarter of its last filing). A month that is judged
+        after the first session that follows is left out.
 
     Returns
     -------
@@ -309,6 +354,7 @@ def insider_silence_events(trades: pd.DataFrame, sessions: pd.DatetimeIndex, wai
     if wait < 1:
         raise ValueError("wait must be at least 1 session.")
     sessions = pd.DatetimeIndex(sessions).unique().sort_values()
+    covered_to = _covered_to(sessions, _last_filing_day(trades, through))
     found = []
     for code in ("S", "P"):
         part = trades[(trades["code"] == code) & (trades["owner"] != "")]
@@ -320,7 +366,7 @@ def insider_silence_events(trades: pd.DataFrame, sessions: pd.DatetimeIndex, wai
         row = sessions.searchsorted(month_end.to_numpy(), side="right") + wait - 1
         inside = (row < len(sessions)) & (month_end.to_numpy() >= sessions[0].to_datetime64())
         known = pd.Series(sessions.to_numpy()[np.clip(row, 0, len(sessions) - 1)], index=habit.index)
-        silent = inside & (habit["public"] < known) & ~(habit["now"] < known)
+        silent = inside & (known <= covered_to) & (habit["public"] < known) & ~(habit["now"] < known)
         found.append(pd.DataFrame({"known": known, "cik": habit["cik"], "owner": habit["owner"], "month": month_end, "code": code})[silent])
     return pd.concat(found, ignore_index=True).sort_values(["known", "cik", "owner"], ignore_index=True)
 
@@ -350,6 +396,7 @@ def insider_panel(
     price_band: float = 2.0,
     wait: int = 5,
     through: Any = None,
+    first_form: Optional[Mapping[Any, Any]] = None,
 ) -> pd.DataFrame:
     """
     What insiders did, on the rows of a ``(date, asset)`` panel, each value on the first row on which it was known.
@@ -372,6 +419,10 @@ def insider_panel(
     through : date-like, optional
         Last filing day the table covers. Default: the end of the calendar quarter of its last filing, as the SEC publishes
         whole quarters. Later rows are missing: that nobody is seen trading there is no news.
+    first_form : mapping, optional
+        SEC number to the day of the first form of any kind in the files (default: ``trades.attrs["first_form"]``, which the
+        client fills in). Rows of a company up to that day are missing, and so is a company without any form. Without either,
+        every company with an SEC number counts as seen.
 
     Returns
     -------
@@ -381,7 +432,8 @@ def insider_panel(
 
         ``insider_buys``, ``insider_sales``
             Value of the purchases and of the sales of officers and directors that became public, as a share of the company's
-            market value (all its share classes in the panel), without routine insiders and without plan trades.
+            market value (all its share classes in the panel), without routine insiders and without plan trades. A trade on
+            several forms (same day, code, shares, price and shares owned after it) counts once, from the first of them.
         ``insider_silent_sellers``, ``insider_silent_buyers``
             Number of insiders whose silence became known.
 
@@ -398,7 +450,8 @@ def insider_panel(
     sessions = dates.unique().sort_values()
     company = _companies(rows, cik_col, former_ciks)
     cik = rows[cik_col].map({c: normalize_cik(c) for c in rows[cik_col].dropna().unique()})
-    end = pd.Timestamp(through) if through is not None else trades["filed"].max() + pd.offsets.QuarterEnd(0)
+    first_form = trades.attrs.get("first_form") if first_form is None else first_form
+    end = _last_filing_day(trades, through)
     trades = trades[trades["cik"].isin(company)]
     trades = trades.assign(cik=trades["cik"].map(company), routine=False)
     trades["routine"] = classify_insider_trades(trades)
@@ -419,7 +472,12 @@ def insider_panel(
             right = np.where(seen, off <= np.log(price_band), used["price"].to_numpy() > 0.0)
         counts["price not that of the day"] = int((~right).sum())
         used = used[right]
-    used = used[used["price"] > 0.0]
+    used = used[used["price"] > 0.0].sort_values("filed", kind="stable")
+    line = ["cik", "traded", "code", "shares", "price", "held_after"]                       # twins on ONE form are two trades
+    copy = used.groupby(["accession", *line], dropna=False).cumcount()
+    again = used.assign(copy=copy).duplicated([*line, "copy"]) & used["held_after"].notna()
+    counts["reported on several forms"] = int(again.sum())
+    used = used[~again]
 
     out = pd.DataFrame(np.nan, index=panel.index, columns=list(INSIDER_PANEL_COLUMNS))
     row = sessions.searchsorted(used["filed"].to_numpy(), side="right")                      # the session after the filing
@@ -428,12 +486,19 @@ def insider_panel(
                          "code": used["code"].to_numpy(), "value": (used["shares"] * used["price"]).to_numpy()})[fits]
     news = news[used["filed"].to_numpy()[fits] >= (sessions[0] - pd.Timedelta(days=7)).to_datetime64()]
     traded = news.pivot_table(index=["date", "cik"], columns="code", values="value", aggfunc="sum").reindex(columns=["P", "S"])
-    silent = insider_silence_events(trades, sessions, wait=wait)
+    silent = insider_silence_events(trades, sessions, wait=wait, through=end)
     quiet = silent.pivot_table(index=["known", "cik"], columns="code", values="owner", aggfunc="count").reindex(columns=["S", "P"])
 
     place = pd.MultiIndex.from_arrays([dates, cik.to_numpy()])
-    known_to = sessions[min(sessions.searchsorted(end, side="right"), len(sessions) - 1)] if pd.notna(end) else sessions[-1]
-    covered = cik.notna().to_numpy() & np.asarray(dates <= known_to)
+    covered = cik.notna().to_numpy() & np.asarray(dates <= _covered_to(sessions, end))
+    if first_form is not None:
+        seen: Dict[str, pd.Timestamp] = {}
+        for number, day in first_form.items():
+            number, day = company.get(normalize_cik(number)), pd.Timestamp(day)
+            if number is not None:
+                seen[number] = min(day, seen.get(number, day))
+        covered &= np.asarray(dates > pd.DatetimeIndex(cik.map(seen)))                       # false for a company never seen
+        counts["companies without a form"] = len(set(cik.dropna().unique()) - set(seen))
     cap = rows[cap_col].where(rows[cap_col] > 0.0)
     whole = cap.groupby([dates, cik.to_numpy()]).transform("sum", min_count=1).to_numpy()   # all classes of the company
     values = np.nan_to_num(traded.reindex(place).to_numpy(dtype="float64"))

@@ -20,6 +20,7 @@ from factorlab.risk.dynamic import (
     IteratedEWMA,
     log_likelihood_regret,
 )
+from factorlab.risk.crowding import fund_crowding
 from factorlab.risk.events import bars_to_next_event, reaction_dates
 from factorlab.risk.groups import fold_thin_groups
 from factorlab.risk.minimum_variance import (
@@ -58,6 +59,7 @@ __all__ = [
     "FactorStructure",
     "style_stability",
     "STYLE_PRIORITY",
+    "fund_crowding",
     "reaction_dates",
     "bars_to_next_event",
     "mosaic_residuals",

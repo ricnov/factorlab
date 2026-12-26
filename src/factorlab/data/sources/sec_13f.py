@@ -23,10 +23,16 @@ What Form 13F does not show
 ---------------------------
 Short positions, shares held through swaps, bonds, cash, and most foreign shares. Options are listed but left out here.
 The positions are 45 days old when they become public and up to 135 days old before the next report. Managers may ask to
-report a position later; reports after the deadline and amendments are left out, as they were not known in time.
+report a position later; what is filed after the deadline is left out, as it was not known in time. A corrected report
+(RESTATEMENT) filed by the deadline takes the place of the first one. Amendments that add holdings are left out: half of
+those in time repeat the whole report under the wrong label.
 
-Units: values were reported in thousands of dollars until the end of 2022 and in dollars since. Nothing here compares
-values of two reports; a position is measured by its number of shares, over the shares outstanding.
+Units and typing errors
+-----------------------
+Values were reported in thousands of dollars until the end of 2022 and in dollars since. A position is measured by its
+number of shares, over the shares outstanding; its value serves as a check. Reports hold wrong share counts (a digit too
+many, the value typed twice, the column of another report: one manager "held" 43% of Nike at the end of 2014), so
+:func:`fund_books` keeps a position only when value and shares agree with the stock's price.
 
 References
 ----------
@@ -76,7 +82,7 @@ FORM_13F_DATA_PAGE = "https://www.sec.gov/data-research/sec-markets-data/form-13
 #: Columns that :func:`fund_ownership_panel` adds to a panel.
 FUND_PANEL_COLUMNS = ("fund_ownership", "fund_ownership_usual", "fund_conviction", "ownership_breadth_change", "fund_holdings_period")
 
-_FILING_COLUMNS = ("accession", "filed", "cik", "period", "form", "manager", "book_value", "positions")
+_FILING_COLUMNS = ("accession", "filed", "cik", "period", "form", "amendment", "manager", "book_value", "positions")
 _HOLDING_COLUMNS = ("accession", "cusip", "shares", "value")
 _CHUNK = 1_000_000
 
@@ -98,8 +104,8 @@ def parse_13f_set(source: Union[bytes, str, Path, BinaryIO], cusips: Optional[It
     -------
     (filings, holdings)
         ``filings``: one row per report with ``accession``, ``filed``, ``cik`` (of the manager), ``period`` (the quarter's end),
-        ``form`` (``13F-HR``; ``13F-HR/A`` for an amendment), ``manager``, ``book_value`` (all stock positions, in the unit of the
-        report) and ``positions`` (number of different stocks). ``holdings``: ``accession``, ``cusip``, ``shares``, ``value``, options
+        ``form`` (``13F-HR``; ``13F-HR/A`` for an amendment), ``amendment`` (``RESTATEMENT``, ``NEW HOLDINGS`` or empty), ``manager``,
+        ``book_value`` (all stock positions, in the unit of the report) and ``positions`` (number of different stocks). ``holdings``: ``accession``, ``cusip``, ``shares``, ``value``, options
         and bonds left out.
     """
     opened = io.BytesIO(source) if isinstance(source, (bytes, bytearray)) else source
@@ -109,7 +115,7 @@ def parse_13f_set(source: Union[bytes, str, Path, BinaryIO], cusips: Optional[It
         with archive.open(_member(archive, "SUBMISSION")) as handle:
             forms = pd.read_csv(handle, usecols=["ACCESSION_NUMBER", "FILING_DATE", "SUBMISSIONTYPE", "CIK", "PERIODOFREPORT"], **read)
         with archive.open(_member(archive, "COVERPAGE")) as handle:
-            cover = pd.read_csv(handle, usecols=["ACCESSION_NUMBER", "FILINGMANAGER_NAME"], **read)
+            cover = pd.read_csv(handle, usecols=["ACCESSION_NUMBER", "AMENDMENTTYPE", "FILINGMANAGER_NAME"], **read)
         kept: List[pd.DataFrame] = []
         books: List[pd.DataFrame] = []
         with archive.open(_member(archive, "INFOTABLE")) as handle:
@@ -131,7 +137,7 @@ def parse_13f_set(source: Union[bytes, str, Path, BinaryIO], cusips: Optional[It
     filings = pd.DataFrame({
         "accession": forms["ACCESSION_NUMBER"], "filed": _sec_dates(forms["FILING_DATE"]), "cik": forms["CIK"].str.strip().str.zfill(10),
         "period": _sec_dates(forms["PERIODOFREPORT"]), "form": forms["SUBMISSIONTYPE"].str.strip().str.upper(),
-        "manager": forms["FILINGMANAGER_NAME"].fillna("").str.strip(),
+        "amendment": forms["AMENDMENTTYPE"].fillna("").str.strip().str.upper(), "manager": forms["FILINGMANAGER_NAME"].fillna("").str.strip(),
     }).merge(size, left_on="accession", right_index=True, how="left")
     return filings[list(_FILING_COLUMNS)], holdings[list(_HOLDING_COLUMNS)]
 
@@ -282,6 +288,8 @@ def fund_books(
     price_col: str = "close_unadj",
     grace_days: int = 100,
     max_ownership: float = 0.5,
+    max_total: float = 1.25,
+    price_band: float = 2.0,
 ) -> FundBooks:
     """
     One table per quarter of the share of each company that each manager holds.
@@ -300,28 +308,40 @@ def fund_books(
         Days before and after the dates of ``cusip_map`` in which a number is still accepted (managers are slow to change it).
     max_ownership : float
         A position above this share of the company is left out: it is a typing error or a parent company.
+    max_total : float
+        Largest share of a company that all managers together can report (more than one, as lent shares are reported twice). Above
+        it the number of shares outstanding is out of date, which happens after a merger paid in shares: the number of the first
+        session after the reporting deadline is used instead, and if that is no better the stock is missing for the quarter.
+    price_band : float
+        A position is kept when its value over its number of shares is within this factor of the stock's price, in the unit of the
+        report (dollars or thousands of dollars, whichever fits the median position), or one unit off. A report or a stock for
+        which most positions fail is left out whole.
 
-    A report counts when it was filed by the deadline (:func:`filing_deadline_13f`); of two by one manager for one quarter the
-    later one. Amendments are left out.
+    A report counts when it was filed by the deadline (:func:`filing_deadline_13f`); of several by one manager for one quarter,
+    corrected ones included, the last one. Amendments that only add holdings are left out.
+
+    ``.counts`` says how many reports and positions were left out, and why.
     """
     for name, table, columns in (("filings", filings, _FILING_COLUMNS), ("holdings", holdings, _HOLDING_COLUMNS),
                                  ("cusip_map", cusip_map, ("cusip", "asset", "first", "last"))):
         missing = [c for c in columns if c not in table.columns]
         if missing:
             raise KeyError(f"{name} has no column {missing[0]!r}.")
+    if not price_band > 1.0 or not max_total > 0.0:
+        raise ValueError("price_band must be larger than 1 and max_total positive.")
     quarter_end = filings["period"] == filings["period"] + pd.offsets.QuarterEnd(0)
-    original = filings["form"] == "13F-HR"
-    chosen = filings[original & quarter_end & filings["positions"].notna()]
+    original, corrected = filings["form"] == "13F-HR", (filings["form"] == "13F-HR/A") & (filings["amendment"] == "RESTATEMENT")
+    chosen = filings[(original | corrected) & quarter_end & filings["positions"].notna()]
     deadline = {p: filing_deadline_13f(p) for p in chosen["period"].unique()}
     on_time = chosen["filed"] <= chosen["period"].map(deadline)
-    counts = {"reports": len(filings), "amendments": int((~original).sum()), "late": int((~on_time).sum())}
-    chosen = chosen[on_time].sort_values(["filed", "accession"]).drop_duplicates(["cik", "period"], keep="last")
+    counts = {"reports": len(filings), "other amendments": int((~original & ~corrected).sum()), "late": int((~on_time).sum())}
+    chosen = chosen[on_time].sort_values(["filed", "form", "accession"]).drop_duplicates(["cik", "period"], keep="last")   # 13F-HR before 13F-HR/A
     dates = panel.index.get_level_values(0)
     sessions = pd.DatetimeIndex(dates.unique()).sort_values()
     chosen = chosen[(chosen["period"] >= sessions[0]) & (chosen["period"].map(deadline) <= sessions[-1] + pd.Timedelta(days=5))]
     if chosen.empty:
         raise ValueError("No report covers a quarter of the panel.")
-    counts["used"] = len(chosen)
+    counts["used"], counts["corrected"] = len(chosen), int((chosen["form"] == "13F-HR/A").sum())
 
     assets = pd.Index(panel.index.get_level_values(1).unique()).sort_values()
     managers = pd.Index(sorted(chosen["cik"].unique()), name="manager")
@@ -329,31 +349,65 @@ def fund_books(
     report = chosen.set_index("accession")
     lines = holdings[holdings["accession"].isin(report.index)]
     lines = lines.assign(period=lines["accession"].astype(str).map(report["period"]).to_numpy(), cusip=lines["cusip"].astype(str))
-    ownership, weight, caps = {}, {}, {}
+    ownership, weight, caps, unusable = {}, {}, {}, []
     shape = (len(managers), len(assets))
-    too_large = 0
+    left_out = {"positions with a wrong value or number of shares": 0, "positions too large": 0, "stocks with a wrong price": 0,
+                "stocks with a late number of shares": 0, "stocks above the largest total": 0}
     groups = dict(tuple(lines.groupby("period", sort=True)))
+    prices, values = (panel[c].where(panel[c] > 0.0) for c in (price_col, cap_col))
     for period in periods:
         day = sessions[sessions.searchsorted(period, side="right") - 1]
-        rows = panel.loc[dates == day, [cap_col, price_col]].droplevel(0).reindex(assets)
+        after = sessions[min(sessions.searchsorted(deadline[period], side="right"), len(sessions) - 1)]
         numbers = _assets_of_cusips(cusip_map, period, grace_days)
-        cap = np.where(assets.isin(numbers["asset"]), rows[cap_col].where(rows[cap_col] > 0.0), np.nan).astype("float64")
-        with np.errstate(divide="ignore", invalid="ignore"):
-            shares_out = cap / rows[price_col].where(rows[price_col] > 0.0).to_numpy(dtype="float64")
+        known_number = assets.isin(numbers["asset"])
+        price = prices[dates == day].droplevel(0).reindex(assets).to_numpy(dtype="float64")
+        outstanding = np.where(known_number, values[dates == day].droplevel(0).reindex(assets).to_numpy(dtype="float64") / price, np.nan)
+        later = (values[dates == after].droplevel(0).reindex(assets) / prices[dates == after].droplevel(0).reindex(assets)).to_numpy(dtype="float64")
         part = groups.get(period, lines.iloc[:0]).merge(numbers, on="cusip")
         column = assets.get_indexer(part["asset"])
-        row = managers.get_indexer(part["accession"].astype(str).map(report["cik"]))
+        name = part["accession"].astype(str)
+        row = managers.get_indexer(name.map(report["cik"]))
+        held, value = part["shares"].to_numpy(dtype="float64"), part["value"].to_numpy(dtype="float64")
+        size = value / name.map(report["book_value"]).where(lambda v: v > 0.0).to_numpy(dtype="float64")
+        fits = (row >= 0) & np.isfinite(outstanding[column])
+        # the value against the shares, in the unit of the report
         with np.errstate(divide="ignore", invalid="ignore"):
-            share = part["shares"].to_numpy(dtype="float64") / shares_out[np.clip(column, 0, None)]
-            size = part["value"].to_numpy(dtype="float64") / part["accession"].astype(str).map(report["book_value"]).to_numpy(dtype="float64")
-        known = (column >= 0) & (row >= 0) & np.isfinite(share)
-        too_large += int((known & (share > max_ownership)).sum())
-        known &= share <= max_ownership
-        ownership[period] = sparse.csr_matrix((share[known], (row[known], column[known])), shape=shape)
-        weight[period] = sparse.csr_matrix((np.nan_to_num(size[known]), (row[known], column[known])), shape=shape)
-        caps[period] = cap
-    counts["positions too large"] = too_large
+            ratio = pd.Series(np.log10(value / (held * price[column])))
+        usual = ratio.where(fits & np.isfinite(ratio)).groupby(row).transform("median").to_numpy()
+        unit = np.where(usual < -1.5, 1e-3, 1.0)
+        expected = held * price[column] * unit
+        agrees = (value >= expected / price_band - 1.0) & (value <= expected * price_band + 1.0)
+        checked = pd.DataFrame({"row": row, "column": column, "agrees": agrees})[fits]
+        left_out["positions with a wrong value or number of shares"] += int((~checked["agrees"]).sum())
+        wrong_price = checked.groupby("column")["agrees"].mean()
+        wrong_price = wrong_price.index[wrong_price < 0.5].to_numpy(dtype=int)
+        outstanding[wrong_price] = np.nan
+        left_out["stocks with a wrong price"] += len(wrong_price)
+        checked = checked[~checked["column"].isin(wrong_price)]
+        right = checked.groupby("row")["agrees"].mean()
+        poor = right.index[right < 0.5].to_numpy(dtype=int)
+        unusable.extend((period, managers[k]) for k in poor)
+        good = fits & agrees & ~np.isin(row, poor)
+        total = np.bincount(column[good], held[good], minlength=len(assets))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            late = total / outstanding > max_total
+            outstanding = np.where(late, later, outstanding)
+            impossible = total / outstanding > max_total
+            outstanding = np.where(impossible, np.nan, outstanding)
+            share = held / outstanding[column]
+        left_out["stocks with a late number of shares"] += int((late & np.isfinite(outstanding)).sum())
+        left_out["stocks above the largest total"] += int((late & ~np.isfinite(outstanding)).sum())
+        good &= np.isfinite(share)
+        left_out["positions too large"] += int((good & (share > max_ownership)).sum())
+        good &= share <= max_ownership
+        ownership[period] = sparse.csr_matrix((share[good], (row[good], column[good])), shape=shape)
+        weight[period] = sparse.csr_matrix((np.nan_to_num(size[good]), (row[good], column[good])), shape=shape)
+        caps[period] = outstanding * price
+    counts.update(left_out)
+    counts["reports with mostly wrong positions"] = len(unusable)
     positions = chosen.pivot(index="period", columns="cik", values="positions").reindex(index=periods, columns=managers).astype("float64")
+    for period, manager in unusable:
+        positions.loc[period, manager] = np.nan
     names = chosen.sort_values("filed").groupby("cik")["manager"].last().reindex(managers)
     cap_table = pd.DataFrame.from_dict(caps, orient="index", columns=assets).reindex(periods)
     return FundBooks(assets, managers, ownership, weight, cap_table, positions, names, counts)
@@ -386,7 +440,9 @@ def fund_ownership_table(books: FundBooks, focused: Optional[pd.DataFrame] = Non
     Parameters
     ----------
     focused : pd.DataFrame, optional
-        Output of :func:`focused_managers` (its defaults without it).
+        Output of :func:`focused_managers` (its defaults without it), or a choice of your own in the same shape. In a quarter
+        only chosen managers with a report for each of the ``quarters`` quarters before it count: the first report of a manager
+        is not a purchase.
     quarters : int
         Length of the "usual" ownership.
     min_holders : int
@@ -416,7 +472,8 @@ def fund_ownership_table(books: FundBooks, focused: Optional[pd.DataFrame] = Non
     periods = books.periods
     tables = []
     for k, period in enumerate(periods):
-        chosen = np.flatnonzero(focused.loc[period].to_numpy())
+        past = periods[max(k - quarters, 0):k]
+        chosen = np.flatnonzero(focused.loc[period].to_numpy() & books.filed.loc[past].to_numpy().all(axis=0))
         listed = np.isfinite(books.cap.loc[period].to_numpy())
         table = pd.DataFrame(np.nan, index=books.assets, columns=["fund_ownership", "fund_ownership_usual", "fund_conviction",
                                                                    "ownership_breadth_change", "fund_holders"])
@@ -425,7 +482,6 @@ def fund_ownership_table(books: FundBooks, focused: Optional[pd.DataFrame] = Non
             table["fund_ownership"] = np.where(listed, np.asarray(held.sum(axis=0)).ravel(), np.nan)
             holders = np.asarray((held > 0).sum(axis=0)).ravel().astype(float)
             table["fund_holders"] = np.where(listed, holders, np.nan)
-            past = periods[max(k - quarters, 0):k]
             if len(past) == quarters and _quarters_between(past[0], period) == quarters:
                 before = np.vstack([np.where(np.isfinite(books.cap.loc[p].to_numpy()),
                                              np.asarray(books.ownership[p][chosen].sum(axis=0)).ravel(), np.nan) for p in past])

@@ -79,7 +79,7 @@ def test_the_sec_columns_replace_older_ones(example):
             day = pd.Timestamp("2019-01-10")
             old = pd.Timestamp("2015-06-01")
             table = pd.DataFrame({"accession": ["x", "y"], "cik": "0000000111", "symbol": "AAA", "owner": ["1", "2"], "filed": [old, day],
-                                  "traded": [old, day], "code": "P", "shares": 100.0, "price": 10.0, "title": "Common", "planned": False,
+                                  "traded": [old, day], "code": "P", "shares": 100.0, "price": 10.0, "held_after": 100.0, "title": "Common", "planned": False,
                                   "officer": True, "director": False, "ten_percent_owner": False})
             return table
     out, info = example.add_insiders(panel, Client())
