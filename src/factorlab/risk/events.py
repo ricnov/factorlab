@@ -25,6 +25,12 @@ import pandas as pd
 __all__ = ["reaction_dates", "bars_to_next_event"]
 
 
+def _dates(values: Any) -> pd.DatetimeIndex:
+    """Timestamps without a time zone, at the date they have where they are: midnight in Rome is not the day before."""
+    stamps = pd.DatetimeIndex(pd.to_datetime(pd.Index(values)))
+    return stamps if stamps.tz is None else stamps.tz_localize(None)
+
+
 def _next_business_day(days: np.ndarray, after_close: np.ndarray) -> np.ndarray:
     """The day itself for a business day before the close, else the first business day after it."""
     d = days.astype("datetime64[D]")
@@ -50,9 +56,10 @@ def reaction_dates(times: Any, sessions: Optional[Any] = None, close: str = "16:
         without a time zone (convert first when the source gives UTC). For
         ``bars_to_next_event`` index it by asset.
     sessions : sequence of dates, optional
-        The trading days, for example the dates of the panel. A release after
-        the last of them is placed on a business day (Monday to Friday; public
-        holidays are not known). Default: business days throughout.
+        The trading days, for example the dates of the panel (a time zone is
+        dropped, the date stays). A release after the last of them is placed on
+        a business day (Monday to Friday; public holidays are not known).
+        Default: business days throughout.
     close : str
         Time of the close, ``"HH:MM"`` in the same local time.
 
@@ -81,7 +88,7 @@ def reaction_dates(times: Any, sessions: Optional[Any] = None, close: str = "16:
         if sessions is None:
             react = _next_business_day(day, after_close).astype("datetime64[ns]")
         else:
-            cal = pd.DatetimeIndex(pd.to_datetime(pd.Index(sessions))).normalize().unique().sort_values()
+            cal = _dates(sessions).normalize().unique().sort_values()
             if len(cal) == 0:
                 raise ValueError("sessions is empty.")
             grid = cal.to_numpy().astype("datetime64[D]")
@@ -124,7 +131,8 @@ def bars_to_next_event(index: pd.MultiIndex, events: pd.Series, max_bars: Option
         The ``(date, asset)`` index of the panel.
     events : pd.Series
         One row per event: the event's date (the day of the price reaction,
-        see :func:`reaction_dates`), indexed by asset.
+        see :func:`reaction_dates`), indexed by asset. Dates with a time zone,
+        here or in the index, count as the date they show.
     max_bars : int, optional
         Leave out an event that is more than this many bars away.
 
@@ -140,15 +148,15 @@ def bars_to_next_event(index: pd.MultiIndex, events: pd.Series, max_bars: Option
         raise TypeError("events must be a Series of event dates indexed by asset.")
     if max_bars is not None and int(max_bars) < 1:
         raise ValueError("max_bars must be >= 1.")
-    row_dates = pd.DatetimeIndex(index.get_level_values(0))
+    row_dates = _dates(index.get_level_values(0))
     grid = pd.DatetimeIndex(row_dates.unique()).sort_values()
     row_bar = grid.get_indexer(row_dates)
     codes, names = pd.factorize(index.get_level_values(1), sort=False)
     out = np.full(len(index), np.nan)
 
-    when = pd.to_datetime(events)
+    when = _dates(events)
     asset = pd.Index(names).get_indexer(events.index)
-    keep = (asset >= 0) & when.notna().to_numpy()
+    keep = (asset >= 0) & when.notna()
     if keep.any() and len(grid):
         day = when.to_numpy()[keep].astype("datetime64[D]")
         asset = asset[keep]

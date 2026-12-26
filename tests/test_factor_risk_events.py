@@ -7,6 +7,8 @@ bars and the variance of its specific return on that bar is a known multiple of 
 Thresholds were chosen to hold for any random seed, not only for `SEED` (12 seeds were run).
 """
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -236,6 +238,16 @@ def test_a_horizon_spreads_an_event_over_its_bars(market):
         FactorRiskModel(style_factors=STYLES, market_factor=False, horizon=5)
 
 
+def test_a_horizon_longer_than_the_gap_between_two_events_warns(market):
+    panel, _, _, _, _ = market
+    short = panel[panel.index.get_level_values(0) <= panel.index.levels[0][200]]
+    with pytest.warns(UserWarning, match="events of an asset are 63 bars apart"):
+        FactorRiskModel(event_col="bars_to_event", horizon=64, **MODEL).fit(short)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        FactorRiskModel(event_col="bars_to_event", horizon=63, **MODEL).fit(short)
+
+
 def test_the_window_sets_which_bars_have_a_multiplier(market):
     panel, _, _, aware, bars = market
     place = aware.event_offsets().to_numpy()                             # the default: one bar before, five after
@@ -275,6 +287,53 @@ def test_gaps_and_a_changed_date(market):
     assert place.iloc[second + 3] == 0 and place.iloc[second + 4] == 1
     assert place.iloc[second] != 0 and place.iloc[second + 2] == -1          # the bar it was first set for is no event bar
     assert place.iloc[third] != 0
+
+
+def test_the_multipliers_learn_from_every_event_of_the_first_year():
+    """
+    An event bar stays out of an asset's variance and is still part of its history. Counted as missing, it made an asset
+    that had reported younger than the model: it got a structural stand-in, and none of its later events was learned from
+    until bar 252 (the multiplier stood still from bar 70 on when two assets had no calendar).
+    """
+    panel, _ = simulate_factor_panel(n_dates=260, n_assets=120, seed=SEED, **EVENTS)
+    names = panel.index.levels[1]
+    panel.loc[(slice(None), list(names[:2])), "bars_to_event"] = np.nan             # two assets without a calendar
+    fitted = FactorRiskModel(event_col="bars_to_event", **MODEL).fit(panel)
+    own = FactorRiskModel(event_col="bars_to_event", specific_structural=False, **MODEL).fit(panel)
+    # every asset is as old as the model, so nobody needs a stand-in and the two models are the same one
+    assert np.allclose(fitted.event_multiplier_.to_numpy(), own.event_multiplier_.to_numpy())
+    assert np.allclose(fitted.specific_variances().to_numpy()[WARM:], own.specific_variances().to_numpy()[WARM:], equal_nan=True)
+    # the events of the second quarter and later move the multiplier by more than its decay between two bars (never, before)
+    common = fitted.event_multiplier_[0].to_numpy()
+    assert (np.abs(np.diff(np.log(common[70:250]))) > 0.004).mean() > 0.25
+
+
+def test_an_event_on_a_bar_without_a_return_moves_to_the_return_that_spans_it():
+    panel, truth = simulate_factor_panel(n_dates=700, n_assets=120, seed=SEED, event_every=63, event_multiple=16.0, event_after=1.0)
+    event = truth["event_bars"]
+    hole = event & (np.random.default_rng(1).random(event.shape) < 0.05)            # one event bar in twenty has no row
+    marked = hole.stack()
+    gappy = panel.drop(columns="ret").drop(index=marked.index[marked.to_numpy()])
+    kw = dict(event_col="bars_to_event", price_col="close", **MODEL)
+    after_hole = np.zeros(hole.shape, dtype=bool)
+    after_hole[1:] = hole.to_numpy()[:-1]
+    fitted = FactorRiskModel(max_stale_bars=3, **kw).fit(gappy)
+    place = fitted.event_offsets().to_numpy()
+    assert after_hole.sum() > 20 and np.all(place[after_hole] == 0)                 # the return over the gap has the event in it
+    two_later = np.zeros_like(after_hole)
+    two_later[1:] = after_hole[:-1]
+    assert np.all(place[two_later] == 1)
+    assert 0.85 < fitted.event_multiplier_.iloc[-1][1] < 1.2                        # 1.4 to 1.6 with the events left in the gap
+    # a gap longer than the model bridges: the event is over
+    asset = event.columns[0]
+    bar = int(np.flatnonzero(event[asset].to_numpy())[3])
+    dates = panel.index.levels[0]
+    long_gap = panel.drop(columns="ret").drop(index=[(dates[bar + j], asset) for j in range(5)])
+    place = FactorRiskModel(max_stale_bars=3, **kw).fit(long_gap).event_offsets()[asset].to_numpy()
+    assert list(place[bar:bar + 4]) == [0.0] * 4 and np.all(place[bar + 4:bar + 8] != 0)
+    # without max_stale_bars the return after a gap is not used, and the event stays where the calendar has it
+    place = FactorRiskModel(**kw).fit(gappy).event_offsets().to_numpy()
+    assert np.all(place[after_hole] == 1)
 
 
 def test_a_calendar_that_marks_nothing_real_does_no_harm():
@@ -361,6 +420,19 @@ def test_bars_to_next_event_counts_the_bars_of_the_panel():
         bars_to_next_event(index, events.to_frame())
     with pytest.raises(ValueError, match="max_bars"):
         bars_to_next_event(index, events, max_bars=0)
+
+
+@pytest.mark.parametrize("zone", ["Europe/Rome", "Asia/Tokyo", "America/New_York", "UTC"])
+def test_a_time_zone_does_not_move_a_date(zone):
+    # midnight in Rome is the evening before in UTC: read that way, every event was marked a bar late
+    sessions = pd.bdate_range("2024-01-01", "2024-01-31")
+    releases = pd.Series(pd.to_datetime(["2024-01-12 07:30", "2024-01-12 18:00"]), index=["A", "B"])
+    want = reaction_dates(releases, sessions)
+    pd.testing.assert_series_equal(reaction_dates(releases, sessions.tz_localize(zone)), want)
+    plain = bars_to_next_event(pd.MultiIndex.from_product([sessions, ["A", "B"]]), want)
+    index = pd.MultiIndex.from_product([sessions.tz_localize(zone), ["A", "B"]])
+    for events in (want, want.dt.tz_localize(zone)):
+        assert np.array_equal(bars_to_next_event(index, events).to_numpy(), plain.to_numpy(), equal_nan=True)
 
 
 def test_the_helpers_feed_the_model():

@@ -735,7 +735,12 @@ class FactorRiskModel:
           are not event bars: on a day when many companies report it would
           otherwise rise for every asset.
         - The forecast of a date holds the multiplier of the bar it is
-          made for, or the mean over the bars of ``horizon``.
+          made for, or the mean over the bars of ``horizon``. The column
+          knows one event ahead, so the horizon should not be longer than
+          the gap between two events (63 bars for quarterly releases): the
+          later ones would count as ordinary bars, and the model warns.
+        - With ``max_stale_bars``, an event on a bar on which the asset
+          did not trade moves to its next return, which spans the gap.
 
         Only specific variances change. Factor returns, specific returns
         and the factor covariance are those of the model without the
@@ -1133,8 +1138,13 @@ class FactorRiskModel:
         Read the event calendar: ``to_go`` (dates x assets) is the number of bars from each date to the asset's
         next scheduled event, as known at its close. An asset without a row on a date keeps the bar it had
         scheduled; a row without a number says that no event is scheduled.
+
+        With ``max_stale_bars`` the return after a gap is the return over the whole gap. An event on a bar on which
+        the asset has no return is therefore carried to its next one, for as long as the model accepts such a return:
+        that is the return with the reaction in it.
         """
         T, N = to_go.shape
+        traded, carry = np.isfinite(d.ret), self.max_stale_bars
         told = np.isfinite(to_go) & (to_go >= 1.0)
         if told.any() and not np.all(to_go[told] == np.round(to_go[told])):
             raise ValueError(f"'{self.event_col}' must hold whole numbers of bars to the asset's next event (1: the next bar).")
@@ -1144,11 +1154,16 @@ class FactorRiskModel:
         d.event_last = np.full((T, N), -1, dtype=np.int64)
         scheduled = np.full(N, -1, dtype=np.int64)
         latest = np.full(N, -1, dtype=np.int64)
+        late = np.zeros(N, dtype=np.int64)                          # bars the event that is due has been carried
         for t in range(T):
             # what the close of t - 1 knew about bar t
             d.event_offset[t] = self._event_place(t, scheduled, latest)
-            latest = np.where(scheduled == t, t, latest)
+            due = scheduled == t
+            waits = due & ~traded[t] & (late < carry)
+            late = np.where(waits, late + 1, 0)
+            latest = np.where(due & ~waits, t, latest)
             scheduled = np.where(in_panel[t], np.where(told[t], t + steps[t], -1), np.where(scheduled > t, scheduled, -1))
+            scheduled = np.where(waits, t + 1, scheduled)
             d.event_next[t] = scheduled
             d.event_last[t] = latest
         with_return = np.isfinite(d.ret)
@@ -1157,6 +1172,16 @@ class FactorRiskModel:
                 f"'{self.event_col}' puts more than half of the returns inside an event window: it must hold the number of "
                 "bars to each asset's next scheduled event (1 on the bar before it), and the window should be a few bars."
             )
+        if self.horizon > 1:
+            asset, bar = np.nonzero((d.event_offset == 0).T)
+            gaps = np.diff(bar)[np.diff(asset) == 0]
+            if len(gaps) and self.horizon > float(np.median(gaps)):
+                warnings.warn(
+                    f"FactorRiskModel: horizon is {self.horizon} bars and the events of an asset are {float(np.median(gaps)):.0f} bars "
+                    f"apart. '{self.event_col}' holds the next event only, so the later ones inside the horizon count as ordinary "
+                    "bars and the specific variances are too low. Use a horizon up to the gap between two events.",
+                    UserWarning, stacklevel=4,
+                )
 
     # ------------------------------------------------------------------------------------- regressions
     def _weights(self, d: _Data, s: int, mode: str, spec_var: Optional[np.ndarray]) -> np.ndarray:
@@ -1519,6 +1544,10 @@ class FactorRiskModel:
                     if mad > 0.0:
                         ea = np.clip(ea, -self.return_clip * mad, self.return_clip * mad)
                 adj[t, m] = ea
+                # A bar of an event window is part of the asset's history also where it is left out of the variance: without
+                # it an asset that has reported would count as younger than the model, get a structural stand-in, and
+                # drop out of the multipliers until it has the full history of a seasoned asset.
+                nobs[m] += 1
                 if place is not None:
                     where = place[t, m]
                     ordinary = where == _NO_EVENT
@@ -1538,7 +1567,6 @@ class FactorRiskModel:
                         ea = ea[keep]
                 S0[m] = lam * S0[m] + ea ** 2
                 W[m] = lam * W[m] + 1.0
-                nobs[m] += 1
                 if L:
                     if not own:
                         Sn[m] = lam_n * Sn[m] + ea ** 2
