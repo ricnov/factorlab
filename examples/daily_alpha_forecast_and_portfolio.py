@@ -130,6 +130,11 @@ Usage Examples
 
     # Offline deterministic smoke run (no network required)
     python examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offline
+
+    # One private account in euro at FinecoBank: S&P 500, Nasdaq-100, euro-area shares and ETFs, long only,
+    # whole shares, every fee and tax (docs/private_account.md)
+    python examples/daily_alpha_forecast_and_portfolio.py --account fineco --capital 20000
+    python examples/daily_alpha_forecast_and_portfolio.py --account fineco --holdings my_account.csv
 """
 from __future__ import annotations
 
@@ -287,6 +292,7 @@ MAX_MIN_COMMISSION_SHARE = 0.01
 PAPER_LEDGER_NAME = "paper_portfolio.json"           # --paper: positions, cash, pending orders, history, forecasts
 PAPER_HISTORY_NAME = "paper_portfolio_history.csv"   # --paper: daily value of the paper and benchmark accounts
 ACCOUNT_REPORT_DIR = "factorlab_account"             # --account fineco: default output folder
+ACCOUNT_HURDLE = 2.0                                 # --account: times an order has to earn its costs before it is placed
 ACCOUNT_STATE_NAME = "account_state.json"            # what the last run saw: tells a share split from a crash
 ACCOUNT_SIMULATION_NAME = "account_simulation.json"  # --simulate: the rules in the past, shown until the next run of it
 PAPER_ACCOUNT_NAME = "paper_account.json"            # --paper with --account
@@ -1371,7 +1377,7 @@ def ingest_market_and_pit_panel(
     max_tiingo_requests: Optional[int] = 40,
     max_massive_requests: Optional[int] = 10,
     finnhub_mode: str = "auto",
-    max_finnhub_requests: Optional[int] = 180,
+    max_finnhub_requests: Optional[int] = 165,
     price_fetcher: Any = None,
     tiingo_client: Any = None,
     massive_client: Any = None,
@@ -8387,7 +8393,7 @@ def _validate_runner_controls(
     max_tiingo_requests: Optional[int] = 40,
     max_massive_requests: Optional[int] = 10,
     finnhub_mode: str = "auto",
-    max_finnhub_requests: Optional[int] = 180,
+    max_finnhub_requests: Optional[int] = 165,
     market_vol: str = "default",
     ic_prior: str = "sceptical",
     commission_bps: Optional[float] = None,
@@ -8451,7 +8457,7 @@ def research_market(
     max_tiingo_requests: Optional[int] = 40,
     max_massive_requests: Optional[int] = 10,
     finnhub_mode: str = "auto",
-    max_finnhub_requests: Optional[int] = 180,
+    max_finnhub_requests: Optional[int] = 165,
     price_fetcher: Any = None,
     tiingo_client: Any = None,
     massive_client: Any = None,
@@ -8586,7 +8592,7 @@ def run_daily_alpha_forecast_and_portfolio(
     max_tiingo_requests: Optional[int] = 40,
     max_massive_requests: Optional[int] = 10,
     finnhub_mode: str = "auto",
-    max_finnhub_requests: Optional[int] = 180,
+    max_finnhub_requests: Optional[int] = 165,
     price_check: bool = True,
     max_names: Optional[int] = None,
     no_trade_band: float = 0.0,
@@ -9183,6 +9189,7 @@ def run_private_account(
     max_stocks: Optional[int] = None,
     stock_share: float = 0.0,
     cash_buffer: float = 0.01,
+    hurdle: float = ACCOUNT_HURDLE,
     fund_menu: str = "all",
     free_etfs: Sequence[str] = (),
     multicurrency: bool = False,
@@ -9213,6 +9220,10 @@ def run_private_account(
     ``multicurrency=True`` is for an account that keeps dollars: a sale of a US share pays for the next one, and the
     ``CASH.USD`` row of the holdings file is used before euros are changed.
 
+    ``hurdle`` is how many times an order has to earn its costs before it is placed. At 1 an account that is looked at
+    every day trades at the first small gain and again when the forecasts have moved on, and the fees eat what the
+    forecasts add; see ``docs/private_account.md`` for the measurement behind the default.
+
     The account is what ``holdings_path`` says. Without a file it is a new one that starts with ``capital`` in cash.
 
     ``simulate=True`` also runs the same rules over the past; the result is kept in ``account_simulation.json`` and
@@ -9236,7 +9247,7 @@ def run_private_account(
     mix = {m: mix[m] if len(markets) > 1 else 1.0 for m in markets}
     rules = {
         "risk_aversion": float(risk_aversion), "max_stock_weight": float(max_stock_weight), "max_stocks": max_stocks,
-        "min_stock_share": float(stock_share), "cash_buffer": float(cash_buffer),
+        "min_stock_share": float(stock_share), "cash_buffer": float(cash_buffer), "hurdle": float(hurdle),
     }
     settings = {
         "fees": fees.key, "holding_days": float(holding_days), "us_share": float(us_share), "markets": list(markets), "fund_menu": fund_menu,
@@ -9421,7 +9432,7 @@ def simulate_private_account(
     capital: float,
     settings: Mapping[str, Any],
     first: Any = None,
-    step: int = 21,
+    step: int = 5,
     verbose: bool = True,
 ) -> Dict[str, Any]:
     """
@@ -9432,7 +9443,7 @@ def simulate_private_account(
     """
     calendar = data.calendar()
     begin = pd.Timestamp(first) if first is not None else calendar[min(504, len(calendar) // 2)]
-    rules = {k: settings[k] for k in ("risk_aversion", "max_stock_weight", "max_stocks", "min_stock_share", "cash_buffer")}
+    rules = {k: settings[k] for k in ("risk_aversion", "max_stock_weight", "max_stocks", "min_stock_share", "cash_buffer", "hurdle")}
     if verbose:
         print(f"[account] simulating the account since {begin.date()} ...", flush=True)
     account = simulate_account(
@@ -9579,8 +9590,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_data.add_argument(
         "--max-finnhub-requests",
         type=int,
-        default=180,
-        help="Cap on live Finnhub API requests per run (free plan: 60 calls/minute; local PIT archive & cache are free).",
+        default=165,
+        help="Cap on live Finnhub API requests per run (free plan: 60 calls/minute, three calls a stock). The stocks that have waited longest are asked first; the others keep what the local archive holds.",
     )
     g_data.add_argument(
         "--no-price-check",
@@ -9702,6 +9713,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_acc.add_argument("--max-stocks", type=int, default=None, help="Largest number of single shares.")
     g_acc.add_argument("--stock-share", type=float, default=0.0, help="Put at least this part of the account into single shares, whatever the fees (default 0: only shares that pay for themselves).")
     g_acc.add_argument("--cash-buffer", type=float, default=0.01, help="Part of the account kept in cash (default 0.01).")
+    g_acc.add_argument("--hurdle", type=float, default=ACCOUNT_HURDLE, help=f"How many times an order has to earn its costs over the holding period before it is placed (default {ACCOUNT_HURDLE:g}; 1 trades more often and leaves less after fees, higher waits for clearer forecasts).")
     g_acc.add_argument("--fund-menu", choices=("all", "core"), default="all", help="'all': also Nasdaq-100, sector and country funds; 'core': one fund for each market.")
     g_acc.add_argument("--free-etfs", default=None, help="Comma-separated ETF tickers whose purchase is free this month (Fineco's list changes every month).")
     g_acc.add_argument("--multicurrency", action="store_true", help="The account keeps dollars (Fineco's Multicurrency service): the currency spread is paid only on the net amount changed. Put the dollars in a CASH.USD row of --holdings.")
@@ -9732,6 +9744,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
             max_stocks=args.max_stocks,
             stock_share=args.stock_share,
             cash_buffer=args.cash_buffer,
+            hurdle=args.hurdle,
             fund_menu=args.fund_menu,
             free_etfs=[t.upper() for t in _csv(args.free_etfs)],
             multicurrency=args.multicurrency,

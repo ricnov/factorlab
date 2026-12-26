@@ -309,6 +309,11 @@ def account_html(
             caption=(
                 f"Forecast: expected return above its market over {s['holding_days']:.0f} trading days. Needs: what the share must beat its "
                 "market by to pay for its orders and dividend tax. Net: the difference."
+                + (
+                    f" An order is placed only when it earns its own costs {s['hurdle']:g} times: forecasts change, and an account that trades at "
+                    "the first small gain pays the next fee before it has earned the last."
+                    if s.get("hurdle", 1.0) > 1.0 else ""
+                )
             ),
         )
     split = inputs.risk.split(pos["value"] / s["capital"]) if len(pos) else {}

@@ -40,8 +40,8 @@ def enumerate_best(prob, budget):
 
 
 @pytest.mark.parametrize("seed", range(6))
-@pytest.mark.parametrize("multi", [False, True])
-def test_matches_full_enumeration(monkeypatch, seed, multi):
+@pytest.mark.parametrize("multi, hurdle", [(False, 1.0), (True, 1.0), (False, 2.0), (True, 2.0)])
+def test_matches_full_enumeration(monkeypatch, seed, multi, hurdle):
     table, risk = small_world(2, 2, seed, skill=0.06, price_range=(500.0, 1500.0))
     budget = 6000.0
     held = {table.index[0]: 2, "SPX.MI": 1} if seed % 2 else {}
@@ -51,7 +51,7 @@ def test_matches_full_enumeration(monkeypatch, seed, multi):
         fees = fees.with_multicurrency()
     pockets = {"USD": 0.4 * cash} if multi and seed % 3 == 0 else None
     _, prob, n = solve_with_problem(
-        monkeypatch, table, risk, fees, cash, held, spot=SPOT, max_stock_weight=0.4, pockets=pockets
+        monkeypatch, table, risk, fees, cash, held, spot=SPOT, max_stock_weight=0.4, pockets=pockets, hurdle=hurdle
     )
     best = enumerate_best(prob, budget)
     # A local search: with shares this dear for the account it may miss by up to a basis point (60 cents here)
@@ -90,6 +90,31 @@ def test_high_fees_keep_small_accounts_out_of_single_shares():
     cheap = optimize_account(table, risk, fineco_fees("band4"), 100000.0, {}, spot=SPOT)
     dear = optimize_account(table, risk, fineco_fees("standard"), 3000.0, {}, spot=SPOT)
     assert cheap.summary["n_stocks"] > dear.summary["n_stocks"]
+
+
+def test_the_hurdle_is_how_often_an_order_has_to_earn_its_costs():
+    table, risk = small_world(3, 2, 8, skill=0.0)
+    fees = fineco_fees("under30")
+    base = optimize_account(table, risk, fees, 20000.0, {}, spot=SPOT)
+    held, cash = base.shares.to_dict(), base.cash
+    share = table.index[~table["is_fund"].astype(bool)][0]
+    others = [t for t in table.index if t != share]
+    table.loc[others, "can_buy"] = False
+    trade = {}
+    for gain in np.arange(0.002, 0.08, 0.002):
+        table.loc[share, "alpha"] = gain
+        for hurdle in (1.0, 2.0, 4.0):
+            plan = optimize_account(table, risk, fees, cash + 2000.0, held, spot=SPOT, hurdle=hurdle, cash_buffer=0.09)
+            if share in plan.orders.index and hurdle not in trade:
+                trade[hurdle] = gain
+                assert plan.summary["hurdle"] == hurdle
+    # the forecast that is enough rises with the hurdle, and the costs in the plan are always the true ones
+    assert trade[1.0] < trade[2.0] < trade[4.0]
+    one, two = (optimize_account(table, risk, fees, 20000.0, {}, spot=SPOT, hurdle=h) for h in (1.0, 2.0))
+    for plan in (one, two):
+        assert plan.summary["costs"] == pytest.approx(plan.orders["total"].sum())
+        assert plan.summary["utility"]["costs_now"] == pytest.approx(-plan.orders["total"].sum() / plan.summary["capital"])
+    assert two.summary["costs"] <= one.summary["costs"] + 1e-9
 
 
 def test_does_nothing_when_nothing_helps():

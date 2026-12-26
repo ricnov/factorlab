@@ -767,7 +767,7 @@ def _plan(
     }
     summary = {
         "account_value": total, "capital": prob.C, "cash_before": prob.cash0, "cash_after": cash_after,
-        "holding_days": years * ANN_DAYS, "n_orders": int(len(orders)),
+        "holding_days": years * ANN_DAYS, "hurdle": prob.hurdle, "n_orders": int(len(orders)),
         "n_stocks": int(((n > 0) & ~prob.is_fund).sum()), "n_funds": int(((n > 0) & prob.is_fund).sum()),
         "stock_share": float((n * p)[~prob.is_fund].sum() / prob.C), "fund_share": float((n * p)[prob.is_fund].sum() / prob.C),
         "te_before": risk.tracking_error(w0), "te_after": te,

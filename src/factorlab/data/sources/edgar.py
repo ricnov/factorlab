@@ -36,8 +36,12 @@ hard way:
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
+import inspect
 import io
 import os
+import pickle
+import time
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -1006,6 +1010,79 @@ class EdgarClient:
         return codes
 
     # ------------------------------------------------------ fundamentals
+    def _facts_url(self, cik: Any) -> str:
+        return f"{_DATA_URL}/api/xbrl/companyfacts/CIK{normalize_cik(cik)}.json"
+
+    def _facts_max_age(self, cik: Any) -> Optional[float]:
+        """
+        How old the stored facts of a company may be: ``None`` (any age) when it has filed nothing since.
+
+        The facts are several megabytes a company and change with its next report, four to eight times a year. The
+        filing list is a small file that a daily run reads anyway. A copy made three days or more after the last
+        filing with financial data holds everything there is.
+        """
+        path = self.http.cache_path(self._facts_url(cik))
+        if path is None or not path.is_file():
+            return self.max_age
+        stored = path.stat().st_mtime
+        if time.time() - stored <= self.max_age:
+            return self.max_age
+        try:
+            recent = (self.submissions(cik).get("filings") or {}).get("recent") or {}
+        except DataSourceError:
+            return self.max_age
+        filed, xbrl = recent.get("filingDate") or [], recent.get("isXBRL") or []
+        dates = [day for i, day in enumerate(filed) if day and (len(xbrl) != len(filed) or xbrl[i])]
+        if not dates:
+            return self.max_age
+        return None if pd.Timestamp(max(dates)).timestamp() + 3 * 86400.0 <= stored else self.max_age
+
+    def from_facts(
+        self,
+        cik: Any,
+        function: Callable[[pd.DataFrame], pd.DataFrame],
+        tags: Optional[Iterable[str]] = None,
+        key: Any = (),
+    ) -> pd.DataFrame:
+        """
+        ``function(self.company_facts(cik, tags))``, kept on disk until the company files again.
+
+        Reading the facts of 600 companies takes ten minutes, and on most days none of them has changed. ``key`` holds
+        the settings ``function`` depends on (its name is added). A stored result is used only when the facts file,
+        the settings and the source code of this module and of ``function`` are the same; without a cache every call
+        computes.
+        """
+        number = normalize_cik(cik)
+        wanted = None if tags is None else sorted(set(tags))
+        path = self.http.cache_path(self._facts_url(number))
+        if path is None:
+            return function(self.company_facts(number, tags=wanted))
+        max_age = self._facts_max_age(number)
+        if not self.http._is_fresh(path, max_age):
+            self.http.get(self._facts_url(number), max_age=max_age)
+        name = getattr(function, "__name__", "result")
+        settings = hashlib.sha1(repr((name, key, wanted)).encode("utf-8")).hexdigest()[:12]
+        stat = path.stat()
+        stamp = (stat.st_mtime_ns, stat.st_size, _source_digest(function), pd.__version__)
+        store = path.parent.parent / "edgar_derived" / f"CIK{number}_{name}_{settings}.pkl"
+        try:
+            with open(store, "rb") as handle:
+                saved = pickle.load(handle)
+            if saved["stamp"] == stamp:
+                return saved["result"]
+        except Exception:  # none yet, half written, or of another version: work it out
+            pass
+        result = function(self.company_facts(number, tags=wanted))
+        try:
+            store.parent.mkdir(parents=True, exist_ok=True)
+            temporary = store.with_name(f".{store.name}.{os.getpid()}.tmp")
+            with open(temporary, "wb") as handle:
+                pickle.dump({"stamp": stamp, "result": result}, handle, protocol=pickle.HIGHEST_PROTOCOL)
+            os.replace(temporary, store)
+        except OSError:
+            pass                                                   # a full disk costs time, not the result
+        return result
+
     def company_facts(self, cik: Any, tags: Optional[Iterable[str]] = None) -> pd.DataFrame:
         """
         Every XBRL fact a company reported, one row per (fact, filing).
@@ -1026,9 +1103,7 @@ class EdgarClient:
             the *filing*, not the fact: a 2020 10-K reports 2019 figures with
             ``fy=2020``. Use ``start``/``end`` to identify the period.
         """
-        payload = self.http.get_json(
-            f"{_DATA_URL}/api/xbrl/companyfacts/CIK{normalize_cik(cik)}.json", max_age=self.max_age
-        )
+        payload = self.http.get_json(self._facts_url(cik), max_age=self._facts_max_age(cik))
         return _flatten_facts(payload, set(tags) if tags is not None else None)
 
     def fundamentals(
@@ -1087,14 +1162,20 @@ class EdgarClient:
             if not isinstance(cik, str):
                 unresolved.append(str(label))
                 continue
+
+            def fundamental_events(facts: pd.DataFrame) -> pd.DataFrame:
+                return point_in_time_fundamentals(
+                    facts, fields=names, concepts=concepts, forms=forms, availability_lag=availability_lag
+                )
+
             try:
-                facts = self.company_facts(cik, tags=tags)
+                events = self.from_facts(
+                    cik, fundamental_events, tags=tags,
+                    key=(tuple(chosen), None if forms is None else tuple(forms), int(availability_lag)),
+                )
             except DataNotFoundError:
                 no_xbrl.append(str(label))
                 continue
-            events = point_in_time_fundamentals(
-                facts, fields=names, concepts=concepts, forms=forms, availability_lag=availability_lag
-            )
             if events.empty:
                 no_xbrl.append(str(label))
                 continue
@@ -1215,6 +1296,22 @@ class EdgarClient:
 # ---------------------------------------------------------------------------
 # Parsers
 # ---------------------------------------------------------------------------
+
+
+_SOURCE_DIGESTS: Dict[str, str] = {}
+
+
+def _source_digest(function: Callable[..., Any]) -> str:
+    """A mark of the code a stored result came from: this module and the one ``function`` is written in."""
+    parts = []
+    for file in (__file__, inspect.getsourcefile(inspect.unwrap(function)) or ""):
+        if file not in _SOURCE_DIGESTS:
+            try:
+                _SOURCE_DIGESTS[file] = hashlib.sha1(Path(file).read_bytes()).hexdigest()
+            except OSError:
+                _SOURCE_DIGESTS[file] = ""
+        parts.append(_SOURCE_DIGESTS[file])
+    return "-".join(parts)
 
 
 def _flatten_facts(payload: Mapping[str, Any], wanted: Optional[set] = None) -> pd.DataFrame:

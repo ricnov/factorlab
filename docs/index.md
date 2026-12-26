@@ -8,6 +8,7 @@
 example.ipynb
 free_data_layer.md
 daily_signal_report.md
+private_account.md
 anytime_valid_evidence.md
 equity_factor_zoo.md
 selection_shrinkage_adaptive_risk.md

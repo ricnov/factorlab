@@ -1,0 +1,8 @@
+# Holdings of a private account for --account fineco. Replace the lines below with your own.
+# ticker as on Yahoo Finance; avg_cost is the average purchase price in euro and may be left out
+# CASH is the money not invested; CASH.USD only for an account that keeps dollars (--multicurrency)
+ticker,shares,avg_cost
+VUAA.MI,40,100.50
+ENEL.MI,250,7.12
+AAPL,10,182.40
+CASH,1500.00
