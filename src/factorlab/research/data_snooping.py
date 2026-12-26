@@ -55,7 +55,7 @@ MIT-licensed `ml4t-diagnostic` package; no code was copied.
 """
 
 import warnings
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import numpy as np
 import pandas as pd
@@ -338,7 +338,7 @@ def simultaneous_bounds(
     scaled = sums / np.sqrt((sums ** 2).sum(axis=0))
     rng = np.random.default_rng(int(random_state))
     half = (int(n_boot) + 1) // 2
-    draws: list = []
+    draws: List[np.ndarray] = []
     chunk = max(1, min(256, int(2e7 // max(scaled.size, 1)) or 1))
     done = 0
     while done < half:

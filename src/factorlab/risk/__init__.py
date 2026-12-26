@@ -31,6 +31,7 @@ from factorlab.risk.minimum_variance import (
     variance_difference_test,
 )
 from factorlab.risk.mosaic import MOSAIC_STATISTICS, mosaic_permutation_test, mosaic_residuals
+from factorlab.risk.residual_factors import ResidualFactorOverlay
 from factorlab.risk.simulation import simulate_factor_panel
 from factorlab.risk.structure import STYLE_PRIORITY, FactorStructure, size_factor_structure, style_stability
 from factorlab.risk.volatility import (
@@ -79,6 +80,7 @@ __all__ = [
     "IteratedEWMA",
     "CombinedIEWMA",
     "FactorCovarianceOverlay",
+    "ResidualFactorOverlay",
     "log_likelihood_regret",
     "PAPER_HALF_LIVES",
     "unspanned_signal",
