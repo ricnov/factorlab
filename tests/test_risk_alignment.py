@@ -222,6 +222,65 @@ def test_it_takes_the_place_of_the_model_in_the_optimizer(s):
     assert capped.diagnostics_["factor_exposures"][ALIGNMENT_FACTOR] < 1e-6
 
 
+def test_the_extra_variance_does_not_make_the_forecasts_larger(s):
+    """``ic * volatility * score`` keeps the volatilities of the wrapped model, so the correction can only lower the risk taken."""
+    date = s.ret.index[450]
+    window, score = s.ret.loc[:date].iloc[-5:], s.missing.loc[date]
+    models = {
+        "base": s.part,
+        "alpha": AlphaAlignedRiskModel(s.part, s.missing, mode="alpha"),
+        "orthogonal": AlphaAlignedRiskModel(s.part, s.missing),
+    }
+    assert models["orthogonal"].extra_variance_.loc[date] > 1.0
+    vol = models["orthogonal"].score_volatility(date, on_missing="drop")
+    B, F, d = s.part.factor_structure(date, None, on_missing="drop")
+    np.testing.assert_allclose(vol["total"] ** 2, np.diag(s.part.covariance(date, None, on_missing="drop")), rtol=1e-10)
+    np.testing.assert_allclose(vol["specific"] ** 2, d, rtol=1e-10)
+    prev = pd.Series(1.0 / len(B), B.index)
+    alphas, active, turnover = {}, {}, {}
+    for name, model in models.items():
+        costly = ConstrainedMeanVarianceOptimizer(
+            risk_model=model, ic=0.03, benchmark="equal", fully_invested=True, risk_aversion=5.0, max_weight=0.1, buy_cost=0.01, sell_cost=0.01,
+            holding_period=21, alpha_uncertainty=0.2,
+        )
+        w = costly.fit(window).transform(score, prev)
+        alphas[name], turnover[name] = costly._solution["alpha"], costly.diagnostics_["turnover"]
+        free = ConstrainedMeanVarianceOptimizer(
+            risk_model=model, ic=0.03, benchmark="equal", fully_invested=True, risk_aversion=5.0, min_weight=-50.0, max_weight=50.0
+        )
+        active[name] = free.fit(window).transform(score) - 1.0 / len(w)
+    np.testing.assert_allclose(alphas["alpha"], alphas["base"], rtol=1e-12)
+    np.testing.assert_allclose(alphas["orthogonal"], alphas["base"], rtol=1e-12)
+    assert turnover["orthogonal"] <= turnover["base"] + 1e-6 and turnover["alpha"] <= turnover["base"] + 1e-6
+    # without limits the two modes choose nearly the same portfolio, smaller than the model's own
+    size = {k: float(v.abs().sum()) for k, v in active.items()}
+    assert size["orthogonal"] == pytest.approx(size["alpha"], rel=0.1) and size["orthogonal"] < 0.7 * size["base"]
+    assert np.corrcoef(active["orthogonal"], active["alpha"])[0, 1] > 0.98
+
+
+@pytest.mark.parametrize("inner", ["alpha", "orthogonal"])
+@pytest.mark.parametrize("outer", ["alpha", "orthogonal"])
+def test_a_wrapper_around_a_wrapper(s, inner, outer):
+    date = s.ret.index[450]
+    one = AlphaAlignedRiskModel(s.part, s.missing, mode=inner)
+    two = AlphaAlignedRiskModel(one, s.noise, mode=outer)
+    before, after = one.covariance(date), two.covariance(date)
+    assert np.linalg.eigvalsh((after - before).to_numpy()).min() > -1e-10 * np.trace(before)
+    B = two.factor_structure(date)[0]
+    assert B.columns.is_unique and [c for c in B.columns if str(c).startswith(ALIGNMENT_FACTOR)] == [
+        ALIGNMENT_FACTOR, f"{ALIGNMENT_FACTOR}_2"][: (inner == "alpha") + (outer == "alpha")]
+    pd.testing.assert_frame_equal(two.score_volatility(date), one.score_volatility(date))
+
+
+def test_the_last_portfolio_is_formed_on_the_end_date(s):
+    d = s.ret.index
+    returns = alignment_test(s.part, s.missing, start=d[200], end=d[300], n_placebo=1).attrs["returns"]
+    held = returns["signal"].dropna().index
+    assert (held[0], held[-1]) == (d[201], d[301])                         # returns are dated on the day they are earned
+    last = alignment_test(s.part, s.missing, start=d[-80], end=d[-1], n_placebo=1).attrs["returns"]["signal"].dropna()
+    assert last.index[-1] == d[-1]
+
+
 def test_wrong_arguments_are_refused(s):
     with pytest.raises(TypeError, match="fitted FactorRiskModel"):
         alignment_test(object(), s.missing)
@@ -235,6 +294,10 @@ def test_wrong_arguments_are_refused(s):
         alignment_test(s.part, s.missing, start=s.ret.index[-30])
     with pytest.raises(ValueError, match="duplicated"):
         alignment_test(s.part, pd.concat([s.missing, s.missing]))
+    with pytest.raises(ValueError, match="asset labels"):                  # it would correct nothing
+        AlphaAlignedRiskModel(s.part, s.missing.rename(columns=lambda c: f"{c} US"))
+    with pytest.warns(RuntimeWarning, match="changes nothing"):
+        AlphaAlignedRiskModel(s.part, s.missing.iloc[-50:])
     long = s.missing.stack()
     long.index = long.index.set_names(["date", "asset"])
     pd.testing.assert_series_equal(

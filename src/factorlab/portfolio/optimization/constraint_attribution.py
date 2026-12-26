@@ -47,6 +47,7 @@ import pandas as pd
 __all__ = ["ConstraintAttribution", "attribute_constraints"]
 
 _KINK = 1e-5           # trades and weights smaller than this may be none: their pull is read from the first-order condition
+_NO_RISK = 1e-6        # volatility per year, against the reference, below which a portfolio counts as the reference itself
 _NEGLIGIBLE = 1e-9     # utility or return per year below which a multiplier counts as zero
 
 
@@ -67,9 +68,12 @@ class ConstraintAttribution:
         adds up to 1) and ``size`` (half the sum of absolute weights), with a last row ``"total"``.
     shadow_prices : pd.Series
         Expected utility per year gained per unit of each binding portfolio-level limit: per 1.00 of tracking error,
-        turnover, group weight or exposure. Divide by 100 for one percentage point.
+        turnover, group weight or exposure, and per name by which ``min_effective_holdings`` is lowered. Divide by 100 for one
+        percentage point of weight, turnover or volatility. For a target (a bound with equal sides) it is the size of the gain
+        from moving the target in the better direction.
     transfer_coefficient : float
-        Correlation between the portfolio and the forecasts' own portfolio under the risk model.
+        Correlation between the portfolio and the forecasts' own portfolio under the risk model; missing, like ``risk_share``,
+        when the portfolio is its reference.
     risk_aversion : float
         Effective risk aversion ``lambda_e``: the optimizer's own plus what binding limits on risk add.
     implied_alpha : pd.Series
@@ -119,10 +123,6 @@ def _inverse(solution: Dict[str, Any]) -> Any:
     return apply
 
 
-def _largest(duals: Any) -> float:
-    return max((float(np.max(np.abs(y))) for y in duals if np.size(y)), default=0.0)
-
-
 def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
     """
     :class:`ConstraintAttribution` of the record that ``ConstrainedMeanVarianceOptimizer`` keeps of its last solve.
@@ -140,10 +140,10 @@ def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
     # risk: weight of Q w (total risk) and of Q (w - benchmark) (active risk), with what binding limits on risk add
     total = 0.0 if solution["active_risk"] else 2.0 * solution["risk_aversion"]
     relative = 2.0 * solution["risk_aversion"] if solution["active_risk"] else 0.0
-    for name, duals, slope in solution["limits"]:
-        if _largest(duals) * scale * ann <= _NEGLIGIBLE:
+    for name, gradient, price in solution["limits"]:             # price: of one unit of the limit; gradient: its pull on the weights
+        y = price * scale
+        if y * ann <= _NEGLIGIBLE:
             continue
-        y = float(sum(np.sum(np.abs(dual)) for dual in duals)) * scale
         if name in {"tracking_error", "max_volatility"}:
             held = active if name == "tracking_error" else x
             sigma = float(np.sqrt(max(held @ cov @ held, 0.0)))
@@ -156,11 +156,13 @@ def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
         if name == "max_turnover":
             turnover_dual = 0.5 * y
         else:
-            pull[name] = -scale * np.broadcast_to(np.asarray(slope(x, duals), dtype=float), (n,))
+            pull[name] = -scale * np.broadcast_to(np.asarray(gradient, dtype=float), (n,))
     risk_slope = total * (cov @ x) + relative * (cov @ active)
 
     # bounds of single weights; both bounds hold a name at zero when a limit on names leaves it out
     lower, upper = (np.zeros(n) if y is None else np.asarray(y, dtype=float) * scale for y in solution["bound_duals"])
+    both = np.minimum(lower, upper)                              # where the two bounds are one, only the difference is known
+    lower, upper = lower - both, upper - both
     names = solution["names"]
     if names is None:
         pull["min_weight"], pull["max_weight"] = lower, -upper
@@ -183,8 +185,13 @@ def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
         share = se ** 2 / max(float(se @ se), 1e-300) if net_zero else np.zeros(n)
         u = se * (held - share @ held)
         size = float(np.linalg.norm(u))
-        g = se * u / size if size > 0.0 else np.zeros(n)
+        at_kink = size <= _KINK * float(np.max(se, initial=0.0))
+        g = np.zeros(n) if at_kink else se * u / size
         pull["alpha_uncertainty"] = -kappa * (g - share * g.sum())
+        if at_kink:                                              # it holds the portfolio at the benchmark: what the rest leaves
+            left = risk_slope - sum(pull.values()) + (budget if solution["equality"] else 0.0)
+            reach = float(np.linalg.norm(np.divide(left, se, out=np.zeros(n), where=se > 0.0)))
+            pull["alpha_uncertainty"] = left * min(1.0, kappa / reach) if reach > 0.0 else left
 
     # Costs, the turnover limit and the gross limit have a kink where nothing is traded or held. Elsewhere their pull is
     # known; at the kink it is what the first-order condition leaves, within the range they allow.
@@ -220,6 +227,8 @@ def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
         start = start + (solution["budget"] - start.sum()) * ones
     away = x - start
     var, best = float(away @ cov @ away), float(wanted @ cov @ wanted)
+    if var * ann < _NO_RISK ** 2:                                # the portfolio is its reference: there is nothing to share out
+        var = 0.0
     table = pd.DataFrame(
         {
             "expected_return": raw.T @ mu * ann,

@@ -21,6 +21,12 @@ from factorlab.portfolio.optimization.constrained_mvo import ConstrainedMeanVari
 __all__ = ["GarleanuPedersenOptimizer"]
 
 
+_NO_NAMES = (
+    "GarleanuPedersenOptimizer does not take {}: it trades part of the way to its aim, and a mixture of two "
+    "portfolios holds the names of both. Use ConstrainedMeanVarianceOptimizer with trading costs."
+)
+
+
 class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
     """
     Gârleanu & Pedersen (2013, *Journal of Finance*) Multi-Period Dynamic Optimal Trading Policy
@@ -76,10 +82,7 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
 
         for name in ("max_names", "min_position"):
             if kwargs.get(name) is not None:
-                raise ValueError(
-                    f"GarleanuPedersenOptimizer does not take {name}: it trades part of the way to its aim, and a mixture of two "
-                    "portfolios holds the names of both. Use ConstrainedMeanVarianceOptimizer with trading costs."
-                )
+                raise ValueError(_NO_NAMES.format(name))
         # Aim portfolio friction enters dynamically via Riccati trade rate `a` (plus any asymmetric FTT buy/sell costs)
         kwargs.setdefault("turnover_penalty", 0.0)
         super().__init__(
@@ -352,6 +355,10 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         )
         return pd.Series(m_mult * s_vec, index=asset_names, dtype=float)
 
+    def names_frontier(self, *args: Any, **kwargs: Any) -> pd.DataFrame:
+        """Not available: see the refusal of ``max_names``."""
+        raise ValueError(_NO_NAMES.format("max_names, so it has no names_frontier"))
+
     def _portfolio_constraint_violations(
         self,
         estimators: Dict[str, Any],
@@ -367,6 +374,7 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             self.tracking_error is not None
             or self.max_volatility is not None
             or self.max_active_weight is not None
+            or self.min_effective_holdings is not None
             or bool(self.group_bounds)
             or bool(self.factor_bounds)
         )
@@ -406,6 +414,12 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             lim = float(self.max_active_weight) + float(aim_rel.get("max_active_weight", 0.0))
             if maw > lim + 1e-6:
                 viol["max_active_weight"] = maw - float(self.max_active_weight)
+
+        if self.min_effective_holdings is not None and weights.any():
+            held = float(np.abs(weights).sum() ** 2 / (weights @ weights))
+            short = float(self.min_effective_holdings) - held
+            if short > float(aim_rel.get("min_effective_holdings", 0.0)) + 1e-4:
+                viol["min_effective_holdings"] = short
 
         if self.factor_bounds:
             if self.factor_exposures is not None:
@@ -673,12 +687,7 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                     simplefilter("ignore", RuntimeWarning)
                     se_vec = self._alpha_se_vector(assets, as_of)
             else:
-                base_sd = (
-                    estimators["factor_form"][1]
-                    if estimators.get("factor_form") is not None
-                    else np.sqrt(np.maximum(np.diag(cov), 0.0))
-                )
-                se_vec = abs(float(self.ic)) * base_sd
+                se_vec = abs(float(self.ic)) * self._score_volatility(estimators, specific=True)
             if se_vec is not None:
                 se2 = se_vec * se_vec
                 se2_sum = float(np.sum(se2))
@@ -706,6 +715,8 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             "group_weights": grp_diag,
             "benchmark_coverage": None if self.benchmark is None else coverage,
             "relaxed": relaxed,
+            "n_names": int((np.abs(weights) > 1e-7).sum()),
+            "effective_holdings": float(np.abs(weights).sum() ** 2 / max(float(weights @ weights), 1e-300)) if weights.any() else 0.0,
             "trade_rate": float(self.trade_rate_),
             "effective_trade_rate": float(a_eff),
         }

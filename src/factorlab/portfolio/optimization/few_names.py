@@ -32,7 +32,7 @@ References
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
@@ -42,9 +42,14 @@ try:
 except ImportError:  # pragma: no cover - cvxpy is a declared dependency
     cp = None
 
-__all__ = ["FewNamesProblem", "FewNamesSolution", "split_diagonal", "solve_few_names"]
+__all__ = ["FewNamesProblem", "FewNamesSolution", "TooFewNamesError", "split_diagonal", "solve_few_names"]
 
 _CANDIDATES_IN, _CANDIDATES_OUT = 6, 4      # names tried for entry and for exit in one round of the search
+_NO_VIOLATION = 1e-6                        # sum of the relative violations of the limits that counts as none
+
+
+class TooFewNamesError(ValueError):
+    """The budget or the limits do not fit into the number of names or the smallest position asked for."""
 
 
 def split_diagonal(cov: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
@@ -68,7 +73,8 @@ class FewNamesProblem:
     ``hard`` are the constraints that are never given up, without the bounds of single weights. ``soft(slack)`` builds the
     portfolio-level limits, one list of constraints per limit, for a vector of slacks measured against ``soft_scales``.
     ``risk_limits`` repeats the limits on a volatility as ``(position in soft, center, limit)``: the relaxation states them
-    with the tighter form of the square. ``run`` solves a cvxpy problem and says whether ``w`` has a value.
+    with the tighter form of the square. ``total`` is the smallest and the largest sum of the weights that ``hard`` allows.
+    ``run`` solves a cvxpy problem and says whether ``w`` has a value.
     """
 
     w: Any
@@ -84,18 +90,25 @@ class FewNamesProblem:
     soft: Callable[[Any], List[List[Any]]]
     soft_scales: np.ndarray
     risk_limits: Sequence[Tuple[int, np.ndarray, float]]
+    total: Tuple[float, float]
     run: Callable[[Any], bool]
 
 
 @dataclass
 class FewNamesSolution:
-    """Weights, names held, objective and its bound in the units of the problem, violations, and the constraints with their duals."""
+    """
+    Weights, names held, objective and its bound in the units of the problem, violations, and the constraints with their duals.
+
+    ``ruled_out`` says that no set of names can meet every limit. When it is ``False`` and there are violations, the search
+    did not find such a set, which does not prove that there is none.
+    """
 
     weights: np.ndarray
     names: np.ndarray
     value: float
     bound: float
     violation: np.ndarray
+    ruled_out: bool
     n_solves: int
     lower: Any
     upper: Any
@@ -110,7 +123,7 @@ class _Search:
     def __init__(self, p: FewNamesProblem, k: int, floor: np.ndarray, budget: int, tolerance: float):
         self.p, self.k, self.floor, self.budget, self.tolerance = p, k, floor, budget, tolerance
         self.n, self.n_soft, self.solves = len(p.lower), len(p.soft_scales), 0
-        self.forced = p.lower > 0.0
+        self.forced = (p.lower > 0.0) | (p.upper < 0.0)
         self.usable = (p.upper > 0.0) | (p.lower < 0.0)
         self.lo, self.hi = cp.Parameter(self.n), cp.Parameter(self.n)
         self.allowed = cp.Parameter(max(self.n_soft, 1), nonneg=True, value=np.zeros(max(self.n_soft, 1)))
@@ -137,6 +150,33 @@ class _Search:
         names = np.zeros(self.n, dtype=bool)
         names[order[:size]] = True
         return names & self.usable
+
+    def fit(self, names: np.ndarray, share: np.ndarray, limit: int) -> np.ndarray:
+        """
+        ``names`` changed until their largest weights can add up to what the budget needs.
+
+        Names with room come in for names with little, those that lose the least of ``share`` first. When no single exchange
+        closes the gap, the one that closes most of it is made, so the search ends at the names with the largest caps.
+        """
+        names, cap = names.copy(), np.maximum(self.p.upper, 0.0)
+        while True:
+            short = self.p.total[0] - float(cap[names].sum())
+            free = np.flatnonzero(~names & self.usable)
+            if short <= 1e-12 or not len(free):
+                return names
+            if names.sum() < limit:
+                enough = free[cap[free] >= short]
+                names[enough[np.argmax(share[enough])] if len(enough) else free[np.argmax(cap[free])]] = True
+                continue
+            held = np.flatnonzero(names & ~self.forced)
+            if not len(held):
+                return names
+            room = cap[free][None, :] - cap[held][:, None]
+            if float(room.max()) <= 1e-12:
+                return names
+            worth = np.where(room >= short, share[free][None, :] - share[held][:, None], -np.inf)
+            i, j = np.unravel_index(int(np.argmax(worth if np.isfinite(worth).any() else room)), room.shape)
+            names[held[i]], names[free[j]] = False, True
 
     # --------------------------------------------------------------------------------- the relaxation
     def relaxation(self) -> Tuple[float, Optional[np.ndarray]]:
@@ -236,7 +276,8 @@ class _Search:
         return steps
 
     def descend(
-        self, problem: Any, names: np.ndarray, steps: Callable[[np.ndarray, np.ndarray], List[np.ndarray]], target: float, budget: int
+        self, problem: Any, names: np.ndarray, steps: Callable[[np.ndarray, np.ndarray], List[np.ndarray]], target: float, budget: int,
+        tolerance: float,
     ) -> Optional[Tuple[float, np.ndarray, np.ndarray]]:
         """First improvement among the steps, again and again; ``(value, weights, names)``."""
         first = self.on(names, problem)
@@ -244,7 +285,7 @@ class _Search:
             return None
         value, x = first
         tried, end = {names.tobytes()}, self.solves + budget
-        while self.solves < end and value - target > self.tolerance:
+        while self.solves < end and value - target > tolerance:
             for other in steps(names, x):
                 if self.solves >= end:
                     break
@@ -275,10 +316,15 @@ def solve_few_names(
     objective, at which it stops. When the limits of ``soft`` cannot all hold with that few names, ``relax`` decides
     between the smallest total violation that the search finds and ``None``; the bound is then ``-inf``. ``None`` is also the
     answer when weight bounds, budget and number of names contradict each other.
+
+    An asset whose upper bound is below ``min_position`` cannot be held, unless its own lower bound requires it: it then
+    keeps its own bounds.
     """
     n = len(p.lower)
     k = n if max_names is None else min(int(max_names), n)
-    if int((p.lower > 0.0).sum()) > k:
+    if min_position is not None:
+        p = replace(p, upper=np.where((p.lower <= 0.0) & (p.upper > 0.0) & (p.upper < min_position), 0.0, p.upper))
+    if int(((p.lower > 0.0) | (p.upper < 0.0)).sum()) > k:
         return None
     floor = p.lower if min_position is None else np.where(p.upper > 0.0, np.maximum(p.lower, np.minimum(min_position, p.upper)), p.lower)
     s = _Search(p, k, floor, int(search), float(tolerance))
@@ -286,38 +332,46 @@ def solve_few_names(
     if share is None or (not np.isfinite(bound) and not relax):
         return None
 
-    size = k if max_names is not None else max(1, int(np.ceil(float(share.sum()) - 1e-4)))
-    names = s.top(share, size)
+    # With a smallest position every name costs something, so the search starts from as many as the relaxation asks for.
+    size = k if min_position is None else min(k, max(1, int(np.ceil(float(share.sum()) - 1e-4))))
+    names = s.fit(s.top(share, size), share, k)
     if min_position is not None:                                 # fewer names when all at the smallest position do not fit
         probe = s.main if s.least is None else s.least
         while s.on(names, probe) is None:
             if names.sum() <= max(int(s.forced.sum()), 1):
                 return None
-            names = s.top(share, int(names.sum()) - 1)
+            names[min(np.flatnonzero(names & ~s.forced), key=lambda i: share[i])] = False
+            names = s.fit(names, share, int(names.sum()))
 
-    violation = np.zeros(s.n_soft)
-    found = s.descend(s.main, names, s.by_objective, bound, int(search)) if np.isfinite(bound) else None
+    violation, ruled_out = np.zeros(s.n_soft), not np.isfinite(bound)
+    found = None if ruled_out else s.descend(s.main, names, s.by_objective, bound, int(search), s.tolerance)
     if found is None:
         if s.least is None:
             return None
-        nearest = s.descend(s.least, names, s.by_share(share), 0.0, int(search))
+        nearest = s.descend(s.least, names, s.by_share(share), 0.0, int(search), _NO_VIOLATION)
         if nearest is None:
             return None
         amount, _, names = nearest
         s.on(names, s.least)
         slacks = np.maximum(np.asarray(s.slack.value, dtype=float), 0.0)
-        if amount > 1e-6:
+        if amount > _NO_VIOLATION:
             if not relax:
                 return None
             violation = np.where(slacks > 1e-7 * p.soft_scales, slacks, 0.0)
         s.allowed.value = violation * (1.0 + 1e-4) + 1e-7 * p.soft_scales
-        found = s.descend(s.main, names, s.by_objective, bound, 0 if amount > 1e-6 else int(search))
+        found = s.descend(s.main, names, s.by_objective, bound, 0 if amount > _NO_VIOLATION else int(search), s.tolerance)
         if found is None:
             return None
-        if amount > 1e-6:
+        if amount > _NO_VIOLATION:
             bound = -np.inf                                       # other names could trade a violation against the objective
     value, x, names = found
+    if min_position is not None and p.total[0] <= 0.0 <= p.total[1] and not s.forced.any():
+        nothing = np.zeros(n, dtype=bool)                         # holding cash can beat every smallest position
+        cash = s.on(nothing, s.main)
+        if cash is not None and cash[0] < value:
+            value, x, names = cash[0], cash[1], nothing
     last = s.on(names, s.main)                                    # leaves the dual values of the answer in the constraints
     if last is not None:
         value, x = last
-    return FewNamesSolution(np.where(names, x, 0.0), names, value, bound, violation, s.solves, s.box[0], s.box[1], s.limits)
+    x = np.where(names, np.clip(x, floor, p.upper), 0.0)          # the solver keeps to the bounds up to its tolerance
+    return FewNamesSolution(x, names, value, bound, violation, ruled_out, s.solves, s.box[0], s.box[1], s.limits)

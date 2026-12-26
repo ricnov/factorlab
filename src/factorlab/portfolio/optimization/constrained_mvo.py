@@ -37,7 +37,7 @@ except ImportError:  # pragma: no cover - cvxpy is a declared dependency
     _HAS_CVXPY = False
 
 from factorlab.portfolio.optimization.constraint_attribution import ConstraintAttribution, attribute_constraints
-from factorlab.portfolio.optimization.few_names import FewNamesProblem, solve_few_names, split_diagonal
+from factorlab.portfolio.optimization.few_names import FewNamesProblem, TooFewNamesError, solve_few_names, split_diagonal
 from factorlab.portfolio.optimization.mvo import MeanVarianceOptimizer
 
 __all__ = ["ConstrainedMeanVarianceOptimizer"]
@@ -136,13 +136,16 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         what any other choice of names could reach, followed by a local search (:mod:`~.few_names`).
         ``diagnostics_["names_gap"]`` is the distance from that bound.
     min_position : float, optional
-        Smallest weight of a position: a weight is zero or at least this much. Long-only portfolios.
+        Smallest weight of a position: a weight is zero or at least this much. Long-only portfolios. An asset whose cap
+        in ``asset_bounds`` is lower is not held; one that ``asset_bounds`` forces into the portfolio keeps its own bounds.
     names_search : int
-        Largest number of solves of the local search over names. 0 keeps the names of the relaxation.
+        Largest number of solves of the local search over names. 0 keeps the names of the relaxation, which may then break
+        a limit that other names would meet.
     min_effective_holdings : float, optional
         Smallest effective number of holdings, ``(sum w)^2 / sum w^2``: 1 for one stock, ``n`` for ``n`` equal weights. The
         same as a cap on the 2-norm of the weights (DeMiguel, Garlappi, Nogales and Uppal 2009). With short positions
-        the invested sum is taken to be ``budget``.
+        the invested sum is taken to be ``budget``. More than the number of assets on a date gives equal weights and counts
+        as a limit that was relaxed.
 
     Attributes
     ----------
@@ -297,12 +300,14 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             raise ValueError("max_names must be a whole number >= 1.")
         if self.names_search < 0:
             raise ValueError("names_search must be >= 0.")
-        if self.max_names is not None and self.fully_invested and self.max_names * self.max_weight < self.budget - 1e-12:
-            raise ValueError(
-                f"max_names={self.max_names} positions of at most max_weight={self.max_weight:g} cannot hold the budget of {self.budget:g}."
-            )
+        if self.max_names is not None and self.fully_invested:
+            caps = [hi for _, hi in self.asset_bounds.values() if np.isfinite(hi)] + [self.max_weight] * self.max_names
+            if sum(sorted(caps, reverse=True)[: self.max_names]) < self.budget - 1e-12:
+                raise TooFewNamesError(
+                    f"max_names={self.max_names} positions of at most max_weight={self.max_weight:g} cannot hold the budget of {self.budget:g}."
+                )
         if self.min_position is not None:
-            if not 0.0 < self.min_position <= self.max_weight:
+            if not 0.0 < self.min_position <= max([self.max_weight] + [hi for _, hi in self.asset_bounds.values() if np.isfinite(hi)]):
                 raise ValueError("min_position must be > 0 and <= max_weight.")
             if self.min_weight < 0.0 or self.dollar_neutral:
                 raise ValueError("min_position is for long-only portfolios (min_weight >= 0).")
@@ -519,6 +524,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         cov = b @ f @ b.T
         cov[np.diag_indices_from(cov)] += dv
         self._n_assets, self._asset_names = len(assets), assets
+        own = getattr(self.risk_model, "score_volatility", None)
         return {
             "assets": assets,
             "n_assets": len(assets),
@@ -528,7 +534,21 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             "requested": requested,
             "factor_form": (b @ f_half, np.sqrt(dv)),
             "model_exposures": B,
+            "score_volatility": None if own is None else own(as_of, assets).to_numpy(dtype=float),
         }
+
+    @staticmethod
+    def _score_volatility(estimators: Dict[str, Any], specific: bool = False) -> np.ndarray:
+        """
+        Volatility per bar that ``ic`` multiplies: the asset's for its alpha, the specific one for the alpha's standard error
+        (the asset's without a factor model). A risk model that adds variance to combinations of assets, such as
+        :class:`~factorlab.risk.AlphaAlignedRiskModel`, names the volatilities of single assets itself.
+        """
+        if estimators.get("score_volatility") is not None:
+            return estimators["score_volatility"][:, 1 if specific else 0]
+        if specific and estimators.get("factor_form") is not None:
+            return estimators["factor_form"][1]
+        return np.sqrt(np.maximum(np.diag(estimators["cov_matrix_np"]), 0.0))
 
     # ---------------------------------------------------------------------------------------- solve
     def _compute_weights(self, estimators: Dict[str, Any], signals: Optional[pd.Series], current_weights: Optional[pd.Series]) -> pd.Series:
@@ -551,7 +571,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
 
         mu = clean(signals)
         if self.ic is not None:
-            mu = self.ic * np.sqrt(np.maximum(np.diag(cov), 0.0)) * mu
+            mu = self.ic * self._score_volatility(estimators) * mu
         prev = clean(current_weights)
         dropped_turnover = 0.0
         if current_weights is not None:
@@ -612,12 +632,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             if getattr(self, "alpha_se", None) is not None:
                 se_vec = self._alpha_se_vector(assets, as_of)
             else:
-                base_sd = (
-                    estimators["factor_form"][1]
-                    if estimators.get("factor_form") is not None
-                    else np.sqrt(np.maximum(np.diag(cov), 0.0))
-                )
-                se_vec = abs(float(self.ic)) * base_sd
+                se_vec = abs(float(self.ic)) * self._score_volatility(estimators, specific=True)
             self._check_alpha_se_scale(mu, se_vec, as_of)
         max_unc = (
             float(self.alpha_uncertainty) * float(np.max(se_vec))
@@ -634,7 +649,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
 
         # portfolio-level (soft) constraints: (name, builder(w, slack) -> list of constraints, scale of the slack)
         soft: List[Tuple[str, Any, float]] = []
-        slope: Dict[str, Any] = {}   # gradient of a limit times its dual values, for the attribution
+        slope: Dict[str, Any] = {}   # (weights, dual values) -> pull of a limit on the weights and its price per unit, for the attribution
         if self.tracking_error is not None:
             lim = self.tracking_error * per_bar * root_scale
             soft.append(("tracking_error", lambda s, lim=lim: [cp.norm(root(bench), 2) <= lim + s], lim))
@@ -644,15 +659,21 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         if self.max_active_weight is not None:
             lim = self.max_active_weight
             soft.append(("max_active_weight", lambda s, lim=lim: [cp.abs(w - bench) <= lim + s], lim))
-            slope["max_active_weight"] = lambda x, y: y[0] * np.sign(x - bench)
+            slope["max_active_weight"] = lambda x, y: (y[0] * np.sign(x - bench), float(np.sum(y[0])))
         if self.min_effective_holdings is not None:
+            if self.min_effective_holdings > n and self.on_infeasible == "raise":
+                raise ValueError(f"{self.name}: min_effective_holdings={self.min_effective_holdings:g} is more than the {n} assets on {pd.Timestamp(as_of).date()}.")
             root_n = np.sqrt(min(self.min_effective_holdings, float(n)))
             if lb >= 0.0:
                 soft.append(("min_effective_holdings", lambda s: [cp.norm(w, 2) <= cp.sum(w) / root_n + s], self.budget / root_n))
-                slope["min_effective_holdings"] = lambda x, y: float(y[0]) * (x / max(np.linalg.norm(x), 1e-300) - 1.0 / root_n)
+                slope["min_effective_holdings"] = lambda x, y: (
+                    float(y[0]) * (x / max(np.linalg.norm(x), 1e-300) - 1.0 / root_n), float(y[0]) * float(np.sum(x)) / (2.0 * root_n ** 3),
+                )
             else:
                 soft.append(("min_effective_holdings", lambda s: [cp.norm(w, 2) <= self.budget / root_n + s], self.budget / root_n))
-                slope["min_effective_holdings"] = lambda x, y: float(y[0]) * x / max(np.linalg.norm(x), 1e-300)
+                slope["min_effective_holdings"] = lambda x, y: (
+                    float(y[0]) * x / max(np.linalg.norm(x), 1e-300), float(y[0]) * self.budget / (2.0 * root_n ** 3),
+                )
         if self.max_turnover is not None and has_prev:
             lim = self.max_turnover
             soft.append(("max_turnover", lambda s, lim=lim, dto=dropped_turnover: [0.5 * cp.norm1(w - prev) + dto <= lim + s], lim))
@@ -757,14 +778,15 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         names_info: Dict[str, Any] = {}
         few = None
         if self.max_names is not None or self.min_position is not None:
+            total = (0.0, 0.0) if self.dollar_neutral else (self.budget if self.fully_invested else -np.inf, self.budget)
             free = self._solve_limits(objective, hard, soft, w, as_of, quiet=True)
             if free is None or not self._few_enough(free[0]):
                 few = self._solve_names(
-                    objective, sum(extra_terms, -(mu / obj_scale) @ w), risk_weight, hard, soft, w, estimators, cov, root_scale, bench, lb_vec, ub_vec, per_bar,
-                    to_annual, as_of,
+                    objective, sum(extra_terms, -(mu / obj_scale) @ w), risk_weight, hard, soft, w, estimators, cov, root_scale, bench, lb_vec, ub_vec, total,
+                    per_bar, to_annual, as_of,
                 )
                 value, violation, names_info = few.weights, few.violation, {
-                    "names_gap": (few.value - few.bound) * to_annual if np.isfinite(few.bound) else np.nan,
+                    "names_gap": max(few.value - few.bound, 0.0) * to_annual if np.isfinite(few.bound) else np.nan,
                     "names_cost": np.nan if free is None or free[1].any() or few.violation.any() else (few.value - free[2]) * to_annual,
                     "names_solves": few.n_solves,
                 }
@@ -780,17 +802,22 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         relaxed = {name: float(v * unit.get(name, 1.0)) for (name, _, _), v in zip(soft, violation) if v > 0.0}
         if "min_effective_holdings" in relaxed:                  # in names rather than in units of the 2-norm
             relaxed["min_effective_holdings"] = self.min_effective_holdings - float(np.abs(value).sum() ** 2 / (value @ value))
+        elif self.min_effective_holdings is not None and self.min_effective_holdings > n:
+            relaxed["min_effective_holdings"] = self.min_effective_holdings - n
         status = "optimal"
         if relaxed:
             status = "relaxed"
+            names_info.update({k: np.nan for k in ("names_gap", "names_cost") if k in names_info})
             warn(
-                f"{self.name}: the constraints cannot all hold on {pd.Timestamp(as_of).date()}; exceeded "
+                f"{self.name}: "
+                + ("the constraints cannot all hold" if few is None or few.ruled_out else "the search found no choice of names that meets every limit")
+                + f" on {pd.Timestamp(as_of).date()}; exceeded "
                 + ", ".join(f"{k} by {v:.4g}" for k, v in relaxed.items()) + ".",
                 RuntimeWarning,
             )
 
         weights = np.clip(np.asarray(value, dtype=float), lb_vec, ub_vec)
-        weights[np.abs(weights) < (1e-10 if few is None else 1e-7)] = 0.0
+        weights[np.abs(weights) < (1e-7 if names_info else 1e-10)] = 0.0   # with a limit on names a trace of a position is none
         active = weights - bench
         if multi_labels is not None:
             grp_diag: Any = {
@@ -856,8 +883,11 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             "names": None if few is None else few.names,
             "relaxed": list(relaxed),
             "limits": [
-                (name, [np.asarray(c.dual_value, dtype=float) for c in cons], slope.get(name))
-                for (name, _, _), cons in zip(soft, built) if all(c.dual_value is not None for c in cons)
+                (name, *(slope[name](np.asarray(value, dtype=float), duals_) if name in slope else (None, float(np.sum(np.abs(duals_[0]))))))
+                for name, duals_ in (
+                    (name, [np.asarray(c.dual_value, dtype=float) for c in cons])
+                    for (name, _, _), cons in zip(soft, built) if cons and all(c.dual_value is not None for c in cons)
+                )
             ],
             "root_scale": root_scale,
             "costs": (
@@ -884,7 +914,15 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
                 RuntimeWarning,
                 stacklevel=2,
             )
-        return attribute_constraints(self._solution)
+        report = attribute_constraints(self._solution)
+        if report.residual > 1e-3:
+            warn(
+                f"{self.name}: the parts miss the weights by up to {report.residual:.2g}, so the solver's multipliers are not accurate enough "
+                "to split this portfolio.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        return report
 
     def names_frontier(
         self,
@@ -907,7 +945,8 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         signals, current_weights
             As in ``transform``. ``fit`` must have been called.
         names : sequence of int
-            Values of ``max_names`` to try. A value that cannot hold the budget or meet the limits gives a row of missing values.
+            Values of ``max_names`` to try. A value for which no portfolio was found that holds the budget and meets every limit
+            gives a row of missing values.
         order_fee, account : float
             Fee of one order and value of the account, in the same currency.
         orders_per_name : float
@@ -930,13 +969,17 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         for k in sorted({int(k) for k in names}):
             trial = copy.deepcopy(self)
             trial.max_names = k
+            trial.name = f"{self.name}(max_names={k})"
             try:
                 trial._check_names(k)
                 trial._compute_weights(trial.estimators, signals, current_weights)
-            except ValueError:
+            except TooFewNamesError:
                 rows[k] = {}
                 continue
             d, s = trial.diagnostics_, trial._solution
+            if d["relaxed"]:
+                rows[k] = {}
+                continue
             held = s["weights"] - (s["benchmark"] if self.active_risk else 0.0)
             rows[k] = {
                 "n_names": d["n_names"], "predicted_vol": d["predicted_vol"],
@@ -963,7 +1006,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
     def _solve_names(
         self, objective: Any, rest: Any, risk_weight: float, hard: List[Any], soft: List[Tuple[str, Any, float]], w: Any,
         estimators: Dict[str, Any], cov: np.ndarray, root_scale: float, bench: np.ndarray, lower: np.ndarray, upper: np.ndarray,
-        per_bar: float, to_annual: float, as_of: Any,
+        total: Tuple[float, float], per_bar: float, to_annual: float, as_of: Any,
     ) -> Any:
         if estimators.get("factor_form") is not None:
             load, sd = estimators["factor_form"]
@@ -976,6 +1019,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             soft=lambda slack: [build(slack[j]) for j, (_, build, _) in enumerate(soft)],
             soft_scales=np.array([scale for _, _, scale in soft], dtype=float),
             risk_limits=[(j, limit[name][1], limit[name][0] * per_bar * root_scale) for j, (name, _, _) in enumerate(soft) if name in limit],
+            total=total,
             run=lambda prob: self._run(prob, w),
         )
         found = solve_few_names(
@@ -983,7 +1027,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             relax=self.on_infeasible == "relax",
         )
         if found is None:
-            raise ValueError(
+            raise TooFewNamesError(
                 f"{self.name}: no portfolio with "
                 + " and ".join(
                     ([f"at most {self.max_names} names"] if self.max_names is not None else [])
@@ -1008,9 +1052,11 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
 
     @staticmethod
     def _two_sided_slope(a: np.ndarray, lo: float, hi: float) -> Any:
-        def slope(x: np.ndarray, duals: List[np.ndarray]) -> np.ndarray:
+        def slope(x: np.ndarray, duals: List[np.ndarray]) -> Tuple[np.ndarray, float]:
+            # Only the difference is known when both sides hold, as they do for a target (lo == hi).
             sides = ([1.0] if np.isfinite(hi) else []) + ([-1.0] if np.isfinite(lo) else [])
-            return sum((sign * float(y) for sign, y in zip(sides, duals)), 0.0) * a
+            net = sum((sign * float(y) for sign, y in zip(sides, duals)), 0.0)
+            return net * a, abs(net)
 
         return slope
 

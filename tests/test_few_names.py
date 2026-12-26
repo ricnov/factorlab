@@ -202,6 +202,120 @@ def test_names_frontier_weighs_fees_against_names():
         opt.names_frontier(m.score, order_fee=10.0)
 
 
+def test_the_frontier_leaves_out_what_breaks_a_limit_and_passes_other_errors_on():
+    m = _market(n=30, k=4, seed=2)
+    kw = dict(risk_model=m.risk, benchmark=m.cap, fully_invested=True, ic=0.005, risk_aversion=3.0, max_weight=0.5)
+    opt = ConstrainedMeanVarianceOptimizer(tracking_error=0.05, **kw).fit(m.window)
+    with pytest.warns(RuntimeWarning, match=r"max_names=3\)"):                      # the warning names the row it is about
+        t = opt.names_frontier(m.score, names=(3, 25))
+    assert t.loc[3].isna().all() and t.loc[25].notna().all()
+    wrong = ConstrainedMeanVarianceOptimizer(factor_bounds={"no such factor": (0.0, 1.0)}, **kw).fit(m.window)
+    with pytest.raises(ValueError, match="unknown factor"):
+        wrong.names_frontier(m.score, names=(3, 25))
+
+
+def test_a_larger_limit_on_names_is_never_worse_with_a_smallest_position():
+    for seed in (0, 2):
+        m = _market(n=60, k=5, seed=seed)
+        opt = ConstrainedMeanVarianceOptimizer(
+            risk_model=m.risk, benchmark=m.cap, fully_invested=True, ic=0.02, risk_aversion=3.0, max_weight=0.1, min_position=0.02
+        )
+        cost = opt.fit(m.window).names_frontier(m.score, names=(12, 20, 30, 45))["names_cost"]
+        assert (cost.diff().dropna() < 5e-5).all()
+
+
+# ---------------------------------------------------------------------------------------------------
+# Bounds of single assets
+# ---------------------------------------------------------------------------------------------------
+def _every_set_within(m, k, lower, upper, risk_aversion=3.0, total=1.0, benchmark=True):
+    """Best utility per year over every set of ``k`` names whose weights lie between ``lower`` and ``upper``."""
+    n, cov = len(m.names), m.risk.cov * 252
+    b = (m.cap / m.cap.sum()).to_numpy() if benchmark else np.zeros(n)
+    mu = 252 * 0.02 * np.sqrt(np.diag(m.risk.cov)) * m.score.to_numpy()
+    x, lo, hi = cp.Variable(n), cp.Parameter(n), cp.Parameter(n)
+    objective = cp.Maximize(mu @ x - risk_aversion * cp.sum_squares(np.linalg.cholesky(cov).T @ (x - b)))
+    problem, best = cp.Problem(objective, [x >= lo, x <= hi, cp.sum(x) == total]), -np.inf
+    for names in itertools.combinations(range(n), k):
+        inside = np.isin(np.arange(n), names)
+        if (lower[~inside] > 0).any() or (upper[~inside] < 0).any() or upper[inside].sum() < total:
+            continue
+        lo.value, hi.value = np.where(inside, lower, 0.0), np.where(inside, upper, 0.0)
+        problem.solve(solver="CLARABEL")
+        if problem.status in ("optimal", "optimal_inaccurate"):
+            best = max(best, float(problem.value))
+    return best
+
+
+@pytest.mark.parametrize("limit", [None, 5.0])
+def test_caps_of_single_assets_do_not_hide_a_set_that_holds_the_budget(limit):
+    solved = 0
+    for seed in range(8):
+        m = _market(n=10, seed=seed)
+        caps = np.random.default_rng(seed).choice([0.1, 0.2, 0.3, 0.45], 10)
+        if np.sort(caps)[-3:].sum() < 1.0:
+            continue
+        opt, w = _fit(
+            m, risk_aversion=3.0, max_weight=0.6, max_names=3, tracking_error=limit, asset_bounds={a: (0.0, c) for a, c in zip(m.names, caps)}
+        )
+        assert (w.to_numpy() <= caps + 1e-9).all() and w.sum() == pytest.approx(1.0, abs=1e-6) and opt.diagnostics_["status"] == "optimal"
+        assert _utility(m, w, 3.0) == pytest.approx(_every_set_within(m, 3, np.zeros(10), caps), abs=2e-5)
+        solved += 1
+    assert solved >= 4
+
+
+def test_a_wider_cap_counts_when_the_arguments_are_checked():
+    m = _market(n=10, seed=1)
+    wide = {a: (0.0, 0.5) for a in m.names[:5]}
+    opt, w = _fit(m, risk_aversion=3.0, max_weight=0.1, max_names=3, asset_bounds=wide)
+    assert opt.diagnostics_["n_names"] <= 3 and w.sum() == pytest.approx(1.0, abs=1e-6)
+
+
+def test_an_asset_that_must_be_short_is_one_of_the_names():
+    for seed in range(4):
+        m = _market(n=9, seed=seed)
+        best = int(np.argmax(m.score.to_numpy()))
+        opt = ConstrainedMeanVarianceOptimizer(
+            risk_model=m.risk, ic=0.02, risk_aversion=3.0, min_weight=-0.4, max_weight=0.4, dollar_neutral=True, max_names=3,
+            asset_bounds={m.names[best]: (-0.4, -0.05)},
+        )
+        w = opt.fit(m.window).transform(m.score)
+        assert (w != 0.0).sum() <= 3 and w.sum() == pytest.approx(0.0, abs=1e-6) and w.iloc[best] <= -0.05 + 1e-9
+        lower, upper = np.full(9, -0.4), np.full(9, 0.4)
+        upper[best] = -0.05
+        assert _utility(m, w + m.cap / m.cap.sum(), 3.0) - _utility(m, m.cap / m.cap.sum(), 3.0) == pytest.approx(
+            _every_set_within(m, 3, lower, upper, total=0.0, benchmark=False), abs=2e-5
+        )
+
+
+def test_an_asset_with_a_cap_below_the_smallest_position_is_not_held():
+    m = _market(n=10, seed=3)
+    m.score.iloc[:3] += 3.0                                                 # the most wanted ones may only be 5%
+    caps = {a: (0.0, 0.05) for a in m.names[:3]}
+    opt, w = _fit(m, risk_aversion=3.0, max_weight=0.6, max_names=4, min_position=0.15, asset_bounds=caps)
+    assert (w.iloc[:3] == 0.0).all() and w[w > 0].min() >= 0.15 - 1e-9
+    held, v = _fit(m, risk_aversion=3.0, max_weight=0.6, max_names=4, min_position=0.15, asset_bounds={**caps, m.names[0]: (0.02, 0.05)})
+    assert 0.02 - 1e-9 <= v.iloc[0] <= 0.05 + 1e-9                          # it has to be held, so it keeps its own bounds
+
+
+def test_cash_beats_a_smallest_position_nobody_wants():
+    m = _market(n=8, seed=1)
+    m.score = pd.Series([1.0] + [-1.0] * 7, m.names)
+    kw = dict(risk_model=m.risk, ic=0.005, risk_aversion=10.0, max_weight=0.5)
+    plain = ConstrainedMeanVarianceOptimizer(**kw).fit(m.window).transform(m.score)
+    assert 0.0 < plain.iloc[0] < 0.1
+    opt = ConstrainedMeanVarianceOptimizer(min_position=0.25, **kw)
+    w = opt.fit(m.window).transform(m.score)
+    assert (w == 0.0).all() and opt.diagnostics_["n_names"] == 0 and opt.diagnostics_["status"] == "optimal"
+
+
+def test_no_traces_of_positions_when_the_plain_portfolio_fits():
+    """A leftover of the solver is an order with a minimum fee."""
+    for seed in range(12):
+        m = _market(n=60, k=4, seed=seed)
+        opt, w = _fit(m, risk_aversion=3.0, max_weight=0.3, max_names=40, min_position=0.001)
+        assert (w != 0.0).sum() == opt.diagnostics_["n_names"] <= 40 and w[w != 0.0].min() >= 0.001 - 1e-9
+
+
 # ---------------------------------------------------------------------------------------------------
 # Limits that do not fit
 # ---------------------------------------------------------------------------------------------------
@@ -224,6 +338,34 @@ def test_a_tracking_error_no_few_names_can_meet():
             best = min(best, float(np.sqrt(x @ cov @ x)))
     assert d["tracking_error"] == pytest.approx(best, abs=2e-4)
     assert d["relaxed"]["tracking_error"] == pytest.approx(best - 0.02, abs=2e-4)
+
+
+def test_a_relaxed_portfolio_has_no_certificate():
+    m = _market(n=12, seed=0)
+    with pytest.warns(RuntimeWarning, match="cannot all hold"):
+        opt, _ = _fit(m, risk_aversion=3.0, max_weight=0.6, max_names=12, max_volatility=0.05)
+    d = opt.diagnostics_
+    assert d["status"] == "relaxed" and np.isnan(d["names_gap"]) and np.isnan(d["names_cost"])
+
+
+def test_a_limit_that_can_hold_is_not_given_up_at_any_scale_of_the_objective():
+    """The same problem with alphas and risk aversion a thousand times smaller has the same answer."""
+    for seed in range(5):
+        m = _market(n=11, k=4, seed=seed)
+        b, cov = (m.cap / m.cap.sum()).to_numpy(), m.risk.cov * 252
+        x, inside = cp.Variable(11), cp.Parameter(11)
+        problem, best = cp.Problem(cp.Minimize(cp.norm(np.linalg.cholesky(cov).T @ (x - b))), [x >= 0, x <= inside, cp.sum(x) == 1]), np.inf
+        for names in itertools.combinations(range(11), 3):
+            inside.value = np.isin(np.arange(11), names).astype(float)
+            problem.solve(solver="CLARABEL")
+            best = min(best, float(problem.value))
+        for q in (1.0, 1e-3):
+            opt = ConstrainedMeanVarianceOptimizer(
+                risk_model=m.risk, benchmark=m.cap, fully_invested=True, max_weight=1.0, max_names=3, ic=0.02 * q, risk_aversion=3.0 * q,
+                tracking_error=1.01 * best,
+            )
+            opt.fit(m.window).transform(m.score)
+            assert opt.diagnostics_["status"] == "optimal" and opt.diagnostics_["tracking_error"] <= 1.01 * best * (1 + 1e-4)
 
 
 def test_smallest_positions_that_do_not_fit_together_leave_fewer_names():
@@ -260,6 +402,30 @@ def test_min_effective_holdings():
     assert d["relaxed"]["min_effective_holdings"] == pytest.approx(29 - d["effective_holdings"], abs=1e-3)
 
 
+def test_more_effective_holdings_than_assets():
+    m = _market(n=20, seed=1)
+    kw = dict(risk_aversion=3.0, max_weight=1.0, min_effective_holdings=30)
+    with pytest.warns(RuntimeWarning, match="min_effective_holdings by 10"):
+        opt, w = _fit(m, **kw)
+    np.testing.assert_allclose(w, 0.05, atol=1e-4)
+    assert opt.diagnostics_["status"] == "relaxed" and opt.diagnostics_["relaxed"]["min_effective_holdings"] == pytest.approx(10.0)
+    with pytest.raises(ValueError, match="more than the 20 assets"):
+        _fit(m, on_infeasible="raise", **kw)
+
+
+def test_effective_holdings_hold_after_a_partial_trade_too():
+    m = _market(n=30, k=4, seed=1)
+    prev = pd.Series(0.0, m.names)
+    prev.iloc[:2] = 0.5
+    opt = GarleanuPedersenOptimizer(
+        risk_model=m.risk, benchmark=m.cap, fully_invested=True, ic=0.02, max_weight=1.0, min_effective_holdings=15, tcost_aversion=20.0
+    )
+    w = opt.fit(m.window).transform(m.score, prev)
+    d = opt.diagnostics_
+    assert w.sum() ** 2 / (w ** 2).sum() >= 15.0 - 1e-2 and d["effective_holdings"] == pytest.approx(w.sum() ** 2 / (w ** 2).sum())
+    assert d["n_names"] == int((w.abs() > 1e-7).sum()) and d["status"] == "optimal"
+
+
 # ---------------------------------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------------------------------
@@ -285,6 +451,10 @@ def test_wrong_arguments_are_refused(kwargs, message):
 def test_partial_trades_and_few_names_do_not_go_together():
     with pytest.raises(ValueError, match="max_names"):
         GarleanuPedersenOptimizer(max_names=10)
+    m = _market(n=12)
+    opt = GarleanuPedersenOptimizer(risk_model=m.risk, benchmark=m.cap, ic=0.02, fully_invested=True).fit(m.window)
+    with pytest.raises(ValueError, match="names_frontier"):
+        opt.names_frontier(m.score)
 
 
 def test_the_answer_does_not_depend_on_what_was_solved_before():

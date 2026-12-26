@@ -4,6 +4,7 @@ derivatives of the optimal utility, and the transfer coefficient is the correlat
 """
 
 import copy
+import pickle
 
 import numpy as np
 import pandas as pd
@@ -156,6 +157,61 @@ def test_shadow_prices_are_derivatives_of_the_best_utility(case, limit, step):
     base = kwargs.get(limit, 1.0)
     up, down = (_best_utility(**{**kwargs, limit: base + sign * step}) for sign in (1, -1))
     assert price == pytest.approx((up - down) / (2 * step), rel=0.03)
+
+
+def test_the_shadow_price_of_a_target_is_the_gain_from_moving_it():
+    """A bound with equal sides has two multipliers of which only the difference is known."""
+    kwargs = dict(benchmark=CAP, fully_invested=True, max_weight=0.1, risk_aversion=3.0)
+    for name, limit in (("factor:f1", lambda v: dict(factor_bounds={"f1": v})), ("group:g0", lambda v: dict(groups=GROUPS, group_bounds={"g0": v}))):
+        price = _solve(**kwargs, **limit(0.0))[0].attribution().shadow_prices[name]
+        up, down = (_best_utility(**kwargs, **limit(sign * 1e-3)) for sign in (1, -1))
+        assert price == pytest.approx(abs(up - down) / 2e-3, rel=0.03)
+
+
+def test_the_shadow_price_of_effective_holdings_is_per_name():
+    kwargs = CASES["effective holdings"]
+    price = _solve(**kwargs)[0].attribution().shadow_prices["min_effective_holdings"]
+    fewer, more = (_best_utility(**{**kwargs, "min_effective_holdings": n}) for n in (19.5, 20.5))
+    assert price == pytest.approx(fewer - more, rel=0.03)
+    kwargs = dict(min_weight=-0.05, max_weight=0.3, dollar_neutral=True, risk_aversion=1.0, min_effective_holdings=25)     # with shorts
+    price = _solve(**kwargs)[0].attribution().shadow_prices["min_effective_holdings"]
+    fewer, more = (_best_utility(**{**kwargs, "min_effective_holdings": n}) for n in (24.5, 25.5))
+    assert price == pytest.approx(fewer - more, rel=0.03)
+
+
+@pytest.mark.parametrize("net_zero", [False, True])
+def test_doubt_about_the_forecasts_that_leaves_the_benchmark(net_zero):
+    """The robust term has a kink at the benchmark, where its pull is what the forecasts leave over."""
+    opt, w = _solve(
+        score=0.3 * SCORE, benchmark=CAP, fully_invested=True, max_weight=0.3, risk_aversion=3.0, alpha_uncertainty=10.0, net_zero_uncertainty=net_zero
+    )
+    np.testing.assert_allclose(w, CAP / CAP.sum(), atol=1e-6)
+    a = opt.attribution()
+    assert a.residual < 1e-5 and a.parts["alpha"].abs().sum() > 0.1
+    np.testing.assert_allclose(a.parts["alpha_uncertainty"], -a.parts["alpha"], atol=1e-4)
+    assert np.isnan(a.transfer_coefficient) and a.summary["risk_share"].isna().all()       # there is no active risk to share out
+
+
+def test_equal_bounds_do_not_show_two_offsetting_parts():
+    """Where the smallest and the largest weight are one, the solver gives both a multiplier and only the difference counts."""
+    opt, w = _solve(benchmark=CAP, fully_invested=True, max_weight=0.1, max_names=10, min_position=0.1, risk_aversion=3.0)
+    np.testing.assert_allclose(w[w > 0], 0.1, atol=1e-9)
+    summary = opt.attribution().summary["expected_return"]
+    assert opt.attribution().residual < 2e-4
+    assert abs(summary.get("min_position", 0.0)) < 0.2 and abs(summary["max_weight"]) < 0.6     # 1.6 and 1.8 when each is booked alone
+    kwargs = dict(benchmark=CAP, fully_invested=True, max_weight=0.1, risk_aversion=3.0)
+    locked, free = _solve(asset_bounds={NAMES[1]: (0.05, 0.05)}, **kwargs)[0], _solve(**kwargs)[0]
+    assert min(float(np.asarray(y)[1]) for y in locked._solution["bound_duals"]) > 0.01
+    a, b = locked.attribution().summary["size"], free.attribution().summary["size"]
+    assert abs(a["min_weight"] - b["min_weight"]) + abs(a["max_weight"] - b["max_weight"]) < 0.2
+
+
+def test_a_used_optimizer_can_be_saved():
+    kwargs = {**CASES["limits and costs"], "max_active_weight": 0.03, "min_effective_holdings": 15}
+    opt, w = _solve(**kwargs)
+    again = pickle.loads(pickle.dumps(opt))
+    pd.testing.assert_series_equal(again.transform(SCORE, PREV), w)
+    pd.testing.assert_frame_equal(pickle.loads(pickle.dumps(opt)).attribution().parts, opt.attribution().parts)
 
 
 def test_implied_alpha_makes_the_portfolio_optimal_without_limits():

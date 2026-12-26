@@ -44,6 +44,7 @@ References
 from __future__ import annotations
 
 from typing import Any, List, Mapping, Optional, Sequence, Tuple, Union
+from warnings import warn
 
 import numpy as np
 import pandas as pd
@@ -152,6 +153,14 @@ def _returns_of(model: Any, returns: Optional[pd.DataFrame]) -> pd.DataFrame:
     return returns.sort_index()
 
 
+def _score_scale(model: Any, date: Any, B: pd.DataFrame, F: pd.DataFrame, dvar: pd.Series) -> np.ndarray:
+    """Total and specific volatility per bar that turn a score into an expected return, assets x 2."""
+    if hasattr(model, "score_volatility"):                   # a corrected model: the volatilities of the model it wraps
+        return model.score_volatility(date, list(B.index), on_missing="drop").to_numpy(dtype=float)
+    b, d = B.to_numpy(dtype=float), dvar.to_numpy(dtype=float)
+    return np.sqrt(np.column_stack([np.einsum("ij,jk,ik->i", b, F.to_numpy(dtype=float), b) + d, d]))
+
+
 def _standardized_returns(
     model: Any,
     signals: Sequence[pd.DataFrame],
@@ -171,7 +180,7 @@ def _standardized_returns(
     dates = pd.Index(model.dates_)
     first = dates.get_loc(model.first_date())
     lo = first if start is None else max(first, int(dates.searchsorted(pd.Timestamp(start), side="left")))
-    hi = len(dates) - 1 if end is None else int(dates.searchsorted(pd.Timestamp(end), side="right")) - 1
+    hi = len(dates) - 1 if end is None else min(len(dates) - 1, int(dates.searchsorted(pd.Timestamp(end), side="right")))
     where = [s.index.searchsorted(dates, side="right") - 1 for s in signals]
     tables = [s.to_numpy(dtype=float) for s in signals]
     next_ret = returns.reindex(dates).to_numpy(dtype=float)
@@ -196,7 +205,7 @@ def _standardized_returns(
             if placebo is not None:
                 ranks = placebo.reindex(names).to_numpy(dtype=float)
         b, d = B.to_numpy(dtype=float), dvar.to_numpy(dtype=float)
-        scale = np.sqrt(np.einsum("ij,jk,ik->i", b, F.to_numpy(dtype=float), b) + d) if scores else 1.0
+        scale = _score_scale(model, dates[t], B, F, dvar)[:, 0] if scores else 1.0
         block = np.zeros((len(names), n_out))
         for j, (table, w, cols) in enumerate(zip(tables, where, sig_cols)):
             if w[t] < 0:
@@ -356,6 +365,9 @@ class AlphaAlignedRiskModel:
       structure has one more factor, ``"alpha_alignment"``, with variance ``kappa``, so its exposure can also be
       bounded with ``factor_bounds``.
 
+    The expected returns that ``ConstrainedMeanVarianceOptimizer`` makes of scores (``ic * volatility * score``) keep
+    using the volatilities of the wrapped model (:meth:`score_volatility`).
+
     The covariance is never below the model's. Which form fits better depends on the constraints. Without them
     the optimal portfolio is unspanned exactly along the forecast and the two agree; a long-only limit or a cap on
     names bends the unspanned part away from the forecast, where ``"alpha"`` no longer charges it (Saxena and
@@ -424,10 +436,19 @@ class AlphaAlignedRiskModel:
         self.half_life = float(half_life)
         self.min_periods = int(min_periods)
         self._signals = _check_signals(signals)
+        if not self._signals.columns.isin(pd.Index(model.assets_)).any():
+            raise ValueError("No asset of signals is in the risk model: use the model's asset labels as columns.")
         z, share = _standardized_returns(model, [self._signals], _returns_of(model, returns), self.scores)
         self.standardized_returns_ = z.iloc[:, 0].rename("standardized_return")
         self.unspanned_share_ = share.iloc[:, 0].rename("unspanned_share")
         self.extra_variance_ = self._forecast(self.standardized_returns_)
+        n_obs = int(self.standardized_returns_.notna().sum())
+        if n_obs < self.min_periods:
+            warn(
+                f"AlphaAlignedRiskModel changes nothing: the signals and the model share {n_obs} bars and min_periods is {self.min_periods}.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
 
     def _forecast(self, z: pd.Series) -> pd.Series:
         decay = 0.5 ** (1.0 / self.half_life)
@@ -464,6 +485,16 @@ class AlphaAlignedRiskModel:
         """Exposures as of ``date``, with the column ``"alpha_alignment"`` when ``mode="alpha"``."""
         return self.factor_structure(date, assets, on_missing)[0]
 
+    def score_volatility(self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise") -> pd.DataFrame:
+        """
+        Volatility per bar (``"total"``, ``"specific"``) by which an optimizer multiplies a score: the wrapped model's.
+
+        The extra variance is a statement about a combination of many stocks. It says nothing about how volatile a single
+        stock is, so it must not make the expected returns of ``ic * volatility * score`` larger.
+        """
+        B, F, dvar = self.model.factor_structure(date, assets, on_missing)
+        return pd.DataFrame(_score_scale(self.model, date, B, F, dvar), index=B.index, columns=["total", "specific"])
+
     # ------------------------------------------------------------------------------- the forecasts
     def _signal_row(self, date: Any, assets: pd.Index) -> Optional[np.ndarray]:
         index = self._signals.index
@@ -490,9 +521,12 @@ class AlphaAlignedRiskModel:
             y = np.zeros(len(B))
             row = self._signal_row(date, B.index)
             if row is not None and len(B):
-                scale = np.sqrt(np.einsum("ij,jk,ik->i", b, f, b) + d) if self.scores else 1.0
+                scale = _score_scale(self.model, date, B, F, dvar)[:, 0] if self.scores else 1.0
                 y = _unspanned((row * scale)[:, None], b, d)[0][:, 0] * np.sqrt(d)
-            B = B.assign(**{ALIGNMENT_FACTOR: y})
+            name, k = ALIGNMENT_FACTOR, 2
+            while name in B.columns:                             # a wrapper around a wrapper
+                name, k = f"{ALIGNMENT_FACTOR}_{k}", k + 1
+            B = B.assign(**{name: y})
             wide = np.zeros((f.shape[0] + 1, f.shape[0] + 1))
             wide[:-1, :-1] = f
             wide[-1, -1] = kappa
