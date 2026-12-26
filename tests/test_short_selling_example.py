@@ -85,6 +85,36 @@ def test_a_departed_company_starts_from_its_last_day_in_the_index(example):
     assert last == {"AAA": days[5], "BBB": days[3], "CCC": None}
 
 
+def test_a_symbol_with_another_companys_volume_is_left_out(example, monkeypatch):
+    days = pd.bdate_range("2017-10-02", "2018-04-30")
+    index = pd.MultiIndex.from_product([days, ["GOOD", "WRONG"]], names=["date", "ticker"])
+    panel = pd.DataFrame({"close": 10.0, "volume": 4000.0, "split_factor": 4.0, "in_universe": 1.0}, index=index)     # 1,000 shares as traded
+    reports = example.trace_finra_symbols.__globals__["finra_settlement_dates"]("2017-12-29", "2018-04-15")
+    table = pd.DataFrame({"short_interest": 50.0, "average_daily_volume": 1000.0, "days_to_cover": 1.0},
+                         index=pd.MultiIndex.from_product([reports, ["GOOD", "WRONG"]], names=["settlement_date", "ticker"]))
+    table.loc[(slice(None), "WRONG"), "average_daily_volume"] = 90.0
+    seen = {}
+
+    class Client:
+        def short_interest_panel(self, start, end, symbol_history):
+            return table[table.index.get_level_values(1).isin(symbol_history["ticker"])]
+
+        def short_volume_panel(self, start, end, symbol_history):
+            seen["volume for"] = list(symbol_history["ticker"])
+            return pd.DataFrame({"short_volume": [], "short_total_volume": []}, index=index[:0])
+
+    def trace(client, tickers, start, end, last_dates, former_symbols):
+        seen["last dates"] = last_dates
+        return pd.DataFrame({"ticker": list(tickers), "symbol": list(tickers), "first_settlement": reports[0], "last_settlement": reports[-1], "begins": "window"})
+
+    monkeypatch.setattr(example, "trace_finra_symbols", trace)
+    joined, info = example.add_short_selling(panel, Client())
+    assert info["symbol_history"].set_index("ticker")["fits"].to_dict() == {"GOOD": True, "WRONG": False} and seen["volume for"] == ["GOOD"]
+    assert seen["last dates"]["GOOD"] == [days[-1], days[-1]]
+    late = joined.loc["2018-02-01":, "short_interest"].unstack()
+    assert (late["GOOD"] == 50.0).all() and late["WRONG"].isna().all()
+
+
 def test_the_size_of_effect_and_the_periods_that_the_report_names(example):
     from scipy.stats import norm
     needed = example.detectable(3)                                         # three independent tests, one of them real

@@ -13,9 +13,10 @@ puts it on the panel as it was known on each day, and tests the factors after tr
 
 The rules, written on 26 December 2026 BEFORE any of the data was downloaded
 ----------------------------------------------------------------------------
-(After the download and before the first result, a review of the code led to four corrections, none of them to the
-rules: how companies are followed through symbol changes, spin-offs that the price data lists as share splits, the
-rank correlation measured with the same one-day delay as the portfolios, and the size of effect this test can find.)
+(After the download and before the first result, reviews of the code and of the data led to corrections, none of them
+to the rules: how companies are followed through symbol changes, with a check against the panel's own volume;
+spin-offs that the price data lists as share splits; the rank correlation measured with the same one-day delay as the
+portfolios; and the size of effect this test can find.)
 
 * Direction and holding period are the catalogue's: heavy shorting is followed by LOW returns (sign -1); 21 bars for
   the three short interest factors, 5 bars for the two volume factors.
@@ -58,7 +59,12 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from factorlab.data.sources.finra import FINRA_SHORT_PANEL_COLUMNS, finra_short_panel
+from factorlab.data.sources.finra import (
+    FINRA_SHORT_PANEL_COLUMNS,
+    check_finra_symbols,
+    finra_short_panel,
+    trace_finra_symbols,
+)
 from factorlab.factors.analysis.net_of_cost import net_factor_returns
 from factorlab.factors.library.equity import EQUITY_FACTORS, compute_equity_factors, simulate_equity_panel
 from factorlab.research.factor_zoo import FactorZooResult, evaluate_factor_zoo, forward_returns, spanning_alpha
@@ -71,6 +77,15 @@ STYLES = [name for name, spec in EQUITY_FACTORS.items() if spec.origin == "style
 TEST_START = "2018-02-01"             # first day a return of the main test counts
 PANEL_START = "2017-01-03"            # the tests read rows from here on; the styles are computed on all rows first
 BORROW_BPS = 30.0
+#: Symbol changes that FINRA's reports do not show, or show wrongly: ticker of the panel -> former symbols and the last
+#: day of each. Mergers after which FINRA started the position at zero, letters that passed to another company (DOC), and
+#: Twenty-First Century Fox, whose last symbol lived for two days. The volume check below confirms every one.
+FORMER_SYMBOLS = {
+    "BBWI": [("LB", "2021-08-02")], "CHK": [("CHK", "2020-06-29")], "CRH": [("CRH", "2023-09-22")], "DD": [("DWDP", "2019-05-31")],
+    "DOC": [("PEAK", "2024-03-01")], "LIN": [("PX", "2018-10-30")],
+    "SKYD": [("PARA", "2025-08-06"), ("VIAC", "2022-02-16"), ("CBS", "2019-12-04")],
+    "TFCF": [("FOX", "2019-03-18")], "TFCFA": [("FOXA", "2019-03-18")], "VTRS": [("MYL", "2020-11-16")],
+}
 FAMILY_LEVEL, ALPHA_T = 0.05, 2.0     # the verdict of the main test
 N_BOOT = 10_000
 ANN = 252
@@ -108,17 +123,31 @@ def add_short_selling(panel: pd.DataFrame, client: Any, since: str = "2018-01-01
     """
     The panel with FINRA's five columns, each value on the first row on which it was known.
 
-    `options` go to `finra_short_panel`; tickers are followed through symbol changes unless `follow_symbols=False`
-    is given. Without a client the panel must carry the columns already (`--offline`).
+    `options` go to `finra_short_panel`. Tickers are followed through symbol changes unless `follow_symbols=False` is
+    given, and a symbol whose volume at FINRA is not the volume of the panel's company is left out. Without a client
+    the panel must carry the columns already (`--offline`).
     """
     if client is None:
         return panel, {"symbol_history": pd.DataFrame()}
     rows = panel.index[panel.index.get_level_values(0) >= pd.Timestamp(since)]
-    options = {"follow_symbols": last_member_days(panel), **options}
+    days, tickers = rows.get_level_values(0), rows.get_level_values(1)
+    history = pd.DataFrame()
     with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message=".*have no short volume.*")       # said in the report instead
+        warnings.filterwarnings("ignore", message=".*have no short volume.*")                # said in the report instead
+        warnings.filterwarnings("ignore", message=".*not around their last date.*")
+        if options.pop("follow_symbols", True):
+            first, last = days.min() - pd.Timedelta(days=75), days.max()
+            last_rows, member_days = pd.Series(days, index=tickers).groupby(level=0).max(), last_member_days(panel)
+            history = trace_finra_symbols(client, last_rows.index, first, last + pd.Timedelta(days=40),
+                                          last_dates={ticker: [day, member_days[ticker]] for ticker, day in last_rows.items()},
+                                          former_symbols=FORMER_SYMBOLS)
+            interest = client.short_interest_panel(first, last, symbol_history=history)
+            traded = (panel["volume"] / panel.get("split_factor", 1.0)).where(panel["in_universe"].astype(bool))
+            history = check_finra_symbols(history, interest, traded[days.min() - pd.Timedelta(days=75):])
+            right = history[history["fits"]]
+            options.update(short_interest=client.short_interest_panel(first, last, symbol_history=right),
+                           short_volume=client.short_volume_panel(days.min(), last, symbol_history=right))
         short = finra_short_panel(rows, client=client, **options)
-    history = pd.DataFrame(short.attrs.get("symbol_history", {}))
     out = panel.drop(columns=[c for c in FINRA_SHORT_PANEL_COLUMNS if c in panel.columns]).join(short)
     return out, {"symbol_history": history, **short.attrs["finra"]}
 
@@ -301,10 +330,10 @@ def print_report(out: Mapping[str, Any]) -> None:
         say(f"   {year}   {row['short_interest']:>14.1%}   {row['short_volume']:>12.1%}")
     history = out["info"]["symbol_history"]
     if len(history):
-        renamed = history[history["begins"] == "renamed"]
-        broken = history[history["begins"] == "unlinked"]
-        say(f"   {len(renamed)} symbol changes followed; {len(broken)} tickers have an earlier position that no symbol matches "
-            "(their earlier rows stay empty)")
+        compared = history[history["compared"] > 0]
+        say(f"   {(history['begins'] == 'renamed').sum()} symbol changes found in FINRA's reports, {(history['begins'] == 'given').sum()} given by hand. "
+            f"FINRA's average volume against the panel's: {len(compared)} symbols")
+        say(f"   compared while in the index, median ratio {compared['volume_ratio'].median():.2f}, {(~history['fits']).sum()} left out as another company's")
 
     say(f"\nMain test, {settings['start']:%d %b %Y} to {settings['end']:%d %b %Y} ({settings['years']:.1f} years): long the least shorted fifth, "
         "short the most shorted")

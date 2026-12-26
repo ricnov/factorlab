@@ -27,6 +27,7 @@ import pytest
 from factorlab.data.sources._http import DataSourceError, HttpClient
 from factorlab.data.sources.finra import (
     FinraClient,
+    check_finra_symbols,
     finra_settlement_dates,
     finra_short_panel,
     trace_finra_symbols,
@@ -686,6 +687,81 @@ def test_the_last_date_decides_whose_letters_they_are():
     assert panel["short_interest"].max() == 3_002_000
     with pytest.raises(TypeError, match="follow_symbols"):
         finra_short_panel(rows, client=client, follow_symbols=["AA"])
+
+
+def reused_letters() -> FakeApi:
+    """
+    `DOC` passes from one company to another after the fourth report, and FINRA carries the position of the letters on
+    (March 2024). The company of the ticker was `PEAK` before, and `HCP` until the second report.
+    """
+    names = {"DOC": "Healthpeak Properties", "PEAK": "Healthpeak Properties", "HCP": "HCP Inc"}
+    api = small_world({"health": company(["HCP"] * 2 + ["PEAK"] * 2 + ["DOC"] * 4, names, 6_000_000),
+                       "doctors": company(["DOC"] * 4 + [None] * 4, {"DOC": "Physicians Realty"}, 9_000_000)})
+    for row in api.interest[REPORTS[4]]:
+        if row["symbolCode"] == "DOC":
+            row["previousShortPositionQuantity"] = 9_003_000
+    return api
+
+
+def test_a_change_you_know_goes_before_what_the_reports_say():
+    api = reused_letters()
+    change = str((pd.Timestamp(REPORTS[3]) + pd.offsets.BDay(2)).date())
+    for day in (between(3, 1), between(3, 2), between(3, 3)):
+        api.add_volume(day, {"PEAK": (1.0, 9.0), "DOC": (2.0, 9.0)})
+    client = api.client()
+    assert spans_of(trace_finra_symbols(client, ["DOC"], REPORTS[0], REPORTS[-1]), "DOC") == [("DOC", 0, 7, "window")]       # wrong
+    history = trace_finra_symbols(client, ["DOC"], REPORTS[0], REPORTS[-1], former_symbols={"DOC": [("PEAK", change)]})
+    assert spans_of(history, "DOC") == [("HCP", 0, 1, "window"), ("PEAK", 2, 3, "renamed"), ("DOC", 4, 7, "given")]
+    assert volumes(client, history, "DOC").tolist() == [1.0, 1.0, 2.0]                       # to the day
+    rows = pd.MultiIndex.from_product([pd.bdate_range(REPORTS[3], REPORTS[-1]).as_unit("ns"), ["DOC"]], names=["date", "ticker"])
+    with pytest.warns(RuntimeWarning, match="business day"):
+        panel = finra_short_panel(rows, client=client, follow_symbols=True, former_symbols={"DOC": [("PEAK", change)]})
+    assert panel["short_interest"].max() < 7_000_000
+
+
+def test_a_known_change_where_finra_has_no_row_under_the_ticker_or_none_under_the_former_symbol():
+    api = small_world({"fox": company(["FOXA"] * 4 + [None] * 4, {"FOXA": "Twenty-First Century Fox"}, 6_000_000),
+                       "new": company([None] * 4 + ["FOXA"] * 4, {"FOXA": "Fox Corporation"}, 9_000_000),
+                       "same": company(["CRH"] * 8, {"CRH": "CRH plc"}, 3_000_000)})
+    client = api.client()
+
+    def trace(ticker: str, change: Tuple[str, Any], last: Any = None) -> List[Tuple[str, int, int, str]]:
+        table = trace_finra_symbols(client, [ticker], REPORTS[0], REPORTS[-1], last_dates={ticker: last}, former_symbols={ticker: [change]})
+        assert (table["days_to"] <= (pd.Timestamp("2200-01-01") if last is None else pd.Timestamp(last))).all()
+        return spans_of(table, ticker)
+
+    assert trace("TFCFA", ("FOXA", between(3, 1)), last=between(3, 3)) == [("FOXA", 0, 3, "window")]
+    assert trace("CRH", ("CRH", between(3, 1))) == [("CRH", 0, 3, "window"), ("CRH", 4, 7, "given")]
+    assert trace("CRH", ("NONE", between(3, 1))) == [("CRH", 4, 7, "unlinked")]
+    # a later change that the reports show comes first: PARA until August 2025, then PSKY, then SKYD
+    names = {"PARA": "Paramount Global", "PSKY": "Paramount Skydance", "SKYD": "Skydance"}
+    api = small_world({"sky": company(["PARA"] + ["PSKY"] * 6 + ["SKYD"], names, 3_000_000)})
+    table = trace_finra_symbols(api.client(), ["SKYD"], REPORTS[0], REPORTS[-1], former_symbols={"SKYD": [("PARA", between(0, 1))]})
+    assert spans_of(table, "SKYD") == [("PARA", 0, 0, "window"), ("PSKY", 1, 6, "given"), ("SKYD", 7, 7, "renamed")]
+    with pytest.raises(ValueError, match="last date"):
+        trace("CRH", ("OLD", None))
+
+
+def test_the_volume_tells_whether_a_symbol_is_the_company_of_the_panel():
+    api = reused_letters()
+    for day, rows in api.interest.items():
+        for row in rows:
+            row["averageDailyVolumeQuantity"] = 400 if row["issueName"].startswith("Physicians") else 1000
+    client = api.client()
+    days = pd.bdate_range(pd.Timestamp(REPORTS[0]) - pd.Timedelta(days=30), REPORTS[-1])
+    volume = pd.Series(1000.0, index=pd.MultiIndex.from_product([days, ["DOC", "LEFT"]], names=["date", "ticker"]))
+    volume.iloc[::17] = np.nan
+    for known, fits in ((None, [False]), ({"DOC": [("PEAK", between(3, 1))]}, [True] * 3), ({"DOC": [("DOC", between(3, 1))]}, [False, True])):
+        history = trace_finra_symbols(client, ["DOC"], REPORTS[0], REPORTS[-1], former_symbols=known)
+        table = client.short_interest_panel(REPORTS[0], REPORTS[-1], symbol_history=history)
+        checked = check_finra_symbols(history, table, volume)
+        assert checked["fits"].tolist() == fits and checked["compared"].sum() == 8
+    assert checked["volume_ratio"].tolist() == pytest.approx([0.4, 1.0]) and checked["agree"].tolist() == [0.0, 1.0]
+    assert check_finra_symbols(history, table, volume.loc[days[-3:]])["compared"].tolist() == [0, 0]      # three days of a half month
+    none = trace_finra_symbols(client, ["NOPE"], REPORTS[0], REPORTS[-1])
+    assert check_finra_symbols(none, table, volume)["fits"].tolist() == [True]
+    with pytest.raises(ValueError, match="tolerance"):
+        check_finra_symbols(history, table, volume, tolerance=0.0)
 
 
 def test_a_new_listing_keeps_its_days_before_the_first_report_and_reused_letters_do_not():

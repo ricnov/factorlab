@@ -88,6 +88,7 @@ from factorlab.data.sources.finra import (
     parse_finra_short_volume,
     short_interest_available_date,
     ticker_to_finra_symbol,
+    check_finra_symbols,
     trace_finra_symbols,
     us_exchange_holidays,
 )
@@ -187,6 +188,7 @@ __all__ = [
     "short_interest_available_date",
     "ticker_to_finra_symbol",
     "trace_finra_symbols",
+    "check_finra_symbols",
     "us_exchange_holidays",
     "FINRA_API_CLIENT_ID_ENV",
     "FINRA_API_CLIENT_SECRET_ENV",
