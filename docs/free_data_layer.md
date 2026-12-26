@@ -25,6 +25,7 @@
 | Tiingo (free key) | `TiingoClient`, `fetch_tiingo_prices` | Daily prices, dividends, splits, back to the 1960s | Keeps delisted stocks, unless the ticker was reused |
 | Massive, formerly Polygon.io (free key) | `MassiveClient`, `fetch_massive_prices` | Daily prices, dividends, splits for the last two years; list of delisted tickers | Keeps delisted stocks |
 | Finnhub (free key) | `FinnhubClient`, `finnhub_pit_panel` | Quarterly consensus EPS surprises, monthly analyst recommendation trends/revisions, 10-year monthly SEC Form 4 insider MSPR, and live quotes (60 req/min) | Append-only local `pit_archive` |
+| FINRA (files without a key, or the query API with a free credential) | `FinraClient`, `FinraApiClient`, `finra_short_panel` | Twice-monthly short interest from the end of 2017; daily short-sale volume of off-exchange trades (API: the last 12 months) | Keeps delisted stocks, under the symbols of their time |
 | Price waterfall | `fetch_delisting_aware_prices` | Yahoo first, Tiingo then Massive for what Yahoo lacks | Measured by the audit |
 
 ## Point-in-time fundamentals
@@ -193,7 +194,7 @@ For the euro area the pieces are:
 ## Practicalities
 
 - **SEC identification.** The SEC requires automated clients to send a `User-Agent` naming the caller. Pass `EdgarClient(user_agent="Your Name you@example.com")` or set `SEC_USER_AGENT`. There is no built-in default. Requests are limited to 8 per second (the SEC's ceiling is 10).
-- **API keys.** `TIINGO_API_KEY` and `MASSIVE_API_KEY` (free accounts at tiingo.com and massive.com). Without them the layer works as before, on Yahoo alone.
+- **API keys.** `TIINGO_API_KEY` and `MASSIVE_API_KEY` (free accounts at tiingo.com and massive.com). Without them the layer works as before, on Yahoo alone. `FINRA_API_CLIENT_ID` and `FINRA_API_CLIENT_SECRET` for FINRA's query API.
 - **Licences.** Tiingo's free data is for internal use and Massive's free plan for personal, non-professional use. Keep what you download in the local cache; do not commit it to a public repository.
 - **Cache.** Downloads are cached in `~/.cache/factorlab` (override with `FACTORLAB_CACHE_DIR` or `cache_dir=`). Finished quarters of the filing index, the price history of a delisted stock and finished days of Massive's market file are kept permanently; company data is refreshed daily.
 - **Reproducibility.** Yahoo re-adjusts history after each split and dividend, and the French library is revised. Save the panel with your results when they must be reproducible.
@@ -258,3 +259,27 @@ In the December 2026 vintage (monthly, `vw_cap`, `as_of="2026-12-15"`) the US fi
 - **Append-only local `pit_archive`.** Finnhub's free `/stock/earnings` and `/stock/recommendation` endpoints serve rolling recent windows (while `/stock/insider-sentiment` serves 10+ years of monthly Form 4 aggregates). Every call merges fresh rows into `~/.cache/factorlab/finnhub/pit_archive/{kind}/{SYMBOL}.csv` without overwriting older periods, building a growing point-in-time local database automatically.
 - **Strict point-in-time placement (`finnhub_pit_panel`).** Builds six `(date, ticker)` columns (`FINNHUB_PANEL_COLUMNS`: `finnhub_insider_mspr`, `finnhub_analyst_consensus`, `finnhub_analyst_revision`, `finnhub_analyst_dispersion`, `finnhub_analyst_breadth`, `finnhub_eps_surprise_pct`) with conservative causal availability lags and calendar-month windows: Form 4 monthly MSPR becomes usable `insider_lag_bdays=10` business days after month-end; monthly recommendation buckets `YYYY-MM-01` (including Diether-Malloy-Scherbina cross-analyst rating dispersion when `total_analysts >= 3` and bullish coverage breadth + revision) become usable `recommendation_lag_bdays=3` business days after `MonthEnd`; and quarterly EPS surprises become usable `earnings_lag_bdays=1` business day after the stock's matched SEC 8-K Item 2.02 `earnings_announcement` date in `[period + 12d, period + 120d]` (or `fallback_earnings_lag_days=90` calendar days after fiscal period-end when no announcement date is on file, preventing pre-announcement leakage).
 
+## FINRA short selling data
+
+Two datasets, for every US-listed security, departed companies included:
+
+- **Short interest**: shares held short on two settlement dates a month, published on the 7th business day after. From 29 December 2017.
+- **Daily short-sale volume**: shares sold short and all shares in the trades reported to FINRA's facilities. These are the off-exchange trades, about a third of the volume of a large stock, and not a position: a market maker that sells short to fill a buy order counts.
+
+`FinraClient` reads the files on FINRA's website, whose terms restrict bulk and automated use. `FinraApiClient` reads FINRA's official query API and is the way to load a history:
+
+```python
+from factorlab.data.sources import FinraApiClient, finra_short_panel
+
+client = FinraApiClient()                    # FINRA_API_CLIENT_ID and FINRA_API_CLIENT_SECRET
+short = finra_short_panel(panel, client=client, follow_symbols=True)
+panel = panel.join(short)                    # short_volume, short_total_volume, short_interest, ...
+```
+
+- **Credential.** A free "Public" credential from the API Console of FINRA Gateway. The secret is a password you choose yourself through a link that FINRA e-mails; the link expires after 24 hours and the password after a year.
+- **History.** On 26 December 2026 the API held 216 short interest reports (29 December 2017 to 15 December 2026) and 251 days of short volume. The daily data is one rolling year: the oldest day disappears every day. The client keeps every answer on disk, so a store updated at least once a year grows into a longer history. `FinraApiClient(offline=True)` reads a copied store without a credential.
+- **Symbols.** FINRA names a security by the symbol of the day. A panel that names a company's history with its latest ticker finds nothing before a change, or another company. `trace_finra_symbols` follows each company back through the reports, which carry the position of the report before: FB to META, Gardner Denver's `GDI` to Ingersoll Rand's `IR` in March 2020 while the old `IR` became `TT`.
+- **Check it.** The trace can fail: FINRA carried the position of the letters `DOC` on when they passed from Physicians Realty to Healthpeak. `check_finra_symbols` compares FINRA's average daily volume with the panel's. On the S&P 500 members of 2018 to 2026 the ratio is 1.00 at the median, and the changes of ten companies had to be named by hand (`former_symbols`; the list is in `examples/short_selling_factors_real_prices.py`). With them every company passes and 99.97% of the member rows have short interest.
+- **Terms.** FINRA's specific terms for equity data allow one's own non-commercial use and derived data, with FINRA named as the source. Do not commit the data.
+
+What the five factors built on it are worth: `docs/short_selling_factors.md`.

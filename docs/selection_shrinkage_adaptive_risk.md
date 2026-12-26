@@ -7,7 +7,7 @@ Seven additions of December 2026, each built from a recent paper or practitioner
 3. Which covariance estimator gives the portfolio with the least realised risk once the portfolio is long-only, capped and pays costs? (`factorlab.risk.minimum_variance`, `factorlab.risk.dynamic`)
 4. Does shrinking the portfolio, and not only the covariance matrix, help out of sample? (`factorlab.portfolio.optimization.epo`, `factorlab.research.portfolio_shrinkage`)
 
-A fifth addition is a new free data source with five factors that have not been tested on real data yet (`factorlab.data.sources.finra`, `factorlab.factors.library.equity.shorting`).
+A fifth addition is a new free data source with five factors (`factorlab.data.sources.finra`, `factorlab.factors.library.equity.shorting`). They were tested on real data afterwards and none holds: `docs/short_selling_factors.md`.
 
 All figures on real data below come from the point-in-time S&P 500 panel of `examples/equity_factor_zoo_real_prices.py` and `examples/factor_risk_model_real_prices.py` (prices from Yahoo, Tiingo and Massive, fundamentals from the SEC), 2016 to 11 December 2026. The remaining survivorship of that panel is described in `docs/equity_factor_zoo.md`.
 
@@ -212,16 +212,18 @@ No method differs from equal weight by as much as one standard error (Ledoit-Wol
 
 **A trap.** Pass returns before costs to `walk_forward_portfolios`. Every method except equal weight may hold a factor short, and the short side of a return that is net of the factor's own trading costs earns those costs back, which no trade does. On the net-of-cost returns of the same factors the optimized combinations show Sharpe ratios of 0.60 to 0.64 and "significant" differences from equal weight (p = 0.03 to 0.05): that is this artefact and nothing else.
 
-## 6. Short selling data and factors (not yet tested on real data)
+## 6. Short selling data and factors
 
 `FinraClient` reads FINRA's two free files, without a key: the daily short-sale volume file (from 1 August 2018; off-exchange trades only) and the twice-monthly short interest file (from the settlement date 29 December 2017). `finra_short_panel(panel.index)` puts both on the rows of a `(date, ticker)` panel as they were known: the daily file on its own date (FINRA posts it by 6 p.m. Eastern, so it is for trading the next day), short interest from the 8th business day after settlement (FINRA publishes on the 7th, after the close; a shorter lag is refused).
 
 Five catalogue factors use these columns, all with a negative sign fixed before any test (theme `shorting`): `short_volume_ratio`, `abnormal_short_volume` (new), `short_interest_ratio`, `days_to_cover` and `short_interest_change` (new). FINRA counts shares as they traded; the factors restate them with the panel's `split_factor`, so a split does not look like a jump in short interest. Panels without the FINRA columns are unaffected: the catalogue computes a factor only when its inputs are present.
 
-What is open:
+The factors were run on the S&P 500 on 26 December 2026 with data from FINRA's official API. None holds; the test, its rules and its limits are in `docs/short_selling_factors.md`.
 
-- **Terms of use.** FINRA's website terms restrict automated and bulk use and use with predictive analytics. The client was written and tested on thirteen sample files; the full history (about 2,100 daily files) has not been downloaded, and the factors have therefore not been run on real data. Whether to do so is for the owner of the research to decide.
-- **Tickers.** Both files name a security by the symbol of the file's date. A panel that labels a company's whole history with its latest ticker gets no data before a ticker change (31 of the 497 index members of 1 August 2018) and, for a reused ticker, another security's numbers.
+What to know:
+
+- **Terms of use.** FINRA's website terms restrict automated and bulk use and use with predictive analytics. `FinraClient` was written and tested on thirteen sample files. For a history use `FinraApiClient`, which reads FINRA's query API with a free credential.
+- **Tickers.** Both files name a security by the symbol of the file's date. A panel that labels a company's whole history with its latest ticker gets no data before a ticker change (31 of the 497 index members of 1 August 2018) and, for a reused ticker, another security's numbers. `finra_short_panel(..., follow_symbols=True)` follows the symbol changes.
 - **Revisions.** FINRA keeps only the corrected version of a short interest file, so a revised value is not what was first published.
 - **Papers.** The definitions follow the standard ones (Diether, Lee and Werner 2009; Boehmer, Jones and Zhang 2008; Asquith, Pathak and Ritter 2005; Hong, Li, Ni, Scheinkman and Yan 2015); the papers' own windows could not be read and the 5- and 21-day windows are this library's choice.
 

@@ -43,7 +43,8 @@ The library's convention is that a value dated ``t`` is known at the close of ``
   schedule for November 2026 to December 2027. The default lag is **8** business days, one more than
   FINRA's rule, because the release is after the close. A lag below 7 is refused. The rule was checked
   against FINRA's schedule for 2026 and 2027; one older case agrees (Nasdaq released the short interest of
-  31 December 2020 on 12 January 2021). The schedules of 2018 to 2025 were not read.
+  31 December 2020 on 12 January 2021). The settlement dates of 2018 to 2026 are those that FINRA's API lists
+  (all 216); the publication dates of 2018 to 2025 were not read.
 * The bulk file itself may arrive later than the dissemination date. Of 22 files of 2023 to 2026 whose
   ``Last-Modified`` stamp on FINRA's server was read on 23 December 2026, 19 are stamped 6:00 a.m. Eastern
   on the first Monday after the dissemination date (8 to 12 business days after settlement) and the other
@@ -97,7 +98,8 @@ personal or professional purposes. Among the things they forbid are copying or
 redistributing the content, developing a database from it, bulk copying and the use of robots, repetitive
 requests for data, and use in conjunction with machine learning or predictive analytics. Read them before
 using this client: whether a given use is compatible with them is for its user to decide, and nothing here
-is advice on that. FINRA also has an API platform with terms of its own. Never commit downloaded files to a
+is advice on that. For a history use FINRA's query API, which has terms of its own:
+:class:`~factorlab.data.sources.finra_api.FinraApiClient` takes the place of the client here. Never commit downloaded files to a
 repository and never redistribute them.
 
 References
