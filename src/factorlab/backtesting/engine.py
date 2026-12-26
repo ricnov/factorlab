@@ -72,8 +72,11 @@ class BacktestEngine:
         max_participation : float, optional
             Caps each trade at this fraction of `adv_col` (dollar average daily volume). The unfilled
             remainder is retried on the next rebalance and reported in `results["unfilled_turnover"]`.
+            Purchases wait for sales that are cut short: see `min_trade_notional`.
         min_trade_notional : float, default 0.0
-            Trades smaller than this dollar amount are skipped (relevant for small accounts).
+            Trades smaller than this dollar amount are skipped (relevant for small accounts). When a limit
+            cuts or skips a sale, the trades that open or enlarge positions are cut in proportion, so that
+            gross exposure does not exceed both the held and the target portfolio.
         refit_every : int, optional
             Walk-forward refit interval (in bars) for stateful pipelines. If None, a stateful
             pipeline is fitted once on the warm-up window (original behaviour).
@@ -485,7 +488,12 @@ class BacktestEngine:
     def _apply_trade_limits(
         self, target: np.ndarray, current: np.ndarray, adv_row: Optional[np.ndarray], market_value: float
     ) -> tuple:
-        """Applies ADV participation caps and the minimum trade size. Returns (weights, unfilled_turnover)."""
+        """
+        Applies ADV participation caps and the minimum trade size. Returns (weights, unfilled_turnover).
+
+        A sale that is cut short or skipped does not bring the money for the purchases of the same day. What opens or enlarges a
+        position is then cut in proportion, so that gross exposure does not exceed both the held and the target portfolio.
+        """
         delta = target - current
         wanted = delta
         if self.max_participation is not None and adv_row is not None and market_value > 1e-12:
@@ -497,7 +505,17 @@ class BacktestEngine:
         if self.min_trade_notional > 0.0:
             small = (np.abs(delta) * market_value) < self.min_trade_notional
             delta = np.where(small, 0.0, delta)
-        return current + delta, self._skipna_sum(np.abs(wanted - delta))
+        weights = current + delta
+        over = np.nansum(np.abs(weights)) - max(np.nansum(np.abs(target)), np.nansum(np.abs(current)))
+        if over > 1e-9:
+            kept = np.where(weights * current > 0.0, np.minimum(np.abs(weights), np.abs(current)), 0.0)
+            opened = np.where(np.isnan(weights), 0.0, np.abs(weights) - kept)
+            cut = opened * (over / opened.sum())
+            delta = delta - np.sign(weights) * cut
+            if self.min_trade_notional > 0.0:
+                delta = np.where((cut > 0.0) & (np.abs(delta) * market_value < self.min_trade_notional), 0.0, delta)
+            weights = current + delta
+        return weights, self._skipna_sum(np.abs(wanted - delta))
 
     def run_backtest(self) -> Dict[str, pd.DataFrame]:
         self._compute_pipeline()

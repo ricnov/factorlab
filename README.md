@@ -1024,7 +1024,7 @@ All options default to the original behaviour; turn them on for results you inte
 | `holiday_hold_bars=3` | Holds existing positions across single-exchange closures on multi-exchange panels (e.g. Eurozone local holidays) instead of liquidating and re-buying (and paying purchase taxes twice). |
 | `tradable` column | Point-in-time universe membership. Assets flagged `False` get a zero target weight. |
 | `max_participation=0.05` + `adv` column | Caps each trade at 5% of dollar ADV; the remainder is retried at the next rebalance (`results["unfilled_turnover"]`). |
-| `min_trade_notional=50.0` | Skips trades below $50. Pair with `PerTradeCommissionModel(min_fee=1.0)` for small accounts. |
+| `min_trade_notional=50.0` | Skips trades below $50. Pair with `PerTradeCommissionModel(min_fee=1.0)` for small accounts. When this limit or `max_participation` holds back a sale, purchases are cut in proportion, so that a long-only portfolio never holds more than its money. |
 | `refit_every=21, fit_window=None` | Walk-forward refit of stateful pipelines every 21 bars on past data only. Custom learned transforms declare `is_stateful = True`. |
 | `strict=True` | Raises on any rebalance error. Otherwise errors are listed in `results["rebalance_failures"]` and a `RuntimeWarning` is emitted. |
 
