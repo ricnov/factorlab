@@ -74,6 +74,12 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                 if not (0.0 <= float(phi_k) <= 1.0):
                     raise ValueError(f"sleeve_decays[{k_name!r}] must lie in [0.0, 1.0], got {phi_k}.")
 
+        for name in ("max_names", "min_position"):
+            if kwargs.get(name) is not None:
+                raise ValueError(
+                    f"GarleanuPedersenOptimizer does not take {name}: it trades part of the way to its aim, and a mixture of two "
+                    "portfolios holds the names of both. Use ConstrainedMeanVarianceOptimizer with trading costs."
+                )
         # Aim portfolio friction enters dynamically via Riccati trade rate `a` (plus any asymmetric FTT buy/sell costs)
         kwargs.setdefault("turnover_penalty", 0.0)
         super().__init__(
