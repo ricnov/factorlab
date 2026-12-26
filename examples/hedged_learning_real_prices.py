@@ -1,8 +1,8 @@
 """
 Teach the model what the portfolio earns: hedged labels and hedged portfolios on the S&P 500
 ============================================================================================
-The same 132 factors and the same two models as `equity_factor_zoo_real_prices.py` (a ridge regression refitted every
-month and boosted trees refitted every year, on past data only), changed in two places:
+The 132 factors of `equity_factor_zoo_real_prices.py` and two models, a ridge regression refitted every month and
+boosted trees refitted every year, on past data only. Two things are changed:
 
     label       the rank of the stock's return over the next 21 days     (what most studies train on)
                 the same return with market and beta taken out, in units of the stock's own risk (`hedged_labels`)
@@ -10,6 +10,8 @@ month and boosted trees refitted every year, on past data only), changed in two 
                 the same, each day's portfolio resized to a forecast volatility of 10% a year
                 the same, with the exposures to market and beta taken out
                 the same, with every stock measured in units of its specific risk (`hedged_portfolio_weights`)
+                the same, built from the size of the scores instead of their ranks
+                the same target every day, of which 5% of the gap is traded, instead of 21 overlapping cohorts
 
 `design_ladder` climbs from the first portfolio to the last one step at a time and tests each step with a paired test
 of the Sharpe ratio after costs, so that a gain is credited to the change that made it. The exposures, the specific
@@ -18,10 +20,12 @@ risks and the factor covariance are those of the library's risk model, fitted on
 An investor who cannot sell short holds only the first half of the list. The last table asks what the two labels do for
 the top fifth of the stocks, against holding every member of the index in equal amounts.
 
-What was fixed, and when. The settings of the two models, the horizon, the costs and the test window are those of the
-factor zoo example, fixed before this study. The choice of market and beta as the hedge was made after seeing three
-alternatives on this panel and on 195 portfolios of the Ken French library since 1966 (docs/hedged_learning.md lists
-every variant that was tried). Every portfolio of this example is a trial: pass `--registry` to count them.
+What was fixed, and when. The settings of the trees, the horizon, the costs and the test window are those of the
+factor zoo example, fixed before this study. The penalty of the ridge regression is 1.0 here and 0.1 there; the gain
+is the same for 0.1, 1 and 10. The hedge (market and beta), the size of the scores and the trading speed were chosen
+after seeing alternatives on this panel and on 195 portfolios of the Ken French library since 1966
+(docs/hedged_learning.md lists what was tried). Every portfolio of this example is a trial: pass `--registry` to count
+them.
 
 Run:
     python examples/hedged_learning_real_prices.py                      # builds the panel (15 minutes when cold)
@@ -54,6 +58,7 @@ from factorlab.risk.factor_model import FactorRiskModel
 HORIZON, LAG = 21, 1                  # bars predicted and held, and bars between the close of the score and the trade
 HEDGE = ("market", "beta")
 TARGET_VOL = 0.10
+TRADE_RATE = 0.05                     # share of the gap to the target traded every day, in the last portfolio
 LABELS = {"return rank": "rank of the return", "hedged label": "return without market and beta, in units of own risk"}
 RISK_STYLES = ["size", "beta", "residual_volatility", "momentum", "reversal", "liquidity", "book_to_price", "earnings_yield",
                "leverage", "growth", "dividend_yield", "long_term_reversal", "profitability"]
@@ -201,11 +206,15 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     for model, by_label in scores.items():
         ladders[model] = design_ladder(
             {name: score for name, score in by_label.items()}, returns, risk_model, hedge=HEDGE, cost_bps=costs,
-            borrow_bps=zoo.BORROW_BPS, holding_period=HORIZON, lag=LAG, target_vol=TARGET_VOL, universe=universe, start=start)
+            borrow_bps=zoo.BORROW_BPS, holding_period=HORIZON, lag=LAG, target_vol=TARGET_VOL, universe=universe, start=start,
+            trade_rate=TRADE_RATE)
         for (label, rung), series in ladders[model].returns.items():
             registry.log(series, name=f"{model} | {label} | {rung}", params={"study": "hedged_learning", "model": model, "label": label,
                                                                             "portfolio": rung, "hedge": list(HEDGE)})
         long_only[model] = top_fifth(by_label, returns, universe, costs, start)
+        for label, series in long_only[model][1].items():
+            registry.log(series, name=f"{model} | {label} | top fifth", params={"study": "hedged_learning", "model": model, "label": label,
+                                                                               "portfolio": "top fifth against all members"})
 
     say(f"\nTwo labels: {'; '.join(f'{k} = {v}' for k, v in LABELS.items())}.")
     for model, ladder in ladders.items():

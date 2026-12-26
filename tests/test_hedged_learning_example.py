@@ -39,7 +39,7 @@ def run(example, tmp_path_factory):
 
 def test_every_portfolio_is_traded_tested_and_logged(example, run):
     ladder = run["ladders"]["ridge"]
-    assert set(run["ladders"]) == {"ridge"} and len(run["registry"]) == 8
+    assert set(run["ladders"]) == {"ridge"} and len(run["registry"]) == 14
     assert list(ladder.table.index) == [(label, rung) for label in example.LABELS for rung in LADDER_RUNGS]
     assert ladder.table.notna().all().all()
     # one effect is planted, and it is strong: every portfolio finds it, and costs are paid by all of them
@@ -53,7 +53,7 @@ def test_every_portfolio_is_traded_tested_and_logged(example, run):
 def test_the_report_and_the_file_hold_the_same_numbers(example, run):
     saved = pickle.loads(run["saved"].read_bytes())
     pd.testing.assert_frame_equal(saved["tables"]["ridge"], run["ladders"]["ridge"].table)
-    assert "WITHOUT SHORT SALES" in run["printed"] and "Trials logged: 8" in run["printed"]
+    assert "WITHOUT SHORT SALES" in run["printed"] and "Trials logged: 14" in run["printed"]
     for rung in LADDER_RUNGS:
         assert f"{run['ladders']['ridge'].table.loc[('hedged label', rung), 'net_sharpe']:.2f}" in run["printed"]
 

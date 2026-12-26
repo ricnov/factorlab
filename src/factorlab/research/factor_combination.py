@@ -331,7 +331,8 @@ def walk_forward_combination(
     ``target`` replaces the return rank by labels of your own on the ``(date, asset)`` index, for example
     :func:`factorlab.research.hedged_learning.hedged_labels`. A label of day ``d`` must be known at
     ``d + lag + horizon``: pass the ``horizon`` and ``lag`` it was made with, because they decide which days a fit
-    may see. Labels are used as they are; stocks outside ``universe`` and missing labels are left out.
+    may see. A target that carries them in ``attrs``, as ``hedged_labels`` does, is refused when they do not fit.
+    Labels are used as they are; stocks outside ``universe`` and missing labels are left out.
     """
     horizon, refit_every, train_step, embargo, lag = (
         int(horizon), int(refit_every), int(train_step), int(embargo), int(lag)
@@ -355,6 +356,10 @@ def walk_forward_combination(
     else:
         if not isinstance(target, pd.Series) or target.index.has_duplicates:
             raise ValueError("target must be a Series on the (date, asset) index, without duplicate rows.")
+        made = [target.attrs.get(k) for k in ("horizon", "lag")]
+        if None not in made and sum(map(int, made)) > horizon + lag + embargo:
+            raise ValueError(f"target was made with horizon={made[0]} and lag={made[1]}: with horizon={horizon}, lag={lag} and "
+                             f"embargo={embargo} the model would learn from returns it cannot know yet. Pass the horizon and lag of the target.")
         label = grid.wide(target.reindex(factors.index).to_numpy(dtype=float))
         if not np.isfinite(label).any():
             raise ValueError("target has no finite value on the dates and assets of the factors.")
@@ -399,7 +404,10 @@ def walk_forward_combination(
             block = np.nan_to_num(cube[t:stop].astype(float)) @ beta
             scores[t:stop] = np.where(scored[t:stop], block, np.nan)
         else:
-            days = [d for d in range(first, last + 1, train_step) if has_rows[d]]
+            if target is None:
+                days = [d for d in range(first, last + 1, train_step) if has_rows[d]]
+            else:                                                   # labels of your own may exist on some days only
+                days = (first + np.flatnonzero(has_rows[first:last + 1])[::train_step]).tolist()
             if not days:
                 continue
             x = np.concatenate([cube[d][trained[d]] for d in days]).astype(float)

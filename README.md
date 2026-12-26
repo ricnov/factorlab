@@ -1311,18 +1311,17 @@ On the point-in-time S&P 500 from 2016 to December 2026: fat tails and serial co
 
 ### 5.17 Hedged Labels & Hedged Portfolios for Machine Learning
 
-Guide: `docs/hedged_learning.md`, with the formulas, every variant that was tried, and what each step is worth on the S&P 500 and on 195 Ken French portfolios since 1966.
+Guide: `docs/hedged_learning.md`, with the formulas, the main variants that were tried, and what each step is worth on the S&P 500 and on 195 Ken French portfolios since 1966.
 
 | Function (`factorlab.research`) | What it does | Reference |
 | :--- | :--- | :--- |
 | `hedged_labels(returns, risk_model)` | The label a hedged portfolio is paid for: the forward return with market and beta (or any factors of the risk model) taken out, in units of the stock's own risk | **Kozak & Nagel (2023)**, Gehling (2026, not refereed) |
-| `hedged_portfolio_weights(scores, risk_model)` | The matching portfolio: no exposure to the hedge factors, constant forecast volatility. What it earns is exactly the covariance of the score with the label | **Ledoit, Wolf & Zhao (2019)** for single anomalies |
-| `constant_risk_weights(weights, risk_model)` | Any table of weights, each day's portfolio resized to the same forecast volatility | **Barroso & Santa-Clara (2015)**, **Moreira & Muir (2017)** |
-| `design_ladder(scores, returns, risk_model)` | The same scores through four portfolios that change one thing at a time, net of costs, with a paired test for every step | FactorLab |
+| `hedged_portfolio_weights(scores, risk_model)` | The matching portfolio: no exposure to the hedge factors, constant forecast volatility. What it earns is the covariance of the score with the label (exact before both are rescaled and cut every day) | **Ledoit, Wolf & Zhao (2019)** for single anomalies |
+| `constant_risk_weights(weights, risk_model)` | Any table of weights, each day's portfolio resized to the same forecast volatility | **Barroso & Santa-Clara (2015)** |
+| `design_ladder(scores, returns, risk_model)` | The same scores through six portfolios that change one thing at a time, net of costs, with a paired test for every step | FactorLab |
 | `walk_forward_combination(..., target=labels)` | The walk-forward ridge or any scikit-learn regressor on labels of your own | FactorLab |
 | `evaluate_factor_zoo(..., risk_model=model)` | Every factor tested through its hedged portfolio instead of the quintile spread | FactorLab |
-
-`factorlab.factors.analysis.net_portfolio_returns` runs any table of weights through the cost accounting of `net_factor_returns`.
+| `net_portfolio_returns(weights, returns, trade_rate=0.05)` (`factorlab.factors.analysis`) | Any table of weights through the cost accounting of `net_factor_returns`; with `trade_rate` only that share of the gap to the target is traded on every bar (also in `net_factor_returns` and `evaluate_factor_zoo`) | **Gârleanu & Pedersen (2013)** |
 
 ```python
 labels = hedged_labels(panel["ret"], risk_model, horizon=21, lag=1, universe=panel["in_universe"])
@@ -1878,7 +1877,7 @@ factorlab/
 │   ├── factor_risk_model_real_prices.py      # The same scorecard and backtest on the point-in-time S&P 500 (or --offline)
 │   ├── factor_risk_model_industries_countries.py # Finer industries, folded thin industries and country factors against a known truth
 │   ├── equity_factor_zoo_real_prices.py      # 132 equity factors and eight combinations net of costs, judged together (or --offline)
-│   ├── hedged_learning_real_prices.py        # Ridge and boosted trees trained on hedged labels, four portfolios compared step by step (or --offline)
+│   ├── hedged_learning_real_prices.py        # Ridge and boosted trees trained on hedged labels, six portfolios compared step by step (or --offline)
 │   ├── short_selling_factors_real_prices.py  # The five short selling factors on FINRA's data, net of costs, rules fixed first (or --offline)
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
@@ -2034,7 +2033,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Engle, R., & Mezrich, J. (1996).** *GARCH for Groups (variance targeting, `fit_garch`).* Risk, 9(8), 36–40.
 - **Fama, E. F., & French, K. R. (1997).** *Industry Costs of Equity (`sic_to_industry`, `KenFrenchLibrary`).* Journal of Financial Economics, 43(2), 153–193.
 - **Fama, E. F., & MacBeth, J. D. (1973).** *Risk, Return, and Equilibrium: Empirical Tests.* Journal of Political Economy, 81(3), 607–636.
-- **Gârleanu, N., & Pedersen, L. H. (2013).** *Dynamic Trading with Predictable Returns and Transaction Costs (`GarleanuPedersenOptimizer`).* Journal of Finance, 68(6), 2309–2340.
+- **Gârleanu, N., & Pedersen, L. H. (2013).** *Dynamic Trading with Predictable Returns and Transaction Costs (`GarleanuPedersenOptimizer`; `trade_rate` in `net_portfolio_returns`).* Journal of Finance, 68(6), 2309–2340.
 - **George, T. J., & Hwang, C.-Y. (2004).** *The 52-Week High and Momentum Investing (`High52Week`, `high_52_week`).* Journal of Finance, 59(5), 2145–2176.
 - **Gerber, S., Markowitz, H., Ernst, P. A., Miao, Y., Javid, B., & Sargen, P. (2022).** *The Gerber Statistic: A Robust Co-Movement Measure for Portfolio Optimization (`gerber_statistic`, `gerber_covariance`).* Journal of Portfolio Management, 48(3), 87–102.
 - **Glosten, L. R., Jagannathan, R., & Runkle, D. E. (1993).** *On the Relation between the Expected Value and the Volatility of the Nominal Excess Return on Stocks (`market_vol="gjr"`, `fit_garch(asymmetric=True)`).* Journal of Finance, 48(5), 1779–1801.
@@ -2075,7 +2074,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Lou, D., Polk, C., & Skouras, S. (2019).** *A Tug of War: Overnight Versus Intraday Expected Returns (`OvernightMomentum`, `overnight_reversal_1m`).* Journal of Financial Economics, 134(1), 192–213.
 - **Menchero, J., Orr, D. J., & Wang, J. (2011).** *The Barra US Equity Model (USE4): Methodology Notes (`FactorRiskModel`).* MSCI.
 - **Menchero, J., Wang, J., & Orr, D. J. (2012).** *Improving Risk Forecasts for Optimized Portfolios (eigenfactor adjustment).* Financial Analysts Journal, 68(3), 40–50.
-- **Moreira, A., & Muir, T. (2017).** *Volatility-managed portfolios (`constant_risk_weights`).* Journal of Finance, 72(4), 1611–1644.
+- **Moreira, A., & Muir, T. (2017).** *Volatility-managed portfolios (scaled by the inverse of the variance; `constant_risk_weights` scales by the volatility).* Journal of Finance, 72(4), 1611–1644.
 - **Newey, W. K., & West, K. D. (1987).** *A Simple, Positive Semi-Definite, Heteroskedasticity and Autocorrelation Consistent Covariance Matrix (`nw_lags`, `corr_nw_lags`, `specific_nw_lags`).* Econometrica, 55(3), 703–708.
 - **Newey, W. K., & West, K. D. (1994).** *Automatic Lag Selection in Covariance Matrix Estimation (lags of the paired tests).* Review of Economic Studies, 61(4), 631–653.
 - **Novy-Marx, R., & Velikov, M. (2016).** *A Taxonomy of Anomalies and Their Trading Costs (`net_factor_returns`, `cost_sensitivity`).* Review of Financial Studies, 29(1), 104–147.

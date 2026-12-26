@@ -39,7 +39,7 @@ import pandas as pd
 
 from factorlab.factors.analysis.ic import _newey_west_se_mean
 from factorlab.factors.analysis.net_of_cost import net_factor_returns, net_portfolio_returns
-from factorlab.research.hedged_learning import _check_event_horizon, _Snapshots, hedged_portfolio_weights
+from factorlab.research.hedged_learning import _check_event_horizon, _fresh, _Snapshots, hedged_portfolio_weights
 from factorlab.research.overfitting import TrialRegistry
 from factorlab.research.signal_monitor import cross_sectional_ic
 
@@ -204,6 +204,7 @@ def evaluate_factor_zoo(
     hedge: Union[None, str, Sequence[str]] = ("market", "beta"),
     target_vol: float = 0.10,
     min_assets: int = 20,
+    trade_rate: float = 1.0,
 ) -> FactorZooResult:
     """
     Trade every factor net of costs, log every trial, and judge each one against the whole set.
@@ -266,7 +267,13 @@ def evaluate_factor_zoo(
         before looking: testing every factor both ways doubles the number of trials.
     hedge, target_vol, min_assets
         With ``risk_model``: risk factors to hedge, yearly forecast volatility of the portfolios, and the stocks a day
-        needs for a portfolio.
+        needs for a portfolio. The factors enter as centred ranks. Here the holding period counts bars of ``returns``;
+        without ``risk_model`` it counts the dates of the factor, so a factor that is not given on every bar is held
+        for different lengths of time by the two kinds of portfolio.
+    trade_rate : float
+        Share of the gap to the target portfolio traded on every bar
+        (:func:`~factorlab.factors.analysis.net_of_cost.net_portfolio_returns`), for both kinds of portfolio. Give it
+        with ``holding_bars=1`` to trade slowly towards the newest portfolio instead of holding overlapping cohorts.
 
     Returns
     -------
@@ -321,7 +328,7 @@ def evaluate_factor_zoo(
     if forecasts is not None:
         holds = list(hold_of.values())
         _check_event_horizon(forecasts, max(sorted(set(holds)), key=holds.count), "the holding period of most factors")
-    never = []
+    never, lapsed = [], {}
     gross, net, net_active, gross_active, rows = {}, {}, {}, {}, {}
     for name in names:
         sign, hold = sign_of[name], hold_of[name]
@@ -333,16 +340,24 @@ def evaluate_factor_zoo(
             warnings.simplefilter("ignore", RuntimeWarning)
             if risk_model is None:
                 res = net_factor_returns(values, returns, quantiles=quantiles, cost_bps=cost_bps, holding_period=hold,
-                                         weighting=weighting, lag=lag, ann_factor=ann_factor, delisting_return=delisting_return)
+                                         weighting=weighting, lag=lag, ann_factor=ann_factor, delisting_return=delisting_return,
+                                         trade_rate=trade_rate)
                 fee = float(borrow_bps) / 1e4 / ann_factor
             else:                                                   # the short side varies: its fee is in the net return
                 weights = hedged_portfolio_weights(values, forecasts, hedge=hedge, target_vol=target_vol, ann_factor=ann_factor,
-                                                   min_assets=min_assets)
+                                                   transform="rank", min_assets=min_assets)
                 if not weights.notna().any(axis=None):
                     never.append(name)
                 res = net_portfolio_returns(weights, returns, cost_bps=cost_bps, holding_period=hold, lag=lag,
-                                            borrow_bps=float(borrow_bps), ann_factor=ann_factor, delisting_return=delisting_return)
+                                            borrow_bps=float(borrow_bps), ann_factor=ann_factor, delisting_return=delisting_return,
+                                            trade_rate=trade_rate)
                 fee = 0.0
+        if risk_model is not None:                                  # a book nobody renews is not a test of the factor
+            fresh = _fresh(weights, values, res["gross_series"].index, hold, lag)
+            left = int((res["gross_series"].reindex(window).notna() & ~fresh.reindex(window)).sum())
+            if left:
+                lapsed[name] = left
+            res["gross_series"] = res["gross_series"].where(fresh)
         g = res["gross_series"].reindex(window)
         invested = g.notna()
         n_net = (res["net_series"].reindex(window) - fee).where(invested)
@@ -369,9 +384,12 @@ def evaluate_factor_zoo(
         params = {"sign": sign, "holding_bars": hold, "weighting": weighting, "quantiles": int(quantiles), "lag": int(lag),
                   "cost": cost_text, "borrow_bps": float(borrow_bps), "window": [str(window[0].date()), str(window[-1].date())],
                   **dict(trial_params or {})}
+        if float(trade_rate) != 1.0:                                # trials logged before the option keep their identity
+            params["trade_rate"] = float(trade_rate)
         if risk_model is not None:
+            params.pop("quantiles")                                 # plays no part: it must not make a second trial
             params.update({"hedge": "none" if hedge is None else hedge if isinstance(hedge, str) else list(hedge),
-                           "target_vol": float(target_vol)})
+                           "target_vol": float(target_vol), "min_assets": int(min_assets)})
         tags = [str(t) for t in (cat_labels.loc[name].tolist() if name in cat_labels.index else [])]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
@@ -379,8 +397,14 @@ def evaluate_factor_zoo(
 
     if never:
         warnings.warn(f"evaluate_factor_zoo: {len(never)} factors never form a hedged portfolio and are judged on returns of zero "
-                      f"({', '.join(never[:5])}{', ...' if len(never) > 5 else ''}). On no date does the risk model cover "
-                      f"min_assets={int(min_assets)} of their stocks with exposures to every factor to hedge.", RuntimeWarning, stacklevel=2)
+                      f"({', '.join(never[:5])}{', ...' if len(never) > 5 else ''}). Either the risk model "
+                      f"covers fewer than min_assets={int(min_assets)} of their stocks, or a factor to hedge has no exposures, or the hedge "
+                      "factors explain them completely.", RuntimeWarning, stacklevel=2)
+    if lapsed:
+        worst = max(lapsed, key=lapsed.get)
+        warnings.warn(f"evaluate_factor_zoo: {len(lapsed)} factors have values on days for which no hedged portfolio was formed again (at most "
+                      f"{lapsed[worst]} days, {worst}): the risk model has no row for them, or covers too few of the stocks. These days count "
+                      "as not invested.", RuntimeWarning, stacklevel=2)
 
     net_frame, gross_frame = pd.DataFrame(net, index=window), pd.DataFrame(gross, index=window)
     gross_active_frame = pd.DataFrame(gross_active, index=window)
@@ -467,7 +491,7 @@ def evaluate_factor_zoo(
         "n_trials_registry": int(len(reg)), "n_effective": summary.attrs.get("n_effective"),
         "expected_max_sharpe": summary.attrs.get("expected_max_sharpe"), "pbo": summary.attrs.get("pbo"),
         "cost": cost_text, "borrow_bps": float(borrow_bps), "quantiles": int(quantiles), "lag": int(lag), "fdr": float(fdr),
-        "portfolio": "quantiles" if risk_model is None else "hedged",
+        "portfolio": "quantiles" if risk_model is None else "hedged", "trade_rate": float(trade_rate),
         "controls": control_names, "sharpe_for_t3": 3.0 / np.sqrt(years), "n_boot": draws, "q_floor": floor,
     }
     return FactorZooResult(table=table, by_period=by_period.reindex(table.index), net_returns=net_frame,

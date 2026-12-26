@@ -119,17 +119,22 @@ def _simulate(
     rets: np.ndarray,
     cost: Optional[np.ndarray],
     delisting_return: Optional[float],
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    trade_rate: float = 1.0,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """
     Bar-by-bar simulation. Weights set at the close of bar t earn the return of bar t+1; turnover at t is
-    measured against the weights drifted through bar t. Returns (gross, turnover, cost_per_unit), each of
-    length T. `cost_per_unit[t]` is the fraction of capital paid at the rebalance of bar t; it equals the
-    turnover when `cost` is None (unit cost). The initial build of the portfolio is not charged.
+    measured against the weights drifted through bar t. Returns (gross, turnover, cost_per_unit, exposure, short),
+    each of length T. `cost_per_unit[t]` is the fraction of capital paid at the rebalance of bar t; it equals the
+    turnover when `cost` is None (unit cost). The initial build of the portfolio is not charged. `exposure[t]` and
+    `short[t]` are the sums of the absolute and of the short weights that earned the return of bar t. With a
+    `trade_rate` below 1 only that share of the gap to the target is traded on every bar with a target; an asset
+    without a return on the bar is traded in full, so nothing is left behind in a delisted one.
     """
     n_t, n_a = rets.shape
     gross = np.full(n_t, np.nan)
     turnover = np.full(n_t, np.nan)
     cost_frac = np.zeros(n_t)
+    exposure, short = np.full(n_t, np.nan), np.full(n_t, np.nan)
     w = np.zeros(n_a)
     invested = False
     had_ret = np.zeros(n_a, dtype=bool)
@@ -142,12 +147,15 @@ def _simulate(
                 r_eff = np.where((~finite) & had_ret & (w != 0.0), delisting_return, r_eff)
             g = float(w @ r_eff)
             gross[t] = g
+            exposure[t], short[t] = np.abs(w).sum(), -np.minimum(w, 0.0).sum()
             denom = 1.0 + g
             w = (w * (1.0 + r_eff)) / denom if denom > 1e-12 else np.zeros(n_a)
         had_ret = finite
         tgt = target[t]
         if np.isfinite(tgt[0]):
             if invested:
+                if trade_rate < 1.0:
+                    tgt = np.where(finite, w + trade_rate * (tgt - w), tgt)
                 trade = np.abs(tgt - w)
                 turnover[t] = float(trade.sum())
                 cost_frac[t] = turnover[t] if cost is None else float((trade * cost[t]).sum())
@@ -155,7 +163,14 @@ def _simulate(
             invested = True
         elif invested:
             turnover[t] = 0.0
-    return gross, turnover, cost_frac
+    return gross, turnover, cost_frac, exposure, short
+
+
+def _rate(trade_rate: float) -> float:
+    rate = float(trade_rate)
+    if not 0.0 < rate <= 1.0:
+        raise ValueError("trade_rate must be above 0 and at most 1.")
+    return rate
 
 
 def _prepare(factor, returns, quantiles, weighting, long_only, holding_period, lag):
@@ -225,6 +240,7 @@ def _account(
     ann_factor: int,
     nw_lags: Optional[int],
     borrow_bps: float = 0.0,
+    trade_rate: float = 1.0,
 ) -> Dict[str, Any]:
     """Costs, simulation and statistics of the target weights `w` on the returns `wide_r` (same dates and assets)."""
     if np.isscalar(cost_bps):
@@ -253,22 +269,22 @@ def _account(
         cost_arr = c_wide.fillna(fill).to_numpy(dtype=float) / 1e4
         unit = 1.0
 
-    gross, turnover, cost_frac = _simulate(
+    gross, turnover, cost_frac, exposure, short = _simulate(
         w.to_numpy(dtype=float), wide_r.to_numpy(dtype=float), cost_arr,
-        None if delisting_return is None else float(delisting_return),
+        None if delisting_return is None else float(delisting_return), _rate(trade_rate),
     )
     cost_frac = cost_frac * unit
     net = _net_from(gross, cost_frac)
-    if borrow_bps > 0.0:                    # the short positions set at the close of a bar pay for the next one
-        short = np.nan_to_num(-np.minimum(w.ffill().to_numpy(dtype=float), 0.0)).sum(axis=1)
-        net = net - np.concatenate([[0.0], short[:-1]]) * borrow_bps / 1e4 / ann_factor
+    if borrow_bps > 0.0:
+        net = net - short * borrow_bps / 1e4 / ann_factor
 
     idx = wide_r.index
     gross_s = pd.Series(gross, index=idx, name="gross")
     net_s = pd.Series(net, index=idx, name="net")
     to_s = pd.Series(turnover, index=idx, name="turnover")
     cost_s = pd.Series(np.where(np.isfinite(turnover), cost_frac, np.nan), index=idx, name="cost")
-    out: Dict[str, Any] = {"gross_series": gross_s, "net_series": net_s, "turnover_series": to_s, "cost_series": cost_s}
+    out: Dict[str, Any] = {"gross_series": gross_s, "net_series": net_s, "turnover_series": to_s, "cost_series": cost_s,
+                           "exposure_series": pd.Series(exposure, index=idx, name="exposure")}
     out.update(_stats(gross_s, net_s, to_s, ann_factor, nw_lags))
     return out
 
@@ -285,6 +301,7 @@ def net_factor_returns(
     ann_factor: int = 252,
     delisting_return: Optional[float] = None,
     nw_lags: Optional[int] = None,
+    trade_rate: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Gross and net-of-cost returns of a factor portfolio.
@@ -305,6 +322,8 @@ def net_factor_returns(
         If None, a missing return counts as 0%.
     nw_lags : int, optional
         Newey-West lags for the t-statistics. Default: floor(4 * (T / 100) ** (2 / 9)).
+    trade_rate : float
+        Share of the gap to the target weights traded on every bar, see `net_portfolio_returns`.
 
     Returns
     -------
@@ -322,7 +341,9 @@ def net_factor_returns(
         raise ValueError("delisting_return must be finite and >= -1.0.")
     wide_r, w = _prepare(factor, returns, quantiles, weighting, long_only, holding_period, lag)
 
-    return _account(w, wide_r, cost_bps, "net_factor_returns", delisting_return, int(ann_factor), nw_lags)
+    out = _account(w, wide_r, cost_bps, "net_factor_returns", delisting_return, int(ann_factor), nw_lags, trade_rate=trade_rate)
+    del out["exposure_series"]
+    return out
 
 
 def net_portfolio_returns(
@@ -335,6 +356,7 @@ def net_portfolio_returns(
     ann_factor: int = 252,
     delisting_return: Optional[float] = None,
     nw_lags: Optional[int] = None,
+    trade_rate: float = 1.0,
 ) -> Dict[str, Any]:
     """
     Gross and net-of-cost returns of any table of target weights, with the accounting of `net_factor_returns`.
@@ -347,18 +369,25 @@ def net_portfolio_returns(
     returns : pd.Series or pd.DataFrame
         One-period simple returns on a (date, asset) index; the value at date t is earned over (t-1, t].
     holding_period, lag
-        With a holding period of h the portfolio held is the average of the last h rows, traded `lag` bars after the
-        last of them (see `factor_portfolio_weights`).
+        Both count bars of `returns`. With a holding period of h the portfolio held is the average of the rows of the
+        last h bars, traded `lag` bars later. With one row per bar this is what `net_factor_returns` does; that
+        function counts the dates of the factor instead, so a weekly factor is held h weeks there. When no row falls
+        in the last h bars, the last portfolio is held on.
     borrow_bps : float
         Annual fee in basis points on the value of the short positions.
+    trade_rate : float
+        Share of the gap between the portfolio held and its target that is traded on every bar (Garleanu and Pedersen
+        2013: with trading costs, move part of the way). 1 trades all of it. With ``trade_rate=0.05`` and
+        ``holding_period=1`` half of a new position is built after 14 bars, and the daily drift of the weights is
+        hardly traded back.
     cost_bps, delisting_return, nw_lags
         See `net_factor_returns`.
 
     Returns
     -------
     dict
-        The entries of `net_factor_returns`, and `exposure_series`: the sum of absolute target weights over which each
-        bar's return was earned. `net_series` is after trading costs and the borrow fee.
+        The entries of `net_factor_returns`, and `exposure_series`: the sum of the absolute weights that earned each
+        bar's return. `net_series` is after trading costs and the borrow fee.
     """
     h, lg, borrow = int(holding_period), int(lag), float(borrow_bps)
     if h < 1 or lg < 0:
@@ -376,10 +405,7 @@ def net_portfolio_returns(
     cols = wide_r.columns.union(table.columns)
     wide_r = wide_r.reindex(columns=cols)
     w = _overlap(table.reindex(index=wide_r.index, columns=cols), h, lg)
-    out = _account(w, wide_r, cost_bps, "net_portfolio_returns", delisting_return, int(ann_factor), nw_lags, borrow)
-    held = w.abs().sum(axis=1, min_count=1).ffill().shift(1)
-    out["exposure_series"] = held.where(out["gross_series"].notna()).rename("exposure")
-    return out
+    return _account(w, wide_r, cost_bps, "net_portfolio_returns", delisting_return, int(ann_factor), nw_lags, borrow, trade_rate)
 
 
 def cost_sensitivity(
@@ -418,7 +444,7 @@ def cost_sensitivity(
     ann_gross, ann_to, breakeven = {}, {}, {}
     for h in hps:
         wide_r, w = _prepare(factor, returns, quantiles, weighting, long_only, h, lag)
-        gross, turnover, unit_cost = _simulate(
+        gross, turnover, unit_cost, _, _ = _simulate(
             w.to_numpy(dtype=float), wide_r.to_numpy(dtype=float), None,
             None if delisting_return is None else float(delisting_return),
         )

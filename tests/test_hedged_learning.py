@@ -86,7 +86,7 @@ def test_what_the_portfolio_earns_is_the_score_times_the_label(market):
     dates = model.dates_
     scores = factors["b"]
     label = hedged_labels(returns, model, horizon=5, lag=1, standardize=False, clip=None)
-    weights = hedged_portfolio_weights(scores, model, target_vol=None, rank=False)
+    weights = hedged_portfolio_weights(scores, model, target_vol=None, transform="none")
     for t in (30, 200, 400):
         s = scores.xs(dates[t]).to_numpy()
         z = label.xs(dates[t]).to_numpy()
@@ -281,15 +281,18 @@ def test_the_hedged_label_teaches_more_and_the_ladder_sees_every_step(market):
         assert sharpe[(name, "constant risk")] > sharpe[(name, "rank weights")]
         assert sharpe[(name, "hedged")] > sharpe[(name, "constant risk")]
         assert sharpe[(name, "specific risk")] > sharpe[(name, "hedged")] - 0.3
+        assert sharpe[(name, "score size")] > sharpe[(name, "specific risk")] - 0.1    # the planted premium is linear
     vol = ladder.table["ann_vol"]
     assert vol[("raw", "specific risk")] == pytest.approx(0.10, abs=0.02)
     assert list(ladder.table.loc["raw"].index) == list(LADDER_RUNGS)
     steps = ladder.steps
-    assert list(steps["kind"].value_counts().reindex(["portfolio", "score", "whole"])) == [6, 4, 1]
+    assert list(steps["kind"].value_counts().reindex(["portfolio", "score", "whole"])) == [10, 6, 1]
     row = steps[(steps["kind"] == "whole")].iloc[0]
-    assert row["difference"] == pytest.approx(sharpe[("hedged", "specific risk")] - sharpe[("raw", "rank weights")], rel=0.01)
+    assert row["difference"] == pytest.approx(sharpe[("hedged", "slow trading")] - sharpe[("raw", "rank weights")], rel=0.01)
     assert row["p_value"] < 0.05
-    assert len(registry) == 8
+    assert len(registry) == 12
+    turnover = ladder.table["ann_turnover"].unstack()
+    assert (turnover["slow trading"] < 0.5 * turnover["score size"]).all()
     assert len({len(x) for x in ladder.returns.values()}) == 1                # all on the same dates
 
 
@@ -353,13 +356,70 @@ def test_net_portfolio_returns_by_hand():
     out = net_portfolio_returns(w, r.stack(), cost_bps=0.0, borrow_bps=252.0)
     assert np.allclose(out["gross_series"], [np.nan, 0.10, 0.1 / 1.1, 0.025], equal_nan=True)
     fee = out["gross_series"] - out["net_series"]
-    assert np.allclose(fee, [np.nan, 1e-4, 1e-4, 0.0], equal_nan=True)
-    assert np.allclose(out["exposure_series"], [np.nan, 2.0, 2.0, 0.5], equal_nan=True)
+    assert np.allclose(fee, [np.nan, 1e-4, 1e-4 / 1.1, 0.0], equal_nan=True)
+    assert np.allclose(out["exposure_series"], [np.nan, 2.0, 1.0 + 1.0 / 1.1, 0.5], equal_nan=True)  # what is held, drift included
     with pytest.raises(ValueError, match="not among the dates"):
         net_portfolio_returns(w.set_index(dates + pd.Timedelta(days=60)), r.stack())
     for kwargs in ({"borrow_bps": -1.0}, {"holding_period": 0}, {"lag": -1}, {"delisting_return": -2.0}):
         with pytest.raises(ValueError):
             net_portfolio_returns(w, r.stack(), **kwargs)
+
+
+def test_trading_part_of_the_way_by_hand():
+    dates, names = pd.bdate_range("2024-01-01", periods=4), ["x", "y"]
+    r = pd.DataFrame([[0.0, 0.0], [0.10, 0.0], [0.0, 0.0], [0.05, np.nan]], index=dates, columns=names)
+    w = pd.DataFrame([[1.0, -1.0], [0.0, -1.0], [0.0, -1.0], [0.0, 0.0]], index=dates, columns=names)
+    out = net_portfolio_returns(w, r.stack(future_stack=True), cost_bps=10.0, trade_rate=0.25)
+    first = np.array([1.0, -1.0])                                                         # the first book is bought whole
+    drifted = first * np.array([1.1, 1.0]) / 1.1
+    second = drifted + 0.25 * (np.array([0.0, -1.0]) - drifted)
+    third = second + 0.25 * (np.array([0.0, -1.0]) - second)
+    assert np.allclose(out["gross_series"], [np.nan, 0.10, 0.0, 0.05 * third[0]], equal_nan=True)
+    last = third * np.array([1.05, 1.0]) / (1.0 + 0.05 * third[0])
+    turnover = [np.nan, np.abs(second - drifted).sum(), np.abs(third - second).sum(), 0.25 * last[0] + abs(last[1])]
+    assert np.allclose(out["turnover_series"], turnover, equal_nan=True)                  # y has no price any more: closed
+    assert np.allclose(out["exposure_series"], [np.nan, 2.0, np.abs(second).sum(), np.abs(third).sum()], equal_nan=True)
+    assert np.allclose(out["cost_series"], np.asarray(turnover) * 1e-3, equal_nan=True)
+
+
+def test_trade_rate_of_one_changes_nothing_and_less_trades_less(market):
+    factors, returns, _ = market
+    plain = factor_portfolio_weights(factors["a"], quantiles=5)
+    full = net_portfolio_returns(plain, returns, cost_bps=5.0, lag=1)
+    same = net_portfolio_returns(plain, returns, cost_bps=5.0, lag=1, trade_rate=1.0)
+    pd.testing.assert_series_equal(full["net_series"], same["net_series"])
+    used = [net_portfolio_returns(plain, returns, cost_bps=5.0, lag=1, trade_rate=x)["ann_turnover"] for x in (1.0, 0.3, 0.05)]
+    assert used[0] > 2.0 * used[1] > 4.0 * used[2]
+    a = net_factor_returns(factors["a"], returns, cost_bps=5.0, lag=1, trade_rate=0.3)
+    b = net_portfolio_returns(plain, returns, cost_bps=5.0, lag=1, trade_rate=0.3)
+    pd.testing.assert_series_equal(a["net_series"], b["net_series"])
+    for bad in (0.0, 1.1, -0.1, np.nan):
+        with pytest.raises(ValueError, match="trade_rate"):
+            net_portfolio_returns(plain, returns, trade_rate=bad)
+
+
+# ------------------------------------------------------------------------------------------ what is done to the scores
+def test_the_three_ways_to_enter_the_scores(market):
+    factors, _, model = market
+    raw = factors["a"].copy()
+    kw = dict(hedge=None, specific_risk=False, target_vol=None)
+    date = model.dates_[80]
+    day = raw.xs(date, level="date")
+    z = ((day - day.mean()) / day.std(ddof=0)).clip(-3.0, 3.0)
+    got = hedged_portfolio_weights(raw, model, transform="zscore", **kw).loc[date]
+    assert np.corrcoef(got.reindex(z.index), z)[0, 1] == pytest.approx(1.0)
+    got = hedged_portfolio_weights(raw, model, transform="rank", **kw).loc[date]
+    assert np.corrcoef(got.reindex(z.index), day.rank())[0, 1] == pytest.approx(1.0)
+    # an outlier rules the book only when the scores enter as they are
+    wild = raw.copy()
+    wild.loc[(date, day.index[0])] = 1e6
+    share = {t: hedged_portfolio_weights(wild, model, transform=t, **kw).loc[date].abs().pipe(lambda x: x[day.index[0]] / x.sum())
+             for t in ("zscore", "rank", "none")}
+    assert share["none"] == pytest.approx(0.5, abs=0.01) and share["rank"] < 0.06
+    assert hedged_portfolio_weights(3.0 * raw + 1.0, model, **kw).loc[date].to_numpy() == pytest.approx(
+        hedged_portfolio_weights(raw, model, **kw).loc[date].to_numpy())
+    with pytest.raises(ValueError, match="transform"):
+        hedged_portfolio_weights(raw, model, transform="ranks")
 
 
 # -------------------------------------------------------------------------------------------------- the factor zoo
@@ -373,9 +433,16 @@ def test_factor_zoo_with_hedged_portfolios():
     assert hedged.table.loc["a", "net_t"] > plain.table.loc["a", "net_t"] + 1.0
     assert set(hedged.table["weighting"]) == {"hedged"} and hedged.settings["portfolio"] == "hedged"
     assert plain.settings["portfolio"] == "quantiles" and set(plain.table["weighting"]) == {"top-bottom 1/5"}
-    direct = net_portfolio_returns(hedged_portfolio_weights(factors["a"], model), returns, cost_bps=0.0, holding_period=5, lag=1)
+    weights = hedged_portfolio_weights(factors["a"], model, transform="rank")
+    direct = net_portfolio_returns(weights, returns, cost_bps=0.0, holding_period=5, lag=1)
     assert np.allclose(hedged.net_returns["a"], direct["net_series"].reindex(hedged.net_returns.index))
     assert (hedged.net_returns["a"].std() * np.sqrt(252)) == pytest.approx(0.10, abs=0.02)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        slow = [evaluate_factor_zoo(factors, returns, risk_model=m, **{**kw, "holding_bars": 1}, trade_rate=0.1) for m in (None, model)]
+    direct = net_portfolio_returns(weights, returns, cost_bps=0.0, lag=1, trade_rate=0.1)
+    assert np.allclose(slow[1].net_returns["a"], direct["net_series"].reindex(slow[1].net_returns.index))
+    assert (slow[0].table["ann_turnover"] < plain.table["ann_turnover"]).all() and slow[0].settings["trade_rate"] == 0.1
 
 
 # ---------------------------------------------------------------------------------------------- what may go wrong quietly
@@ -395,6 +462,7 @@ def test_no_label_and_no_portfolio_before_the_hedge_can_be_measured(market):
     factors, returns, model = market
     b = model._b.copy()
     b[:100, :, 1] = 0.0                                                       # beta still waits for its window
+    b[60:100, :10, 1] = 1.0                                                   # and ten stocks of sixty are not enough
     young = Exposures(model.dates_, model._assets, model.factors_, b, model._f, model._v)
     first = model.dates_[100]
     labels = hedged_labels(returns, young, horizon=5)
@@ -402,10 +470,12 @@ def test_no_label_and_no_portfolio_before_the_hedge_can_be_measured(market):
     assert labels[labels.index.get_level_values(0) < first].isna().all() and labels.loc[first].notna().all()
     assert weights.loc[: model.dates_[99]].isna().all(axis=None) and weights.loc[first].notna().all()
     assert hedged_labels(returns, young, horizon=5, hedge="market").loc[model.dates_[0]].notna().all()
-    # a group of stocks may have no member on a date
+    # a factor that comes with its kind is left out until it starts, and a group of stocks may have no member
+    for hedge in ("all", ("market", "style")):
+        assert hedged_portfolio_weights(factors["a"], young, hedge=hedge).loc[model.dates_[0]].notna().all()
     grouped = Exposures(model.dates_, model._assets, model.factors_, b, model._f, model._v,
                         groups={"market": ["market"], "industry": ["beta"]})
-    assert hedged_portfolio_weights(factors["a"], grouped, hedge=("market", "industry")).loc[model.dates_[0]].notna().all()
+    assert hedged_portfolio_weights(factors["a"], grouped, hedge=("market", "beta")).loc[model.dates_[0]].notna().all()
 
 
 def test_a_flat_portfolio_stays_flat(market):
@@ -423,6 +493,7 @@ def test_event_forecasts_for_another_horizon_raise_a_warning(market):
     factors, returns, model = market
     model = Exposures(model.dates_, model._assets, model.factors_, model._b, model._f, model._v)
     model.event_col, model.horizon = "bars_to_event", 1
+    model.event_multipliers = lambda: pd.DataFrame(1.0, index=model.dates_, columns=model._assets)
     with pytest.warns(RuntimeWarning, match="horizon=21"):
         hedged_labels(returns, model, horizon=21)
     with pytest.warns(RuntimeWarning, match="horizon=5"):
@@ -447,3 +518,96 @@ def test_a_universe_too_small_for_the_hedge_is_said(market):
         warnings.filterwarnings("error", message=".*never form.*")
         result = evaluate_factor_zoo(factors[few], returns, risk_model=model, n_boot=50, min_assets=10)
     assert (result.table["coverage"] > 0.5).all()
+
+
+def test_a_score_the_hedge_explains_has_no_portfolio(market):
+    factors, returns, model = market
+    beta = pd.Series(np.tile(model._b[0, :, 1], len(model.dates_)), index=factors.index)
+    with pytest.warns(RuntimeWarning, match="no portfolio on any date"):
+        weights = hedged_portfolio_weights(beta, model, transform="none", specific_risk=False)
+    assert weights.isna().all(axis=None)                                      # rounding error, not a portfolio
+    halves = np.repeat([[1.0, 0.0]], 60, axis=0)
+    halves[::2] = halves[::2, ::-1]
+    grouped = Exposures(model.dates_, model._assets, ["market", "one"], np.broadcast_to(np.column_stack([np.ones(60), halves[:, 0]]), model._b.shape),
+                        model._f, model._v, groups={"market": ["market"], "industry": ["one"]})
+    industry = pd.Series(np.tile(halves[:, 0], len(model.dates_)), index=factors.index)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        with pytest.raises(ValueError, match="explain the score"):
+            design_ladder({"beta": industry}, returns, grouped, hedge=("market", "industry"))
+
+
+def test_a_book_that_is_no_longer_renewed_does_not_count(market):
+    factors, returns, model = market
+    ended = Exposures(model.dates_[:250], model._assets, model.factors_, model._b[:250], model._f[:250], model._v[:250])
+    with pytest.warns(RuntimeWarning, match="not formed again"):
+        ladder = design_ladder({"a": factors["a"]}, returns, ended, holding_period=5, lag=1)
+    last = max(x.index[-1] for x in ladder.returns.values())
+    assert last == model.dates_[249 + 5 + 1]                                  # formed on 249, held 5 bars from one bar later
+    with pytest.warns(RuntimeWarning, match="no hedged portfolio was formed again"):
+        result = evaluate_factor_zoo(factors[["a"]], returns, risk_model=ended, n_boot=50, holding_bars=5)
+    assert result.table.loc["a", "coverage"] == pytest.approx((249 + 5 + 1 - 1) / len(model.dates_), abs=2.0 / len(model.dates_))
+    assert (result.net_returns["a"].loc[model.dates_[256]:] == 0.0).all()
+
+
+@pytest.mark.parametrize("every, held", [(5, 1), (5, 5), (21, 1), (21, 21)])
+def test_a_score_given_once_a_week_or_month_keeps_all_its_days(market, every, held):
+    factors, returns, model = market
+    sparse = factors["a"].unstack().iloc[::every].stack()
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", RuntimeWarning)
+        ladder = design_ladder({"a": sparse}, returns, model, holding_period=held, lag=1)
+    first = ladder.returns[("a", "hedged")].index[0]
+    assert len(ladder.returns[("a", "hedged")]) == len(model.dates_) - list(model.dates_).index(first) >= len(model.dates_) - 25
+    ended = Exposures(model.dates_[:250], model._assets, model.factors_, model._b[:250], model._f[:250], model._v[:250])
+    with pytest.warns(RuntimeWarning, match="not formed again"):
+        cut = design_ladder({"a": sparse}, returns, ended, holding_period=held, lag=1)
+    assert cut.returns[("a", "hedged")].index[-1] <= model.dates_[min(250 + every + held + 1, len(model.dates_) - 1)]
+
+
+def test_the_event_moves_with_the_label():
+    """With a lag the label starts later than the model's forecast: an event tomorrow is not in it, one just after is."""
+    rng = np.random.default_rng(3)
+    n_dates, n_assets, lag, horizon = 420, 50, 1, 5
+    dates, names = pd.bdate_range("2020-01-01", periods=n_dates), [f"A{i:02d}" for i in range(n_assets)]
+    place = (np.arange(n_dates)[:, None] - 7 * np.arange(n_assets)[None, :]) % 63        # 0 on an event bar
+    r = rng.normal(0.0, 0.015, (n_dates, n_assets)) + rng.normal(0.0, 0.01, (n_dates, 1)) + np.where(place == 0, rng.normal(0.0, 0.08, place.shape), 0.0)
+    index = pd.MultiIndex.from_product([dates, names], names=["date", "ticker"])
+    to_go = np.where(place == 0, 63, 63 - place)
+    panel = pd.DataFrame({"ret": r.ravel(), "to_go": to_go.ravel().astype(float), "mkt_cap": 1.0}, index=index)
+    model = FactorRiskModel(style_factors=[], industry_col=None, weight_col="mkt_cap", event_col="to_go", horizon=horizon).fit(panel)
+    labels = hedged_labels(panel["ret"], model, horizon, lag, hedge="market", standardize=False, clip=None)
+    late = (index.get_level_values(0) >= dates[250]) & labels.notna().to_numpy()
+    size = {k: float(np.sqrt(np.mean(labels[late & (panel["to_go"] == k).to_numpy()] ** 2))) for k in (1, 3, horizon + lag, 30)}
+    assert all(0.75 < x < 1.3 for x in size.values()), size                   # 0.4 and 2.2 on the first and third before
+
+
+def test_a_target_made_for_a_longer_horizon_is_refused(market):
+    factors, returns, model = market
+    labels = hedged_labels(returns, model, horizon=21, lag=1)
+    assert labels.attrs == {"horizon": 21, "lag": 1}
+    with pytest.raises(ValueError, match="cannot know yet"):
+        walk_forward_combination(factors, returns, target=labels, horizon=5, lag=1, min_train=60)
+    walk_forward_combination(factors, returns, target=labels, horizon=21, lag=1, min_train=60)
+    walk_forward_combination(factors, returns, target=labels, horizon=63, min_train=60)       # longer than needed is allowed
+
+
+def test_labels_on_some_days_only_reach_the_estimator(market):
+    from sklearn.linear_model import Ridge
+
+    factors, returns, model = market
+    labels = hedged_labels(returns, model, horizon=5, lag=1)
+    day = labels.index.get_level_values(0)
+    kept = labels.where(model.dates_.get_indexer(day) % 5 == 1)
+    score = walk_forward_combination(factors, returns, target=kept, horizon=5, lag=1, min_train=30, estimator=Ridge(), train_step=5)
+    assert score.loc[model.dates_[300]].notna().all()
+
+
+def test_the_same_hedged_trial_is_counted_once(market):
+    factors, returns, model = market
+    registry = TrialRegistry()
+    for quantiles in (5, 10):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            evaluate_factor_zoo(factors[["a"]], returns, risk_model=model, n_boot=50, quantiles=quantiles, registry=registry)
+    assert len(registry) == 1
