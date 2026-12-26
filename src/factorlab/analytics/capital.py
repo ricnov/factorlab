@@ -21,8 +21,9 @@ as the fall comes near the limit ``D`` and never passes it (when it can trade at
 **How small?** An order costs a fixed fee. :func:`smallest_account` is the capital at which the fees of a year eat what the
 strategy adds.
 
-None of this creates return. In tests on the S&P 500 from 2014 to 2026 the drawdown rule bounded the losses as promised, at
-no measurable cost or gain, and stop orders on single stocks were no better than selling at random times.
+None of this creates return. On the US market from 1926 to 2026 the drawdown rule bounded the largest loss at its limit (20%,
+against 39% for a constant exposure of the same average) with no measurable change of growth, before costs. Stop orders on
+single stocks, tested on S&P 500 lists, were no better than selling another stock of the list on the same day.
 
 References
 ----------

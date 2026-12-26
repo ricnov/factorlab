@@ -138,6 +138,16 @@ The corrected model is closer to 1 than the model alone in all twelve rows, with
 
 The information ratios do not separate the versions: of the 24 comparisons with the model alone the largest t-statistic is 2.2, in favour of the correction for the long-short combination, and the signs are mixed. What the correction buys is a tracking error that is close to the one asked for.
 
+### All signals of the catalogue at once
+
+The same question was asked of 114 signals of the catalogue, June 2014 to December 2026, with rules written down before the results. The return of the pure portfolio of each signal (no exposure to the factors of the model, 12 industries and 8 styles) was compared with the variance it would have if the signal moved nothing in common.
+
+* 104 of the 114 have a realised variance above what 99% of the placebo signals show, in both halves of the period (98 with 24 finer industries). That a signal carries common risk is as good as certain, and it lasts: the ranking of the signals by this ratio has a correlation of 0.90 between the two halves. The ranking by Sharpe ratio has one of 0.09.
+* Adding the five signals with the highest ratios to the model as styles does not improve the forecasts for other portfolios (industry lists: QLIKE -0.024, t -1.3; lists of the other signals: 0.000). No new style is proposed.
+* Adding *the signal a list is built on* does. For the top 20 stocks of fifteen signals drawn at random (July 2020 to December 2026, 77 months) QLIKE falls by 0.035 (t -5.2, both halves), by 0.006 with other signals in its place. Realised over predicted variance goes from 1.99 to 1.26 for organizational capital and from 1.27 to 0.94 for net payout.
+
+A forecast therefore belongs in the risk model of the portfolio that is built on it: as a style of its own, or through `AlphaAlignedRiskModel`, which needs no new fit.
+
 ## 3. Few names
 
 "At most `k` names" turns a convex problem into a combinatorial one: 20 names out of 500 can be chosen in 10^35 ways. The usual shortcut keeps the largest weights of the unrestricted portfolio and says nothing about what it gave up.

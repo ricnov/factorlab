@@ -146,7 +146,9 @@ more than twice as much as the middle share of their market stay out: a forecast
 this limit the list would fill with the wildest shares whatever the signals say.
 
 **The account** holds the list in places of about the same size, at least 90% invested, in whole shares. It maximises
-forecast, less dividend tax, less today's costs and the cost of selling later. The limits spread the risk; a very small
+forecast, less dividend tax, less today's costs and the cost of selling later. The limits spread the risk; a US
+and a euro-area share of the same industry or style count as related, as they are in the data
+([how](linked_and_residual_risk.md)); a very small
 charge for the distance from the index mix (`--risk-aversion 0.1`) only decides between forecasts that are nearly
 equal, because the aim is to beat the index and not to follow it. With `--risk-aversion 1` the account stays closer to
 the index and sometimes sells a good pick for that reason alone. ETFs are looked through to their shares, and the search
@@ -232,6 +234,9 @@ models in both markets; the page shows it beside the record every day.
   still be downloaded); the euro-area list is the one of today, which flatters its past.
 - **Which company is behind a new receipt.** Foreign companies quoted in New York through receipts for more or less than
   one share (PDD, JD, NetEase, Baidu) are in a table, `SHARES_PER_RECEIPT`; a new one has to be added by hand.
+- **What a very narrow industry shares.** The risk model knows broad industries. Three shares of the same small
+  industry move together more than it says, so the limit of three names a sector does work that the forecast of risk
+  does not.
 - **Your other accounts**, your tax credits from past losses, and stamp duty (0.2% a year whatever you hold).
 - **Execution.** Orders are assumed to fill near the close with half the usual spread. The 1% limits protect you from
   a jump overnight, not from a slow drift.
@@ -270,7 +275,8 @@ models in both markets; the page shows it beside the record every day.
 ## In Python
 
 `factorlab.portfolio.account` has the parts on their own: `fineco_fees`, `pick_table`, `top_list`, `decide`,
-`picks_record`, `sector_view`, `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`.
+`picks_record`, `sector_view`, `account_inputs` (`link=False` for US and euro-area risk that is joined through the indices
+only), `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`.
 Another broker is one more `BrokerFees`; the group `phone` holds for every exchange that is not named:
 
 ```python
