@@ -205,6 +205,22 @@ def _over_the_year(line: np.ndarray, absent: float = 0.0, limit: int = CARRY) ->
     this rule and 2.2% with a zero for every missing value (1.25% where nothing is missing). The limit does
     not move these figures (1.8% from 0 to 756 bars); it is there so that a value depends on the last
     ``YEAR + limit`` bars only, and not on where the panel starts. The first ``YEAR`` rows have no year ago.
+
+    What the rule does not do. (1) A line that was repaid in full and then no longer tagged is not read as
+    repaid, at any time; a line reported at zero is. The referee decides for the rule on average and not in
+    every case (the current portion of debt that vanishes: off by 1.7% of assets at the median with a zero,
+    1.1% with the rule). (2) On the first bar past the limit the factor steps from the reading with the line
+    to the reading without it, with no filing behind the step: one step where the zero convention had two,
+    when the line vanished and a year later. (3) A line that returns after more than ``limit`` bars reads as
+    a first report on the bars whose year ago falls where it was left out, from ``YEAR + limit`` bars after
+    it vanished to ``YEAR`` bars after its return; under the zero convention every return read so for a
+    whole year. On the S&P 500 one closing hole in six of long-term debt and one in four of the current
+    portion is that long (about 1,600 and 8,900 stock-days of members). Carrying the year-ago end a year
+    longer removes the reading for holes of up to three years and is closer to net borrowing on the 1,700
+    stock-days it changes (median error 4.5% of assets against 7.9%), at the price of a fourth year of
+    history before a value stops depending on where the panel starts; 46% of those readings are still
+    off by more than 5% of assets (59% with this rule), and several of the long holes do end in new
+    borrowing.
     """
     held = _carried(line, limit)
     held_before = lagged(held, YEAR)

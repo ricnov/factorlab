@@ -14,7 +14,7 @@ from factorlab.factors.library.equity import (
     compute_equity_factors, earnings_announcement_flags, equity_factor_table, filing_structure, red_flag_filings,
 )
 from factorlab.factors.library.equity import events, fundamental, price
-from factorlab.factors.library.equity._wide import cs_rank, lagged, rolling_mean, rolling_std, window_sum
+from factorlab.factors.library.equity._wide import cs_rank, cs_zscore, lagged, ratio, rolling_mean, rolling_std, window_sum
 
 
 # ------------------------------------------------------------------------------------------------ synthetic panel
@@ -1664,3 +1664,153 @@ def test_a_first_report_of_debt_is_an_issue_and_a_vanished_line_is_not_a_repayme
     score = fundamental.piotroski_f(PanelView(tiny({**columns, "net_income": np.full((n, 2), 50.0),
                                                     "operating_cash_flow": np.full((n, 2), 60.0)}, n, ("A", "B"))))
     assert np.ptp(score[252:, 1]) == 0.0 and np.ptp(score[252:, 0]) == 0.0
+
+
+def _plain_reading(panel: pd.DataFrame) -> dict:
+    """
+    Six comparisons over the year written out for a panel in which no line drops out once it is reported (and
+    without dividends): every level as it is reported on the day, a line not reported yet counting as zero, and
+    a year ago the same level 252 rows earlier.
+    """
+    v = PanelView(panel)
+    zero, known = np.nan_to_num, np.isfinite
+
+    def back(x):
+        return lagged(x, fundamental.YEAR)
+
+    lt, st, cash = (v.optional(name) for name in ("long_term_debt", "short_term_debt", "cash"))
+    assets, equity, sales, firm = v.wide("total_assets"), v.wide("book_equity"), v.wide("revenue"), ~v.financial
+    debt, money, out = zero(lt) + zero(st), zero(cash), {}
+
+    # log growth of the debt, padded with 1% of the assets where one end is zero
+    owed = np.where(firm & (known(lt) | known(st)), debt, np.nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        padded = np.log((owed + 0.01 * assets) / (back(owed) + 0.01 * back(assets)))
+        growth = np.where((owed > 0.0) & (back(owed) > 0.0), np.log(owed / back(owed)), padded)
+    out["composite_debt_issuance"] = np.clip(np.where((owed == 0.0) & (back(owed) == 0.0), 0.0, growth), -3.0, 3.0)
+
+    # sales over net operating assets
+    turnover = np.where(firm, np.clip(ratio(sales, debt + equity - money), 0.0, 20.0), np.nan)
+    out["asset_turnover_change"] = turnover - back(turnover)
+
+    # no dividends: minus the share issuance, minus the rise in net debt over the capitalization
+    net_debt = debt - money
+    out["stakeholder_payout_yield"] = np.where(
+        known(back(assets)), -fundamental.net_stock_issuance(v) - zero(ratio(net_debt - back(net_debt), v.cap)), np.nan)
+
+    # cash return on invested capital: its level and its change, standardized and averaged
+    upkeep = np.minimum(np.maximum(v.optional("depreciation"), 0.0), np.abs(v.optional("capex")))
+    capital = np.maximum(equity + debt - money, 0.25 * assets)
+    croic = np.where(firm, np.clip(ratio(v.wide("operating_cash_flow") - upkeep, capital), -1.5, 2.0), np.nan)
+    z_level, z_change = cs_zscore(croic, v.member), cs_zscore(croic - back(croic), v.member)
+    blend = np.where(known(z_level) & known(z_change), 0.5 * (z_level + z_change), z_level)
+    z = cs_zscore(blend, v.member)
+    out["operating_cash_roic_momentum"] = np.where(known(z), z, blend)
+
+    # net cash over assets and the current ratio (book equity over assets where there is none): their changes
+    covered = firm & (known(lt) | known(st) | known(cash))
+    net_cash = np.where(covered, np.clip(ratio(money - debt, assets), -2.0, 2.0), np.nan)
+    ca, cl = v.optional("current_assets"), v.optional("current_liabilities")
+    current = np.where(firm & known(ca) & known(cl) & (cl > 0.0), np.clip(ratio(ca, cl), 0.0, 6.0), np.nan)
+    equity_ratio = np.where(firm, np.clip(ratio(equity, assets), -1.0, 1.0), np.nan)
+    z_cash, z_current, z_equity = (cs_zscore(x - back(x), v.member) for x in (net_cash, current, equity_ratio))
+    z_liquid = np.where(known(current - back(current)), z_current, z_equity)
+    blend = np.where(known(z_cash) & known(z_liquid), 0.5 * (z_cash + z_liquid), np.where(known(z_cash), z_cash, z_liquid))
+    z = cs_zscore(blend, v.member)
+    out["balance_sheet_runway_delta"] = np.where(known(z), z, blend)
+
+    # the M-score: the two indices that read these lines, added to the score of a panel without them (index 1)
+    def index(level):
+        change = ratio(level, back(level))
+        return np.where(known(change), np.clip(change, 0.25, 4.0), 1.0)
+
+    soft = np.where(known(ca), 1.0 - ratio(ca + zero(v.optional("ppe_net")), assets), np.nan)
+    leverage = ratio(np.where(known(cl) | known(lt), zero(cl) + zero(lt), np.nan), assets)
+    without = panel.drop(columns=["current_assets", "current_liabilities", "long_term_debt"])
+    out["beneish_m_score"] = (fundamental.beneish_m_score(PanelView(without))
+                              + 0.404 * (index(np.where(soft > 0.0, soft, np.nan)) - 1.0) - 0.327 * (index(leverage) - 1.0))
+    return out
+
+
+def test_where_no_line_drops_out_a_year_ago_is_the_same_level_252_rows_earlier():
+    # The comparisons over the year rebuild the level of a year ago from the lines as they stood then (see
+    # `_over_the_year`). Where no line drops out that level is the level of the day, 252 rows earlier: every
+    # input of it, the financial label and the coverage included. Each factor is checked against its
+    # definition written out, on companies whose lines all move.
+    n, tickers = 900, tuple("ABCDEFGH")
+    columns = _drifting_companies(n, len(tickers), flat=())
+    label = np.full((n, len(tickers)), "Industrials", dtype=object)
+    label[500:, 0] = "Financials"                                             # A becomes a financial company at bar 500
+    label[:500, 1] = "Financials"                                             # B stops being one
+    columns["industry"] = label
+    for name, first, company in (("long_term_debt", 400, 2), ("short_term_debt", 400, 2),          # C: no debt line before
+                                 ("long_term_debt", 450, 3), ("short_term_debt", 450, 3), ("cash", 450, 3),   # D: nor cash
+                                 ("long_term_debt", 350, 4), ("current_liabilities", 350, 4)):     # E: no leverage line
+        columns[name][:first, company] = np.nan
+    # F holds more cash than its capital: the floor of a quarter of the assets under the cash return binds
+    columns["cash"][:, 5] = (columns["book_equity"] + columns["long_term_debt"] + columns["short_term_debt"]
+                             - 0.1 * columns["total_assets"])[:, 5]
+    panel = tiny(columns, n, tickers)
+    year = fundamental.YEAR
+    for name, want in _plain_reading(panel).items():
+        got = getattr(fundamental, name)(PanelView(panel))
+        assert np.isfinite(want[year:]).mean() > 0.6 and np.nanstd(want[year:]) > 1e-3, name       # a comparison with content
+        np.testing.assert_allclose(got, want, rtol=0.0, atol=1e-9, equal_nan=True, err_msg=name)
+
+
+def test_the_leverage_index_is_one_where_neither_of_its_lines_is_reported_on_the_day_or_a_year_earlier():
+    # The M-score sets an index to 1 (no change) where its inputs are not reported. For the leverage that is
+    # decided by what is reported on the day, at each end of the year: a filing with neither current
+    # liabilities nor long-term debt has no leverage, on that day and as the base a year later. Coverage is
+    # what it was before the lines were read at both ends together.
+    n, tickers, year = 1000, tuple("ABCDEF"), fundamental.YEAR
+    columns = _drifting_companies(n, len(tickers), flat=())
+    columns["long_term_debt"][:, 0] *= np.linspace(1.0, 3.0, n)               # the leverage of company 0 rises
+    holed = {**columns, "current_liabilities": columns["current_liabilities"].copy(),
+             "long_term_debt": columns["long_term_debt"].copy()}
+    holed["current_liabilities"][500:530, 0] = np.nan
+    holed["long_term_debt"][500:530, 0] = np.nan
+    without = {name: values for name, values in columns.items() if name not in ("current_liabilities", "long_term_debt")}
+    complete, got, flat = (fundamental.beneish_m_score(PanelView(tiny(c, n, tickers))) for c in (columns, holed, without))
+    no_base = np.zeros(n, dtype=bool)
+    no_base[500:530] = no_base[500 + year:530 + year] = True
+    assert np.allclose(got[no_base, 0], flat[no_base, 0], atol=1e-12)         # the index is 1 there
+    assert np.abs(complete - flat)[no_base, 0].min() > 1e-3                   # and is not 1 on complete data
+    rest = ~no_base
+    rest[:year] = False
+    assert np.allclose(got[rest], complete[rest], atol=1e-12) and np.allclose(got[:, 1:], complete[:, 1:], equal_nan=True, atol=1e-12)
+
+
+def test_a_hole_of_two_years_is_bridged_and_a_longer_one_is_read_as_a_first_report_for_a_while():
+    # The limit of the carry is two years (504 bars): a line that returns within it reads as it does on complete
+    # data, on every bar. A hole of 600 bars is longer. From bar `hole + 504` to the return the line is left out
+    # of both ends, as for a company that never reported it. After the return the year ago of the bars from
+    # `hole + 756` to `return + 252` falls where the line was left out: there it reads as reported for the first
+    # time (the whole amount raised), which is what any return read for a whole year before the lines were read
+    # at both ends together. On the S&P 500 one closing hole in six of long-term debt and one in four of the
+    # current portion of debt is that long.
+    assert fundamental.CARRY == 2 * fundamental.YEAR == 504
+    n, tickers, start, year = 1500, tuple("ABCDEF"), 300, fundamental.YEAR
+    columns = _drifting_companies(n, len(tickers))
+
+    def without(rows) -> pd.DataFrame:
+        line = columns["long_term_debt"].copy()
+        line[rows, 0] = np.nan
+        return tiny({**columns, "long_term_debt": line}, n, tickers)
+
+    for name in ("composite_debt_issuance", "asset_turnover_change", "stakeholder_payout_yield"):
+        function = getattr(fundamental, name)
+        complete, never = function(PanelView(tiny(columns, n, tickers))), function(PanelView(without(slice(None))))
+        for length in (504, 600):
+            back = start + length                                             # the bar on which the line returns
+            got, first = function(PanelView(without(slice(start, back)))), function(PanelView(without(slice(0, back))))
+            left_out, as_new = slice(start + fundamental.CARRY, back), slice(start + fundamental.CARRY + year, back + year)
+            want = complete.copy()
+            want[left_out], want[as_new] = never[left_out], first[as_new]
+            assert np.allclose(got, want, equal_nan=True, atol=1e-12), (name, length)
+            if length > fundamental.CARRY:
+                assert np.abs(got - complete)[as_new, 0].min() > 0.05, (name, length)
+            else:
+                assert np.array_equal(want, complete, equal_nan=True)         # nothing to leave out: bridged on every bar
+        if name == "composite_debt_issuance":                                 # 20 on the current portion, 250 on the line
+            assert np.allclose(got[as_new, 0], np.log(270.0 / 20.0), atol=1e-3) and as_new.stop - as_new.start == 96
