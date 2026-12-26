@@ -27,6 +27,11 @@ __all__ = ["STYLES", "decide", "index_rules", "pick_table", "top_list", "reasons
 
 STYLES = ("picks", "core")
 
+#: Name of the group that limits the weight of one market: ``market:us``.
+MARKET_GROUP = "market:"
+#: Name of the group that limits the weight of all funds that are picks together.
+FUND_GROUP = "ETFs"
+
 
 def decide(
     table: pd.DataFrame,
@@ -37,24 +42,54 @@ def decide(
     holding_days: float,
     style: str = "core",
     max_sector_weight: Optional[float] = None,
+    max_market_weight: Optional[float] = None,
+    max_fund_share: Optional[float] = None,
     **rules: Any,
 ) -> AccountPlan:
     """
     The orders for an account: :func:`~factorlab.portfolio.account.optimizer.optimize_account` in one of two styles.
 
-    ``core`` measures risk against the index mix. ``picks`` leaves the index out, counts funds on a part of a market
-    as picks and keeps each sector below ``max_sector_weight``, also through funds. ``rules`` are the optimizer's.
+    ``core`` is an account of index funds in which a share has to earn its place. ``picks`` is an account of
+    ``max_stocks`` places. Only candidates at the top of today's ranking can be bought (:func:`top_list`, after costs
+    and within the limits for sectors, markets and funds), and what is held gives way when a better one earns
+    ``hurdle`` times the cost of the switch. ``summary["listed"]`` is the list. The limits also hold for the
+    weights, through funds. ``rules`` are the optimizer's.
     """
-    extra: Dict[str, Any] = {}
-    if style == "picks":
-        extra["relative"] = False
-        if max_sector_weight is not None and len(inputs.sectors.columns):
-            groups = [c for c in inputs.sectors.columns if c != "other"]
-            extra.update(exposures=inputs.sectors[groups], limits={c: float(max_sector_weight) for c in groups})
-    elif style != "core":
+    common = dict(spot=inputs.spot, holding_days=holding_days, **rules)
+    if style == "core":
+        plan = optimize_account(table, inputs.risk, fees, cash, known, **common)
+        plan.summary.update(style=style, listed=[])
+        return plan
+    if style != "picks":
         raise ValueError(f"style must be one of {STYLES}, got {style!r}.")
-    plan = optimize_account(table, inputs.risk, fees, cash, known, spot=inputs.spot, holding_days=holding_days, **extra, **rules)
-    plan.summary["style"] = style
+    places = int(rules.get("max_stocks") or 10)
+    most = float(rules.get("max_stock_weight", 1.1 / places))
+    wealth = float(cash) + sum(float(table.at[t, "price"]) * float(n) for t, n in known.items())
+    ranking = pick_table(inputs, fees, max(wealth / places, 1.0))
+    fits = ranking[(ranking["price"] <= most * wealth * (1.0 - float(rules.get("cash_buffer", 0.0)))).to_numpy()]
+
+    def names(part: Optional[float], of: int) -> Optional[int]:
+        return None if part is None else max(int(math.floor(float(part) * of + 0.5)), 1)
+
+    exposures, limits = [], {}
+    kinds = table["is_fund"].astype(bool) & table["tactical"].astype(bool)
+    markets = pd.get_dummies(table["market"].astype(str)).astype(float).add_prefix(MARKET_GROUP)
+    sectors = inputs.sectors[[c for c in inputs.sectors.columns if c != "other"]].reindex(table.index).fillna(0.0)
+    for part, group in ((max_sector_weight, sectors), (max_market_weight, markets), (max_fund_share, kinds.astype(float).rename(FUND_GROUP).to_frame())):
+        if part is not None and len(group.columns) > (1 if group is markets else 0):
+            exposures.append(group)
+            limits.update({c: max(float(part), names(part, places) * most) for c in group.columns})
+    extra = {"exposures": pd.concat(exposures, axis=1), "limits": limits} if exposures else {}
+    for of in (places, 2 * places, 4 * places):          # expensive shares leave money over: look further down the list
+        listed = top_list(
+            fits, of, names(max_sector_weight, of), names(max_market_weight, of) if len(markets.columns) > 1 else None, names(max_fund_share, of)
+        )
+        today = table.copy()
+        today["can_buy"] = today["can_buy"].astype(bool) & today.index.isin(listed)
+        plan = optimize_account(today, inputs.risk, fees, cash, known, **extra, **common)
+        if plan.summary["min_share_met"]:
+            break
+    plan.summary.update(style=style, listed=listed[:places])
     return plan
 
 
@@ -128,17 +163,25 @@ def pick_table(inputs: AccountInputs, fees: BrokerFees, ticket: float, plan: Opt
     return out.sort_values(["net", "forecast"], ascending=False, kind="stable")
 
 
-def top_list(ranking: pd.DataFrame, n: int = 10, max_per_sector: Optional[int] = None) -> List[str]:
-    """The first ``n`` tickers of :func:`pick_table` that can be bought, with at most ``max_per_sector`` of one sector."""
+def top_list(
+    ranking: pd.DataFrame, n: int = 10, max_per_sector: Optional[int] = None, max_per_market: Optional[int] = None, max_funds: Optional[int] = None,
+) -> List[str]:
+    """
+    The first ``n`` tickers of :func:`pick_table` that can be bought, with at most ``max_per_sector`` of one sector,
+    ``max_per_market`` of one market and ``max_funds`` funds.
+    """
     out: List[str] = []
     count: Dict[str, int] = {}
-    for t, sector, ok in zip(ranking.index, ranking["sector"].astype(str), ranking["can_buy"].astype(bool)):
+    for t, r in ranking.iterrows():
         if len(out) >= int(n):
             break
-        if not ok or (max_per_sector is not None and sector and count.get(sector, 0) >= int(max_per_sector)):
+        groups = {MARKET_GROUP + str(r["market"]): max_per_market, str(r["sector"]): max_per_sector if str(r["sector"]) else None}
+        groups[FUND_GROUP if r["kind"] == "ETF" else ""] = max_funds if r["kind"] == "ETF" else None
+        if not bool(r["can_buy"]) or any(limit is not None and count.get(g, 0) >= int(limit) for g, limit in groups.items()):
             continue
         out.append(str(t))
-        count[sector] = count.get(sector, 0) + 1
+        for g in groups:
+            count[g] = count.get(g, 0) + 1
     return out
 
 
@@ -235,7 +278,7 @@ def picks_record(
         for t in order:
             if t in keep:
                 continue
-            limit = max_per_sector is not None and count.get(sector[t], 0) >= int(max_per_sector)
+            limit = max_per_sector is not None and sector[t] != "" and count.get(sector[t], 0) >= int(max_per_sector)
             if len(keep) < int(top):
                 if limit:
                     continue

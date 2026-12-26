@@ -65,7 +65,7 @@ def order_sheet(plan: AccountPlan, inputs: AccountInputs, limit_buffer: float = 
     ranks = {str(t): i for i, t in enumerate(ranking, start=1)}
     if plan.orders.empty:
         return pd.DataFrame(
-            columns=["name", "market", "side", "shares", "currency", "last_close", "limit", "value", "commission", "fx_cost",
+            columns=["name", "market", "side", "shares", "currency", "last_close", "price_date", "limit", "value", "commission", "fx_cost",
                      "tax", "spread", "total", "cost_pct", "gains_tax", "position_after", "why"],
             index=pd.Index([], name="ticker"),
         )
@@ -105,6 +105,7 @@ def order_sheet(plan: AccountPlan, inputs: AccountInputs, limit_buffer: float = 
             {
                 "ticker": ticker, "name": str(info["name"]), "market": str(info["market"]), "side": o["side"],
                 "shares": int(round(float(o["shares"]))), "currency": ccy, "last_close": close,
+                "price_date": pd.Timestamp(info["price_date"]).strftime("%Y-%m-%d") if "price_date" in info.index and pd.notna(info["price_date"]) else "",
                 "limit": limit_price(close, buy, limit_buffer, us="." not in str(ticker)), "value": float(o["value"]),
                 "commission": float(o["commission"]), "fx_cost": float(o["fx_cost"]), "tax": float(o["tax"]),
                 "spread": float(o["spread"]), "total": float(o["total"]), "cost_pct": float(o["total"]) / float(o["value"]) * 100.0,
@@ -157,13 +158,13 @@ def orders_markdown(
             continue
         lines += [
             f"## {title}", "",
-            f"| # | Ticker | Name | Shares | Limit | Last close | Value ({home.strip()}) | Commission | Currency | Tax | Spread | Cost | Why |",
-            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+            f"| # | Ticker | Name | Shares | Limit | Last close | of | Value ({home.strip()}) | Commission | Currency | Tax | Spread | Cost | Why |",
+            "|---:|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---|",
         ]
         for t, r in part.iterrows():
             c = _sym(r["currency"])
             lines.append(
-                f"| {number} | **{_cell(t)}** | {_cell(r['name'])} | {int(r['shares'])} | {c}{r['limit']:,.10g} | {c}{r['last_close']:,.2f} | "
+                f"| {number} | **{_cell(t)}** | {_cell(r['name'])} | {int(r['shares'])} | {c}{r['limit']:,.10g} | {c}{r['last_close']:,.2f} | {str(r['price_date'])[5:]} | "
                 f"{r['value']:,.2f} | {r['commission']:.2f} | {r['fx_cost']:.2f} | {r['tax'] + r['gains_tax']:.2f} | {r['spread']:.2f} | "
                 f"{r['cost_pct']:.2f}% | {_cell(r['why'])} |"
             )
@@ -205,11 +206,12 @@ def _orders_section(page: Any, plan: AccountPlan, sheet: pd.DataFrame, home: str
         return
     shown = sheet.copy()
     shown["limit"] = [f"{_sym(c)}{float(x):,.10g}" for c, x in zip(shown["currency"], shown["limit"])]
+    shown["last_close"] = [f"{_sym(c)}{float(x):,.2f} ({str(d)[5:]})" for c, x, d in zip(shown["currency"], shown["last_close"], shown["price_date"])]
     page.table(
-        shown[["name", "side", "shares", "limit", "value", "total", "cost_pct", "why"]],
+        shown[["name", "side", "shares", "limit", "last_close", "value", "total", "cost_pct", "why"]],
         formats={"shares": "{:,.0f}", "value": "{:,.2f}", "total": "{:,.2f}", "cost_pct": "{:.2f}%"},
         rename={
-            "name": "Name", "side": "Side", "shares": "Shares", "limit": "Limit", "value": f"Value ({home.strip()})",
+            "name": "Name", "side": "Side", "shares": "Shares", "limit": "Limit", "last_close": "Last close (day)", "value": f"Value ({home.strip()})",
             "total": f"Cost ({home.strip()})", "cost_pct": "Cost", "why": "Why",
         },
         caption="Enter the sales first: they pay for the purchases.",

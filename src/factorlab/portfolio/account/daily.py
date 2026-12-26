@@ -29,7 +29,8 @@ class AccountDay:
     Everything the report of one day needs.
 
     ``blocking`` lists what makes the orders unsafe to place; it is empty on a good day. ``warnings`` is worth
-    reading but stops nothing. ``splits`` has the share splits the holdings file does not show yet.
+    reading but stops nothing. ``splits`` has the share splits the holdings file does not show yet, ``listed`` the
+    top picks: the best candidates that fit the limits of the account.
     """
 
     date: pd.Timestamp
@@ -43,6 +44,7 @@ class AccountDay:
     warnings: List[str] = field(default_factory=list)
     good: List[str] = field(default_factory=list)
     splits: Dict[str, float] = field(default_factory=dict)
+    listed: List[str] = field(default_factory=list)
 
     @property
     def status(self) -> List[Tuple[str, str]]:
@@ -57,8 +59,8 @@ def check_data(
     Are the prices complete and recent enough to trade on? Returns ``(blocking, warnings, good)``.
 
     A market blocks when its latest closes are more than ``max_age`` completed sessions old, or when fewer than
-    ``min_coverage`` of its members have a price on the latest day. The core funds and the exchange rates are checked
-    in the same way. ``simulated`` data always block.
+    ``min_coverage`` of the shares it should have (``MarketData.expected``) have a price in the last four days. The
+    core funds and the exchange rates are checked in the same way. ``simulated`` data always block.
     """
     blocking: List[str] = []
     warnings: List[str] = []
@@ -76,10 +78,13 @@ def check_data(
             elif age > 0:
                 warnings.append(f"The latest {name} prices are of {latest.date()}; those of {due.date()} were not available yet.")
         member = m.member.loc[:latest].iloc[-1].reindex(m.close.columns).fillna(False).astype(bool)
-        recent = m.close.loc[:latest].iloc[-4:]
-        n = int(member.sum())
-        fresh = int(m.close.loc[latest][member].notna().sum())
-        known = int(recent.loc[:, member].notna().any().sum())
+        expected = [str(t) for t in m.expected] or list(member.index[member.to_numpy()])
+        recent = m.close.loc[:latest].iloc[-4:].reindex(columns=expected).notna()
+        n = len(expected)
+        fresh, known = int(recent.iloc[-1].sum()), int(recent.any().sum())
+        absent = list(recent.columns[~recent.any().to_numpy()])
+        if n and absent and known >= float(min_coverage) * n:
+            warnings.append(f"No recent price for {len(absent)} of the {n} {name} shares: {', '.join(absent[:12])}{' and others' if len(absent) > 12 else ''}.")
         if n == 0 or known < float(min_coverage) * n:
             blocking.append(f"only {known} of {n} {name} shares have a recent price; the download is incomplete.")
         else:
@@ -88,13 +93,16 @@ def check_data(
         s = data.fund_close[core].dropna()
         last = pd.Timestamp(s.index[-1]) if len(s) else None
         end = max(pd.Timestamp(x.close.index[-1]) for x in data.markets)
-        if last is None or sessions_between("eurozone", last, end) > 3:
+        if last is None or sessions_between("eurozone", last, end) > 1:
             blocking.append(f"the core fund {core} has no price after {last.date() if last is not None else 'the start'}.")
         if m.currency.upper() != data.currency.upper():
             q = data.fx[m.currency.upper()].dropna()
             q_last = pd.Timestamp(q.index[-1]) if len(q) else None
-            if q_last is None or sessions_between("eurozone", q_last, end) > 2:
+            late = sessions_between("eurozone", q_last, end) if q_last is not None else 99
+            if late > 2:
                 blocking.append(f"the exchange rate of the {m.currency} is of {q_last.date() if q_last is not None else 'no day'}.")
+            elif late > 0:
+                warnings.append(f"The exchange rate of the {m.currency} is of {q_last.date()}, older than the latest prices.")
     return blocking, warnings, good
 
 
@@ -108,6 +116,22 @@ def _last_closes(data: AccountData, tickers: Sequence[str], day: Any) -> Tuple[D
             if len(s):
                 prices[str(t)], dates[str(t)] = float(s.iloc[-1]), pd.Timestamp(s.index[-1]).strftime("%Y-%m-%d")
     return prices, dates
+
+
+def _old_prices(data: AccountData, inputs: AccountInputs, tickers: Sequence[str]) -> Dict[str, int]:
+    """Trading days between the price of each ticker and the latest prices of its market, where that is not zero."""
+    out = {}
+    for t in tickers:
+        row = inputs.assets.loc[t]
+        m = next(x for x in data.markets if x.key == row["market"])
+        fund = bool(row["is_fund"])
+        latest = (data.fund_close if fund else m.close).loc[: inputs.date].dropna(how="all").index[-1]
+        if fund:                                        # the exchanges of the funds are those of the euro area
+            latest = max(latest, *(x.close.loc[: inputs.date].dropna(how="all").index[-1] for x in data.markets if x.currency.upper() == data.currency.upper()), latest)
+        age = sessions_between("eurozone" if fund else m.key, row["price_date"], latest)
+        if age > 0:
+            out[str(t)] = age
+    return out
 
 
 def _splits_since(prices: Mapping[str, float], dates: Mapping[str, str], default: Any, data: AccountData) -> Dict[str, float]:
@@ -153,9 +177,9 @@ def _alternatives(
         free = {k: v for k, v in rules.items() if k != "min_stock_share"}
         for share in shares:
             if share > float(base.summary["stock_share"]) + 0.02:
-                out[f"At least {share * 100:.0f}% in single shares"] = row(
-                    decide(table, inputs, fees, cash, known, polish=False, pockets=pockets, **{**free, "min_stock_share": share})
-                )
+                forced = decide(table, inputs, fees, cash, known, polish=False, pockets=pockets, **{**free, "min_stock_share": share})
+                if forced.summary["min_share_met"]:
+                    out[f"At least {share * 100:.0f}% in single shares"] = row(forced)
     for name, price_list in other_fees.items():
         out[name] = row(decide(table, inputs, price_list, cash, known, polish=False, pockets=pockets if price_list.multicurrency else None, **rules))
     return pd.DataFrame(out).T
@@ -234,6 +258,18 @@ def plan_day(
             outside.append({"ticker": t, "shares": float(n), "price": price, "value": float(n) * price})
             if t in data.funds:                         # planning without it would buy the same market a second time
                 blocking.append(f"no recent price came back for the fund {t}, which the account holds.")
+    last_seen = dict((last_run or {}).get("prices") or {})
+    for row in outside:
+        t = row["ticker"]
+        m = next((x for x in data.markets if t in x.close.columns or t in x.expected), None)
+        recent = m is not None and t in m.close.columns and m.close[t].loc[:day].iloc[-5:].notna().any()
+        if recent:
+            warnings.append(f"{t} has a price but not enough history for a risk estimate: it is left alone and not counted.")
+        elif m is not None or (t in last_seen and t not in data.funds):
+            blocking.append(
+                f"no recent price came back for {t}, which the account holds. Run again later; if the company was taken over or no longer trades, "
+                "correct the holdings file."
+            )
     unresearched = pd.DataFrame(outside, columns=["ticker", "shares", "price", "value"]).set_index("ticker")
     if len(unresearched):
         unknown = list(unresearched.index[unresearched["value"].isna()])
@@ -271,36 +307,49 @@ def plan_day(
                 warnings.append(f"{t} had a share split ({ratio:.4g} new shares for each old one) since {since}: check that the file's {count:g} shares count it.")
 
     plan = decide(table, inputs, fees, cash, known, holding_days, pockets=pockets, **rules)
+    if not plan.summary["min_share_met"]:
+        warnings.append(
+            f"The limits do not allow {float(rules['min_stock_share']) * 100:.0f}% in single picks: the orders bring it to {plan.summary['pick_share'] * 100:.0f}%. "
+            "The account may be too small for the prices of the shares, or the limits for one share or for their number too low."
+        )
     total = float(plan.summary["account_value"])
-    usual = 0.8 * float(rules.get("max_stock_weight", 0.1)) if style == "picks" else 0.05
+    usual = 1.0 / float(rules.get("max_stocks") or 10) if style == "picks" else 0.05
     size = float(ticket) if ticket is not None else max(min(usual * total, 5000.0), 500.0)
     ideas = pick_table(inputs, fees, size, plan)
     sheet = order_sheet(plan, inputs, limit_buffer=limit_buffer, ranking=list(ideas.index))
-    for t in sheet.index:
-        stale = inputs.info["stale"].get(t, 0)
-        if stale > 3:
-            blocking.append(f"the price of {t} is {stale} days old.")
+    used = [*sheet.index, *(t for t in plan.positions.index if t not in sheet.index)]
+    old = _old_prices(data, inputs, used)
+    for t, age in old.items():
+        if age > 1 and t in sheet.index:
+            blocking.append(f"the price of {t} is of {pd.Timestamp(table.at[t, 'price_date']).date()}, {age} trading days old.")
+    late = [f"{t} ({pd.Timestamp(table.at[t, 'price_date']).date()})" for t, age in old.items() if age == 1 or t not in sheet.index]
+    if late:
+        warnings.append(f"Older prices than the latest of their market: {', '.join(late)}.")
+    if float(plan.summary["cash_after"]) < -0.005:
+        blocking.append(f"the orders would leave the account {-float(plan.summary['cash_after']):,.2f} {home} short of cash.")
     alternatives = _alternatives(
         table, inputs, fees, cash, known, plan, {**rules, "holding_days": holding_days}, alternative_shares, dict(alternative_fees or {}), pockets
     )
     for country, first, old_rate, new_rate in data.taxes.next_change(day):
         warnings.append(f"The tax on buying shares of {country} goes from {old_rate * 100:.2g}% to {new_rate * 100:.2g}% on {first.date()}.")
-    return AccountDay(day, plan, inputs, sheet, ideas, alternatives, unresearched, blocking, warnings, good, splits)
+    return AccountDay(day, plan, inputs, sheet, ideas, alternatives, unresearched, blocking, warnings, good, splits, list(plan.summary["listed"]))
 
 
 def run_state(day: AccountDay, data: AccountData, holdings: Holdings, last_run: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
     """
     What the next run needs to know about this one: the shares held, their last closes and the dates of those closes.
 
-    A share split that the holdings file does not show yet keeps what ``last_run`` had, so that it is still seen by
-    the next run and every run after it, until the file is corrected.
+    A share split that the holdings file does not show yet, and a holding without a price in this run, keep what
+    ``last_run`` had: price, date and number of shares belong together. The split is then still seen by the next run
+    and every run after it, until the file is corrected.
     """
     prices, dates = _last_closes(data, list(holdings.shares.index), day.date)
     shares = {str(t): float(n) for t, n in holdings.shares.items()}
-    for t in day.splits:
-        if last_run and t in last_run.get("prices", {}):
+    for t in shares:
+        if last_run and t in last_run.get("prices", {}) and (t in day.splits or t not in prices):
             prices[t] = float(last_run["prices"][t])
             dates[t] = str(dict(last_run.get("dates") or {}).get(t, last_run["as_of"]))
+            shares[t] = float(dict(last_run.get("shares") or {}).get(t, shares[t]))
     return {"as_of": day.date.strftime("%Y-%m-%d"), "shares": shares, "prices": prices, "dates": dates}
 
 

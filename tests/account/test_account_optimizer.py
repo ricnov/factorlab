@@ -204,7 +204,7 @@ def test_order_costs_table():
     assert orders.at["U0", "commission"] == pytest.approx(12.95 / 1.07)
 
 
-# -- top picks: no index in the objective, funds as picks, limits on groups
+# -- top picks: funds as picks, limits on groups, a least part in picks
 
 def picks_problem(seed, skill=0.06, price_range=(500.0, 1500.0), n_us=2, n_eu=2):
     table, risk = small_world(n_us, n_eu, seed, skill=skill, price_range=price_range)
@@ -229,8 +229,7 @@ def test_picks_match_full_enumeration(monkeypatch, seed, multi):
     fees = fineco_fees("band4").with_multicurrency() if multi else fineco_fees("band4")
     limits = {"A": 0.5, "B": 0.45}
     _, prob, n = solve_with_problem(
-        monkeypatch, table, risk, fees, cash, held, spot=SPOT, max_stock_weight=0.4, max_fund_weight=0.5, max_stocks=3, relative=False,
-        risk_aversion=1.0, exposures=expo, limits=limits,
+        monkeypatch, table, risk, fees, cash, held, spot=SPOT, max_stock_weight=0.45, max_stocks=3, risk_aversion=1.0, exposures=expo, limits=limits,
     )
     best = -np.inf
     counts = [range(int(c) + 1) for c in np.minimum(prob.cap, np.floor(budget / prob.p))]
@@ -242,19 +241,55 @@ def test_picks_match_full_enumeration(monkeypatch, seed, multi):
     assert best - 2e-4 <= prob.true_utility(n) <= best + 1e-9
 
 
-def test_without_the_index_the_best_forecasts_are_bought_and_not_the_largest_companies():
+def test_an_account_of_picks_has_the_best_forecasts():
     table, risk, _ = picks_problem(3, skill=0.03, price_range=(20.0, 80.0), n_us=40, n_eu=40)
-    rules = dict(spot=SPOT, max_stock_weight=0.13, max_fund_weight=0.26, max_stocks=10, min_stock_share=0.9)
-    picks = optimize_account(table, risk, fineco_fees("band4"), 50_000.0, relative=False, risk_aversion=1.0, **rules)
-    near = optimize_account(table, risk, fineco_fees("band4"), 50_000.0, relative=True, risk_aversion=3.0, **rules)
+    rules = dict(spot=SPOT, max_stock_weight=0.13, max_stocks=10, min_stock_share=0.9)
+    bold = optimize_account(table, risk, fineco_fees("band4"), 50_000.0, risk_aversion=0.5, **rules)
+    near = optimize_account(table, risk, fineco_fees("band4"), 50_000.0, risk_aversion=5.0, **rules)
     stocks = table[~table["is_fund"]]
-    assert picks.summary["pick_share"] >= 0.9 and picks.summary["n_picks"] <= 10
-    assert picks.positions["weight"].max() <= 0.131
+    assert bold.summary["pick_share"] >= 0.9 and bold.summary["n_picks"] <= 10 and bold.summary["min_share_met"]
+    assert bold.positions["weight"].max() <= 0.131
     top = set(stocks["alpha"].nlargest(20).index)
-    chosen = [t for t in picks.shares.index if t in stocks.index]
+    chosen = [t for t in bold.shares.index if t in stocks.index]
     assert len(top & set(chosen)) >= 0.7 * len(chosen)
-    assert picks.summary["utility"]["alpha"] > near.summary["utility"]["alpha"]
-    assert picks.summary["te_after"] > near.summary["te_after"]
+    assert bold.summary["utility"]["alpha"] > near.summary["utility"]["alpha"]
+    assert bold.summary["te_after"] > near.summary["te_after"]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_forced_part_in_shares_is_not_overshot(seed):
+    table, risk = small_world(50, 50, seed, skill=0.004)
+    plan = optimize_account(table, risk, fineco_fees("standard"), 10_000.0, spot=SPOT, hurdle=2.0, min_stock_share=0.25)
+    s = plan.summary
+    assert s["min_share_met"] and 0.25 <= s["pick_share"] <= 0.25 + 0.10 + 1e-9       # at most one more position
+    without = optimize_account(table, risk, fineco_fees("standard"), 10_000.0, spot=SPOT, hurdle=2.0)
+    assert without.summary["pick_share"] < 0.25
+
+
+def test_an_account_just_below_the_forced_part_is_left_alone():
+    table, risk = small_world(20, 20, 1, skill=0.0)
+    first = optimize_account(table, risk, fineco_fees("standard"), 20_000.0, spot=SPOT, hurdle=2.0, min_stock_share=0.25)
+    later = optimize_account(
+        table, risk, fineco_fees("standard"), first.cash, first.shares.to_dict(), spot=SPOT, hurdle=2.0, min_stock_share=first.summary["pick_share"] + 0.01
+    )
+    assert not len(later.orders)
+
+
+def test_a_part_the_limits_do_not_allow_is_reported():
+    table, risk = small_world(20, 20, 1, skill=0.0)
+    plan = optimize_account(table, risk, fineco_fees("standard"), 20_000.0, spot=SPOT, min_stock_share=0.5, max_stocks=2)
+    assert not plan.summary["min_share_met"] and 0.15 < plan.summary["pick_share"] <= 0.2
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_orders_never_leave_an_account_with_dollars_worse_than_none(monkeypatch, seed):
+    table, risk = small_world(6, 4, seed, skill=0.0)
+    fees = fineco_fees("band2").with_multicurrency()
+    start = optimize_account(table, risk, fees, 18_000.0, spot=SPOT)
+    _, prob, n = solve_with_problem(
+        monkeypatch, table, risk, fees, start.cash + 900.0, start.shares.to_dict(), spot=SPOT, hurdle=2.0, pockets={"USD": 900.0}
+    )
+    assert prob.true_utility(n) >= prob.true_utility(prob.n0) - 1e-12
 
 
 def test_group_limits_count_what_funds_hold_and_let_an_old_excess_stand():
@@ -262,7 +297,7 @@ def test_group_limits_count_what_funds_hold_and_let_an_old_excess_stand():
     a = [t for t in table.index if expo.at[t, "A"] == 1.0]
     table.loc[a, "alpha"] += 0.10                                    # everything speaks for group A
     table.loc["SEC.MI", "alpha"] += 0.07
-    rules = dict(spot=SPOT, relative=False, risk_aversion=1.0, max_stock_weight=0.2, max_fund_weight=0.4, exposures=expo, limits={"A": 0.35, "B": 0.6})
+    rules = dict(spot=SPOT, risk_aversion=1.0, max_stock_weight=0.25, exposures=expo, limits={"A": 0.35, "B": 0.6})
     plan = optimize_account(table, risk, fineco_fees("band4"), 20_000.0, **rules)
     weight = plan.positions["value"] / plan.summary["capital"]
     assert float((weight * expo["A"].reindex(weight.index)).sum()) <= 0.35 + 1e-9
@@ -281,7 +316,7 @@ def test_a_pick_that_is_a_fund_pays_its_sale_and_counts():
     table["alpha"] = 0.0
     table.loc[["SEC.MI", "SEC.DE"], "alpha"] = 0.08
     plan = optimize_account(
-        table, risk, fineco_fees("band4"), 20_000.0, spot=SPOT, relative=False, risk_aversion=1.0, max_stock_weight=0.2, max_fund_weight=0.3, max_stocks=2
+        table, risk, fineco_fees("band4"), 20_000.0, spot=SPOT, risk_aversion=1.0, max_stock_weight=0.3, max_stocks=2
     )
     assert set(plan.shares.index) == {"SEC.MI", "SEC.DE"} and plan.summary["n_picks"] == 2
     assert (plan.positions["exit_cost"] > 0).all()

@@ -18,6 +18,7 @@ __all__ = ["Holdings", "read_holdings", "parse_number", "split_suspects"]
 _TICKER = {"ticker", "symbol", "titolo", "simbolo"}
 _SHARES = {"shares", "quantity", "qty", "quantita", "quantità"}
 _COST = {"avg_cost", "average_cost", "avg_price", "prezzo_medio", "pmc"}
+_WORDS = {"name", "note", "notes", "nome", "note_"}
 _CASH = re.compile(r"^(CASH|LIQUIDITA|LIQUIDITÀ)(?:[._\- ]?([A-Z]{3}))?$")
 
 
@@ -66,7 +67,16 @@ def read_holdings(source: Union[str, Path], account_currency: str = "EUR") -> Ho
     cost. Anything else that is not understood is an error, never skipped.
     """
     path = Path(source)
-    text = path.read_text(encoding="utf-8-sig")
+    data = path.read_bytes()
+    try:
+        text = data.decode("utf-8-sig")
+    except UnicodeDecodeError:                      # "Titolo;Quantità" as Excel saves it without the UTF-8 option
+        try:
+            text = data.decode("cp1252")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"{path}: this is not a plain text file. In a spreadsheet choose 'Save as' and the type 'CSV UTF-8'.") from exc
+    if "\x00" in text:
+        raise ValueError(f"{path}: this is not a plain text file. In a spreadsheet choose 'Save as' and the type 'CSV UTF-8'.")
     lines = [l for l in text.splitlines() if l.strip() and not l.lstrip().startswith("#")]
     if not lines:
         raise ValueError(f"{path}: the holdings file is empty. An account with only cash has the line CASH,1234.56.")
@@ -76,13 +86,14 @@ def read_holdings(source: Union[str, Path], account_currency: str = "EUR") -> Ho
     header = [c.strip().lower().replace(" ", "_") for c in rows[0]]
     if not (set(header) & _TICKER and set(header) & _SHARES):
         raise ValueError(f"{path}: the first line must name the columns, for example ticker,shares,avg_cost; it is {lines[0]!r}.")
-    known = _TICKER | _SHARES | _COST | {"name", "note", "notes", "nome", "note_"}
+    known = _TICKER | _SHARES | _COST | _WORDS
     odd = [c for c in header if c and c not in known]
     if odd:
         raise ValueError(f"{path}: unknown column(s) {', '.join(odd)}. Use ticker, shares, avg_cost and, if you like, name or note.")
     i_t = next(i for i, c in enumerate(header) if c in _TICKER)
     i_s = next(i for i, c in enumerate(header) if c in _SHARES)
     i_c = next((i for i, c in enumerate(header) if c in _COST), None)
+    words = [i for i, c in enumerate(header) if c in _WORDS]
     has_comma = any(re.search(r"\d,\d", c) for row in rows[1:] for c in row)
 
     def read(text: str, thousands_likely: bool) -> float:
@@ -109,6 +120,8 @@ def read_holdings(source: Union[str, Path], account_currency: str = "EUR") -> Ho
                 raise ValueError(
                     "more values than columns; a decimal comma splits a number in a file with commas. Write 1234.56, or put semicolons between the columns"
                 )
+            if separator == "," and any(re.fullmatch(r"\d+", cells[i]) for i in words if i < len(cells)):
+                raise ValueError("a note made only of digits looks like the end of a number with a decimal comma. Write 1234.56, or put semicolons between the columns")
             amount = read(cells[i_s] if i_s < len(cells) else "", True)
             match = _CASH.match(ticker)
             if match:

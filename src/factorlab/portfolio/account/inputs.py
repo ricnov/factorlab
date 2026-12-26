@@ -60,9 +60,11 @@ class MarketData:
         Date -> tickers in the Nasdaq-100.
     sector_view : callable, optional
         Date -> expected return of each sector (index: the labels of ``sectors``) above the market over the holding
-        period, from the sectors themselves. Used for top picks.
+        period, from the sectors themselves. Used for top picks, to top up what the shares of a sector say.
     detail : callable, optional
-        Date -> table with what speaks for each share, for the report (:func:`~factorlab.portfolio.account.picks.pick_table`).
+        Date -> table with what speaks for each share, for the report (:func:`~factorlab.portfolio.account.picks.reasons`).
+    expected : sequence of str, optional
+        Every share that should have a price today: a download that left some out is noticed by comparing with it.
     """
 
     key: str
@@ -80,6 +82,7 @@ class MarketData:
     nasdaq100: Optional[Callable[[pd.Timestamp], Iterable[str]]] = None
     sector_view: Optional[Callable[[pd.Timestamp], pd.Series]] = None
     detail: Optional[Callable[[pd.Timestamp], pd.DataFrame]] = None
+    expected: Sequence[str] = ()
 
     def __post_init__(self) -> None:
         self.dividends = dividends_per_share(self.close, self.ret)
@@ -196,21 +199,31 @@ def _last(frame: pd.DataFrame, date: pd.Timestamp, limit: int) -> Tuple[pd.Serie
 
 
 def _split_forecast(
-    alpha: pd.Series, bench: pd.Series, labels: Mapping[str, str], view: Optional[pd.Series]
+    alpha: pd.Series, bench: pd.Series, labels: Mapping[str, str], view: Optional[pd.Series], min_names: int = 3
 ) -> Tuple[pd.Series, pd.Series, pd.Series]:
     """
     A share's forecast in two steps: its sector against the market, and the share against its sector.
 
-    The first step is ``view``, the forecast made for the sectors themselves; without one it is what the forecasts of
-    the shares in a sector add up to. The index has a forecast of zero in both. Returns ``(total, sector, share)``.
+    The first step is what the forecasts of the shares in a sector add up to, topped up to ``view``, the forecast made
+    for the sectors themselves. The signals of the shares contain the momentum of their sectors already, so only the
+    part of the view that the sector averages do not show is added: a view added on top would count twice. A sector of
+    fewer than ``min_names`` shares, or a share without a sector, has no average. The index has a forecast of zero.
+
+    Returns ``(total, sector, share)``.
     """
     group = pd.Series([str(labels.get(t, "") or "") for t in alpha.index], index=alpha.index)
     w = bench.where(bench > 0.0)
     total = w.groupby(group).transform("sum")
-    mean = (w * alpha).groupby(group).transform("sum") / total.where(total > 0.0)
-    mean = mean.fillna(0.0)
-    own = alpha - mean
-    top = mean if view is None else group.map(view.astype(float).to_dict()).astype(float).fillna(0.0)
+    mean = ((w * alpha).groupby(group).transform("sum") / total.where(total > 0.0)).fillna(0.0)
+    mean = mean.where((w.groupby(group).transform("count") >= int(min_names)) & (group != ""), 0.0)
+    own, top = alpha - mean, mean
+    if view is not None:
+        wanted = group.map(view.astype(float).to_dict()).astype(float).fillna(0.0)
+        pairs = pd.DataFrame({"mean": mean.groupby(group).first(), "view": wanted.groupby(group).first()})
+        pairs = pairs[pairs["view"] != 0.0]
+        x = pairs["view"] - pairs["view"].mean()
+        there = float((x * pairs["mean"]).sum() / (x * x).sum()) if len(pairs) >= 3 and float((x * x).sum()) > 0.0 else 0.0
+        top = mean + (1.0 - min(max(there, 0.0), 1.0)) * wanted
     top = top - float((bench * top).sum())
     return top + own, top, own
 
@@ -258,6 +271,7 @@ def account_inputs(
     max_basis: float = 0.06,
     macro_window: int = 756,
     style: str = "core",
+    max_volatility: float = 2.0,
 ) -> AccountInputs:
     """
     Asset table and account risk on ``date``.
@@ -280,6 +294,10 @@ def account_inputs(
         ``core``: index funds are the base of the account and every share has to beat them. ``picks``: single shares
         and funds on a part of a market compete for a few places, no broad index fund is bought, and the views on
         sectors and markets (``sector_view``, ``market_view``) enter the forecasts.
+    max_volatility : float
+        For ``picks``: a share that swings more than this many times as much as the middle share of its market is not
+        bought. A forecast grows with the volatility of the share, so a list without this limit fills with the wildest
+        shares, whatever the signals say.
     """
     if style not in ("core", "picks"):
         raise ValueError(f"style must be 'core' or 'picks', got {style!r}.")
@@ -293,7 +311,7 @@ def account_inputs(
     sleeves: List[Sleeve] = []
     macro: Dict[str, pd.Series] = {}
     listed: set = set()
-    info: Dict[str, Any] = {"fund_basis": {}, "no_risk": [], "stale": {}, "index_yield": {}, "sector_view": {}, "market_view": {}, "style": style}
+    info: Dict[str, Any] = {"fund_basis": {}, "no_risk": [], "stale": {}, "index_yield": {}, "sector_view": {}, "market_view": {}, "style": style, "wild": []}
     parts: Dict[str, Dict[str, float]] = {}
     markets_view = {k: float(v) for k, v in dict(data.market_view(day) if picks and data.market_view is not None else {}).items()}
     info["market_view"] = markets_view
@@ -383,6 +401,9 @@ def account_inputs(
                     "dividend_yield": y, "sector": fund.rule.partition(":")[2] if fund.rule.startswith("sector:") else "", "country": "", "index_weight": np.nan, "rule": fund.rule,
                 }
             )
+        swing = pd.Series(np.sqrt(np.diag(cov.to_numpy(dtype=float))), index=names)
+        wild = swing > float(max_volatility) * float(swing[bench > 0.0].median()) if picks else swing > np.inf
+        info["wild"] += list(wild.index[wild])
         if stocks or held:
             for t in names:
                 if not stocks and t not in held:
@@ -402,7 +423,7 @@ def account_inputs(
                             float(yields[t]), country, index_yield, core_fund.dividend_leak, core_fund.expense
                         ),
                         "half_spread": float(spread[t]), "purchase_tax": data.taxes.rate(t, day + pd.Timedelta(days=1)),
-                        "can_buy": bool(stocks and member[t] and not has_double),
+                        "can_buy": bool(stocks and member[t] and not has_double and not wild[t]),
                         "dividend_yield": float(yields[t]), "sector": str(m.sectors.get(t, "")), "country": country,
                         "index_weight": float(bench[t]), "rule": "",
                     }

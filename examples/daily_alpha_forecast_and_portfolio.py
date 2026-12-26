@@ -232,12 +232,17 @@ from factorlab.portfolio.account import (
     fetch_account_prices,
     fetch_closes,
     fineco_fees,
+    group_returns,
+    index_rules,
     last_completed_session,
     limit_price as broker_limit_price,
     orders_markdown,
+    picks_record,
     plan_day,
     read_holdings,
+    reasons,
     run_state,
+    sector_view,
     simulate_account,
     simulated_account_prices,
     write_text_atomic,
@@ -9076,19 +9081,112 @@ def nasdaq100_on_dates(simulated: bool = False) -> Callable[[pd.Timestamp], List
     return lambda day: list(NASDAQ100_MEMBERS)
 
 
+def daily_skill(score: pd.Series, forward: pd.Series, horizon: int, dates: pd.DatetimeIndex, live: pd.Series) -> Dict[str, Any]:
+    """
+    Rank correlation of a score with the return over the next ``horizon`` bars, one value for each day.
+
+    ``all`` has every day, ``live`` the days on which the walk-forward models had been trained (``live`` marks their
+    rows), ``names`` the number of shares behind each value and ``known`` the bar on which the return was complete.
+    """
+    both = pd.concat({"score": score, "forward": forward}, axis=1, join="inner")
+    every = cross_sectional_ic(both["score"], both["forward"], min_names=5).iloc[:, 0].dropna()
+    keep = live.reindex(both.index).fillna(False).astype(bool)
+    trained = every.iloc[:0]
+    if bool(keep.any()):
+        trained = cross_sectional_ic(both["score"].where(keep), both["forward"], min_names=5).iloc[:, 0].dropna()
+    days = pd.DatetimeIndex(dates)
+    at = days.get_indexer(every.index) + int(horizon)
+    return {
+        "all": every,
+        "live": trained,
+        "live_dates": pd.DatetimeIndex(sorted(keep[keep].index.get_level_values(0).unique())),
+        "names": both.dropna().groupby(level=0).size().reindex(every.index),
+        "known": pd.Series([days[p] if p < len(days) else pd.Timestamp("2200-01-01") for p in at], index=every.index),
+    }
+
+
+def pool_account_skill(records: Sequence[Dict[str, Any]], ic_prior: str = "sceptical", ic_floor: float = 0.0) -> pd.DataFrame:
+    """
+    One measure of skill for all markets of an account, written into the ``paths`` of each record.
+
+    The markets share one ranking, so their forecasts need one yardstick. With a yardstick of its own the euro area
+    would win: its shares are the members of today, a list that already knows who did well, and its measured skill is
+    too high for that reason. The daily rank correlations are averaged over the markets, each with the square root of
+    its number of shares as weight, and calibrated date by date as in :func:`causal_ic_path`, with nothing that was
+    not known then. ``ic_floor`` is the least that is used: a list of top picks needs an order even when no skill has
+    been shown. Returns the table for the report.
+    """
+    prior, floor = IC_PRIOR_MEANS[ic_prior], max(float(IC_PRIOR_FLOORS[ic_prior]), float(ic_floor))
+    signals = (("alpha_21d", 21, prior[21], "one month"), ("alpha_63d", 63, prior[63], "three months"), ("alpha_composite", 21, prior["composite_21"], "all horizons"))
+    days = records[0]["dates"]
+    for r in records[1:]:
+        days = days.union(r["dates"])
+    rows = []
+
+    def average(parts: Sequence[pd.Series], weights: Sequence[pd.Series]) -> pd.Series:
+        v = pd.concat(list(parts), axis=1)
+        w = pd.concat([x.reindex(v.index) for x in weights], axis=1).to_numpy(dtype=float) * v.notna().to_numpy()
+        return pd.Series(np.nansum(v.to_numpy(dtype=float) * w, axis=1) / np.nansum(w, axis=1), index=v.index).sort_index()
+
+    def row(market: str, signal: str, values: pd.Series, horizon: int, mean: float, used: Optional[float]) -> Dict[str, Any]:
+        stat = _shrink_ic_values(values.to_numpy(dtype=float), horizon, float(mean))
+        return {
+            "Market": market, "Signal": signal, "Measured rank correlation": f"{stat['raw_ic']:+.3f}", "t statistic": f"{stat['ic_t']:+.1f}",
+            "Used": "" if used is None else f"{used:.3f}" + (" (the least)" if floor > 0.0 and used <= floor + 1e-12 else ""), "Days": int(stat["n_dates"]),
+        }
+
+    for column, horizon, mean, label in signals:
+        parts = [r["signals"][column] for r in records]
+        weights = [np.sqrt(p["names"]) for p in parts]
+        every = average([p["all"] for p in parts], weights)
+        trained = average([p["live"] for p in parts], weights) if any(len(p["live"]) for p in parts) else every.iloc[:0]
+        done = pd.concat([p["known"] for p in parts], axis=1).reindex(every.index).max(axis=1).cummax()
+        live_dates = parts[0]["live_dates"]
+        for p in parts[1:]:
+            live_dates = live_dates.union(p["live_dates"])
+        path = np.full(len(days), max(float(mean), floor))
+        vals, vals_live = every.to_numpy(dtype=float), trained.to_numpy(dtype=float)
+        n_all = np.searchsorted(done.to_numpy(), days.to_numpy(), side="right")
+        n_live = np.searchsorted(done.reindex(trained.index).to_numpy(), days.to_numpy(), side="right")
+        enough = np.searchsorted(live_dates.to_numpy(), days.to_numpy(), side="right") >= 120
+        for i in range(int(horizon), len(days)):
+            seen = vals_live[: n_live[i]] if enough[i] else vals[: n_all[i]]
+            path[i] = max(float(_shrink_ic_values(seen, horizon, float(mean))["shrunk_ic"]), floor)
+        pooled = pd.Series(path, index=days).clip(0.0, 0.10)
+        for r in records:
+            r["paths"][column] = pooled.reindex(r["dates"])
+            own = r["signals"][column]
+            if len(records) > 1:
+                rows.append(row(r["market"], label, own["live"] if len(own["live"]) >= 120 else own["all"], horizon, mean, None))
+        rows.append(row("both together" if len(records) > 1 else records[0]["market"], label, trained if len(trained) >= 120 else every, horizon, mean, float(pooled.iloc[-1])))
+    table = pd.DataFrame(rows)
+    order = {name: i for i, name in enumerate(dict.fromkeys(table["Market"]))}
+    return table.sort_values("Market", key=lambda s: s.map(order), kind="stable").reset_index(drop=True)
+
+
+#: What the report calls the groups of factors and the models behind a forecast.
+ACCOUNT_THEMES: Dict[str, str] = {
+    "momentum": "momentum", "value": "low valuation", "profitability": "profitability", "quality": "quality", "investment": "careful investment",
+    "risk": "low risk", "volume": "trading activity", "reversal": "short-term reversal", "events_peers": "news and peers",
+}
+ACCOUNT_MODELS: Tuple[str, ...] = (
+    "ew_all", "fmom_all", "wf_cost_sdf_21d", "wf_rff_sdf_21d", "wf_ridge_21d", "wf_gbdt_21d", "wf_ipca_21d", "wf_rff_21d",
+)
+
+
 def account_market_data(
     research: Dict[str, Any],
     holding_days: float = 126.0,
     ic_prior: str = "sceptical",
     nasdaq100: Optional[Callable[[pd.Timestamp], Iterable[str]]] = None,
-) -> Tuple[MarketData, pd.DataFrame]:
+) -> Tuple[MarketData, Dict[str, Any]]:
     """
     One market's research as the account needs it, on any date and with nothing later than that date.
 
-    The forecast of a share on a date is the one Stage 5 makes: the skill measured until then (``causal_ic_path``)
-    times the specific volatility times the score, for 21 and for 63 days. Each is carried to the holding period of
-    the account with the speed at which its score has faded so far (``blend_alpha``). Also returns a table of the
-    skill that was measured, for the report.
+    The forecast of a share on a date is the one Stage 5 makes: the skill measured until then times the specific
+    volatility times the score, for 21 and for 63 days. Each is carried to the holding period of the account with the
+    speed at which its score has faded so far (``blend_alpha``). The skill is read from the ``paths`` of the second
+    result, the record of this market; :func:`pool_account_skill` fills them from the records of all markets.
     """
     panel: pd.DataFrame = research["ingested"]["panel"]
     mkt: EquityMarket = research["ingested"]["market"]
@@ -9102,33 +9200,24 @@ def account_market_data(
     def wide(series: pd.Series) -> pd.DataFrame:
         return series.unstack(level=1).reindex(index=dates, columns=names)
 
-    live = combs["wf_cost_sdf_21d"].notna() if "wf_cost_sdf_21d" in combs.columns else combs["alpha_21d"].notna()
-    prior, floor = IC_PRIOR_MEANS[ic_prior], float(IC_PRIOR_FLOORS[ic_prior])
-    signals = (("alpha_21d", 21, prior[21]), ("alpha_63d", 63, prior[63]), ("alpha_composite", 21, prior["composite_21"]))
-    paths: Dict[str, pd.Series] = {}
-    rows = []
-    for column, horizon, mean in signals:
-        score = combs[column].where(in_univ)
-        forward = _causal_forward_returns(panel["close"], horizon, latest)
-        paths[column] = causal_ic_path(
-            score, forward, horizon, dates, prior_ic=float(mean), ic_floor=floor, preferred=in_univ & live
-        ).clip(0.0, 0.10)
-        use = in_univ & live if int(live[live & in_univ].index.get_level_values(0).nunique()) >= 120 else in_univ
-        stat = _shrunk_oos_ic(combs[column].where(use), forward, horizon, prior_ic=float(mean))
-        rows.append(
-            {
-                "Market": mkt.name, "Signal": {"alpha_21d": "one month", "alpha_63d": "three months"}.get(column, "all horizons"),
-                "Measured rank correlation": f"{stat['raw_ic']:+.3f}", "t statistic": f"{stat['ic_t']:+.1f}",
-                "Used after shrinking": f"{float(paths[column].iloc[-1]):+.3f}", "Days": int(stat["n_dates"]),
-            }
+    trained = in_univ & (combs["wf_cost_sdf_21d"].notna() if "wf_cost_sdf_21d" in combs.columns else combs["alpha_21d"].notna())
+    record: Dict[str, Any] = {"market": mkt.name, "dates": dates, "signals": {}, "paths": {}}
+    for column, horizon in (("alpha_21d", 21), ("alpha_63d", 63), ("alpha_composite", 21)):
+        record["signals"][column] = daily_skill(
+            combs[column].where(in_univ), _causal_forward_returns(panel["close"], horizon, latest), horizon, dates, trained
         )
-    scores = {c: wide(combs[c].where(in_univ)) for c, _, _ in signals}
+    pool_account_skill([record], ic_prior)
+    paths: Dict[str, pd.Series] = record["paths"]
+    scores = {c: wide(combs[c].where(in_univ)) for c in ("alpha_21d", "alpha_63d", "alpha_composite")}
     spec = np.sqrt(model.specific_variances().reindex(index=dates, columns=names))
     sleeves = combs[["alpha_21d", "alpha_63d"]]
     decays: Dict[pd.Timestamp, Dict[str, float]] = {}
 
+    def day_of(day: pd.Timestamp) -> pd.Timestamp:
+        return dates[max(int(dates.searchsorted(pd.Timestamp(day), side="right")) - 1, 0)]
+
     def alpha(day: pd.Timestamp) -> pd.Series:
-        t = dates[dates.searchsorted(pd.Timestamp(day), side="right") - 1]
+        t = day_of(day)
         if t not in decays:
             decays[t] = GarleanuPedersenOptimizer.estimate_sleeve_decays(
                 sleeves, as_of=t, universe=in_univ, prior_decays={k: HORIZON_DECAYS[k] for k in ("alpha_21d", "alpha_63d")}
@@ -9141,6 +9230,28 @@ def account_market_data(
         ) * vol * np.sqrt(21.0)
         quarter = float(paths["alpha_63d"].at[t]) * z["alpha_63d"] * vol * np.sqrt(63.0)
         return blend_alpha({21.0: month, 63.0: quarter}, {21.0: decays[t]["alpha_21d"], 63.0: decays[t]["alpha_63d"]}, holding_days)
+
+    themes = research["alphas"].get("ml_frame")
+    theme_cols = [c for c in themes.columns if str(c).startswith("sleeve_")] if isinstance(themes, pd.DataFrame) else []
+    model_cols = [c for c in ACCOUNT_MODELS if c in combs.columns]
+
+    def detail(day: pd.Timestamp) -> pd.DataFrame:
+        """Standard score of each share in each group of factors, and how many of the models place it above the middle."""
+        t = day_of(day)
+        here = in_univ.xs(t, level=0)
+        here = here.index[here.to_numpy(dtype=bool)]
+        out = pd.DataFrame(index=here)
+        if theme_cols:
+            z = themes.xs(t, level=0)[theme_cols].reindex(here).astype(float)
+            z = (z - z.mean()) / z.std(ddof=0).where(lambda s: s > 0.0)
+            for c in theme_cols:
+                key = str(c)[len("sleeve_"):]
+                out[f"theme:{ACCOUNT_THEMES.get(key, key.replace('_', ' '))}"] = z[c]
+        votes = combs.xs(t, level=0)[model_cols].reindex(here).astype(float) if model_cols else pd.DataFrame(index=here)
+        votes = votes.dropna(axis=1, how="all")
+        out["models_for"] = votes.gt(votes.median()).sum(axis=1).astype(float)
+        out["models"] = float(votes.shape[1])
+        return out
 
     close = wide(panel["raw_close"])
     priced = close.notna()
@@ -9178,11 +9289,25 @@ def account_market_data(
         covariance=covariance,
         half_spread=wide(panel["half_spread"]),
         names={str(t): str(company.get(t, t)) for t in names},
-        sectors=last["sector"].astype(str).to_dict(),
+        # "Unknown" marks companies that have left the index: as a sector of its own it would tell the past who was going to leave
+        sectors={str(t): "" if str(v) in ("Unknown", "nan", "None") else str(v) for t, v in last["sector"].items()},
         countries=last["country"].astype(str).to_dict(),
         nasdaq100=nasdaq100 if mkt.edgar else None,
+        detail=detail,
+        expected=tuple(str(t) for t in research["ingested"]["notes"].get("members_now") or ()),
     )
-    return data, pd.DataFrame(rows)
+    groups = group_returns(data.ret, data.size, data.member, data.sectors)
+    tables: Dict[pd.Timestamp, pd.DataFrame] = {}
+
+    def sectors_on(day: pd.Timestamp) -> pd.DataFrame:
+        t = day_of(day)
+        if t not in tables:
+            tables[t] = sector_view(groups, data.index_ret, t, holding_days)
+        return tables[t]
+
+    data.sector_view = lambda day: sectors_on(day)["view"]
+    record["sectors"] = sectors_on
+    return data, record
 
 
 def upcoming_reports(source: Any, tickers: Sequence[str], day: pd.Timestamp, within_days: int = 10) -> Dict[str, pd.Timestamp]:
