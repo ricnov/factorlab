@@ -33,17 +33,34 @@ def runner():
 def test_a_missing_close_of_the_benchmark_is_no_calm_day_followed_by_a_jump(runner):
     days = pd.bdate_range("2026-12-01", periods=8)
     price = pd.Series([100.0, 101.0, np.nan, np.nan, 104.0, 105.0, np.nan, np.nan], index=days)
-    stocks = pd.DataFrame({t: 50.0 * np.cumprod(np.r_[1.0, 1.0 + np.array([1, 2, -1, 1, 1, 0.5, -0.5]) / 100]) for t in "ABC"}, index=days)
-    ret, gaps = runner._fill_benchmark_gaps(price, stocks)
+    market = pd.Series([np.nan, 0.01, 0.02, -0.01, 0.01, 0.01, 0.005, -0.005], index=days)
+    ret, gaps = runner._fill_benchmark_gaps(price, market)
     assert gaps == [days[2], days[3], days[6], days[7]]
-    # the filled days add up to what the next close of the fund shows, and follow the stocks inside the gap
+    # the days without a close follow the market, and the day the price is back holds what is left
+    assert ret[days[2]] == pytest.approx(0.02) and ret[days[3]] == pytest.approx(-0.01)
     assert np.prod(1.0 + ret.loc[days[2] : days[4]]) == pytest.approx(104.0 / 101.0)
-    assert ret[days[2]] > ret[days[4]] > ret[days[3]]
     assert ret[days[5]] == pytest.approx(105.0 / 104.0 - 1.0)
-    # after the last close there is nothing to add up to: the average stock stands in
     assert ret[days[6]] == pytest.approx(0.005) and ret[days[7]] == pytest.approx(-0.005)
-    whole, none = runner._fill_benchmark_gaps(price.ffill(), stocks)
+    # a day that was filled before the next close was known keeps its value afterwards
+    before, _ = runner._fill_benchmark_gaps(price.iloc[:4], market.iloc[:4])
+    pd.testing.assert_series_equal(before, ret.iloc[:4])
+    whole, none = runner._fill_benchmark_gaps(price.ffill(), market)
     assert none == [] and whole.iloc[1:].equals(price.ffill().pct_change().iloc[1:])
+
+
+def test_the_market_return_weighs_the_companies_of_the_universe_by_size(runner):
+    days = pd.bdate_range("2026-12-01", periods=3)
+    names = [f"T{i}" for i in range(12)]
+    idx = pd.MultiIndex.from_product([days, names], names=["date", "ticker"])
+    panel = pd.DataFrame({"ret": 0.0, "mkt_cap": 1.0, "in_universe": True}, index=idx)
+    panel.loc[(slice(None), "T0"), "mkt_cap"] = 9.0
+    panel.loc[(days[1], "T0"), ["ret", "mkt_cap"]] = [0.10, 9.9]
+    panel.loc[(slice(None), "T11"), ["ret", "in_universe"]] = [0.50, False]  # no member: its return does not count
+    out = runner._universe_return(panel)
+    assert np.isnan(out[days[0]])  # no weight of the day before
+    assert out[days[1]] == pytest.approx(0.10 * 9.0 / 19.0) and out[days[2]] == pytest.approx(0.0)
+    equal = runner._universe_return(panel.drop(columns="mkt_cap"))
+    assert equal[days[1]] == pytest.approx(0.10 / 11.0)
 
 
 def _bars(closes: pd.DataFrame) -> pd.DataFrame:

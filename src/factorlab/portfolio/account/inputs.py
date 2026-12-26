@@ -14,7 +14,7 @@ import pandas as pd
 
 from factorlab.portfolio.account.funds import CORE_FUNDS, UCITS_FUNDS, IndexFund, fund_basis, look_through
 from factorlab.portfolio.account.risk import AccountRisk, Sleeve, build_account_risk
-from factorlab.portfolio.account.taxes import PurchaseTaxes, dividend_drag
+from factorlab.portfolio.account.taxes import ITALIAN_RATE, PurchaseTaxes, dividend_drag
 
 __all__ = ["MarketData", "AccountData", "AccountInputs", "SAME_ISSUER", "account_inputs", "dividends_per_share", "blend_alpha"]
 
@@ -295,7 +295,8 @@ def account_inputs(
                     "ticker": ticker, "name": fund.name, "market": m.key, "is_fund": True, "currency": home,
                     "price": float(fund_px[ticker]), "price_date": fund_day[ticker],
                     "alpha": 0.0 if fund.rule == "all" else float((inside * alpha.reindex(inside.index)).sum()),
-                    "drag": y * fund.dividend_leak + fund.expense - core_cost,
+                    "drag": y * fund.dividend_leak + fund.expense - core_cost
+                    + (ITALIAN_RATE * y * (1.0 - fund.dividend_leak) if fund.distributing else 0.0),
                     "half_spread": float(data.fund_half_spread), "purchase_tax": 0.0, "can_buy": usable,
                     "dividend_yield": y, "sector": "", "country": "", "index_weight": np.nan, "rule": fund.rule,
                 }

@@ -127,6 +127,7 @@ class AccountBook:
         self.pending: List[Dict[str, Any]] = []
         self.stamp_duty = float(stamp_duty)
         self.costs = GainsTax(rate=float(gains_rate))
+        self.marks: Dict[str, Tuple[float, str]] = {}  # last price seen of each holding, and its day
 
     def queue(self, assets: pd.DataFrame, target: pd.Series, date: Any) -> None:
         """Replace the waiting orders by those that lead from the shares held to ``target``."""
@@ -147,6 +148,20 @@ class AccountBook:
         row: Dict[str, Any] = dict.fromkeys(("commission", "fx_cost", "tax", "spread", "gains_tax", "dividends", "stamp"), 0.0)
         px = prices.px.loc[d]
         trades: List[Dict[str, Any]] = []
+
+        def is_fund(t: str) -> bool:
+            return bool(prices.is_fund.get(t, t in data.funds))
+
+        def mark(t: str) -> float:
+            """Price that values a holding: today's, or the last one seen when the data no longer have it."""
+            if t in px.index and pd.notna(px[t]):
+                if pd.notna(prices.traded.at[d, t]) or t not in self.marks:
+                    self.marks[t] = (float(px[t]), d.strftime("%Y-%m-%d"))
+                return float(px[t])
+            if t not in self.marks:
+                self.marks[t] = (float(self.costs.average_cost(t) or 0.0), d.strftime("%Y-%m-%d"))
+            return self.marks[t][0]
+
         # Dividends of the shares held overnight, after both taxes
         for t, n in self.shares.items():
             amount = float(prices.dividends.at[d, t]) * n if t in prices.dividends.columns else 0.0
@@ -156,11 +171,14 @@ class AccountBook:
                 row["dividends"] += net
         # A share that stopped trading for good (take-over, bankruptcy) is paid out at its last price
         for t in list(self.shares):
+            price, seen = mark(t), pd.Timestamp(self.marks[t][1])
             last = prices.last_trade.get(t)
-            if last is not None and d > last and (d - last).days > 10:
+            trades_again = last is not None and last > d
+            # without a column in the data it may be today's download that failed: wait longer
+            if not trades_again and (d - seen).days > (10 if t in px.index else 30):
                 n = self.shares.pop(t)
-                got = n * float(px[t])
-                tax = self.costs.sell(t, n, got, d.year, prices.is_fund[t])
+                got = n * price
+                tax = self.costs.sell(t, n, got, d.year, is_fund(t))
                 self.cash += got - tax
                 row["gains_tax"] += tax
         left = []
@@ -181,7 +199,7 @@ class AccountBook:
                 if (d - pd.Timestamp(o["date"])).days <= 7:
                     left.append(o)
                 continue
-            fund = prices.is_fund[t]
+            fund = is_fund(t)
             if n < 0.0:
                 n = -min(-n, self.shares.get(t, 0.0))
             ccy = o["currency"]
@@ -245,12 +263,13 @@ class AccountBook:
             row["gains_tax"] += gain_tax
             trades.append({"date": d, "ticker": t, "shares": n, "price": p, "value": v, "cost": total, "gains_tax": gain_tax, "is_fund": fund})
         self.pending = left
-        value = {t: n * float(px[t]) for t, n in self.shares.items()}
+        value = {t: n * mark(t) for t, n in self.shares.items()}
+        self.marks = {t: m for t, m in self.marks.items() if t in self.shares}
         stamp = self.stamp_duty / ANN * sum(value.values())
         self.cash -= stamp
         row["stamp"] = stamp
-        stocks = sum(v for t, v in value.items() if not prices.is_fund[t])
-        in_funds = sum(v for t, v in value.items() if prices.is_fund[t])
+        stocks = sum(v for t, v in value.items() if not is_fund(t))
+        in_funds = sum(v for t, v in value.items() if is_fund(t))
         cash = self.cash + sum(amount / spot(c) for c, amount in self.pockets.items())
         return {"date": d, "value": cash + stocks + in_funds, "cash": cash, "stocks": stocks, "funds": in_funds, **row}, trades
 
@@ -276,6 +295,7 @@ class AccountBook:
             "shares": dict(self.shares),
             "pending": [{**o, "date": pd.Timestamp(o["date"]).strftime("%Y-%m-%d")} for o in self.pending],
             "stamp_duty": self.stamp_duty,
+            "marks": {t: list(m) for t, m in self.marks.items()},
             "costs": self.costs.to_dict(),
         }
 
@@ -286,6 +306,7 @@ class AccountBook:
         book.costs = GainsTax.from_dict(data["costs"])
         book.shares = {str(t): float(n) for t, n in data["shares"].items()}
         book.pending = [{**o, "date": pd.Timestamp(o["date"])} for o in data["pending"]]
+        book.marks = {str(t): (float(m[0]), str(m[1])) for t, m in dict(data.get("marks") or {}).items()}
         return book
 
     def split(self, ticker: str, ratio: float) -> None:
@@ -295,6 +316,8 @@ class AccountBook:
         for o in self.pending:
             if o["ticker"] == ticker:
                 o["shares"] *= float(ratio)
+        if ticker in self.marks:
+            self.marks[ticker] = (self.marks[ticker][0] / float(ratio), self.marks[ticker][1])
         self.costs.split(ticker, float(ratio))
 
 

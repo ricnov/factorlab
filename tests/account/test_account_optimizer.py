@@ -94,7 +94,7 @@ def test_high_fees_keep_small_accounts_out_of_single_shares():
 
 def test_the_hurdle_is_how_often_an_order_has_to_earn_its_costs():
     table, risk = small_world(3, 2, 8, skill=0.0)
-    fees = fineco_fees("under30")
+    fees = fineco_fees("band4")
     base = optimize_account(table, risk, fees, 20000.0, {}, spot=SPOT)
     held, cash = base.shares.to_dict(), base.cash
     share = table.index[~table["is_fund"].astype(bool)][0]
@@ -128,7 +128,7 @@ def test_does_nothing_when_nothing_helps():
 def test_forced_share_and_number_of_stocks():
     table, risk = small_world(30, 20, 6, skill=0.005)
     plan = optimize_account(
-        table, risk, fineco_fees("under30"), 30000.0, {}, spot=SPOT, min_stock_share=0.3, max_stocks=6, max_stock_weight=0.08
+        table, risk, fineco_fees("band4"), 30000.0, {}, spot=SPOT, min_stock_share=0.3, max_stocks=6, max_stock_weight=0.08
     )
     assert plan.summary["stock_share"] >= 0.3
     assert plan.summary["n_stocks"] <= 6
@@ -182,9 +182,9 @@ def test_swapping_dollar_shares_needs_no_exchange():
     table, risk = small_world(8, 4, 9, skill=0.0)
     table.loc["U0", "alpha"], table.loc["U1", "alpha"] = -0.20, 0.20
     held = {"U0": float(np.floor(2000 / table.price["U0"]))}
-    free = fineco_fees("under30").with_multicurrency()
+    free = fineco_fees("band4").with_multicurrency()
     plan = optimize_account(table, risk, free, 18000.0, held, spot=SPOT)
-    single = optimize_account(table, risk, fineco_fees("under30"), 18000.0, held, spot=SPOT)
+    single = optimize_account(table, risk, fineco_fees("band4"), 18000.0, held, spot=SPOT)
     assert "U0" not in plan.shares.index and plan.shares.get("U1", 0.0) > 0
     bought = plan.orders[(plan.orders.side == "BUY") & plan.orders.index.str.startswith("U")]["value"].sum()
     sold = plan.orders[(plan.orders.side == "SELL") & plan.orders.index.str.startswith("U")]["value"].sum()

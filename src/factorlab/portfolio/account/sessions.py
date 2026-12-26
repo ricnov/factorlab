@@ -14,7 +14,7 @@ import pandas as pd
 
 from factorlab.data.sources.synthetic import _easter
 
-__all__ = ["exchange_holidays", "last_completed_session", "sessions_between", "price_tick", "limit_price"]
+__all__ = ["exchange_holidays", "last_completed_session", "complete_through", "sessions_between", "price_tick", "limit_price"]
 
 #: Market -> time zone and the time after which the closing prices of the day are final.
 _CLOSE = {"us": ("America/New_York", 16, 15), "eurozone": ("Europe/Rome", 17, 50)}
@@ -69,6 +69,14 @@ def last_completed_session(market: str, now: Optional[Any] = None) -> pd.Timesta
     while not _is_session(market, day):
         day -= pd.Timedelta(days=1)
     return day
+
+
+def complete_through(market: str, latest: Any) -> pd.Timestamp:
+    """Last calendar day with nothing missing when ``latest`` is the newest close of ``market``: the eve of its next session."""
+    day = pd.Timestamp(latest).normalize() + pd.Timedelta(days=1)
+    while not _is_session(market, day):
+        day += pd.Timedelta(days=1)
+    return day - pd.Timedelta(days=1)
 
 
 def sessions_between(market: str, first: Any, last: Any) -> int:

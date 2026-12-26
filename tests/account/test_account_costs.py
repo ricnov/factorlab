@@ -53,7 +53,7 @@ def test_dollar_fee_is_paid_in_euro():
 
 
 def test_currency_spread_both_ways():
-    fees = fineco_fees("under30")
+    fees = fineco_fees("band4")
     assert fees.fx_rate("EUR") == 0.0
     # 1,000 dollars cost 1000 / (1.10 - 0.0033) euro instead of 1000 / 1.10
     assert 1.0 + fees.fx_rate("USD", 1.10, buy=True) == pytest.approx((1000 / 1.0967) / (1000 / 1.10))
@@ -192,7 +192,16 @@ def test_read_holdings_plain_and_italian(tmp_path):
         ("", "empty"),
         ("AAPL,5\n", "first line"),
         ("ticker,shares\nAAPL,-5\n", "long only"),
-        ("ticker,shares\nAAPL,1,234\nMSFT,x\n", "MSFT"),
+        ("ticker,shares\nAAPL,1\nMSFT,x\n", "MSFT"),
+        # a decimal comma in a file with commas splits the number
+        ("ticker,shares\nAAPL,1,234\n", "more values than columns"),
+        ("ticker,shares,avg_cost\nENEL.MI,1000,100,50\n", "more values than columns"),
+        ("ticker,shares,avg_cost\nENEL.MI,10,7.1\nCASH,1500,75\n", "one amount"),
+        ("ticker,shares,avg_cost\nCASH,1.500,00\n", "1500 or 1.5"),
+        # a point that may stand for thousands
+        ("ticker,shares\nENEL.MI,1.000\n", "1000 or 1"),
+        ("ticker;shares;avg_cost\nENEL.MI;250;7.125\n", "7125 or 7.125"),
+        ("ticker;shares\nENEL.MI;1.000\n", "1000 or 1"),
         ("ticker,shares\nCASH,-5\n", "negative cash"),
         ("ticker,shares,weight\nAAPL,5,2\n", "unknown column"),
         ("ticker,shares,avg_cost\nAAPL,5,0\n", "positive"),
@@ -202,6 +211,13 @@ def test_read_holdings_plain_and_italian(tmp_path):
 def test_read_holdings_refuses_what_it_does_not_understand(tmp_path, text, message):
     with pytest.raises(ValueError, match=message):
         read_holdings(write(tmp_path, text))
+
+
+def test_read_holdings_takes_points_that_can_only_be_read_one_way(tmp_path):
+    points = read_holdings(write(tmp_path, "ticker,shares,avg_cost,name\nENEL.MI,250,7.125,Enel\nAAPL,0.125,180.5,\nCASH,1500.00,,money\n"))
+    assert points.avg_cost["ENEL.MI"] == 7.125 and points.shares["AAPL"] == 0.125 and points.cash == {"EUR": 1500.0}
+    semicolons = read_holdings(write(tmp_path, "ticker;shares;avg_cost\nENEL.MI;1.000;7,125\nMC.PA;2;1.250\nCASH;1.500,00;\n"))
+    assert semicolons.shares["ENEL.MI"] == 1000.0 and semicolons.avg_cost["MC.PA"] == 1250.0 and semicolons.cash == {"EUR": 1500.0}
 
 
 def test_parse_number_refuses_what_reads_two_ways():

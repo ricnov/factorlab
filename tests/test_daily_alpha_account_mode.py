@@ -107,7 +107,7 @@ def test_a_holdings_file_and_the_dollar_account(account, first):
     holdings.write_text(
         "ticker;shares;avg_cost\nVUAA.MI;40;100,5\nAAPL;10;50,00\nCASH;1.500,00\nCASH.USD;400\n", encoding="utf-8"
     )
-    mine = dict(holdings_path=str(holdings), fineco_plan="under30", multicurrency=True)
+    mine = dict(holdings_path=str(holdings), fineco_plan="band4", multicurrency=True)
     # a hypothetical account with changing rules proves nothing: refused, and before any work is done
     with pytest.raises(ValueError, match="kept with other settings"):
         account("first", paper=True, **mine)
@@ -117,7 +117,7 @@ def test_a_holdings_file_and_the_dollar_account(account, first):
     px, rate = data.fund_close["VUAA.MI"].iloc[-1], data.fx["USD"].iloc[-1]
     aapl = data.markets["us"].close["AAPL"].iloc[-1] if isinstance(data.markets, dict) else data.markets[0].close["AAPL"].iloc[-1]
     assert s["account_value"] == pytest.approx(40 * px + 10 * aapl / rate + 1_500.0 + 400.0 / rate, rel=1e-6)
-    assert out["fees"].key == "under30" and out["fees"].multicurrency
+    assert out["fees"].key == "band4" and out["fees"].multicurrency
     # the hypothetical account of a real one starts with what the real one is worth
     paper = account("second", paper=True, **mine)["paper"]
     assert paper.capital == pytest.approx(s["account_value"], rel=1e-9) and paper.last == DAY
@@ -155,10 +155,10 @@ def test_the_command_line_reaches_the_account(account, monkeypatch, tmp_path):
 
     monkeypatch.setattr(account.module, "run_private_account", fake)
     account.module.main([
-        "--account", "fineco", "--fineco-plan", "under30", "--multicurrency", "--us-universe", "us_50", "--capital", "15000",
+        "--account", "fineco", "--fineco-plan", "band4", "--multicurrency", "--us-universe", "us_50", "--capital", "15000",
         "--ideas", "NVDA,ENEL.MI", "--report-dir", str(tmp_path), "--max-stock-weight", "0.05",
     ])
-    assert seen["fineco_plan"] == "under30" and seen["multicurrency"] is True and seen["us_universe"] == "us_50"
+    assert seen["fineco_plan"] == "band4" and seen["multicurrency"] is True and seen["us_universe"] == "us_50"
     assert seen["capital"] == 15_000.0 and tuple(seen["my_ideas"]) == ("NVDA", "ENEL.MI") and seen["max_stock_weight"] == 0.05
     monkeypatch.setenv("FACTORLAB_FINECO_PLAN", "band2")
     account.module.main(["--account", "fineco"])

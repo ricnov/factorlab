@@ -27,8 +27,8 @@ python examples/daily_alpha_forecast_and_portfolio.py --account fineco --capital
 On Windows write `examples\daily_alpha_forecast_and_portfolio.py`; the options are the same. Open
 `factorlab_account/latest.html` afterwards.
 
-Set your price list once instead of typing it every time: `FACTORLAB_FINECO_PLAN=under30` in the environment
-(PowerShell: `[Environment]::SetEnvironmentVariable("FACTORLAB_FINECO_PLAN", "under30", "User")`).
+Set your price list once instead of typing it every time: `FACTORLAB_FINECO_PLAN=trading` in the environment
+(PowerShell: `[Environment]::SetEnvironmentVariable("FACTORLAB_FINECO_PLAN", "trading", "User")`).
 
 US accounts and filings come from the SEC, which wants to know who asks: set `SEC_USER_AGENT` to a name and an e-mail
 address as described in [the data guide](free_data_layer.md). Without it Yahoo's statements are used. API keys for
@@ -79,10 +79,14 @@ CASH.USD;400
 - `avg_cost` is the average purchase price **in euro**. It may be left out; a sale is then planned as if it had no
   gain to tax.
 - `CASH` is the money not invested. A file with semicolons, as Excel saves it in Italy, uses decimal commas; with
-  commas between the columns, use decimal points.
+  commas between the columns, use decimal points. A number that can be read two ways, such as `1.500` where no
+  decimal comma shows what the point means, is an error.
 - Lines that start with `#` are notes. A share bought twice may have two lines.
 - A number or a column that cannot be read stops the run with the line that is wrong. Nothing is guessed.
 - A share outside the researched universe is listed, valued when Yahoo knows it, and left alone.
+- Exchanges trade whole shares: of 7.5 shares the script plans with 7 and says so.
+- **After a share split** correct the number of shares. The page notices the split and says `DO NOT TRADE` until you
+  do. A spin-off changes old prices too but not your number of shares: run once with `--shares-checked GE`.
 
 Update the file after every order that was really filled. The script never sees your account.
 
@@ -150,7 +154,8 @@ that is believed to be twice as good as it is, and holds mostly funds; at four t
   the best of 100 researched shares was worth +0.4% over half a year after costs, and all but two were below zero.
 - `--stock-share 0.25` puts at least a quarter into single shares whatever the fees say. The page shows what that
   is expected to cost. `--fund-menu core` keeps only the two market funds.
-- It takes years to tell skill from luck in one account. `--paper` keeps the record that would show it.
+- It takes years to tell skill from luck in one account. `--paper` keeps the record that would show it. It moves to
+  a day only when every market open on that day has closed, so a run at 19:00 brings it to the day before.
 
 ## What the model does not know
 
@@ -185,6 +190,7 @@ that is believed to be twice as good as it is, and holds mostly funds; at four t
 | `--fund-menu` | `all` | `core`: only the market funds |
 | `--free-etfs` | | ETFs whose purchase is free this month |
 | `--ideas`, `--ticket` | | Your own ideas, and the size of order they are costed at |
+| `--shares-checked` | | Tickers whose number of shares is right although old prices changed (a spin-off) |
 | `--simulate` | off | Run the rules over the past |
 | `--paper` | off | Keep a hypothetical account |
 | `--report-dir` | `factorlab_account` | One folder for each account |

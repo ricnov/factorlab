@@ -22,7 +22,7 @@ from factorlab.portfolio.account import (
 )
 from factorlab.portfolio.account.simulation import AccountPrices
 
-FEES = fineco_fees("under30")
+FEES = fineco_fees("band4")
 
 
 @pytest.fixture(scope="module")
@@ -140,7 +140,7 @@ def test_book_exchanges_only_the_net_amount(world):
 
 def test_paper_account_day_by_day(world, tmp_path):
     path = tmp_path / "paper.json"
-    settings = {"fees": "under30", "holding_days": 126.0}
+    settings = {"fees": "band4", "holding_days": 126.0}
     days = world.calendar()[300:306]
     for d in days:
         paper = PaperAccount.load(path, 20000.0, settings)

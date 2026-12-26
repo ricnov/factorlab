@@ -17,7 +17,7 @@ from factorlab.portfolio.account.optimizer import AccountPlan, optimize_account,
 from factorlab.portfolio.account.prices import fetch_account_prices, fetch_closes, simulated_account_prices
 from factorlab.portfolio.account.report import account_html, idea_table, order_sheet, orders_markdown, write_text_atomic
 from factorlab.portfolio.account.risk import AccountRisk, Sleeve, build_account_risk, macro_covariance
-from factorlab.portfolio.account.sessions import last_completed_session, limit_price, price_tick, sessions_between
+from factorlab.portfolio.account.sessions import complete_through, last_completed_session, limit_price, price_tick, sessions_between
 from factorlab.portfolio.account.simulation import AccountBook, AccountSimulation, compare_accounts, simulate_account
 from factorlab.portfolio.account.taxes import GainsTax, PurchaseTaxes, dividend_drag, dividend_tax
 
@@ -68,6 +68,7 @@ __all__ = [
     "order_sheet",
     "orders_markdown",
     "write_text_atomic",
+    "complete_through",
     "last_completed_session",
     "limit_price",
     "price_tick",

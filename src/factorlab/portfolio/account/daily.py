@@ -16,7 +16,7 @@ from factorlab.portfolio.account.holdings import Holdings, split_suspects
 from factorlab.portfolio.account.inputs import AccountData, AccountInputs, account_inputs
 from factorlab.portfolio.account.optimizer import AccountPlan, optimize_account
 from factorlab.portfolio.account.report import MARKET_NAMES, idea_table, order_sheet
-from factorlab.portfolio.account.sessions import last_completed_session, sessions_between
+from factorlab.portfolio.account.sessions import complete_through, last_completed_session, sessions_between
 from factorlab.portfolio.account.simulation import AccountBook, AccountPrices
 
 __all__ = ["AccountDay", "check_data", "plan_day", "run_state", "PaperAccount"]
@@ -28,7 +28,7 @@ class AccountDay:
     Everything the report of one day needs.
 
     ``blocking`` lists what makes the orders unsafe to place; it is empty on a good day. ``warnings`` is worth
-    reading but stops nothing.
+    reading but stops nothing. ``splits`` has the share splits the holdings file does not show yet.
     """
 
     date: pd.Timestamp
@@ -41,6 +41,7 @@ class AccountDay:
     blocking: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     good: List[str] = field(default_factory=list)
+    splits: Dict[str, float] = field(default_factory=dict)
 
     @property
     def status(self) -> List[Tuple[str, str]]:
@@ -96,6 +97,29 @@ def check_data(
     return blocking, warnings, good
 
 
+def _last_closes(data: AccountData, tickers: Sequence[str], day: Any) -> Tuple[Dict[str, float], Dict[str, str]]:
+    """Newest close of each ticker up to ``day``, and its date. The markets need not have closed on the same day."""
+    prices: Dict[str, float] = {}
+    dates: Dict[str, str] = {}
+    for frame in [*(m.close for m in data.markets), data.fund_close]:
+        for t in (t for t in tickers if t in frame.columns):
+            s = frame[t].loc[: pd.Timestamp(day)].dropna()
+            if len(s):
+                prices[str(t)], dates[str(t)] = float(s.iloc[-1]), pd.Timestamp(s.index[-1]).strftime("%Y-%m-%d")
+    return prices, dates
+
+
+def _splits_since(prices: Mapping[str, float], dates: Mapping[str, str], default: Any, data: AccountData) -> Dict[str, float]:
+    """Share splits since an earlier run that saw ``prices`` on ``dates``: what today's data give for the same days."""
+    now: Dict[str, float] = {}
+    for t in prices:
+        then = pd.Timestamp(dates.get(t, default))
+        for frame in [*(m.close for m in data.markets), data.fund_close]:
+            if t in frame.columns and then in frame.index and pd.notna(frame.at[then, t]):
+                now[str(t)] = float(frame.at[then, t])
+    return split_suspects(prices, now)
+
+
 def _alternatives(
     table: pd.DataFrame, inputs: AccountInputs, fees: BrokerFees, cash: float, known: Mapping[str, float], base: AccountPlan,
     rules: Mapping[str, Any], shares: Sequence[float], other_fees: Mapping[str, BrokerFees], pockets: Mapping[str, float],
@@ -110,6 +134,7 @@ def _alternatives(
             "Tracking error": f"{s['te_after'] * 100:.1f}%", "Volatility": f"{s['vol_after'] * 100:.1f}%",
         }
 
+    rules = {k: v for k, v in rules.items() if k != "polish"}
     out: Dict[str, Dict[str, Any]] = {"The orders above": row(base)}
     funds = table.copy()
     funds.loc[~funds["is_fund"].astype(bool), "can_buy"] = False
@@ -146,6 +171,7 @@ def plan_day(
     limit_buffer: float = 0.01,
     last_run: Optional[Mapping[str, Any]] = None,
     other_prices: Optional[pd.Series] = None,
+    shares_checked: Sequence[str] = (),
     alternative_shares: Sequence[float] = (0.25,),
     alternative_fees: Optional[Mapping[str, BrokerFees]] = None,
     **rules: Any,
@@ -154,7 +180,9 @@ def plan_day(
     Orders for the account on the evening of ``date`` (default: the latest day with prices).
 
     ``holdings`` with no shares and no cash means a new account that starts with ``capital``. ``last_run`` is what
-    :func:`run_state` stored the day before: it tells a share split from a crash. ``other_prices`` values holdings
+    :func:`run_state` stored the time before: it tells a share split from a crash. The orders are blocked until the
+    file shows the new number of shares, or until ``shares_checked`` names the ticker: after a spin-off the number is
+    right although old prices have changed. ``other_prices`` values holdings
     outside the researched shares (in the account's currency); they are reported and left alone. ``rules`` go to
     :func:`~factorlab.portfolio.account.optimizer.optimize_account`.
     """
@@ -191,10 +219,16 @@ def plan_day(
     outside = []
     for t, n in holdings.shares.items():
         if t in table.index and t in inputs.risk.covariance.index:
-            known[str(t)] = float(n)
+            whole = float(np.floor(float(n) + 1e-9))
+            if float(n) - whole > 1e-6:                 # exchanges trade whole shares: never sell more than there are
+                warnings.append(f"{float(n) - whole:.4g} of a share of {t} cannot be traded on the exchange and is left out.")
+            if whole > 0.0:
+                known[str(t)] = whole
         else:
             price = float(other_prices.get(t, np.nan)) if other_prices is not None else float("nan")
             outside.append({"ticker": t, "shares": float(n), "price": price, "value": float(n) * price})
+            if t in data.funds:                         # planning without it would buy the same market a second time
+                blocking.append(f"no recent price came back for the fund {t}, which the account holds.")
     unresearched = pd.DataFrame(outside, columns=["ticker", "shares", "price", "value"]).set_index("ticker")
     if len(unresearched):
         unknown = list(unresearched.index[unresearched["value"].isna()])
@@ -208,21 +242,28 @@ def plan_day(
     no_cost = [t for t in known if not np.isfinite(float(table.at[t, "avg_cost"]))]
     if no_cost:
         warnings.append(f"No average cost for {', '.join(no_cost)}: a sale is planned as if it realised no gain.")
+    for t in known:
+        ratio = float(table.at[t, "avg_cost"]) / float(table.at[t, "price"])
+        if np.isfinite(ratio) and not 0.02 < ratio < 50.0:
+            warnings.append(f"The average cost of {t} is {float(table.at[t, 'avg_cost']):,.2f} {home} against a price of {float(table.at[t, 'price']):,.2f}: check the holdings file.")
 
+    splits: Dict[str, float] = {}
     if last_run and last_run.get("prices"):
-        then = pd.Timestamp(last_run["as_of"])
-        old: Dict[str, float] = {}
-        for m in data.markets:
-            if then in m.close.index:
-                old.update({str(t): float(v) for t, v in m.close.loc[then].dropna().items()})
-        if then in data.fund_close.index:
-            old.update({str(t): float(v) for t, v in data.fund_close.loc[then].dropna().items()})
-        for t, ratio in split_suspects(last_run["prices"], old).items():
-            if t in known and abs(float(last_run.get("shares", {}).get(t, 0.0)) - known[t]) < 1e-9:
+        seen = dict(last_run.get("dates") or {})
+        checked = {str(t).upper() for t in shares_checked}
+        for t, ratio in _splits_since(last_run["prices"], seen, last_run["as_of"], data).items():
+            if t not in holdings.shares.index or t in checked:
+                continue
+            since, count = pd.Timestamp(seen.get(t, last_run["as_of"])).date(), float(holdings.shares[t])
+            if abs(float(last_run.get("shares", {}).get(t, 0.0)) - count) < 1e-9:
+                splits[t] = ratio
                 blocking.append(
-                    f"{t} seems to have had a share split ({ratio:.4g} new shares for each old one) since {then.date()}, but the "
-                    f"holdings file still shows {known[t]:g} shares. Correct the file and run again."
+                    f"{t} seems to have had a share split ({ratio:.4g} new shares for each old one) since {since}, but the holdings file "
+                    f"still shows {count:g} shares. Correct the file and run again. If the number is right (a spin-off also changes old "
+                    f"prices), run once with --shares-checked {t}."
                 )
+            else:
+                warnings.append(f"{t} had a share split ({ratio:.4g} new shares for each old one) since {since}: check that the file's {count:g} shares count it.")
 
     plan = optimize_account(table, inputs.risk, fees, cash, known, spot=inputs.spot, holding_days=holding_days, pockets=pockets, **rules)
     sheet = order_sheet(plan, inputs, limit_buffer=limit_buffer)
@@ -238,18 +279,23 @@ def plan_day(
     )
     for country, first, old_rate, new_rate in data.taxes.next_change(day):
         warnings.append(f"The tax on buying shares of {country} goes from {old_rate * 100:.2g}% to {new_rate * 100:.2g}% on {first.date()}.")
-    return AccountDay(day, plan, inputs, sheet, ideas, alternatives, unresearched, blocking, warnings, good)
+    return AccountDay(day, plan, inputs, sheet, ideas, alternatives, unresearched, blocking, warnings, good, splits)
 
 
-def run_state(day: AccountDay, data: AccountData, holdings: Holdings) -> Dict[str, Any]:
-    """What the next run needs to know about this one: the date, the shares held and the prices they were valued at."""
-    prices: Dict[str, float] = {}
-    for m in data.markets:
-        if day.date in m.close.index:
-            prices.update({str(t): float(v) for t, v in m.close.loc[day.date].dropna().items() if t in holdings.shares.index})
-    if day.date in data.fund_close.index:
-        prices.update({str(t): float(v) for t, v in data.fund_close.loc[day.date].dropna().items() if t in holdings.shares.index})
-    return {"as_of": day.date.strftime("%Y-%m-%d"), "shares": {str(t): float(n) for t, n in holdings.shares.items()}, "prices": prices}
+def run_state(day: AccountDay, data: AccountData, holdings: Holdings, last_run: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
+    """
+    What the next run needs to know about this one: the shares held, their last closes and the dates of those closes.
+
+    A share split that the holdings file does not show yet keeps what ``last_run`` had, so that it is still seen by
+    the next run and every run after it, until the file is corrected.
+    """
+    prices, dates = _last_closes(data, list(holdings.shares.index), day.date)
+    shares = {str(t): float(n) for t, n in holdings.shares.items()}
+    for t in day.splits:
+        if last_run and t in last_run.get("prices", {}):
+            prices[t] = float(last_run["prices"][t])
+            dates[t] = str(dict(last_run.get("dates") or {}).get(t, last_run["as_of"]))
+    return {"as_of": day.date.strftime("%Y-%m-%d"), "shares": shares, "prices": prices, "dates": dates}
 
 
 class PaperAccount:
@@ -258,6 +304,8 @@ class PaperAccount:
 
     Both follow the rules of the live orders, filled at the next close with the broker's fees and taxes. The
     difference between them is the only honest measure of what the forecasts add, and it takes years, not weeks.
+
+    Both only move to days on which every open market has closed: before 22:00 in Rome that is the day before.
     """
 
     VERSION = 1
@@ -270,6 +318,7 @@ class PaperAccount:
         self.history: List[Dict[str, Any]] = []
         self.last: Optional[str] = None
         self.prices: Dict[str, float] = {}
+        self.dates: Dict[str, str] = {}
 
     @classmethod
     def load(cls, path: Union[str, Path], capital: Optional[float], settings: Mapping[str, Any]) -> "PaperAccount":
@@ -296,30 +345,40 @@ class PaperAccount:
         out.account = AccountBook.from_dict(raw["account"])
         out.reference = AccountBook.from_dict(raw["reference"])
         out.history, out.last, out.prices = list(raw["history"]), raw["last"], dict(raw["prices"])
+        out.dates = dict(raw.get("dates") or {})
         return out
 
     def to_dict(self) -> Dict[str, Any]:
         return {
             "version": self.VERSION, "capital": self.capital, "settings": self.settings, "last": self.last, "prices": self.prices,
+            "dates": self.dates,
             "account": self.account.to_dict(), "reference": self.reference.to_dict(), "history": self.history,
         }
 
     def advance(self, data: AccountData, fees: BrokerFees, day: Any, holding_days: float, funds: str = "all", **rules: Any) -> List[Dict[str, Any]]:
-        """Move both accounts to ``day``, fill what was waiting and queue the orders of ``day``. Returns the trades."""
+        """
+        Move both accounts to ``day``, fill what was waiting and queue the orders of ``day``. Returns the trades.
+
+        While one market is still open the accounts stop at the last day all of them have closed, so that no close, no
+        dividend and no order of the later market is passed over.
+        """
         end = pd.Timestamp(day).normalize()
+        for m in data.markets:
+            known = m.close.loc[:end].dropna(how="all")
+            if len(known):
+                end = min(end, complete_through(m.key, known.index[-1]))
+        calendar = data.calendar()
+        calendar = calendar[calendar <= end]
+        if not len(calendar):
+            return []
+        end = pd.Timestamp(calendar[-1])
         if self.last is not None and end <= pd.Timestamp(self.last):
             return []                                   # a second run on the same day changes nothing
-        calendar = data.calendar()
         first = self.last is None
         days = calendar[(calendar == end) if first else ((calendar > pd.Timestamp(self.last)) & (calendar <= end))]
         trades: List[Dict[str, Any]] = []
         if not first:
-            then = pd.Timestamp(self.last)
-            old: Dict[str, float] = {}
-            for frame in [*(m.close for m in data.markets), data.fund_close]:
-                if then in frame.index:
-                    old.update({str(t): float(v) for t, v in frame.loc[then].dropna().items()})
-            for t, ratio in split_suspects(self.prices, old).items():
+            for t, ratio in _splits_since(self.prices, self.dates, self.last, data).items():
                 self.account.split(t, ratio)
                 self.reference.split(t, ratio)
         if len(days):
@@ -337,10 +396,10 @@ class PaperAccount:
         self.account.plan(data, fees, end, holding_days, True, funds, **rules)
         self.reference.plan(data, fees, end, holding_days, False, "core", **{k: v for k, v in rules.items() if k != "min_stock_share"})
         held = {*self.account.shares, *self.reference.shares, *(o["ticker"] for o in self.account.pending)}
-        self.prices = {}
-        for frame in [*(m.close for m in data.markets), data.fund_close]:
-            if end in frame.index:
-                self.prices.update({str(t): float(v) for t, v in frame.loc[end].dropna().items() if str(t) in held})
+        prices_now, dates_now = _last_closes(data, sorted(held), end)
+        # a holding that is missing from today's download keeps the price it was last seen at
+        self.prices = {**{t: p for t, p in self.prices.items() if t in held}, **prices_now}
+        self.dates = {**{t: d for t, d in self.dates.items() if t in held}, **dates_now}
         self.last = end.strftime("%Y-%m-%d")
         return trades
 

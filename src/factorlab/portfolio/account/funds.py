@@ -45,6 +45,8 @@ class IndexFund:
         Share of the index dividends lost to withholding tax inside the fund.
     core : bool
         Whether it can stand for its whole market.
+    distributing : bool
+        Whether it pays its dividends out. The owner is then taxed on them every year.
     """
 
     ticker: str
@@ -54,6 +56,7 @@ class IndexFund:
     expense: float
     dividend_leak: float
     core: bool = False
+    distributing: bool = False
 
 
 def _us(ticker: str, name: str, rule: str, expense: float = 0.0015, core: bool = False, leak: float = 0.15) -> IndexFund:
@@ -88,7 +91,7 @@ _FUNDS: Tuple[IndexFund, ...] = (
     _ez("DBXD.DE", "Xtrackers DAX UCITS ETF 1C", "country:Germany", 0.0009),
     _ez("CACC.PA", "Amundi CAC 40 UCITS ETF Acc", "country:France", 0.0025),
     _ez("CSMIB.MI", "iShares FTSE MIB UCITS ETF Acc", "country:Italy", 0.0033),
-    _ez("LYXIB.MC", "Amundi IBEX 35 UCITS ETF Dist", "country:Spain", 0.0030),
+    IndexFund("LYXIB.MC", "Amundi IBEX 35 UCITS ETF Dist", "eurozone", "country:Spain", 0.0030, 0.10, distributing=True),
     _ez("BNKE.PA", "Amundi Euro Stoxx Banks UCITS ETF Acc", _BANKS, 0.0030),
 )
 

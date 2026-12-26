@@ -83,6 +83,16 @@ def read_holdings(source: Union[str, Path], account_currency: str = "EUR") -> Ho
     i_t = next(i for i, c in enumerate(header) if c in _TICKER)
     i_s = next(i for i, c in enumerate(header) if c in _SHARES)
     i_c = next((i for i, c in enumerate(header) if c in _COST), None)
+    has_comma = any(re.search(r"\d,\d", c) for row in rows[1:] for c in row)
+
+    def read(text: str, thousands_likely: bool) -> float:
+        """A number of the file; ``1.500`` is refused where it may mean 1500 as well as 1.5."""
+        value = parse_number(text, comma)
+        if re.fullmatch(r"[+-]?[1-9]\d{0,2}\.\d{3}", re.sub(r"\s", "", text)) and (not has_comma if comma else thousands_likely):
+            plain = re.sub(r"\s", "", text)
+            raise ValueError(f"{plain} can mean {plain.replace('.', '')} or {float(plain):g}; write it without a point, or with two decimals")
+        return value
+
     shares: Dict[str, float] = {}
     paid: Dict[str, float] = {}
     cash: Dict[str, float] = {}
@@ -95,9 +105,15 @@ def read_holdings(source: Union[str, Path], account_currency: str = "EUR") -> Ho
         try:
             if not ticker:
                 raise ValueError("no ticker")
-            amount = parse_number(cells[i_s] if i_s < len(cells) else "", comma)
+            if any(cells[len(header):]):
+                raise ValueError(
+                    "more values than columns; a decimal comma splits a number in a file with commas. Write 1234.56, or put semicolons between the columns"
+                )
+            amount = read(cells[i_s] if i_s < len(cells) else "", True)
             match = _CASH.match(ticker)
             if match:
+                if i_c is not None and i_c < len(cells) and cells[i_c]:
+                    raise ValueError("a CASH row has one amount and no average cost; a decimal comma splits a number in a file with commas")
                 currency = match.group(2) or account_currency.upper()
                 if amount < 0.0:
                     raise ValueError("negative cash; this account cannot borrow")
@@ -109,7 +125,7 @@ def read_holdings(source: Union[str, Path], account_currency: str = "EUR") -> Ho
                 continue
             cost = float("nan")
             if i_c is not None and i_c < len(cells) and cells[i_c]:
-                cost = parse_number(cells[i_c], comma)
+                cost = read(cells[i_c], False)
                 if cost <= 0.0:
                     raise ValueError("the average cost must be positive")
             shares[ticker] = shares.get(ticker, 0.0) + amount

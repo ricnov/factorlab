@@ -494,14 +494,15 @@ def _trading_calendar(
     }
 
 
-def _fill_benchmark_gaps(price: pd.Series, others: pd.DataFrame) -> Tuple[pd.Series, List[pd.Timestamp]]:
+def _fill_benchmark_gaps(price: pd.Series, market_return: pd.Series) -> Tuple[pd.Series, List[pd.Timestamp]]:
     """
     Daily returns of the benchmark fund where some of its closes are missing.
 
     Carrying the last price over a missing close reads as a day of 0% followed by a jump, which the regime model and
-    the betas take for a calm day and a shock. The days of a gap get the average return of the stocks instead, and a
-    constant that makes the gap add up to what the fund's next price shows; after the last price there is nothing to
-    add up to. Returns the returns and the days without a close of the fund.
+    the paper portfolio take for a calm day and a shock. A day without a close gets ``market_return`` instead, the
+    return of the universe weighted by market capitalization. The day the fund's price is back gets what is left, so
+    that the gap adds up to what the fund's two prices show. No filled day changes once the next price is known: the
+    paper portfolio books each day once. Returns the returns and the days without a close of the fund.
     """
     p = price.astype(float).where(price > 0.0)
     ret = p.ffill().pct_change()
@@ -511,17 +512,24 @@ def _fill_benchmark_gaps(price: pd.Series, others: pd.DataFrame) -> Tuple[pd.Ser
     gaps = p.index[p.isna() & (p.index > first)]
     if not len(gaps):
         return ret, []
-    moves = np.log1p(others.pct_change(fill_method=None).where(others.notna()).median(axis=1)).fillna(0.0)
+    ret.loc[gaps] = market_return.reindex(gaps).astype(float).fillna(0.0)
     known = p.dropna().index
-    for left, right in zip(known, [*known[1:], None]):
-        inside = p.index[(p.index > left) & (p.index <= right)] if right is not None else p.index[p.index > left]
-        if len(inside) < (2 if right is not None else 1):
-            continue
-        m = moves.reindex(inside)
-        if right is not None:
-            m = m + (float(np.log(p[right] / p[left])) - float(m.sum())) / len(inside)
-        ret.loc[inside] = np.expm1(m)
+    for left, right in zip(known[:-1], known[1:]):
+        inside = gaps[(gaps > left) & (gaps < right)]
+        if len(inside):
+            ret.loc[right] = float(p[right] / p[left]) / float((1.0 + ret.loc[inside]).prod()) - 1.0
     return ret, list(gaps)
+
+
+def _universe_return(panel: pd.DataFrame) -> pd.Series:
+    """Daily return of the universe, weighted by the market capitalization of the day before (equal weights without)."""
+    member = panel["in_universe"].astype(bool) if "in_universe" in panel.columns else pd.Series(True, index=panel.index)
+    basis = cap_weight_basis(panel[member.to_numpy()], universe_col=None) if "mkt_cap" in panel.columns else member[member].astype(float)
+    weight = basis.reindex(panel.index).groupby(level=1).shift(1)
+    ret = panel["ret"].where(weight.notna())
+    weight = weight.where(ret.notna())
+    total = weight.groupby(level=0).sum()
+    return ((weight * ret).groupby(level=0).sum() / total.where(total > 0.0)).rename("universe_return")
 
 
 def _causal_risk_free_rate(
@@ -1683,8 +1691,6 @@ def ingest_market_and_pit_panel(
     etf_real = adj_close_all[funds].reindex(trading_dates)
     etf_px = etf_real.ffill()
     etf_ret = etf_px.pct_change()
-    benchmark_ret, benchmark_filled = _fill_benchmark_gaps(etf_real[bench], adj_close_all[held].reindex(trading_dates))
-    benchmark_ret = benchmark_ret.rename(bench)
     bench_raw_s = (
         pd.to_numeric(close_all[bench], errors="coerce").reindex(trading_dates).dropna()
         if bench in close_all.columns
@@ -1730,7 +1736,6 @@ def ingest_market_and_pit_panel(
                 "splits": spl_s.to_numpy(dtype=float),
                 "rf_daily": rf_daily.to_numpy(dtype=float),
                 "short_borrow_rate": np.full(len(trading_dates), mkt.short_borrow_rate / float(ANN_FACTOR)),
-                "mkt_ret": benchmark_ret.to_numpy(dtype=float),
             }
         )
         price_rows.append(df_sym)
@@ -1944,6 +1949,10 @@ def ingest_market_and_pit_panel(
         panel["industry"] = panel["sector"]
     # If custom tickers remain "Unknown" without EDGAR SIC, map unmapped Unknowns using US_SECTOR_LEADERS_50/EUROZONE names
     panel["in_universe"] = pit_universe.mask(panel.index).to_numpy(dtype=bool)
+
+    benchmark_ret, benchmark_filled = _fill_benchmark_gaps(etf_real[bench], _universe_return(panel))
+    benchmark_ret = benchmark_ret.rename(bench)
+    panel["mkt_ret"] = benchmark_ret.reindex(panel.index.get_level_values(0)).to_numpy(dtype=float)
 
     # Dynamic Abdi-Ranaldo (2017) 63d EDGE effective half-spread bounded by causal 21d ADV liquidity ceiling
     edge_df = EDGE(window_type="rolling", window_size=63, sign=False, output_col="edge_spread_63").compute(
@@ -5577,7 +5586,7 @@ def describe_data_gaps(notes: Mapping[str, Any]) -> List[str]:
         )
     recent = [d for d in (notes.get("benchmark_days_without_price") or []) if pd.Timestamp(d) >= pd.Timestamp(notes["as_of"]) - pd.Timedelta(days=10)] if notes.get("as_of") else []
     if recent:
-        out.append(f"The benchmark fund has no close on {', '.join(recent)}; the average return of the stocks is used for these days.")
+        out.append(f"The benchmark fund has no close on {', '.join(recent)}; the size-weighted return of the universe is used for these days.")
     n, txt = names("members_without_cap")
     if n:
         out.append(f"No market value is known for {n} stock(s), which get an average index weight: {txt}.")
@@ -9195,6 +9204,7 @@ def run_private_account(
     multicurrency: bool = False,
     my_ideas: Sequence[str] = (),
     ticket: Optional[float] = None,
+    shares_checked: Sequence[str] = (),
     start: str = "2021-01-01",
     as_of: Optional[str] = None,
     report_dir: Optional[str] = None,
@@ -9331,6 +9341,7 @@ def run_private_account(
         ticket=ticket,
         last_run=last_run,
         other_prices=other_prices,
+        shares_checked=shares_checked,
         **rules,
     )
     day.warnings[:0] = problems
@@ -9365,13 +9376,20 @@ def run_private_account(
     if ledger is not None:
         if ledger.last is None and capital is None:
             ledger = PaperAccount(float(day.plan.summary["account_value"]), ledger.settings)
-        ledger.advance(data, fees, latest, holding_days, fund_menu, **rules)
-        write_text_atomic(paper_path, to_json(ledger.to_dict()))
+        try:
+            ledger.advance(data, fees, latest, holding_days, fund_menu, **rules)
+        except Exception as exc:  # today's orders do not depend on it: say so and leave the stored account as it was
+            day.warnings.append(f"The paper account could not be moved to today ({type(exc).__name__}: {exc}); it stays as it was.")
+            ledger = PaperAccount.load(paper_path, None, ledger.settings)
+        else:
+            write_text_atomic(paper_path, to_json(ledger.to_dict()))
         card = ledger.scorecard()
-        text = (
-            f"Started on {card['start']} with {ledger.capital:,.0f} euro: now {card['value']:,.2f}, against {card['reference']:,.2f} in the core funds "
-            f"only, after {card['orders']} orders that cost {card['costs']:,.2f}."
-        )
+        text = "It starts with the next run."
+        if card["days"] or ledger.history:
+            text = (
+                f"Started on {card['start']} with {ledger.capital:,.0f} euro: on {ledger.last} {card['value']:,.2f}, against {card['reference']:,.2f} in "
+                f"the core funds only, after {card['orders']} orders that cost {card['costs']:,.2f}."
+            )
         if np.isfinite(card.get("t_stat", np.nan)):
             text += f" The difference is {card['difference'] * 100:+.2f}% (t statistic {card['t_stat']:+.1f}; it takes years to tell skill from luck)."
         paper_block = {"text": text}
@@ -9402,7 +9420,7 @@ def run_private_account(
             ),
         ),
     }
-    write_text_atomic(state_path, to_json({**run_state(day, data, holdings), "simulated": simulated}))
+    write_text_atomic(state_path, to_json({**run_state(day, data, holdings, last_run), "simulated": simulated}))
     if verbose:
         s = day.plan.summary
         print("=" * 100)
@@ -9719,6 +9737,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_acc.add_argument("--multicurrency", action="store_true", help="The account keeps dollars (Fineco's Multicurrency service): the currency spread is paid only on the net amount changed. Put the dollars in a CASH.USD row of --holdings.")
     g_acc.add_argument("--ideas", default=None, help="Comma-separated tickers of your own ideas: the report shows forecast and break-even for each.")
     g_acc.add_argument("--ticket", type=float, default=None, help="Order size in euro for the cost of each idea (default: 5%% of the account, 500 to 5,000).")
+    g_acc.add_argument("--shares-checked", default=None, help="Comma-separated tickers whose number of shares in --holdings is right although old prices changed (after a spin-off): lifts the share-split block once.")
     g_acc.add_argument("--simulate", action="store_true", help="Also run the account's rules over the past (takes a few minutes; the result stays in later reports).")
     return p
 
@@ -9750,6 +9769,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
             multicurrency=args.multicurrency,
             my_ideas=_csv(args.ideas),
             ticket=args.ticket,
+            shares_checked=[t.upper() for t in _csv(args.shares_checked)],
             start=args.start,
             as_of=args.as_of,
             report_dir=args.report_dir,
