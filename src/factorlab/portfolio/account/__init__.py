@@ -19,7 +19,7 @@ from factorlab.portfolio.account.optimizer import AccountPlan, optimize_account,
 from factorlab.portfolio.account.picks import decide, index_rules, pick_table, picks_record, reasons, top_list
 from factorlab.portfolio.account.prices import fetch_account_prices, fetch_closes, simulated_account_prices
 from factorlab.portfolio.account.report import account_html, order_sheet, orders_markdown, write_text_atomic
-from factorlab.portfolio.account.risk import AccountRisk, Sleeve, build_account_risk, macro_covariance
+from factorlab.portfolio.account.risk import AccountRisk, MarketFactors, Sleeve, build_account_risk, macro_covariance
 from factorlab.portfolio.account.sessions import complete_through, last_completed_session, limit_price, price_tick, sessions_between
 from factorlab.portfolio.account.simulation import AccountBook, AccountSimulation, compare_accounts, simulate_account
 from factorlab.portfolio.account.switching import SwitchRule, forecast_half_life
@@ -47,6 +47,7 @@ __all__ = [
     "optimize_account",
     "order_costs",
     "AccountRisk",
+    "MarketFactors",
     "Sleeve",
     "build_account_risk",
     "macro_covariance",

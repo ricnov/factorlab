@@ -3,13 +3,16 @@ Data-snooping controls that use the whole set of trials in FactorLab:
     src/factorlab/research/data_snooping.py
 
 `factorlab.research.overfitting` answers "is the best trial significant after the search?" with
-error-rate controls (Deflated Sharpe Ratio, Romano-Wolf, Benjamini-Yekutieli). This module adds three
+error-rate controls (Deflated Sharpe Ratio, Romano-Wolf, Benjamini-Yekutieli). This module adds four
 tools that answer different questions about the same matrix of trials:
 
   - `rademacher_complexity`, `rademacher_antiserum`: how well the set of trials can fit pure noise, and
     a lower bound on the true performance of every trial that holds for all of them at once in finite
     samples (Paleologo 2025). Correlated trials are penalised less than independent ones without any
     estimate of an "effective number of trials".
+  - `simultaneous_bounds`: the same kind of lower bound with the size the errors have, from the bootstrap
+    distribution of the largest error (Chernozhukov, Chetverikov & Kato 2013). Not a finite-sample guarantee,
+    but narrow enough to be used on Sharpe ratios.
   - `empirical_bayes_shrinkage`, `empirical_bayes_sharpe`: instead of pass or fail, the expected true
     performance of every trial after removing selection luck, from a prior fitted to the t-statistics
     of everything that was tried (Chen & Zimmermann 2020; Jensen, Kelly & Pedersen 2023; Chen & Dim 2023).
@@ -26,6 +29,14 @@ References
   MIT Press. Theorem 3.3 (the bound used for bounded performance measures).
 - Massart, P. (2000). Some Applications of Concentration Inequalities to Statistics. Annales de la
   Faculte des Sciences de Toulouse 9(2). (Finite-class lemma.)
+- Chernozhukov, V., Chetverikov, D., & Kato, K. (2013). Gaussian Approximations and Multiplier Bootstrap for
+  Maxima of Sums of High-Dimensional Random Vectors. Annals of Statistics 41(6).
+- Chernozhukov, V., Chetverikov, D., & Kato, K. (2019). Inference on Causal and Structural Parameters Using Many
+  Moment Inequalities. Review of Economic Studies 86(5). (Block multipliers for dependent data.)
+- Zhang, X., & Cheng, G. (2018). Gaussian Approximation for High Dimensional Vector under Physical Dependence.
+  Bernoulli 24(4A).
+- Politis, D. N., & White, H. (2004). Automatic Block-Length Selection for the Dependent Bootstrap. Econometric
+  Reviews 23(1), with the correction of Patton, Politis & White (2009), Econometric Reviews 28(4).
 - Chen, A. Y., & Zimmermann, T. (2020). Publication Bias and the Cross-Section of Stock Returns.
   Review of Asset Pricing Studies 10(2).
 - Jensen, T. I., Kelly, B., & Pedersen, L. H. (2023). Is There a Replication Crisis in Finance?
@@ -44,15 +55,16 @@ MIT-licensed `ml4t-diagnostic` package; no code was copied.
 """
 
 import warnings
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
+from scipy.stats import norm, t as student_t
 
 __all__ = [
     "rademacher_complexity",
     "rademacher_antiserum",
+    "simultaneous_bounds",
     "empirical_bayes_shrinkage",
     "empirical_bayes_sharpe",
     "storey_qvalues",
@@ -102,6 +114,17 @@ def rademacher_complexity(
     return float(total / (2.0 * half))
 
 
+def _in_time_order(performance: pd.DataFrame) -> pd.DataFrame:
+    """Rows sorted by date where the index holds dates: blocks of neighbouring rows must be neighbouring days."""
+    index = performance.index
+    if isinstance(index, (pd.DatetimeIndex, pd.PeriodIndex)):
+        if not index.is_unique:
+            raise ValueError("performance has more than one row for the same date.")
+        if not index.is_monotonic_increasing:
+            return performance.sort_index()
+    return performance
+
+
 def rademacher_antiserum(
     performance: pd.DataFrame,
     kind: str = "sharpe",
@@ -110,6 +133,7 @@ def rademacher_antiserum(
     n_sims: int = 2000,
     random_state: int = 0,
     ann_factor: Optional[float] = None,
+    block: int = 1,
 ) -> pd.DataFrame:
     """
     Rademacher Anti-Serum (Paleologo 2025): lower bounds on the true performance of every trial that
@@ -133,6 +157,12 @@ def rademacher_antiserum(
     bound : bound on |performance| for kind="bounded". Default: the largest absolute value in the data
         (recorded in `.attrs["bound_from_data"]`; a bound known in advance is the rigorous choice).
     ann_factor : if given with kind="sharpe", all columns are multiplied by sqrt(ann_factor).
+    block : average the periods in blocks of this many before anything else (Paleologo 2025, section 8.3.1). The
+        random signs assume periods that do not depend on each other. Information coefficients of overlapping
+        holding periods do, and then the complexity comes out far too small: with 21-day returns measured every
+        day, ``haircut_only`` is positive for some signal without any skill in nearly every sample. Use at least
+        twice the holding period. A warning says when neighbouring periods are correlated and ``block`` is 1. The first
+        periods are left out where they do not fill a block (``.attrs["n_left_out"]``).
 
     Returns
     -------
@@ -144,8 +174,12 @@ def rademacher_antiserum(
     -----
     The guarantee assumes independent periods and is deliberately conservative: with daily returns the
     estimation error alone is about 0.39 * sqrt(1000 / T) per period for 200 trials, so few real
-    strategies pass on Sharpe ratios. `haircut_only` (the estimate minus what the search can extract
-    from noise) is the less strict reading; the information-coefficient version is the practical one.
+    strategies pass on Sharpe ratios. `haircut_only` (the estimate minus twice what the best trial can
+    extract from noise) leaves the estimation error out, but it is not a lenient reading: for unrelated trials
+    it asks for more than a plain Bonferroni bound. :func:`simultaneous_bounds` is the version to decide with.
+
+    Two constants are printed in the book for bounded measures: 2 sqrt(log(2 / delta) / T) in its Procedure 8.1
+    and 3 sqrt(2 log(2 / delta) / T) in its Theorem 8.3. The second is the one that is proved, and the one used here.
     """
     if kind not in {"sharpe", "bounded"}:
         raise ValueError("kind must be 'sharpe' or 'bounded'.")
@@ -153,7 +187,7 @@ def rademacher_antiserum(
         raise ValueError(f"delta must lie in (0, 1), got {delta}.")
     if not isinstance(performance, pd.DataFrame) or performance.shape[1] < 1:
         raise ValueError("performance must be a wide DataFrame with one column per trial.")
-    mat = performance.astype(float).replace([np.inf, -np.inf], np.nan).dropna(how="any")
+    mat = _in_time_order(performance).astype(float).replace([np.inf, -np.inf], np.nan).dropna(how="any")
     t_obs, n_trials = mat.shape
     if t_obs < 20:
         raise ValueError(f"Need at least 20 periods without missing values, got {t_obs}.")
@@ -162,15 +196,34 @@ def rademacher_antiserum(
             f"rademacher_antiserum dropped {len(performance) - t_obs} of {len(performance)} periods with missing values.",
             stacklevel=2,
         )
+    block = int(block)
+    if block < 1 or t_obs // block < 20:
+        raise ValueError(f"block must be >= 1 and leave at least 20 blocks, got {block} for {t_obs} periods.")
     x = mat.to_numpy()
+    if block == 1:
+        c = x - x.mean(axis=0)
+        lag1 = float(np.median((c[1:] * c[:-1]).sum(axis=0) / np.maximum((c ** 2).sum(axis=0), 1e-300)))
+        if lag1 > 0.2:
+            warnings.warn(
+                f"The periods of these trials are not independent (median autocorrelation {lag1:.2f}): the complexity comes out "
+                "too small. Pass block= at least twice the holding period.", stacklevel=2,
+            )
     bound_from_data = False
+    spread = 1.0
     if kind == "sharpe":
         sd = x.std(axis=0, ddof=1)
         if np.any(sd <= 1e-12):
             raise ValueError("Every trial needs a positive return variance.")
         x = x / sd
+    left_out = t_obs % block
+    if block > 1:
+        t_obs //= block
+        x = x[left_out:].reshape(t_obs, block, n_trials).mean(axis=1)
+        spread = float(x.std(axis=0, ddof=1).max())                      # the average of a block varies less than a period
+    if kind == "sharpe":
         scale = float(np.sqrt(ann_factor)) if ann_factor is not None else 1.0
         error = 3.0 * np.sqrt(2.0 * np.log(2.0 / delta) / t_obs) + np.sqrt(2.0 * np.log(2.0 * n_trials / delta) / t_obs)
+        error *= spread
     else:
         max_abs = float(np.abs(x).max())
         if bound is None:
@@ -197,6 +250,8 @@ def rademacher_antiserum(
     massart = float(np.sqrt((x ** 2).sum(axis=0).max()) * np.sqrt(2.0 * np.log(n_trials)) / t_obs) if n_trials > 1 else 0.0
     out.attrs.update(
         kind=kind,
+        block=block,
+        n_left_out=int(left_out),
         complexity=complexity * scale,
         massart_bound=massart * scale,
         n_obs=int(t_obs),
@@ -206,6 +261,213 @@ def rademacher_antiserum(
         bound_from_data=bound_from_data,
     )
     return out
+
+
+# ---------------------------------------------------------------------------------------------------
+# Simultaneous bounds from the distribution of the largest error
+# ---------------------------------------------------------------------------------------------------
+_MIN_BLOCKS = 40       # fewer blocks than this cannot carry the distribution of the largest error
+_MIN_OWN_BLOCKS = 20   # and fewer than this cannot carry the standard error of one trial
+
+
+def simultaneous_bounds(
+    performance: pd.DataFrame,
+    kind: str = "sharpe",
+    delta: float = 0.05,
+    block: Optional[int] = None,
+    n_boot: int = 2000,
+    random_state: int = 0,
+    ann_factor: Optional[float] = None,
+    min_periods: int = 250,
+) -> pd.DataFrame:
+    """
+    Lower bounds on the true performance of every trial that hold for all trials at once, as the
+    Rademacher Anti-Serum gives them, with the size the errors have instead of a worst-case constant.
+
+        true_n >= estimate_n - q * std_error_n   for all n together, with probability 1 - delta
+
+    ``q`` is the ``1 - delta`` quantile of the largest standardized error over the trials. It comes from
+    the multiplier bootstrap for the maximum of many means (Chernozhukov, Chetverikov & Kato 2013, 2019;
+    blocks of days as in Zhang & Cheng 2018): each block of days gets a random sign, the same for every
+    trial, and the largest standardized sum of the signed, centred observations is one draw. Trials that
+    move together share their errors, so ``q`` falls from about ``sqrt(2 log N)`` for unrelated trials
+    towards 1.64 for copies of one trial, without an estimate of an "effective number of trials".
+
+    Against :func:`rademacher_antiserum` three things change. (1) The Rademacher bound pays the search
+    twice (``2 R_hat``) and adds a concentration term three times the error of a single trial; both hold for
+    every sample size and any distribution within the assumptions, and both are far from what happens. The
+    bounds here are asymptotic: they are right when there are enough blocks, not for every sample. (2) Every
+    trial has its own standard error, so a volatile measure is not charged to a stable one. (3) Serial
+    correlation is allowed (``block``), and so are trials that start on different days.
+
+    Parameters
+    ----------
+    performance : wide DataFrame, one row per period, one column per trial. Missing values are allowed; a trial
+        with fewer than ``min_periods`` values gets no bound, and neither does one with values in fewer than 20
+        blocks (a warning names it): its standard error would be a guess, and it would pass for skill.
+    kind : {"sharpe", "mean"}
+        "sharpe": `performance` holds returns and the bound is on the Sharpe ratio per period. Its error counts
+        that of the volatility and with it skewness and fat tails (the influence function
+        ``z - SR (z^2 - 1) / 2``). "mean": the bound is on the mean (information coefficients, returns).
+    block : length of the blocks in periods. Default: the block of Politis & White (2004) for the mean, the
+        90th percentile over the trials, at least 1 and at most ``T / 40``. Overlapping holding periods need a
+        block of at least their length. A warning says when the sample is too short for the block it needs.
+    ann_factor : if given with kind="sharpe", all columns are multiplied by sqrt(ann_factor).
+
+    Returns
+    -------
+    DataFrame indexed by trial with columns `estimate`, `std_error`, `lower_bound`, `lower_bound_alone` (what the
+    trial would have if it were the only one), `p_value` (of "true performance is not above 0", corrected for all
+    trials) and `significant` (`lower_bound` > 0). `.attrs` holds `critical_value` (q), `block`, `n_blocks`, `n_obs`,
+    `n_trials` and `delta`; for trials of different length `critical_value` is that of the longest one.
+
+    Notes
+    -----
+    The guarantee is about the trials in the table that get a bound. Trials that were run and not listed are not paid for. For a yes
+    or no per trial at the same error rate, a step-down test (:func:`factorlab.research.sota.romano_wolf_stepdown`)
+    finds a little more; it does not say how large the performance is.
+    """
+    if kind not in {"sharpe", "mean"}:
+        raise ValueError("kind must be 'sharpe' or 'mean'.")
+    if not (0.0 < float(delta) < 1.0):
+        raise ValueError(f"delta must lie in (0, 1), got {delta}.")
+    if not isinstance(performance, pd.DataFrame) or performance.shape[1] < 1:
+        raise ValueError("performance must be a wide DataFrame with one column per trial.")
+    if int(n_boot) < 200:
+        raise ValueError("n_boot must be >= 200.")
+    if ann_factor is not None and kind != "sharpe":
+        raise ValueError("ann_factor applies to kind='sharpe' only.")
+    x = _in_time_order(performance).astype(float).replace([np.inf, -np.inf], np.nan).dropna(how="all").to_numpy()
+    present = np.isfinite(x)
+    count = present.sum(axis=0)
+    t_obs = x.shape[0]
+    if t_obs < _MIN_BLOCKS:
+        raise ValueError(f"Need at least {_MIN_BLOCKS} periods, got {t_obs}.")
+    z0 = np.where(present, x, 0.0)
+    safe = np.maximum(count, 1)
+    mean = z0.sum(axis=0) / safe
+    centred = np.where(present, x - mean, 0.0)
+    sd = np.sqrt((centred ** 2).sum(axis=0) / np.maximum(count - 1, 1))
+    level = np.max(np.abs(z0), axis=0, initial=0.0)
+    ok = (count >= max(int(min_periods), 2)) & (sd > 1e-12 * np.maximum(level, 1e-300))
+    if not ok.any():
+        raise ValueError(f"No trial has {min_periods} periods and a positive variance.")
+    def influence(ok: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        psi, estimate = centred[:, ok], mean[ok]
+        if kind == "sharpe":
+            z = psi / sd[ok]
+            estimate = estimate / sd[ok]
+            psi = np.where(present[:, ok], z - 0.5 * estimate * (z ** 2 - 1.0), 0.0)
+        return psi, estimate
+
+    psi, estimate = influence(ok)
+    wanted: Optional[int] = None
+    if block is None:
+        step = max(1, psi.shape[1] // 50)
+        lengths = [_politis_white_block(psi[present[:, ok][:, j], j]) for j in range(0, psi.shape[1], step)]
+        wanted = max(int(np.ceil(np.quantile(lengths, 0.9))), 1)
+        block = min(wanted, max(t_obs // _MIN_BLOCKS, 1))
+        if block < wanted:
+            warnings.warn(
+                f"The serial correlation asks for blocks of {wanted} periods and {t_obs} periods allow {block}: the bounds are too narrow.",
+                stacklevel=2,
+            )
+    block = int(block)
+    if block < 1:
+        raise ValueError(f"block must be >= 1, got {block}.")
+    n_blocks = int(np.ceil(t_obs / block))
+    if n_blocks < _MIN_BLOCKS:
+        warnings.warn(
+            f"Only {n_blocks} blocks of {block} periods: the bounds need about {_MIN_BLOCKS} to be reliable.", stacklevel=2
+        )
+    # a trial that started late has fewer blocks than the table, and its standard error is worth no more than they are
+    own_blocks = (np.add.reduceat(present.astype(int), np.arange(0, t_obs, block), axis=0) > 0).sum(axis=0)
+    short = ok & (own_blocks < min(_MIN_OWN_BLOCKS, n_blocks))
+    if short.any():
+        names = [str(c) for c in performance.columns[short][:5]]
+        warnings.warn(
+            f"{int(short.sum())} trial(s) have values in fewer than {_MIN_OWN_BLOCKS} blocks of {block} periods and get no bound, "
+            f"for example {names}.", stacklevel=2,
+        )
+        ok = ok & ~short
+        if not ok.any():
+            raise ValueError(f"No trial has values in {_MIN_OWN_BLOCKS} blocks of {block} periods.")
+        psi, estimate = influence(ok)
+    n_ok, own = count[ok], own_blocks[ok].astype(float)
+    starts = np.arange(0, t_obs, block)
+    sums = np.add.reduceat(psi, starts, axis=0)                                       # blocks x trials
+    var = (sums ** 2).sum(axis=0)
+    if block > 1:
+        # A block leaves out the covariances that cross its edge. Their share falls with 1 / block, so the difference between
+        # blocks of this length and of half of it estimates what is missing; it is added where it is positive.
+        var_half = (np.add.reduceat(psi, np.arange(0, t_obs, block // 2), axis=0) ** 2).sum(axis=0)
+        var = var + np.maximum(var - var_half, 0.0) * (block // 2) / (block - block // 2)
+    se = np.sqrt(var * own / np.maximum(own - 1.0, 1.0)) / n_ok
+    scaled = sums / np.sqrt((sums ** 2).sum(axis=0))
+    rng = np.random.default_rng(int(random_state))
+    half = (int(n_boot) + 1) // 2
+    draws: List[np.ndarray] = []
+    chunk = max(1, min(256, int(2e7 // max(scaled.size, 1)) or 1))
+    done = 0
+    while done < half:
+        m = min(chunk, half - done)
+        signs = rng.integers(0, 2, size=(m, n_blocks)).astype(float) * 2.0 - 1.0
+        proj = signs @ scaled
+        draws += [proj.max(axis=1), (-proj).max(axis=1)]                              # a draw and its mirror image
+        done += m
+    # The draws treat the standard errors as known. They are estimates, and the largest error over many trials is often one
+    # whose standard error came out too small, so the normal tail is replaced by that of Student's t. A variance from K
+    # blocks has the noise of K - 1 degrees of freedom; 2 V(l) - V(l / 2) has 5 / 2 times that variance, so 0.4 K. Each
+    # trial has the K of its own history: the level of the tail is common, the critical value is not.
+    dof = np.maximum(own - 1.0, 1.0) if block == 1 else np.maximum(0.4 * own, 1.0)
+    largest = np.sort(np.concatenate(draws))
+    tail = float(norm.sf(np.quantile(largest, 1.0 - float(delta))))
+    q = student_t.isf(tail, dof)
+    scale = float(np.sqrt(ann_factor)) if ann_factor is not None else 1.0
+    stat = norm.isf(np.clip(student_t.sf(estimate / se, dof), 1e-300, 1.0 - 1e-16))      # on the scale of the draws
+    p = (1.0 + len(largest) - np.searchsorted(largest, stat, side="left")) / (1.0 + len(largest))
+    out = pd.DataFrame(
+        np.nan, index=performance.columns, columns=["estimate", "std_error", "lower_bound", "lower_bound_alone", "p_value"]
+    )
+    out.loc[ok] = np.column_stack(
+        [estimate * scale, se * scale, (estimate - q * se) * scale, (estimate - student_t.isf(delta, dof) * se) * scale, p]
+    )
+    out["significant"] = out["lower_bound"] > 0.0
+    out.attrs.update(
+        kind=kind, critical_value=float(q[np.argmax(own)]), block=block, block_wanted=wanted, n_blocks=n_blocks, n_obs=int(t_obs), n_trials=int(ok.sum()), delta=float(delta)
+    )
+    return out
+
+
+def _politis_white_block(x: np.ndarray) -> float:
+    """Block length for the variance of a mean (Politis & White 2004, corrected 2009, circular blocks)."""
+    n = len(x)
+    e = x - x.mean()
+    var = float(e @ e) / n
+    if n < 20 or not var > 0.0:
+        return 1.0
+    k_n = max(5, int(np.ceil(np.log10(n))))
+    m_max = int(np.ceil(np.sqrt(n))) + k_n
+    size = 1 << int(np.ceil(np.log2(2 * n)))
+    f = np.fft.rfft(e, size)
+    acov = np.fft.irfft(f * np.conj(f), size)[: m_max + 1] / n
+    rho = acov / var
+    band = 2.0 * np.sqrt(np.log10(n) / n)
+    small = np.abs(rho[1:]) < band
+    m_hat = next((m for m in range(0, m_max - k_n + 1) if small[m: m + k_n].all()), None)
+    if m_hat is None:
+        hits = np.flatnonzero(~small)
+        m_hat = int(hits[-1]) + 1 if len(hits) else 0
+    if m_hat == 0:
+        return 1.0
+    m = min(2 * m_hat, m_max)
+    k = np.arange(1, m + 1)
+    lam = np.minimum(1.0, 2.0 * (1.0 - k / m))
+    g = 2.0 * float(np.sum(lam * k * acov[1: m + 1]))
+    d = (4.0 / 3.0) * (acov[0] + 2.0 * float(np.sum(lam * acov[1: m + 1]))) ** 2
+    if d <= 0.0:
+        return 1.0
+    return float(np.clip((2.0 * g ** 2 / d) ** (1.0 / 3.0) * n ** (1.0 / 3.0), 1.0, np.ceil(min(3.0 * np.sqrt(n), n / 3.0))))
 
 
 # ---------------------------------------------------------------------------------------------------

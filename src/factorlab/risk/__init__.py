@@ -23,6 +23,7 @@ from factorlab.risk.dynamic import (
 )
 from factorlab.risk.events import bars_to_next_event, reaction_dates
 from factorlab.risk.groups import fold_thin_groups
+from factorlab.risk.linking import link_factor_covariances
 from factorlab.risk.minimum_variance import (
     holm_adjust,
     minimum_variance_test,
@@ -30,7 +31,9 @@ from factorlab.risk.minimum_variance import (
     variance_difference_test,
 )
 from factorlab.risk.mosaic import MOSAIC_STATISTICS, mosaic_permutation_test, mosaic_residuals
+from factorlab.risk.residual_factors import ResidualFactorOverlay
 from factorlab.risk.simulation import simulate_factor_panel
+from factorlab.risk.statistical import AveragedRiskModel, StatisticalRiskModel, spiked_eigenvalues
 from factorlab.risk.structure import STYLE_PRIORITY, FactorStructure, size_factor_structure, style_stability
 from factorlab.risk.volatility import (
     GarchParameters,
@@ -55,6 +58,7 @@ __all__ = [
     "bias_statistic",
     "qlike",
     "fold_thin_groups",
+    "link_factor_covariances",
     "size_factor_structure",
     "FactorStructure",
     "style_stability",
@@ -77,6 +81,10 @@ __all__ = [
     "IteratedEWMA",
     "CombinedIEWMA",
     "FactorCovarianceOverlay",
+    "ResidualFactorOverlay",
+    "StatisticalRiskModel",
+    "AveragedRiskModel",
+    "spiked_eigenvalues",
     "log_likelihood_regret",
     "PAPER_HALF_LIVES",
     "unspanned_signal",
