@@ -42,8 +42,8 @@ is in the table for this reason).
 Which splits a reported count holds is a question of its own. Accounts released after a split state every share
 count on the new basis, those of a period that ended before the split too (SEC Staff Accounting Bulletin
 Topic 4.C; ASC 260-10-55-12 for averages): Sherwin-Williams split 3 for 1 on 1 April 2021, and the count of
-31 March in the report of 28 April has the new shares. :func:`reported_split_product` reads a count by the date it
-became known and checks that reading against the report before.
+31 March in the report of 28 April has the new shares. The count on the cover of a filing is that of a day shortly
+before it. :func:`reported_split_product` reads each by its rule and checks the reading against the report before.
 """
 from __future__ import annotations
 
@@ -262,32 +262,36 @@ def _counts_of(counts: pd.DataFrame, tickers: pd.Series):
 
 
 def _shown_by_counts(events: pd.DataFrame, row: int, filed: pd.DataFrame) -> Optional[float]:
-    """What the last count before event ``row`` and the first one after it say about it, or None."""
+    """What the last count before event ``row`` and the first one after it say about it, or None where they do not fit."""
     day, ticker, ratio = events.at[row, "date"], events.at[row, "ticker"], float(events.at[row, "ratio"])
     near = filed[(filed["date"] - day).abs() <= pd.Timedelta(days=_COUNT_DAYS)]
     earlier, later = near[near["date"] < day], near[near["date"] >= day]
     if not len(earlier) or not len(later):
         return None
-    # a count that was public before the event cannot hold it; one of an earlier date that was published after it may
-    without = np.where(earlier["known"].isna(), ~earlier["restated"], earlier["known"] < day)
-    may_hold_it = not without.any()
-    before = earlier.loc[(earlier if may_hold_it else earlier[without])["date"].idxmax()]
-    after = later.loc[later["date"].idxmin()]
     own = events[events["ticker"] == ticker]
-    others = own[(own["date"] > before["date"]) & (own["date"] <= after["date"])].drop(index=row)
-    if (others["source"] == "assumed").any():
-        return None
-    between = float(others["share_ratio"].prod())
-    held = others if may_hold_it else others[others["date"] <= before["known"]]
+    after = later.loc[later["date"].idxmin()]
     until = own[(own["date"] > after["date"]) & (own["date"] <= after["known"])]
-    if (held["share_ratio"] != 1.0).any() or (until["share_ratio"] != 1.0).any():
-        return None                              # which of them the counts hold is not known
-    shown = _from_counts(ratio, float(before["shares"]) * between, float(after["shares"]))
-    if shown == 1.0:
-        # a count that may have been restated for the event itself can show a change, and never that there was none
-        return None if may_hold_it else shown
-    # with a second event of an unsettled kind between the two counts, a change can belong to either
-    return None if (others["source"] == "spin-off").any() else shown
+
+    def compared(before: pd.Series, may_hold_it: bool) -> Optional[float]:
+        others = own[(own["date"] > before["date"]) & (own["date"] <= after["date"])].drop(index=row)
+        held = others if may_hold_it else others[others["date"] <= before["known"]]
+        if (others["source"] == "assumed").any() or (held["share_ratio"] != 1.0).any() or (until["share_ratio"] != 1.0).any():
+            return None                          # what the counts hold is not known
+        shown = _from_counts(ratio, float(before["shares"]) * float(others["share_ratio"].prod()), float(after["shares"]))
+        if shown == 1.0:
+            # a count that may have been restated for the event itself can show a change, and never that there was none
+            return None if may_hold_it else shown
+        # with a second event of an unsettled kind between the two counts, a change can belong to either
+        return None if (others["source"] == "spin-off").any() else shown
+
+    # a count that was public before the event cannot hold it; one of an earlier date that was published after it may
+    without = np.where(earlier["known"].isna(), ~earlier["restated"], earlier["known"] < day).astype(bool)
+    for counts, may_hold_it in ((earlier[without], False), (earlier[~without], True)):
+        if len(counts):
+            shown = compared(counts.loc[counts["date"].idxmax()], may_hold_it)
+            if shown is not None:
+                return shown
+    return None
 
 
 def share_split_events(split_events: Any, counts: Optional[pd.DataFrame] = None, warn: bool = False) -> pd.DataFrame:
@@ -361,8 +365,9 @@ def filed_share_counts(panel: pd.DataFrame, shares_col: str = "shares_outstandin
     The share counts of a ``(date, ticker)`` panel, for :func:`share_split_events`.
 
     Each has the date it refers to (``<shares_col>_period_end``) and the date it was ``known``: its filing date
-    (``<shares_col>_filed``), without that column the first row that shows it. ``fallback_shares_col`` is read for
-    the tickers without any count in ``shares_col``; the two are never mixed for one ticker.
+    (``<shares_col>_filed``), without that column the first row that shows it, or its own date where that is the
+    first row of the ticker. ``fallback_shares_col`` is read for the tickers without any count in ``shares_col``;
+    the two are never mixed for one ticker.
     """
     tickers = panel.index.get_level_values(1).astype(str)
     rows = calendar_days(panel.index.get_level_values(0)).to_numpy()
@@ -432,6 +437,12 @@ def split_product_after(split_events: Any, tickers: Iterable[Any], dates: Any, c
     return out
 
 
+#: A count dated at most this many days before its filing is the one on the cover page: the shares of that very day.
+_COVER_DAYS = 14
+#: A report can state new shares when the split is decided and comes within this many days.
+_EARLY_DAYS = 30
+
+
 def reported_split_product(events: pd.DataFrame, tickers: Iterable[Any], dates: Any, shares: Any,
                            counted: Any = None, filed: Any = None) -> np.ndarray:
     """
@@ -439,16 +450,22 @@ def reported_split_product(events: pd.DataFrame, tickers: Iterable[Any], dates: 
 
     ``shares`` is the latest reported count on each ``(ticker, date)`` row, ``counted`` the date it refers to and
     ``filed`` the date it was published. The factor is the product of the share splits that the count does not hold
-    yet. A count is one report's for as long as it and its dates do not change from row to row, and is read as
-    holding every split up to the date it became known: its filing date, else the first row that shows it. (One that
-    is there on a stock's first row was not seen arriving and is read by its own date.) A count on the cover of a
-    filing is dated a few days before it and can be on the old basis when a split falls in between, so where a split
-    lies between ``counted`` and that date, the count is compared with the one of the report before: the reading by its
-    own date is taken if it leaves less than half the change. Without a filing date a report can also have come
-    out before a split dated on the first row that shows it, which is tested in the same way.
+    yet. A count is one report's for as long as it and its dates do not change from row to row. That of the end of a
+    period is read as holding every split up to the date it became known: its filing date, else the first row that
+    shows it. (One that is there on a stock's first row was not seen arriving and is read by its own date.) The count
+    on the cover of a filing, dated at most 14 days before it, is read by its own date. With neither kind of date every
+    row is taken as a count of its own day.
 
-    Uses nothing that comes later than the row. ``events`` come from :func:`share_split_events`.
+    The other readings are compared with the count of the report before, and one of them is taken if it leaves less than
+    half the change: that by the other of the two dates; that by the row above, for a report without a filing date that
+    is first shown on the day of a split; and that by a date 30 days after the filing, because a report can state new
+    shares once the split is decided (A. O. Smith, 6 May 2013, ten days before its split). A first report has nothing
+    to be compared with, and a large change of the share count in the same quarter can hide which reading is right.
+
+    Uses no count that comes later than the row. ``events`` come from :func:`share_split_events`.
     """
+    if counted is None and filed is None:
+        return split_product_after(events, tickers, dates, column="share_ratio")
     tickers = np.asarray(tickers).astype(str)
     missing = np.full(len(tickers), np.datetime64("NaT", "ns"))
     table = pd.DataFrame({
@@ -463,8 +480,10 @@ def reported_split_product(events: pd.DataFrame, tickers: Iterable[Any], dates: 
         changed |= ~((table[column] == above[column]) | (table[column].isna() & above[column].isna())).to_numpy()
     reports = table[changed].assign(above=above["row"].where(~first_row)[changed], first=first_row[changed])
 
-    known = reports["filed"].fillna(reports["counted"].where(reports["first"])).fillna(reports["row"])
-    others = [reports["counted"], reports["above"].where(reports["filed"].isna())]
+    public = reports["filed"].fillna(reports["counted"].where(reports["first"])).fillna(reports["row"])
+    cover = (public - reports["counted"]).between(pd.Timedelta(0), pd.Timedelta(days=_COVER_DAYS))
+    known = reports["counted"].where(cover, public)
+    others = [reports["counted"], public, reports["above"].where(reports["filed"].isna()), public + pd.Timedelta(days=_EARLY_DAYS)]
     factor = split_product_after(events, reports["ticker"], known, column="share_ratio")
     readings = [split_product_after(events, reports["ticker"], other, column="share_ratio") for other in others]
     names, values = reports["ticker"].to_numpy(), reports["shares"].to_numpy()

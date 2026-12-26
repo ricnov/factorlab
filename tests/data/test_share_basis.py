@@ -372,11 +372,15 @@ def test_a_count_filed_after_an_event_is_no_proof_that_nothing_happened():
     assert settle(0.9, [late, after]) == (0.9, "assumed")
     # the cover page of the same filing, still in old shares, shows the change as well
     assert settle(1.1, [("2024-03-31", "2024-04-26", 1000.0), after]) == (1.1, "counts")
+    # a count from before the event that is too far away to decide gives way to the later one
+    assert settle(1.1, [("2024-01-31", "2024-02-05", 1000.0), ("2024-03-29", "2024-04-05", 970.0), ("2024-06-28", "2024-07-26", 1067.0)]) \
+        == (1.1, "counts")
     # a second split that the count before may or may not hold, or the count after
     other = [("2024-01-15", "ABC", 2.0)]
     assert settle(1.1, [("2023-12-31", "2024-01-10", 1000.0), ("2024-06-30", "2024-07-26", 2200.0)], other) == (1.1, "counts")
     assert settle(1.1, [("2023-12-31", "2024-02-05", 2000.0), ("2024-06-30", "2024-07-26", 2200.0)], other) == (1.0, "spin-off")
-    assert settle(1.1, [before, ("2024-06-30", "2024-07-26", 2200.0)], [("2024-07-15", "ABC", 2.0)]) == (1.0, "spin-off")
+    assert settle(1.973, [before, ("2024-06-30", "2024-07-26", 1980.0)], [("2024-07-15", "ABC", 2.0)]) == (1.0, "spin-off")
+    assert settle(1.973, [before, ("2024-06-30", "2024-07-12", 1980.0)], [("2024-07-15", "ABC", 2.0)]) == (1.973, "counts")
 
 
 # ------------------------------------------------------------------------------------------------ share issuance

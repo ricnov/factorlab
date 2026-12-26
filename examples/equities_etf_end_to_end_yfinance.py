@@ -573,10 +573,11 @@ def _retry_failed_downloads(
     return _without_prices()
 
 
-#: Raised whenever Stage 1 adds a column, so that a panel cached without it is downloaded again.
+#: Raised whenever Stage 1 adds a column or corrects one, so that a panel cached without that is downloaded again.
 #: 2: cash dividends and total assets, which the factor risk model's styles are built from.
 #: 3: the traded price and the split factors with and without spin-offs, for the share count behind net issuance.
-PANEL_COLUMNS_VERSION = 3
+#: 4: no new column; share counts filed after a split are no longer multiplied by it again in `mkt_cap`.
+PANEL_COLUMNS_VERSION = 4
 
 
 def _cache_is_current(meta_path: Path, request: Dict[str, Any], today: pd.Timestamp) -> bool:

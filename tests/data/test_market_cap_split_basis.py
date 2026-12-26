@@ -6,8 +6,8 @@ import pandas as pd
 import pytest
 
 from factorlab.data.share_basis import reported_split_product, share_split_events
-from factorlab.data.sources import build_equity_panel, market_cap
-from factorlab.data.sources.edgar import fundamentals_as_of
+from factorlab.data.sources import EdgarClient, build_equity_panel, load_us_equity_panel, market_cap
+from factorlab.data.sources.edgar import _FACT_COLUMNS, fundamentals_as_of
 
 DATES = pd.bdate_range("2022-03-01", "2022-12-30")
 SPLIT = pd.Timestamp("2022-07-18")          # 20 for 1, a Monday
@@ -44,8 +44,7 @@ Q2 = ("2022-07-27", SHARES, "2022-06-30", "2022-07-26")
 Q3 = ("2022-10-26", SHARES, "2022-09-30", "2022-10-25")
 
 
-@pytest.mark.parametrize("filed", [True, False])
-@pytest.mark.parametrize("period_end", [True, False])
+@pytest.mark.parametrize("period_end, filed", [(True, True), (True, False), (False, True)])
 def test_a_count_filed_after_a_split_for_a_period_before_it_is_not_multiplied_again(period_end, filed):
     frame, _ = one_company([Q1, Q2, Q3], period_end, filed)
     used = shares_used(frame)
@@ -56,8 +55,14 @@ def test_a_cover_page_count_dated_before_a_split_and_filed_after_it_is_restated(
     # the cover page gives the count of 13 July; the split is on the 18th, the filing on the 19th
     cover = ("2022-07-20", SHARES / RATIO, "2022-07-13", "2022-07-19")
     for filed in (True, False):
-        frame, _ = one_company([Q1, cover, Q3], filed=filed)
-        assert np.allclose(shares_used(frame), SHARES, rtol=1e-12)
+        for reports in ([Q1, cover, Q3], [cover, Q3]):                         # also as a first report, with nothing before it
+            frame, _ = one_company(reports, filed=filed)
+            assert np.allclose(shares_used(frame), SHARES, rtol=1e-12)
+        # a merger paid in shares in the same quarter does not hide it
+        more = (cover[0], 1.4 * SHARES / RATIO, *cover[2:])
+        assert np.allclose(shares_used(one_company([Q1, more], filed=filed)[0])["2022-07-20":], 1.4 * SHARES)
+        # a cover page that gives the count in new shares already is recognized by the report before
+        assert np.allclose(shares_used(one_company([Q1, (cover[0], SHARES, *cover[2:])], filed=filed)[0]), SHARES)
 
 
 @pytest.mark.parametrize("ratio", [0.1, 1.05, 1.5, 3.0])
@@ -85,10 +90,30 @@ def test_the_first_report_of_a_stock_is_read_by_its_filing_date():
 def test_a_report_that_arrives_between_two_rows_with_a_split_on_the_second():
     # filed on Friday evening, split on Monday: the first row that shows the count is the day of the split
     friday = ("2022-07-18", 1.01 * SHARES / RATIO, "2022-06-30", "2022-07-15")
-    for filed in (True, False):
-        for period_end in (True, False):
-            frame, _ = one_company([Q1, friday, Q3], period_end, filed)
-            assert np.allclose(shares_used(frame)["2022-07-18":"2022-10-25"], 1.01 * SHARES, rtol=1e-12)
+    for period_end, filed in ((True, True), (True, False), (False, True)):
+        frame, _ = one_company([Q1, friday, Q3], period_end, filed)
+        assert np.allclose(shares_used(frame)["2022-07-18":"2022-10-25"], 1.01 * SHARES, rtol=1e-12)
+
+
+@pytest.mark.parametrize("filed", [True, False])
+def test_a_report_can_state_new_shares_before_the_split_takes_place(filed):
+    # A. O. Smith, 6 May 2013: average shares of the first quarter in new shares, ten days before the split
+    early = ("2022-07-08", 1.002 * SHARES, "2022-06-30", "2022-07-07")
+    used = shares_used(one_company([Q1, early, Q3], filed=filed)[0])
+    assert np.allclose(used[:"2022-07-07"], SHARES) and np.allclose(used["2022-07-08":"2022-10-25"], 1.002 * SHARES)
+    # not when the split comes much later: then the company has issued the shares
+    soon, late = ("2022-05-10", SHARES, "2022-03-31", "2022-05-09"), ("2022-03-10", SHARES / RATIO, "2021-12-31", "2022-03-09")
+    assert np.allclose(shares_used(one_company([late, soon], filed=filed)[0])["2022-05-10":], RATIO * SHARES)
+
+
+def test_a_count_without_any_date_is_a_count_of_the_day_of_its_row():
+    # today's share count on every row: right from the split on, and never multiplied by a split that is over
+    frame, _ = one_company([("2022-03-01", SHARES, "2022-03-01", "2022-03-01")], period_end=False, filed=False)
+    used = shares_used(frame)
+    assert np.allclose(used[:"2022-07-15"], RATIO * SHARES) and np.allclose(used["2022-07-18":], SHARES)
+    daily = one_company([("2022-03-01", SHARES / RATIO, "2022-03-01", "2022-03-01"), ("2022-07-18", SHARES, "2022-07-18", "2022-07-18")],
+                        period_end=False, filed=False)[0]
+    assert np.allclose(shares_used(daily), SHARES)
 
 
 def test_two_splits_between_two_reports():
@@ -145,12 +170,48 @@ def test_the_assembled_panel_uses_the_filing_date_and_drops_it():
     frame, close = one_company([Q2, Q3])
     prices = frame[["close"]].assign(adj_close=frame["close"], volume=1e6,
                                      split_factor=np.where(frame.index.get_level_values(0) < SPLIT, RATIO, 1.0))
-    filings = frame.drop(columns="close").assign(days_since_filed=3.0)
+    filings = frame.drop(columns="close").assign(revenue=1.0, revenue_filed=3.0)
     panel = build_equity_panel(prices, fundamentals=filings, on_bias="ignore")
     cap = panel["mkt_cap"].droplevel(1).dropna()
     assert np.allclose(cap, close.reindex(cap.index) * SHARES, rtol=1e-12) and len(cap) == (DATES >= "2022-07-27").sum()
     assert not {"shares_outstanding_period_end", "shares_outstanding_filed"} & set(panel.columns)
-    assert (panel["days_since_filed"] == 3.0).all()                            # a column of the caller with a similar name
+    assert (panel["revenue_filed"] == 3.0).all()                               # not used, so left to the caller
+
+
+class Filings(EdgarClient):
+    """A client that serves one company's facts: ``(tag, start, end, filed, value)``."""
+
+    def __init__(self, facts):
+        self.facts = facts
+
+    def resolve_ciks(self, ids, universe=None):
+        return pd.Series({i: i for i in ids})
+
+    def company_facts(self, cik, tags=None):
+        rows = [{"key": f"us-gaap:{tag}", "unit": "shares", "start": pd.Timestamp(start) if start else pd.NaT, "end": pd.Timestamp(end),
+                 "filed": pd.Timestamp(filed), "val": float(value), "form": "10-Q", "frame": None, "accn": str(i)}
+                for i, (tag, start, end, filed, value) in enumerate(self.facts)]
+        return pd.DataFrame(rows).reindex(columns=list(_FACT_COLUMNS))
+
+
+@pytest.mark.parametrize("tag, starts", [("CommonStockSharesOutstanding", (None, None)),
+                                         ("WeightedAverageNumberOfSharesOutstandingBasic", ("2022-04-01", "2022-07-01"))])
+def test_a_loaded_panel_that_starts_after_the_report_reads_it_by_its_filing_date(tag, starts):
+    edgar = Filings([(tag, starts[0], "2022-06-30", "2022-07-26", SHARES), (tag, starts[1], "2022-09-30", "2022-10-25", SHARES)])
+
+    def loader(ids, start, end):
+        index = pd.MultiIndex.from_product([pd.bdate_range(start, end), ids], names=["date", "ticker"])
+        prices = pd.DataFrame({"close": 1.0, "adj_close": 1.0, "volume": 1.0,
+                               "split_factor": np.where(index.get_level_values(0) < SPLIT, RATIO, 1.0)}, index=index)
+        prices.attrs["split_events"] = [(SPLIT, "ACME", RATIO)]
+        return prices
+
+    for start in ("2022-03-01", "2022-08-01"):
+        panel = load_us_equity_panel(["ACME"], start, "2022-12-30", edgar=edgar, price_loader=loader, industry_scheme=None,
+                                     fields=["shares_outstanding", "weighted_shares"], on_bias="ignore")
+        cap = panel["mkt_cap"].droplevel(1).dropna()
+        assert np.allclose(cap, SHARES, rtol=1e-12) and len(cap) == (panel.index.get_level_values(0) >= "2022-07-27").sum()
+        assert not [c for c in panel.columns if c.endswith(("_filed", "_period_end"))]
 
 
 def test_fundamentals_as_of_returns_the_filing_date_when_asked():

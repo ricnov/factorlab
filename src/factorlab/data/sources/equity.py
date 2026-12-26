@@ -81,7 +81,7 @@ def market_cap(
     share counts on the new basis. Alphabet split 20 for 1 on 18 July 2022 and
     filed the count of 30 June on 26 July. Restated for that split once more,
     it made the company 20 times too large until the next filing.
-    :func:`~factorlab.data.share_basis.reported_split_product` has the rule.
+    :func:`~factorlab.data.share_basis.reported_split_product` has the rules.
 
     Yahoo lists the price adjustment for a spin-off in the same column, and a
     spin-off changes no share count. Such ratios are taken out of the price
@@ -99,7 +99,9 @@ def market_cap(
         dividend-adjusted), ``shares_col`` and, ideally,
         ``<shares_col>_period_end`` (the date of the share count) and
         ``<shares_col>_filed`` (the date it was published). Without the second
-        a count is taken as published on the first row that shows it.
+        a count is taken as published on the first row that shows it, and on
+        a stock's first row as of its own date. Without both the share count
+        is taken to be as of each row's date.
     split_events : pd.DataFrame or list of tuples, optional
         ``date``, ``ticker``, ``ratio`` and optionally ``share_ratio`` (what
         one share became: 1 for a spin-off), which is then not worked out
@@ -236,7 +238,7 @@ def build_equity_panel(
                 working, split_events=split_events, shares_col="weighted_shares", fallback_shares_col=None
             )
         panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end")
-                                    or (c.endswith("_filed") and c[:-len("_filed")] in panel.columns)])
+                                    or c in ("shares_outstanding_filed", "weighted_shares_filed")])
     if "split_factor" in panel.columns:
         panel["share_factor"] = add_share_factor(panel[["split_factor"]], split_events)["share_factor"]
 

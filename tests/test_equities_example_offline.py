@@ -103,13 +103,13 @@ def test_cache_is_reused_the_same_day_and_refreshed_the_next(example, tmp_path):
     # A cache written before the panel gained columns (the split factors) is downloaded again.
     meta_path = closed_dir / "yf_cache_meta.json"
     meta = json.loads(meta_path.read_text())
-    assert meta["panel_columns"] == example.PANEL_COLUMNS_VERSION == 3
+    assert meta["panel_columns"] == example.PANEL_COLUMNS_VERSION == 4
     meta["panel_columns"] = 2
     meta_path.write_text(json.dumps(meta))
     older = _yahoo(example, today="2026-12-14")
     rebuilt, *_ = _fetch(example, older, cache_dir=str(closed_dir), end="2026-06-30", as_of="2026-12-14")
     assert len(older.calls) > 0 and {"dividends", "pit_total_assets", "share_factor"} <= set(rebuilt.columns)
-    assert json.loads(meta_path.read_text())["panel_columns"] == 3
+    assert json.loads(meta_path.read_text())["panel_columns"] == 4
     served, *_ = _fetch(example, _yahoo(example, today="2026-12-14"), cache_dir=str(closed_dir), end="2026-06-30", as_of="2026-12-14")
     pd.testing.assert_frame_equal(served, rebuilt, check_freq=False)           # the two new columns survive the cache
 
