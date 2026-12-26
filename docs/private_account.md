@@ -38,7 +38,10 @@ US accounts and filings come from the SEC, which wants to know who asks: set `SE
 address as described in [the data guide](free_data_layer.md). Without it Yahoo's statements are used. API keys for
 Finnhub, Tiingo or Massive are optional.
 
-**How long it takes.** RUNTIME
+**How long it takes.** About a quarter of an hour on a computer with four cores: two or three minutes for the day's data,
+the rest for the models of the 518 US shares. The first run needs about ten minutes more, because it downloads the
+prices since 2021 and the accounts of 650 companies; keep the cache folder (`FACTORLAB_CACHE_DIR`). `--simulate` adds about
+five minutes. `--us-universe us_50` is much faster.
 
 ## The price lists
 
@@ -189,7 +192,7 @@ funds end, with anything from 11% below to 12% above as a normal result.
 |---|---:|---:|---:|
 | Both markets, ten names | +5.3% | +4.8% | +1.8 |
 | Both markets, fifty names | +2.2% | | |
-| US shares alone, ten names | +2.5% | +1.6% | +0.1 |
+| US shares alone, ten names | +2.4% | +1.5% | +0.0 |
 | The same scores shuffled among the shares | -0.2% | | |
 
 The returns are against the indices of the markets, over six months. The first row looks good and is not proof: four

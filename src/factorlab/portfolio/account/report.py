@@ -91,9 +91,9 @@ def order_sheet(plan: AccountPlan, inputs: AccountInputs, limit_buffer: float = 
         if picks and broad:
             why = "index fund: its money goes into the picks"
         elif picks:
-            why = f"number {ranks[str(ticker)]} of the ranking: " if str(ticker) in ranks else ""
-            why += f"expected to beat its market by {forecast:+.1f}% in {months:.0f} months"
-            why += f", {net:+.1f}% after all costs" if buy else (", smaller position" if after > 0 else ", a better pick takes its place")
+            why = f"number {ranks[str(ticker)]} of the ranking, " if str(ticker) in ranks else ""
+            why += f"{_signed(forecast)} against its market in {months:.0f} months before costs"
+            why += "" if buy else ("; smaller position" if after > 0 else "; a better pick takes its place")
         elif bool(info["is_fund"]) and not buy:
             why = "less of this fund: the money does more elsewhere" if after > 0 else "closed: the money does more elsewhere"
         elif broad:
@@ -226,23 +226,26 @@ def _orders_section(page: Any, plan: AccountPlan, sheet: pd.DataFrame, home: str
     if sheet.empty:
         page.paragraph("No orders today. What the account holds is the best it can do after costs.")
         return
-    shown = sheet.copy()
+    shown = sheet.assign(name=[_short(x) for x in sheet["name"]])
     shown["limit"] = [f"{_sym(c)}{float(x):,.10g}" for c, x in zip(shown["currency"], shown["limit"])]
     shown["last_close"] = [f"{_sym(c)}{float(x):,.2f} ({str(d)[5:]})" for c, x, d in zip(shown["currency"], shown["last_close"], shown["price_date"])]
     page.table(
-        shown[["name", "side", "shares", "limit", "last_close", "value", "total", "cost_pct", "why"]],
-        formats={"shares": "{:,.0f}", "value": "{:,.2f}", "total": "{:,.2f}", "cost_pct": "{:.2f}%"},
+        shown[["name", "side", "shares", "limit", "last_close", "value", "total", "why"]],
+        formats={"shares": "{:,.0f}", "value": "{:,.2f}", "total": "{:,.2f}"},
         rename={
             "name": "Name", "side": "Side", "shares": "Shares", "limit": "Limit", "last_close": "Last close (day)", "value": f"Value ({home.strip()})",
-            "total": f"Cost ({home.strip()})", "cost_pct": "Cost", "why": "Why",
+            "total": f"Cost ({home.strip()})", "why": "Why",
         },
         index_label="Ticker",
         caption="Enter the sales first: they pay for the purchases.",
     )
     page.table(
-        sheet[["name", "commission", "fx_cost", "tax", "spread", "total"]],
-        formats={c: "{:.2f}" for c in ("commission", "fx_cost", "tax", "spread", "total")},
-        rename={"name": "Name", "commission": "Commission", "fx_cost": "Currency", "tax": "Purchase tax", "spread": "Spread", "total": "Together"},
+        shown[["name", "commission", "fx_cost", "tax", "spread", "total", "cost_pct"]],
+        formats={**{c: "{:.2f}" for c in ("commission", "fx_cost", "tax", "spread", "total")}, "cost_pct": "{:.2f}%"},
+        rename={
+            "name": "Name", "commission": "Commission", "fx_cost": "Currency", "tax": "Purchase tax", "spread": "Spread", "total": "Together",
+            "cost_pct": "Of the order",
+        },
         index_label="Ticker",
         caption=f"Costs in {home.strip()}.", collapsed="Show what each order costs",
     )
@@ -256,7 +259,7 @@ def _holdings_section(page: Any, plan: AccountPlan, inputs: AccountInputs, mix: 
     page.heading("What the account holds afterwards")
     pos = plan.positions[plan.positions["shares"] > 0].copy()
     if len(pos):
-        pos["name"] = inputs.assets["name"].reindex(pos.index)
+        pos["name"] = [_short(x) for x in inputs.assets["name"].reindex(pos.index)]
         pos = pos.sort_values(["value"] if picks else ["is_fund", "value"], ascending=False)
         pos["what"] = np.where(pos["is_fund"], "fund", "share")
         pos.loc[~pos["tactical"].astype(bool), ["break_even", "net_alpha"]] = np.nan
@@ -274,7 +277,7 @@ def _holdings_section(page: Any, plan: AccountPlan, inputs: AccountInputs, mix: 
                 f"Forecast: expected return above its market over {s['holding_days']:.0f} trading days. Needs: what the share must beat its "
                 "market by to pay for the orders of today, its later sale and the dividend tax. Net: the difference."
                 + (
-                    " A new account buys the best picks even when their forecasts do not cover the costs, because its money is meant for picks. After that one is "
+                    " A new account buys the best picks even when their forecasts do not cover the costs, because its money is meant for picks. Later a pick is "
                     f"exchanged only when the better one earns the cost of the switch {s['hurdle']:g} times."
                     if picks else
                     f" An order is placed only when it earns its own costs {s['hurdle']:g} times: forecasts change, and an account that trades at "

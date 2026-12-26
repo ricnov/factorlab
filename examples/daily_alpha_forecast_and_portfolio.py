@@ -9213,7 +9213,7 @@ def pool_account_skill(records: Sequence[Dict[str, Any]], ic_prior: str = "scept
     rows = []
 
     def average(parts: Sequence[pd.Series], weights: Sequence[pd.Series]) -> pd.Series:
-        v = pd.concat(list(parts), axis=1)
+        v = pd.concat(list(parts), axis=1, sort=True)
         w = pd.concat([x.reindex(v.index) for x in weights], axis=1).to_numpy(dtype=float) * v.notna().to_numpy()
         return pd.Series(np.nansum(v.to_numpy(dtype=float) * w, axis=1) / np.nansum(w, axis=1), index=v.index).sort_index()
 
@@ -9229,7 +9229,7 @@ def pool_account_skill(records: Sequence[Dict[str, Any]], ic_prior: str = "scept
         weights = [np.sqrt(p["names"]) for p in parts]
         every = average([p["all"] for p in parts], weights)
         trained = average([p["live"] for p in parts], weights) if any(len(p["live"]) for p in parts) else every.iloc[:0]
-        done = pd.concat([p["known"] for p in parts], axis=1).reindex(every.index).max(axis=1).cummax()
+        done = pd.concat([p["known"] for p in parts], axis=1, sort=True).reindex(every.index).max(axis=1).cummax()
         live_dates = parts[0]["live_dates"]
         for p in parts[1:]:
             live_dates = live_dates.union(p["live_dates"])
@@ -10189,6 +10189,8 @@ def _csv(text: Optional[str]) -> Tuple[str, ...]:
 
 def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     args = build_arg_parser().parse_args(argv)
+    # yfinance announces a change of its own for every stock whose share count is read
+    warnings.filterwarnings("ignore", message=".*fast_info.*", category=DeprecationWarning)
     if args.account:
         account_markets = _csv(args.account_markets)
         return run_private_account(

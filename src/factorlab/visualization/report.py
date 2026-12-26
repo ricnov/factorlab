@@ -61,7 +61,7 @@ table { border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabu
 th, td { padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 thead th { text-align: right; font-weight: 600; color: var(--muted); border-bottom: 1px solid #c4c4c4; }
 thead th.text, tbody th, td.text { text-align: left; }
-td.long { white-space: normal; min-width: 20em; }
+td.long { white-space: normal; min-width: 18em; }
 tbody th { font-weight: 600; }
 td { text-align: right; }
 figure { margin: 16px 0 6px; }
