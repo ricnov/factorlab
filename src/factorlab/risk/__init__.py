@@ -13,6 +13,7 @@ from factorlab.risk.evaluation import (
     rolling_bias_statistics,
     tilt_portfolios,
 )
+from factorlab.risk.alignment import ALIGNMENT_FACTOR, AlphaAlignedRiskModel, alignment_test, unspanned_signal
 from factorlab.risk.dynamic import (
     PAPER_HALF_LIVES,
     CombinedIEWMA,
@@ -80,4 +81,8 @@ __all__ = [
     "FactorCovarianceOverlay",
     "log_likelihood_regret",
     "PAPER_HALF_LIVES",
+    "unspanned_signal",
+    "alignment_test",
+    "AlphaAlignedRiskModel",
+    "ALIGNMENT_FACTOR",
 ]

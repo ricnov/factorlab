@@ -51,7 +51,7 @@ Hong, Li, Ni, Scheinkman and Yan (2015, NBER Working Paper 21166) report 1.2% a 
 
 | Factor | Feb 2018 to Feb 2020 | Covid crash | May 2020 to 2021 | 2022 | 2023 to Mar 2025 | Tariff shock | From Jun 2025 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `short_interest_ratio` | 0.28 | 0.82 | -0.89 | 0.78 | 0.37 | 0.44 | -0.85 |
+| `short_interest_ratio` | 0.27 | 0.82 | -0.89 | 0.78 | 0.37 | 0.44 | -0.85 |
 | `days_to_cover` | 0.18 | 0.52 | 0.28 | 1.02 | 0.50 | 4.11 | 0.37 |
 | `short_interest_change` | -0.54 | -2.87 | -0.39 | -0.65 | -0.41 | -0.01 | 0.26 |
 
@@ -112,7 +112,7 @@ Joining FINRA's data to a price panel has traps that change the numbers without 
 
 A review after the first result found two more, and the test was run again. The new Fox Corporation had carried the short interest of Twenty-First Century Fox for three weeks in March and April 2019, and Chesapeake had none for its last six weeks in the index in early 2018. No return moved by more than 0.1 points and no Sharpe ratio or p-value by more than 0.01.
 
-Later the share counts were corrected. The panel had restated the last filed count with Yahoo's split factor, which counts a spin-off as a split, so the count stayed too high until the next filing (General Electric from April to July 2024: by 25%). The data layer now leaves spin-offs out (`docs/free_data_layer.md`), and the tables above are from the corrected panel. In the main test no yearly return and no Sharpe ratio changed at the precision shown, and no p-value by more than 0.01. Section 3 and the second program were run before this correction; repeated on the corrected panel, turnover alone earns 5.6% instead of 5.7%, and 2% instead of 3% of the random draws reach the real data.
+Later the share counts were corrected. The panel had restated the last filed count with Yahoo's split factor, which counts a spin-off as a split, so the count stayed too high until the next filing (General Electric from April to July 2024: by 25%). It had also multiplied a count filed after a split by that split again (Sherwin-Williams from April to July 2021: 3 times too large). The data layer now does neither (`docs/free_data_layer.md`), and the tables above are from the corrected panel. In the main test no yearly return and no Sharpe ratio changed at the precision shown, and no p-value by more than 0.01; one Sharpe ratio of a single period went from 0.28 to 0.27. Section 3 and the second program were run before this correction; repeated on the corrected panel, turnover alone earns 5.6% instead of 5.7%, and 2% instead of 3% of the random draws reach the real data.
 
 Short interest is there for 99.97% of the member rows since February 2018. What is missing are new listings before their first report.
 

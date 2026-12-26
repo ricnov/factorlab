@@ -9,6 +9,7 @@ from factorlab.portfolio.optimization.risk_parity import RiskParity
 from factorlab.portfolio.optimization.max_diversification import MaxDiversification
 from factorlab.portfolio.optimization.mvo import MeanVarianceOptimizer
 from factorlab.portfolio.optimization.constrained_mvo import ConstrainedMeanVarianceOptimizer
+from factorlab.portfolio.optimization.constraint_attribution import ConstraintAttribution
 from factorlab.portfolio.optimization.hrp import HRP
 from factorlab.portfolio.optimization.herc import HERC
 from factorlab.portfolio.optimization.nco import NCO
@@ -23,7 +24,7 @@ from factorlab.portfolio.optimization.epo import (
 __all__ = [
     'PortfolioOptimizerBase', 'PortfolioOptimizer', 'EqualWeighted', 'InverseVolatility', 'InverseVariance',
     'SignalWeighted', 'MinVolOptimizer', 'RiskParity', 'MaxDiversification', 'MeanVarianceOptimizer',
-    'ConstrainedMeanVarianceOptimizer', 'GarleanuPedersenOptimizer', 'BlackLittermanOptimizer',
+    'ConstrainedMeanVarianceOptimizer', 'ConstraintAttribution', 'GarleanuPedersenOptimizer', 'BlackLittermanOptimizer',
     'HRP', 'HERC', 'NCO', 'CVaROptimizer', 'CDaROptimizer',
     'EnhancedPortfolioOptimizer', 'EPOSelection', 'epo_covariance', 'epo_weights', 'select_epo_shrinkage',
 ]
