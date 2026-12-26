@@ -5,7 +5,7 @@ Do stocks that are heavily sold short do worse afterwards, by enough to trade on
 **Result: no factor holds.** The sign, the holding period and the pass mark of each factor were fixed before any result was seen.
 
 - `days_to_cover` (short interest over daily volume) is the best of the three short interest factors: 4.6% a year after costs, Sharpe ratio 0.46. With three factors tried, chance alone gives a result this good about one time in five (p = 0.18), and the part that the market and eight known styles don't explain is 1.8% a year with a t-statistic of 1.0. The trading volume in the factor earns as much without any short selling data (section 3).
-- `short_interest_ratio` (short interest over shares outstanding) and `short_interest_change` earned nothing: -1.1% and -1.9% a year after costs.
+- `short_interest_ratio` (short interest over shares outstanding) and `short_interest_change` earned nothing: -1.0% and -1.9% a year after costs.
 - The two daily short volume factors have one year of data. They lost money at a rate of 5% to 6% a year, which says nothing either way: the 95% range of the Sharpe ratio runs from -2.5 to +1.5 for the first and from -2.9 to +1.5 for the second.
 
 The window is short. A factor needs a true Sharpe ratio of about 1.0 to be found with 80% certainty in it, so "does not hold" means "not shown here".
@@ -39,9 +39,9 @@ Exact windows and references are in the docstring of `factorlab.factors.library.
 
 | Factor | Gross | Net | Sharpe | t | Alpha t | IC (t) | Turnover | p, three tried | Verdict |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `short_interest_ratio` | -0.3% | -1.1% | -0.09 | -0.3 | 0.8 | 0.016 (1.6) | 14.7x | 0.81 | not shown |
+| `short_interest_ratio` | -0.2% | -1.0% | -0.09 | -0.3 | 0.8 | 0.016 (1.6) | 14.7x | 0.81 | not shown |
 | `days_to_cover` | 5.6% | 4.6% | 0.46 | 1.5 | 1.0 | 0.018 (2.6) | 21.5x | 0.18 | not shown |
-| `short_interest_change` | -0.4% | -1.9% | -0.44 | -1.5 | -1.4 | -0.002 (-0.6) | 38.1x | 0.94 | not shown |
+| `short_interest_change` | -0.4% | -1.9% | -0.44 | -1.5 | -1.4 | -0.002 (-0.6) | 38.1x | 0.93 | not shown |
 
 Returns are per year. The rank correlation (IC) of `days_to_cover` with later returns is different from zero, but small, and it was not the pass mark.
 
@@ -51,9 +51,9 @@ Hong, Li, Ni, Scheinkman and Yan (2015, NBER Working Paper 21166) report 1.2% a 
 
 | Factor | Feb 2018 to Feb 2020 | Covid crash | May 2020 to 2021 | 2022 | 2023 to Mar 2025 | Tariff shock | From Jun 2025 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `short_interest_ratio` | 0.27 | 0.81 | -0.89 | 0.78 | 0.37 | 0.44 | -0.85 |
+| `short_interest_ratio` | 0.28 | 0.82 | -0.89 | 0.78 | 0.37 | 0.44 | -0.85 |
 | `days_to_cover` | 0.18 | 0.52 | 0.28 | 1.02 | 0.50 | 4.11 | 0.37 |
-| `short_interest_change` | -0.56 | -2.87 | -0.39 | -0.65 | -0.41 | -0.01 | 0.26 |
+| `short_interest_change` | -0.54 | -2.87 | -0.39 | -0.65 | -0.41 | -0.01 | 0.26 |
 
 `days_to_cover` is positive in all seven periods. By calendar year it ranges from -6.3% (2018, from February) to +15.5% (2025). The Covid crash and the tariff shock last about two months each, so their Sharpe ratios are rough.
 
@@ -61,7 +61,7 @@ Hong, Li, Ni, Scheinkman and Yan (2015, NBER Working Paper 21166) report 1.2% a 
 
 | Net return a year (Sharpe ratio) | `short_interest_ratio` | `days_to_cover` | `short_interest_change` |
 | :--- | ---: | ---: | ---: |
-| Main test | -1.1% (-0.09) | 4.6% (0.46) | -1.9% (-0.44) |
+| Main test | -1.0% (-0.09) | 4.6% (0.46) | -1.9% (-0.44) |
 | Report used on the Monday after its publication | -1.1% (-0.10) | 4.5% (0.45) | -1.8% (-0.42) |
 | Tickers matched by their letters alone | -1.3% (-0.11) | 4.4% (0.44) | -2.3% (-0.52) |
 
@@ -112,7 +112,7 @@ Joining FINRA's data to a price panel has traps that change the numbers without 
 
 A review after the first result found two more, and the test was run again. The new Fox Corporation had carried the short interest of Twenty-First Century Fox for three weeks in March and April 2019, and Chesapeake had none for its last six weeks in the index in early 2018. No return moved by more than 0.1 points and no Sharpe ratio or p-value by more than 0.01.
 
-Later the share counts were corrected. The panel had restated the last filed count with Yahoo's split factor, which counts a spin-off as a split, so the count stayed too high until the next filing (General Electric from April to July 2024: by 25%). The data layer now leaves spin-offs out (`docs/free_data_layer.md`), and the tables above are from the corrected panel. `short_interest_ratio` went from -1.0% to -1.1% a year; no other yearly return in the main test changed, and no Sharpe ratio or p-value there by more than 0.01. Section 3 and the second program were run before this correction.
+Later the share counts were corrected. The panel had restated the last filed count with Yahoo's split factor, which counts a spin-off as a split, so the count stayed too high until the next filing (General Electric from April to July 2024: by 25%). The data layer now leaves spin-offs out (`docs/free_data_layer.md`), and the tables above are from the corrected panel. In the main test no yearly return and no Sharpe ratio changed at the precision shown, and no p-value by more than 0.01. Section 3 and the second program were run before this correction; repeated on the corrected panel, turnover alone earns 5.6% instead of 5.7%, and 2% instead of 3% of the random draws reach the real data.
 
 Short interest is there for 99.97% of the member rows since February 2018. What is missing are new listings before their first report.
 
