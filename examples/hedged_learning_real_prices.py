@@ -132,10 +132,15 @@ def top_fifth(scores: Mapping[str, pd.Series], returns: pd.Series, universe: pd.
 def print_ladder(model: str, ladder: DesignLadder) -> None:
     any_series = next(iter(ladder.returns.values()))
     say(f"\n{model.upper()}   {any_series.index[0]:%Y-%m-%d} to {any_series.index[-1]:%Y-%m-%d}, {len(any_series)} days")
-    say(f"   {'label':<14}{'portfolio':<16}{'Sharpe before':>14}{'after costs':>13}{'return':>9}{'risk':>8}{'turnover':>10}{'exposure':>10}")
+    middle = any_series.index[len(any_series) // 2]
+    say(f"   {'':<30}{'Sharpe':>14}{'after':>13}{'':>37}{'after costs, from':>24}")
+    say(f"   {'label':<14}{'portfolio':<16}{'before costs':>14}{'costs':>13}{'return':>9}{'risk':>8}{'turnover':>10}{'exposure':>10}"
+        f"{'start':>12}{format(middle, '%Y-%m-%d'):>12}")
     for (score, rung), row in ladder.table.iterrows():
+        series = ladder.returns[(score, rung)]
+        halves = [part.mean() / part.std() * np.sqrt(252) for part in (series[series.index < middle], series[series.index >= middle])]
         say(f"   {score:<14}{rung:<16}{row['gross_sharpe']:>14.2f}{row['net_sharpe']:>13.2f}{row['ann_net']:>9.1%}{row['ann_vol']:>8.1%}"
-            f"{row['ann_turnover']:>9.0f}x{row['gross_exposure']:>9.1f}x")
+            f"{row['ann_turnover']:>9.0f}x{row['gross_exposure']:>9.1f}x{halves[0]:>12.2f}{halves[1]:>12.2f}")
     say("   what each step changes in the Sharpe ratio after costs (paired test)")
     for _, row in ladder.steps.iterrows():
         what = {"portfolio": f"{row['score']}: {row['what']}", "score": f"{row['portfolio']}: {row['what']}",
@@ -189,6 +194,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     scores = model_scores(factors, returns, labels, universe, args.models, **settings)
     del factors
 
+    # stock-days without a cost estimate are charged the panel median: said once here, not by every portfolio
+    warnings.filterwarnings("ignore", message="net_portfolio_returns: .* have no cost data", category=RuntimeWarning)
+    say(f"   {int((costs.isna() & universe).sum()):,} stock-days of members have no cost estimate and are charged the median of the panel")
     ladders, long_only = {}, {}
     for model, by_label in scores.items():
         ladders[model] = design_ladder(

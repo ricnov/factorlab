@@ -1330,7 +1330,7 @@ ladder = design_ladder({"return rank": old_score, "hedged label": score}, panel[
 ladder.table, ladder.steps
 ```
 
-@@README_RESULT@@
+On the point-in-time S&P 500 from 2016 to December 2026, after costs, a ridge regression on the 132 factors goes from a Sharpe ratio of -0.25 (return ranks, rank weights) to 0.24 (hedged label, hedged portfolio at constant risk; difference 0.50, standard error 0.25), boosted trees from 0.12 to 0.36 (standard error 0.24); on the 195 Ken French portfolios since 1966 the ridge regression goes from 0.77 to 1.36 (standard error 0.11). Constant risk and the hedged label do most of it, the hedge of the portfolio helps on the long sample, sizing by specific risk does not. It is not a strategy: every version loses money on the S&P 500 after June 2021, and through hedged portfolios the 132 single factors gain before costs (mean Sharpe ratio 0.03 to 0.11) and not after, because their turnover doubles.
 
 ---
 
