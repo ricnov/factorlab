@@ -35,6 +35,10 @@ and :func:`~factorlab.risk.characteristics.style_characteristics`:
 * **Split-basis share alignment**: share counts are put on the same split basis
   as Yahoo's restated ``Close``, whether Yahoo served the statement share count
   as-reported or already restated.
+* **Spin-offs**: Yahoo divides ``Close`` before a spin-off as if it were a
+  split, but no share count changes. The capitalization multiplies the count by
+  the price without that division (see :mod:`factorlab.data.share_basis`);
+  otherwise every value before the spin-off would be too low by its ratio.
 """
 from __future__ import annotations
 
@@ -46,6 +50,7 @@ import numpy as np
 import pandas as pd
 
 from factorlab.data.markets import EquityMarket, get_market
+from factorlab.data.share_basis import share_split_table, spin_off_table
 from factorlab.data.sources.synthetic import SyntheticYahoo
 
 __all__ = [
@@ -646,7 +651,8 @@ def fetch_yahoo_pit_fundamentals(
         closing prices. When given, computes ``mkt_cap``.
     splits : pd.DataFrame, optional
         Wide ``dates x tickers`` split ratio table used to align statement share
-        counts with ``close_prices``.
+        counts with ``close_prices``. Spin-offs that Yahoo lists in it are told
+        from the splits.
     fx_prices : pd.DataFrame, optional
         Wide ``dates x fx_tickers`` exchange rates quoting units of reporting
         currency per one unit of ``market.currency`` (e.g. ``EURUSD=X``).
@@ -700,6 +706,13 @@ def fetch_yahoo_pit_fundamentals(
     simulated = isinstance(yf_source, SyntheticYahoo)
     ann_lag = int(mkt.annual_filing_lag_days if annual_filing_lag_days is None else annual_filing_lag_days)
     int_lag = int(mkt.interim_filing_lag_days if interim_filing_lag_days is None else interim_filing_lag_days)
+
+    # Spin-offs are listed among the splits: they move the price basis (``price_only``) and no share count (``splits``).
+    price_only: Optional[pd.DataFrame] = None
+    if splits is not None:
+        days = pd.DatetimeIndex([pd.Timestamp(d).tz_localize(None) for d in splits.index])
+        price_only = spin_off_table(splits[days <= as_of_ts], dates, warn=True)
+        splits = share_split_table(splits)
 
     # Check financialCurrency dynamically for live tickers not explicitly listed in mkt.reporting_currency.
     ask_ccy = {
@@ -949,6 +962,8 @@ def fetch_yahoo_pit_fundamentals(
                 px = pd.to_numeric(close_prices[sym], errors="coerce")
                 px.index = pd.to_datetime(px.index).tz_localize(None)
                 px = px[~px.index.duplicated(keep="last")].reindex(dates)
+                if price_only is not None and sym in price_only.columns:
+                    px = px * price_only[sym].to_numpy(dtype=float)
                 cap = (px * shares_eff).where((px > 0.0) & (shares_eff > 0.0))
                 sym_cols["mkt_cap"] = cap.to_numpy(dtype=float)
             else:

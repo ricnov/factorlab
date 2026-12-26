@@ -792,10 +792,15 @@ def clean_share_counts(shares: pd.DataFrame) -> Tuple[pd.DataFrame, int, int]:
 
 
 def on_split_basis(reported: pd.DataFrame, split_events: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFrame:
-    """Share counts as reported on each date -> today's split basis (multiplied by every later split ratio)."""
+    """
+    Share counts as reported on each date -> today's split basis (multiplied by every later split ratio).
+
+    `split_events` come from `share_split_events`: their `share_ratio` is what one share became, which is 1 for
+    the spin-offs that Yahoo lists among the splits.
+    """
     out = reported.reindex(reported.index.union(days)).sort_index().ffill().reindex(days)
     for ticker, events in split_events[split_events["ticker"].isin(out.columns)].groupby("ticker"):
-        for when, ratio in zip(pd.to_datetime(events["date"]), events["ratio"]):
+        for when, ratio in zip(pd.to_datetime(events["date"]), events["share_ratio"]):
             out.loc[days < when, ticker] *= float(ratio)
     return out
 
@@ -956,6 +961,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     it changes on the day a new quarter becomes known). Give such a panel its own `store_name` so that it is
     cached apart from this example's.
     """
+    from factorlab.data.share_basis import filed_share_counts, share_split_events
     from factorlab.data.sources import (EdgarClient, MassiveClient, build_equity_panel, fetch_delisting_aware_prices,
                                         fetch_sp500_universe)
     from factorlab.data.sources._http import default_cache_dir
@@ -1041,17 +1047,24 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     say(f"   SEC: {len(companies)} companies, {int(sic.notna().sum())} of {len(sic)} tickers with a SIC code "
         f"({time.time() - started:.0f}s)")
 
+    # Yahoo lists spin-offs among the splits: what each entry did to the share count, checked with the filings
+    fundamentals = fundamentals.sort_index()
+    splits = share_split_events(splits, counts=filed_share_counts(fundamentals))
+    prices.attrs["split_events"] = splits
+    info["spin_offs"] = [(r.date, r.ticker, r.ratio, r.share_ratio) for r in splits.itertuples(index=False)
+                         if abs(r.ratio / r.share_ratio - 1.0) > 1e-9]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        panel = build_equity_panel(prices, fundamentals=fundamentals.sort_index(), universe=universe, sic=sic,
+        panel = build_equity_panel(prices, fundamentals=fundamentals, universe=universe, sic=sic,
                                    industry_scheme="ff12", on_bias="ignore")
     panel.attrs = {}
 
-    # ---- capitalization: split-adjusted price x cleaned share count on the same basis
+    # ---- capitalization: price x cleaned share count, both restated for share splits and for nothing else
     names = panel.index.get_level_values(1).unique().sort_values()
-    price = prices["close"].astype(float).reindex(panel.index).unstack().reindex(index=days, columns=names)
+    split_price = (panel["close_unadj"] / panel["share_factor"]).rename("price")
+    price = split_price.unstack().reindex(index=days, columns=names)
     member = panel["in_universe"].astype(bool).unstack().reindex(index=days, columns=names).fillna(False).astype(bool)
-    raw = (panel["mkt_cap"] / prices["close"].astype(float).reindex(panel.index)).unstack().reindex(index=days, columns=names)
+    raw = (panel["mkt_cap"] / split_price).unstack().reindex(index=days, columns=names)
     filed_shares, rescaled, dropped = clean_share_counts(raw)
     filed_shares = filed_shares.ffill(limit=300).where(price.notna())
     info["share_counts"] = {"rescaled": rescaled, "dropped": dropped, "yahoo_whole_history": [], "yahoo_gaps": []}

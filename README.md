@@ -1053,7 +1053,8 @@ Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything he
 | `TiingoClient` | Tiingo (free key, `TIINGO_API_KEY`) | Daily prices back to the 1960s **including delisted stocks**, with dividends and splits. Cannot serve a company whose ticker was later reused. 50 requests an hour; one request per ticker, cached. |
 | `MassiveClient` | Massive, formerly Polygon.io (free key, `MASSIVE_API_KEY`) | Daily prices of every US stock, delisted included, for the last two years; the list of delisted tickers; the whole market for one day in one request. 5 requests a minute. |
 | `fetch_delisting_aware_prices` / `delisting_aware_price_loader` | Yahoo, Tiingo, Massive | Yahoo first, then Tiingo and Massive for the stocks Yahoo no longer has. Drops prices of a later company that took over a ticker, by the dates and by the company name, and records the source of every ticker. |
-| `load_us_equity_panel` / `build_equity_panel` | all of the above | One panel: prices, point-in-time fundamentals, split-consistent `mkt_cap`, `sic`, `industry`, `in_universe`, `rf`, with the survivorship audit attached. |
+| `factorlab.data.share_basis` | Library | Tells spin-offs from share splits in a split list. Yahoo puts both in one column (General Electric, 2 April 2024: 1.253), and a spin-off changes no share count. Used for `mkt_cap`, for the column `share_factor` and by the factors on share issuance; rules and limits in `docs/free_data_layer.md`. |
+| `load_us_equity_panel` / `build_equity_panel` | all of the above | One panel: prices, point-in-time fundamentals, `mkt_cap` that is right through splits and spin-offs, `sic`, `industry`, `in_universe`, `rf`, with the survivorship audit attached. |
 
 **Survivorship bias is handled explicitly, never silently:**
 

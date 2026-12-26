@@ -193,6 +193,7 @@ from factorlab.data.sources import (
     sic_to_industry,
     yfinance_to_panel,
 )
+from factorlab.data.share_basis import add_share_factor, filed_share_counts, share_split_events
 from factorlab.data.sources._prices import keep_needed_security, need_windows
 from factorlab.data.sources.delisted import _wrong_company_at_yahoo
 from factorlab.data.universe import PointInTimeUniverse, audit_survivorship
@@ -1557,6 +1558,8 @@ def ingest_market_and_pit_panel(
     with_sf = add_split_factor(split_ready)
     panel["split_factor"] = with_sf["split_factor"].astype(float)
     panel["close_unadj"] = panel["raw_close"] * panel["split_factor"]
+    # Yahoo lists spin-offs among the splits: `share_factor` leaves them out, for share counts (net issuance)
+    panel["share_factor"] = add_share_factor(panel[["split_factor", "splits"]])["share_factor"]
     panel["ret"] = panel["close"].groupby(level=1).pct_change()
 
     # Point-in-time fundamentals: SEC EDGAR (with filing red flags) or enriched multi-statement Yahoo
@@ -1591,13 +1594,20 @@ def ingest_market_and_pit_panel(
                     for day, ratio in pd.to_numeric(full_splits[sym_e], errors="coerce").dropna().items()
                     if ratio > 0.0 and ratio != 1.0
                 ]
+                # what each listed ratio did to the share count, with the counts filed around it
+                share_events = share_split_events(
+                    pd.DataFrame(split_ev_rows, columns=["date", "ticker", "ratio"]),
+                    counts=filed_share_counts(cap_in, sh_col),
+                    warn=True,
+                )
                 panel["mkt_cap"] = market_cap(
                     cap_in,
                     price_col="close",
                     shares_col=sh_col,
                     fallback_shares_col=fb_col,
-                    split_events=pd.DataFrame(split_ev_rows, columns=["date", "ticker", "ratio"]),
+                    split_events=share_events,
                 )
+                panel["share_factor"] = add_share_factor(panel[["split_factor"]], share_events)["share_factor"]
             panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end")])
         try:
             sic_series = client.sic_codes(held, universe=pit_universe if universe_mode == "sp500_pit" else None)

@@ -19,6 +19,13 @@ from typing import Any, Callable, Iterable, Optional, Sequence, Union
 import numpy as np
 import pandas as pd
 
+from factorlab.data.share_basis import (
+    add_share_factor,
+    filed_share_counts,
+    share_split_events,
+    spin_off_product_after,
+    split_product_after,
+)
 from factorlab.data.sources.edgar import EdgarClient
 from factorlab.data.sources.industries import sic_to_industry
 from factorlab.data.sources.yahoo import fetch_yfinance_prices, split_event_table
@@ -50,40 +57,6 @@ def _check_panel(panel: pd.DataFrame, what: str) -> None:
         raise ValueError(f"{what} must be indexed by a two-level (date, ticker) MultiIndex.")
 
 
-def _split_frame(split_events: Any) -> pd.DataFrame:
-    """Accept split events as a ``date, ticker, ratio`` frame or as a list of such tuples."""
-    if isinstance(split_events, pd.DataFrame):
-        frame = split_events[["date", "ticker", "ratio"]].copy()
-    else:
-        frame = pd.DataFrame(list(split_events or []), columns=["date", "ticker", "ratio"])
-    frame["date"] = pd.to_datetime(frame["date"], errors="coerce").dt.as_unit("ns") if len(frame) else pd.Series(dtype="datetime64[ns]")
-    frame["ticker"] = frame["ticker"].astype(str)
-    frame["ratio"] = pd.to_numeric(frame["ratio"], errors="coerce")
-    return frame
-
-
-def _future_split_product(split_events: Any, tickers: np.ndarray, dates: np.ndarray) -> np.ndarray:
-    """For each (ticker, date): product of that ticker's split ratios dated strictly after the date."""
-    out = np.ones(len(tickers), dtype=float)
-    split_events = _split_frame(split_events)
-    if split_events.empty:
-        return out
-    events = split_events.dropna(subset=["date", "ratio"])
-    events = events[events["ratio"] > 0.0].sort_values(["ticker", "date"], kind="mergesort")
-    stamps = dates.astype("datetime64[ns]")
-    positions = pd.Series(np.arange(len(tickers))).groupby(tickers).indices
-    for ticker, group in events.groupby("ticker", sort=False):
-        rows = positions.get(str(ticker))
-        if rows is None or len(rows) == 0:
-            continue
-        when = group["date"].to_numpy().astype("datetime64[ns]")
-        suffix = np.append(np.cumprod(group["ratio"].to_numpy(dtype=float)[::-1])[::-1], 1.0)
-        asked = stamps[rows]
-        position = np.searchsorted(when, asked, side="right")
-        out[rows] = np.where(np.isnat(asked), np.nan, suffix[position])
-    return out
-
-
 def market_cap(
     panel: pd.DataFrame,
     split_events: Optional[Any] = None,
@@ -99,8 +72,16 @@ def market_cap(
     date. Multiplying the two is wrong by the split ratio for every date
     before a split. Here the reported share count is first restated for the
     splits that happened *after its own date*, which puts price and shares on
-    the same basis and gives exactly ``price traded x shares outstanding``,
-    using nothing that was unknown on the day.
+    the same basis and gives exactly ``price traded x shares outstanding``.
+
+    Yahoo lists the price adjustment for a spin-off in the same column, and a
+    spin-off changes no share count. Such ratios are taken out of the price
+    instead of being put into the count: otherwise the value of the parent
+    would include the company it no longer owns until the next filing, by 25%
+    for General Electric from 2 April to 23 July 2024.
+    :func:`~factorlab.data.share_basis.share_split_events` tells the two
+    apart. The kind of event is public on its day; only where the listed ratio
+    leaves it open is it read from the next share count that is filed.
 
     Parameters
     ----------
@@ -110,8 +91,9 @@ def market_cap(
         ``<shares_col>_period_end`` (the date of the share count). Without the
         date column the share count is taken to be as of each row's date.
     split_events : pd.DataFrame or list of tuples, optional
-        ``date``, ``ticker``, ``ratio``. Defaults to the splits found in the
-        panel's ``splits`` column.
+        ``date``, ``ticker``, ``ratio`` and optionally ``share_ratio`` (what
+        one share became: 1 for a spin-off), which is then not worked out
+        here. Defaults to the splits found in the panel's ``splits`` column.
     fallback_shares_col : str, optional
         Used where ``shares_col`` is missing. Companies with several share
         classes often report no single cover-page share count; the weighted
@@ -125,6 +107,7 @@ def market_cap(
         split_events = split_event_table(panel)
     tickers = panel.index.get_level_values(1).astype(str).to_numpy()
     row_dates = _ns_index(panel.index.get_level_values(0)).to_numpy()
+    events = share_split_events(split_events, counts=filed_share_counts(panel, shares_col), warn=True)
 
     def _restated(column: str) -> pd.Series:
         shares = panel[column].astype(float)
@@ -133,12 +116,14 @@ def market_cap(
             asof = pd.to_datetime(panel[asof_col], errors="coerce").to_numpy().astype("datetime64[ns]")
         else:
             asof = row_dates
-        return shares * _future_split_product(split_events, tickers, asof)
+        return shares * split_product_after(events, tickers, asof, column="share_ratio")
 
     shares = _restated(shares_col)
     if fallback_shares_col and fallback_shares_col in panel.columns:
         shares = shares.where(shares.notna() & (shares > 0.0), _restated(fallback_shares_col))
-    cap = panel[price_col].astype(float) * shares.where(shares > 0.0)
+    # the price restated for share splits alone, the basis the share counts are on
+    price = panel[price_col].astype(float) * spin_off_product_after(events, tickers, row_dates)
+    cap = price * shares.where(shares > 0.0)
     return cap.rename("mkt_cap")
 
 
@@ -180,8 +165,9 @@ def build_equity_panel(
         Per-period risk-free return indexed by date; adds ``rf``. Each trading
         day takes the latest value on or before it.
     split_events : pd.DataFrame or list of tuples, optional
-        Split history for :func:`market_cap`. Defaults to
-        ``prices.attrs["split_events"]``, then to the ``splits`` column.
+        Split history for :func:`market_cap`, optionally with a
+        ``share_ratio`` column. Defaults to ``prices.attrs["split_events"]``,
+        then to the ``splits`` column.
     adjust_prices : bool
         When True (default) ``open``, ``high``, ``low`` and ``close`` are put
         on a total-return basis (scaled by ``adj_close / close``), which is
@@ -193,16 +179,18 @@ def build_equity_panel(
     Returns
     -------
     pd.DataFrame
-        Price columns, ``close_unadj``, ``dollar_volume``, the fundamentals,
-        ``mkt_cap`` (when a share count is present), ``in_universe``, ``sic``,
-        ``industry`` and ``rf`` as requested. The audit is in
-        ``attrs["survivorship"]``.
+        Price columns, ``close_unadj``, ``share_factor`` (when the prices have
+        a ``split_factor``: the same product without the spin-offs, for share
+        counts), ``dollar_volume``, the fundamentals, ``mkt_cap`` (when a share
+        count is present), ``in_universe``, ``sic``, ``industry`` and ``rf`` as
+        requested. The audit is in ``attrs["survivorship"]``.
     """
     _check_panel(prices, "prices")
     if "close" not in prices.columns:
         raise ValueError("prices has no 'close' column.")
     if split_events is None:
         split_events = prices.attrs.get("split_events")
+    events_known = split_events is not None or "splits" in prices.columns
 
     panel = prices.copy()
     panel.index = pd.MultiIndex.from_arrays(
@@ -210,6 +198,8 @@ def build_equity_panel(
         names=["date", "ticker"],
     )
     panel = panel[~panel.index.duplicated(keep="last")].sort_index()
+    if split_events is None:
+        split_events = split_event_table(panel)
     report = audit_survivorship(panel, universe, price_col="close", on_bias="ignore")
 
     split_close = panel["close"].astype(float)
@@ -229,6 +219,8 @@ def build_equity_panel(
         if clash:
             raise ValueError(f"fundamentals and prices share column name(s): {clash}")
         panel = panel.join(extra[~extra.index.duplicated(keep="last")], how="left")
+        # settled once, with the share counts filed around each event, for the capitalization and share_factor alike
+        split_events = share_split_events(split_events, counts=filed_share_counts(panel), warn=True)
         if "shares_outstanding" in panel.columns:
             working = panel.assign(close=split_close)
             panel["mkt_cap"] = market_cap(working, split_events=split_events)
@@ -238,6 +230,9 @@ def build_equity_panel(
                 working, split_events=split_events, shares_col="weighted_shares", fallback_shares_col=None
             )
         panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end")])
+    if "split_factor" in panel.columns:
+        # without a list of events they are read from the steps of split_factor
+        panel["share_factor"] = add_share_factor(panel[["split_factor"]], split_events if events_known else None)["share_factor"]
 
     if adjust_prices and "adj_close" in panel.columns:
         ratio = (panel["adj_close"].astype(float) / split_close.where(split_close > 0.0)).replace([np.inf, -np.inf], np.nan)

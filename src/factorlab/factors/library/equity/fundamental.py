@@ -151,9 +151,16 @@ def _traded_price(v: PanelView) -> Optional[np.ndarray]:
 
 
 def _shares(v: PanelView) -> np.ndarray:
-    """Shares outstanding on today's split basis: capitalization over the split-adjusted price."""
+    """
+    Shares outstanding on one split basis: capitalization over the traded price, restated for share splits. The
+    ratio of a spin-off, which price sources list among the splits, is left out: no share count changed, and
+    counting it would show the parent as having bought back a fifth of its shares.
+    """
+    if v.has("close_unadj") and (v.has("split_factor") or v.has("share_factor")):
+        return ratio(v.cap, ratio(v.wide("close_unadj"), v.share_basis))
     traded = _traded_price(v)
-    return ratio(v.cap, v.price if traded is None else traded)
+    # without the traded price: the adjusted one, in which a spin-off counts as a split
+    return ratio(v.cap, v.price if traded is None else traded) * v.spin_offs
 
 
 def net_stock_issuance(v: PanelView) -> np.ndarray:

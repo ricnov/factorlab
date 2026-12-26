@@ -246,7 +246,7 @@ def _apply_share_basis(ledger: Dict[str, Any], closes: pd.DataFrame, mark_date: 
                 ledger,
                 mark_date,
                 "split",
-                f"{t}: share basis changed by a factor {ratio:.4g} (split or stock dividend)",
+                f"{t}: share basis changed by a factor {ratio:.4g} (split, stock dividend or spin-off)",
                 ticker=t,
                 ratio=_f(ratio),
                 cash_in_lieu=_f(cash_in_lieu, 2),

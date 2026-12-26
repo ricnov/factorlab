@@ -17,6 +17,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from factorlab.data.share_basis import share_split_events
+
 EXAMPLE_FILE = Path(__file__).resolve().parents[1] / "examples" / "factor_risk_model_real_prices.py"
 OFFLINE = ["--offline", "--n-dates", "300", "--n-assets", "30", "--window", "120", "--seed", "2", "--processes", "1"]
 TEST_DATES = 300 - 120 - 1                 # forecasts start at the end of the window; the last bar has no next return
@@ -812,10 +814,10 @@ def test_share_counts_filed_in_thousands_are_rescaled_and_wild_values_dropped(ex
 def test_reported_share_counts_move_to_todays_split_basis(example):
     days = pd.bdate_range("2020-01-01", periods=6)
     reported = pd.DataFrame({"A": [100.0, 400.0], "B": [10.0, 10.0]}, index=[days[0], days[3]])
-    splits = pd.DataFrame({"date": [days[3], days[5]], "ticker": ["A", "ZZZ"], "ratio": [4.0, 2.0]})
+    splits = share_split_events([(days[3], "A", 4.0), (days[5], "ZZZ", 2.0), (days[4], "B", 1.253)])
     out = example.on_split_basis(reported, splits, days)
     assert out["A"].tolist() == [400.0] * 6                        # 100 shares before a 4-for-1 split are 400 today
-    assert out["B"].tolist() == [10.0] * 6
+    assert out["B"].tolist() == [10.0] * 6                         # and 10 before a spin-off are 10
 
 
 def test_capitalization_is_shared_between_classes_that_are_members(example):

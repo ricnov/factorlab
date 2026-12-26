@@ -13,6 +13,8 @@ from typing import Dict, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from factorlab.data.share_basis import spin_offs_so_far
+
 __all__ = ["PanelView", "window_sum", "rolling_mean", "rolling_std", "lagged", "ratio", "cs_rank", "cs_zscore"]
 
 
@@ -254,6 +256,54 @@ class PanelView:
                 return np.where(cap > 0.0, cap, np.nan)
             return np.where(self.present, 1.0, np.nan)
         return self._memo("__cap", build)
+
+    # ------------------------------------------------------------------ share counts across splits and spin-offs
+    @property
+    def split_basis(self) -> np.ndarray:
+        """
+        The panel's ``split_factor`` (what the split-adjusted price of a date times this number traded at),
+        carried over the dates on which a stock has no row. Ones when the panel has no such column.
+        """
+        return self._memo("__split_basis", lambda: self._carried_factor("split_factor"))
+
+    @property
+    def spin_offs(self) -> np.ndarray:
+        """
+        What the panel's volume, restated with ``split_factor``, is multiplied with to count shares of one basis:
+        the product of the spin-off ratios among the split factors up to each date, up to a constant per stock.
+
+        A price source lists a spin-off as if it were a split, though no share count changes (see
+        :mod:`factorlab.data.share_basis`). Read from the panel's ``share_factor`` for the stocks that have one,
+        else from the ratios of ``split_factor`` alone. Ones without spin-offs.
+        """
+        def build() -> np.ndarray:
+            if not self.has("split_factor"):
+                return np.ones(self.shape)
+            said = self._carried_factor("share_factor") if self.has("share_factor") else None
+            return spin_offs_so_far(self.split_basis, self.assets, self.dates, share_factor=said)
+        return self._memo("__spin_offs", build)
+
+    @property
+    def share_basis(self) -> np.ndarray:
+        """
+        Factor that turns shares as traded on a date into shares of one common basis: ``split_factor`` without
+        its spin-offs. Only the ratio of two dates of one stock has a meaning.
+        """
+        def build() -> np.ndarray:
+            if self.has("share_factor") and not self.has("split_factor"):
+                return self._carried_factor("share_factor")
+            return self.split_basis * self.spin_offs
+        return self._memo("__share_basis", build)
+
+    def _carried_factor(self, column: str) -> np.ndarray:
+        """A cumulative factor column, each stock's last value carried forward; ones without the column."""
+        if not self.has(column):
+            return np.ones(self.shape)
+        values = self.wide(column)
+        values = np.where(values > 0.0, values, np.nan)
+        rows = np.arange(self.shape[0])[:, None]
+        last = np.maximum.accumulate(np.where(np.isfinite(values), rows, -1), axis=0)
+        return np.where(last >= 0, np.take_along_axis(values, np.clip(last, 0, None), axis=0), np.nan)
 
     def _weights(self) -> np.ndarray:
         """Yesterday's capitalization of yesterday's members: the weights of today's averages (carried across <=3 missing bars)."""

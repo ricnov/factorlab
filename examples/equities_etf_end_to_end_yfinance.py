@@ -75,6 +75,9 @@ from factorlab.core import BaseTransform, Pipeline
 from factorlab.core.estimators import R2PCA as CoreR2PCA
 from factorlab.core.time_series import ExpandingTransform, RollingTransform
 from factorlab.data.markets import EUROZONE_LARGE_CAP, US_LARGE_CAP, EquityMarket, get_market
+from factorlab.data.share_basis import (
+    filed_share_counts, share_split_events, share_split_table, spin_off_product_after, spin_off_table, split_product_after,
+)
 from factorlab.data.sources import SEC_USER_AGENT_ENV, EdgarClient, SyntheticYahoo, market_cap
 from factorlab.data.sources.ecb import EcbClient
 from factorlab.data.sources.synthetic import eurozone_exchange_holidays
@@ -334,6 +337,7 @@ def _shares_on_current_split_basis(shares: pd.Series, splits: Optional[pd.Series
     told apart from the data: if the count jumps by about the split ratio between the last statement
     before a split and the first one after it, the earlier counts are as reported and are multiplied by
     the ratio. A split with no statement on both sides cannot be checked and is left alone.
+    `splits` holds share splits only: Yahoo lists spin-offs in the same column (`share_split_table`).
     """
     if splits is None or shares.empty:
         return shares
@@ -492,7 +496,8 @@ def _edgar_pit_fundamentals(
     (plus one business day) and a restatement only takes effect when it is filed.
 
     Market capitalisation is the traded price times the share count of the latest filing, with the
-    share count restated only for splits that happened after its own date.
+    share count restated only for splits that happened after its own date. `spin_offs` is the product of
+    the later ratios in Yahoo's split column that are spin-offs and change no share count.
     """
     fields = ["shares_outstanding", "weighted_shares", "book_equity", "total_assets", "net_income", "revenue"]
     fund = edgar.fundamentals(
@@ -509,7 +514,10 @@ def _edgar_pit_fundamentals(
         for sym in splits.columns if sym in set(equities)
         for day, ratio in splits[sym][splits[sym] > 0.0].dropna().items()
     ]
-    base["mkt_cap"] = market_cap(base, split_events=pd.DataFrame(events, columns=["date", "ticker", "ratio"]))
+    settled = share_split_events(
+        pd.DataFrame(events, columns=["date", "ticker", "ratio"]), counts=filed_share_counts(base), warn=True
+    )
+    base["mkt_cap"] = market_cap(base, split_events=settled)
     for sym in equities:
         if sym not in base.index.get_level_values(1):
             continue
@@ -521,6 +529,9 @@ def _edgar_pit_fundamentals(
             "total_assets": one["total_assets"] if "total_assets" in one else pd.Series(np.nan, index=trading_dates),
             "earnings": one["net_income"],
             "revenue": one["revenue"],
+            "spin_offs": pd.Series(
+                spin_off_product_after(settled, np.full(len(trading_dates), sym), trading_dates), index=trading_dates
+            ),
         }
     return out
 
@@ -563,7 +574,8 @@ def _retry_failed_downloads(
 
 #: Raised whenever Stage 1 adds a column, so that a panel cached without it is downloaded again.
 #: 2: cash dividends and total assets, which the factor risk model's styles are built from.
-PANEL_COLUMNS_VERSION = 2
+#: 3: the traded price and the split factors with and without spin-offs, for the share count behind net issuance.
+PANEL_COLUMNS_VERSION = 3
 
 
 def _cache_is_current(meta_path: Path, request: Dict[str, Any], today: pd.Timestamp) -> bool:
@@ -907,9 +919,17 @@ def fetch_yfinance_equities_and_macro_factors(
     ).dropna(how="all")
 
     # Point-in-time fundamentals: SEC EDGAR when configured, Yahoo statements (with a filing lag) otherwise
+    # Yahoo lists spin-offs as splits. They lower the older prices and change no share count, so a share count is
+    # multiplied with the price that is restated for share splits alone.
+    listed = split_all[[sym for sym in held if sym in split_all.columns]]
+    listed_events = [
+        (day, sym, float(ratio)) for sym in listed.columns for day, ratio in listed[sym][listed[sym] > 0.0].items()
+    ]
+    price_only = spin_off_table(listed, trading_dates, warn=not use_edgar)
     if use_edgar:
         pit_map = _edgar_pit_fundamentals(tuple(held), trading_dates, close_all, split_all, edgar or EdgarClient())
     else:
+        share_splits = share_split_table(listed)
         # The currency of the accounts is asked of Yahoo for tickers not explicitly pinned in reporting_currency
         ask_currency = {sym: bool(mkt.fx_tickers) and not simulated and sym not in mkt.reporting_currency for sym in held}
 
@@ -918,7 +938,7 @@ def fetch_yfinance_equities_and_macro_factors(
                 sym_k,
                 trading_dates,
                 annual_lag,
-                split_all[sym_k] if sym_k in split_all.columns else None,
+                share_splits[sym_k] if sym_k in share_splits.columns else None,
                 source,
                 interim_lag,
                 ask_currency[sym_k],
@@ -1007,11 +1027,13 @@ def fetch_yfinance_equities_and_macro_factors(
         # Point-in-time market capitalisation & fundamentals. Strictly causal, never back-filled, and
         # never replaced by a guess: a figure that was not known on a date stays NaN.
         pit_info = pit_map.get(sym, {})
+        split_factor = pd.Series(split_product_after(listed_events, np.full(len(trading_dates), sym), trading_dates), index=trading_dates)
+        spin_offs = pit_info.get("spin_offs", price_only[sym] if sym in price_only.columns else 1.0)
         if "mkt_cap" in pit_info:
             mkt_cap = pit_info["mkt_cap"]
         else:
             pit_shares = pit_info.get("shares", nan_series)
-            mkt_cap = (c_raw * pit_shares).where(pit_shares > 0.0)
+            mkt_cap = (c_raw * spin_offs * pit_shares).where(pit_shares > 0.0)
         pit_book = pit_info.get("book_equity", nan_series)
         pit_book = pit_book.where(pit_book > 0.0)
         pit_earn = pit_info.get("earnings", nan_series)
@@ -1030,7 +1052,10 @@ def fetch_yfinance_equities_and_macro_factors(
                 "high": h_adj.to_numpy(dtype=float),
                 "low": l_adj.to_numpy(dtype=float),
                 "close": c_adj.to_numpy(dtype=float),
-                "raw_close": c_raw.to_numpy(dtype=float),
+                "raw_close": c_raw.to_numpy(dtype=float),      # restated for later splits and spin-offs, as Yahoo serves it
+                "close_unadj": (c_raw * split_factor).to_numpy(dtype=float),               # the price as traded
+                "split_factor": split_factor.to_numpy(dtype=float),
+                "share_factor": (split_factor / spin_offs).to_numpy(dtype=float),          # share splits alone, for share counts
                 "volume": v_s.to_numpy(dtype=float),
                 "dividends": div_s.to_numpy(dtype=float),      # cash per share on its ex-date, on the split basis of raw_close
                 "dividend_yield_bar": div_yield_daily.to_numpy(dtype=float),
@@ -1875,8 +1900,8 @@ RISK_GROUP_LABELS: Dict[str, str] = {
 }
 
 _RISK_PANEL_COLUMNS = (
-    "close", "ret", "mkt_cap", "raw_close", "volume", "dividends", "pit_book_equity", "pit_earnings", "pit_revenue",
-    "pit_total_assets", "sector", "country",
+    "close", "ret", "mkt_cap", "raw_close", "close_unadj", "split_factor", "share_factor", "volume", "dividends",
+    "pit_book_equity", "pit_earnings", "pit_revenue", "pit_total_assets", "sector", "country",
 )
 
 
@@ -1974,7 +1999,7 @@ def run_factor_risk_model_stage(
     available = style_characteristics(
         work, price_col="close", return_col="ret", cap_col="mkt_cap", dollar_volume_col="dollar_volume",
         book_col="pit_book_equity", earnings_col="pit_earnings", sales_col="pit_revenue", assets_col="pit_total_assets",
-        dividend_col="dividends", raw_price_col="raw_close",
+        dividend_col="dividends", raw_price_col="close_unadj" if "close_unadj" in work.columns else "raw_close",
     )
     ret_wide, train_ret, test_ret = _train_test_returns(df, eval_start)
     split_day = train_ret.index[-1] if len(train_ret) else dates[len(dates) // 2]
