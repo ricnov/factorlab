@@ -38,25 +38,25 @@ FOCUSED managers stand in for hedge funds, of which there is no free list: manag
 
 | Factor | Window | Gross | Net | Sharpe | t | Alpha t | IC (t) | Turnover | p | Verdict |
 | :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| `insider_opportunistic_trading` | A | 2.5% | 1.8% | 0.26 | 1.0 | 1.2 | 0.009 (1.5) | 14x | 0.66 | not shown |
-| `insider_silence` | A | 2.3% | 1.6% | 0.27 | 0.9 | 0.1 | 0.016 (2.5) | 13x | 0.66 | not shown |
+| `insider_opportunistic_trading` | A | 2.6% | 1.9% | 0.28 | 1.0 | 1.3 | 0.009 (1.5) | 14x | 0.63 | not shown |
+| `insider_silence` | A | 2.1% | 1.4% | 0.23 | 0.7 | 0.0 | 0.016 (2.5) | 13x | 0.63 | not shown |
 | `abnormal_fund_ownership` | A | 3.9% | 3.2% | 0.65 | 2.3 | 2.8 | 0.025 (4.2) | 12x | 0.07 | not shown |
 | `fund_conviction` | A | -0.8% | -1.5% | -0.18 | -0.6 | -1.9 | 0.005 (0.4) | 11x | 0.91 | not shown |
 | `ownership_breadth_change` | A | 1.8% | 1.0% | 0.07 | 0.3 | 0.4 | 0.013 (0.7) | 15x | 0.82 | not shown |
 | `asymmetric_residual_reversal` | A | 2.9% | 0.2% | 0.02 | 0.1 | -0.1 | 0.007 (1.8) | 77x | 0.86 | not shown |
 | `text_peer_momentum` | A | -1.8% | -3.0% | -0.28 | -1.0 | -0.7 | -0.008 (-1.1) | 30x | 0.91 | not shown |
 | `unshared_peer_momentum` | A | -1.6% | -2.8% | -0.27 | -1.0 | -0.7 | -0.008 (-1.1) | 30x | 0.91 | not shown |
-| `net_arbitrage_trading` | B | 2.4% | 1.6% | 0.26 | 0.7 | 1.3 | 0.016 (1.8) | 13x | 0.80 | not shown |
+| `net_arbitrage_trading` | B | 2.4% | 1.6% | 0.26 | 0.7 | 1.3 | 0.016 (1.8) | 13x | 0.78 | not shown |
 | `informed_agreement` | B | 3.1% | 2.3% | 0.51 | 1.4 | 1.9 | 0.027 (3.8) | 14x | 0.37 | not shown |
 
-Returns are per year. `IC` is the mean daily rank correlation of the value with the return that follows.
+Returns are per year. `IC` is the mean daily rank correlation of the value with the return that follows. The SEC's insider files end on 30 September 2026, so the two insider factors are judged up to 2 November only.
 
 ### Net Sharpe ratio by period
 
 | Factor | 2016 to Feb 2020 | Covid crash | May 2020 to 2021 | 2022 | 2023 to Mar 2025 | Tariff shock | From Jun 2025 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `insider_opportunistic_trading` | 0.26 | 0.07 | 0.46 | 0.35 | 0.28 | -0.33 | 0.14 |
-| `insider_silence` | 0.66 | 4.10 | 0.09 | -0.98 | 0.53 | 3.51 | -0.31 |
+| `insider_opportunistic_trading` | 0.26 | 0.07 | 0.46 | 0.35 | 0.28 | -0.33 | 0.21 |
+| `insider_silence` | 0.66 | 4.10 | 0.09 | -0.98 | 0.53 | 3.51 | -0.55 |
 | `abnormal_fund_ownership` | 0.82 | -0.46 | -0.38 | 1.71 | 0.30 | -1.66 | 1.46 |
 | `fund_conviction` | -0.30 | 1.02 | -0.81 | -0.74 | 0.88 | 3.36 | -0.46 |
 | `ownership_breadth_change` | -0.01 | 2.69 | -0.48 | -0.09 | 0.69 | 5.79 | -0.23 |
