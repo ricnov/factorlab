@@ -535,3 +535,29 @@ def test_registry_has_the_bounds():
         registry.log(x[name], params={"name": name}, name=name)
     out = registry.simultaneous_bounds()
     assert len(out) == 3 and (out["lower_bound"] < out["estimate"]).all()
+
+
+def test_antiserum_with_overlapping_periods_needs_blocks():
+    """21-day information coefficients read every day: without blocks the search looks smaller than it is."""
+    rng = np.random.default_rng(11)
+    hits, hits_block = 0, 0
+    for _ in range(10):
+        daily = pd.DataFrame(rng.standard_normal((1521, 60)) * 0.05)
+        overlapping = daily.rolling(21).mean().dropna().reset_index(drop=True)
+        with pytest.warns(UserWarning, match="not independent"):
+            plain = rademacher_antiserum(overlapping, kind="bounded", n_sims=200)
+        blocks = rademacher_antiserum(overlapping, kind="bounded", n_sims=200, block=42)
+        assert blocks.attrs["block"] == 42 and blocks.attrs["n_obs"] == len(overlapping) // 42
+        hits += int((plain["haircut_only"] > 0).any())
+        hits_block += int((blocks["haircut_only"] > 0).any())
+    assert hits >= 8 and hits_block <= 1
+
+
+def test_antiserum_blocks_keep_the_estimate_and_scale_the_error():
+    rng = np.random.default_rng(12)
+    returns = pd.DataFrame(rng.standard_normal((2000, 30)) * 0.01 + 0.0005)
+    one, ten = rademacher_antiserum(returns, n_sims=400), rademacher_antiserum(returns, n_sims=400, block=10)
+    np.testing.assert_allclose(one["estimate"], ten["estimate"], rtol=1e-9)
+    assert ten["estimation_error"].iloc[0] == pytest.approx(one["estimation_error"].iloc[0], rel=0.25)
+    with pytest.raises(ValueError, match="block"):
+        rademacher_antiserum(returns, block=200)

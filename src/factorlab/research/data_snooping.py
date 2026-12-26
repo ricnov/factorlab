@@ -122,6 +122,7 @@ def rademacher_antiserum(
     n_sims: int = 2000,
     random_state: int = 0,
     ann_factor: Optional[float] = None,
+    block: int = 1,
 ) -> pd.DataFrame:
     """
     Rademacher Anti-Serum (Paleologo 2025): lower bounds on the true performance of every trial that
@@ -145,6 +146,11 @@ def rademacher_antiserum(
     bound : bound on |performance| for kind="bounded". Default: the largest absolute value in the data
         (recorded in `.attrs["bound_from_data"]`; a bound known in advance is the rigorous choice).
     ann_factor : if given with kind="sharpe", all columns are multiplied by sqrt(ann_factor).
+    block : average the periods in blocks of this many before anything else (Paleologo 2025, section 8.3.1). The
+        random signs assume periods that do not depend on each other. Information coefficients of overlapping
+        holding periods do, and then the complexity comes out far too small: with 21-day returns measured every
+        day, ``haircut_only`` is positive for some signal without any skill in nearly every sample. Use at least
+        twice the holding period. A warning says when neighbouring periods are correlated and ``block`` is 1.
 
     Returns
     -------
@@ -156,8 +162,12 @@ def rademacher_antiserum(
     -----
     The guarantee assumes independent periods and is deliberately conservative: with daily returns the
     estimation error alone is about 0.39 * sqrt(1000 / T) per period for 200 trials, so few real
-    strategies pass on Sharpe ratios. `haircut_only` (the estimate minus what the search can extract
-    from noise) is the less strict reading; the information-coefficient version is the practical one.
+    strategies pass on Sharpe ratios. `haircut_only` (the estimate minus twice what the best trial can
+    extract from noise) leaves the estimation error out, but it is not a lenient reading: for unrelated trials
+    it asks for more than a plain Bonferroni bound. :func:`simultaneous_bounds` is the version to decide with.
+
+    Two constants are printed in the book for bounded measures: 2 sqrt(log(2 / delta) / T) in its Procedure 8.1
+    and 3 sqrt(2 log(2 / delta) / T) in its Theorem 8.3. The second is the one that is proved, and the one used here.
     """
     if kind not in {"sharpe", "bounded"}:
         raise ValueError("kind must be 'sharpe' or 'bounded'.")
@@ -174,15 +184,33 @@ def rademacher_antiserum(
             f"rademacher_antiserum dropped {len(performance) - t_obs} of {len(performance)} periods with missing values.",
             stacklevel=2,
         )
+    block = int(block)
+    if block < 1 or t_obs // block < 20:
+        raise ValueError(f"block must be >= 1 and leave at least 20 blocks, got {block} for {t_obs} periods.")
     x = mat.to_numpy()
+    if block == 1:
+        c = x - x.mean(axis=0)
+        lag1 = float(np.median((c[1:] * c[:-1]).sum(axis=0) / np.maximum((c ** 2).sum(axis=0), 1e-300)))
+        if lag1 > 0.2:
+            warnings.warn(
+                f"The periods of these trials are not independent (median autocorrelation {lag1:.2f}): the complexity comes out "
+                "too small. Pass block= at least twice the holding period.", stacklevel=2,
+            )
     bound_from_data = False
+    spread = 1.0
     if kind == "sharpe":
         sd = x.std(axis=0, ddof=1)
         if np.any(sd <= 1e-12):
             raise ValueError("Every trial needs a positive return variance.")
         x = x / sd
+    if block > 1:
+        t_obs //= block
+        x = x[: t_obs * block].reshape(t_obs, block, n_trials).mean(axis=1)
+        spread = float(x.std(axis=0, ddof=1).max())                      # the average of a block varies less than a period
+    if kind == "sharpe":
         scale = float(np.sqrt(ann_factor)) if ann_factor is not None else 1.0
         error = 3.0 * np.sqrt(2.0 * np.log(2.0 / delta) / t_obs) + np.sqrt(2.0 * np.log(2.0 * n_trials / delta) / t_obs)
+        error *= spread
     else:
         max_abs = float(np.abs(x).max())
         if bound is None:
@@ -209,6 +237,7 @@ def rademacher_antiserum(
     massart = float(np.sqrt((x ** 2).sum(axis=0).max()) * np.sqrt(2.0 * np.log(n_trials)) / t_obs) if n_trials > 1 else 0.0
     out.attrs.update(
         kind=kind,
+        block=block,
         complexity=complexity * scale,
         massart_bound=massart * scale,
         n_obs=int(t_obs),

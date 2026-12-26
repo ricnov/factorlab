@@ -6256,15 +6256,15 @@ def run_walk_forward_backtest_validation(
     # Pre-attenuate the 3 multi-horizon sleeves by their exact Gârleanu-Pedersen persistence multipliers m(phi_k)
     gp_gamma = float(mandate_bt_kw["risk_aversion"])
     gp_kappa, gp_rho = 6.0, 0.99
-    gp_a = GarleanuPedersenOptimizer.compute_optimal_trade_rate(gp_gamma, gp_kappa, gp_rho)
+    # The decays, the discount and the cost aversion are per bar and this portfolio is rebuilt every 21 bars, so the
+    # policy is solved per step of 21 bars. The sleeves are average daily returns over 21 days already.
+    gp_step: Dict[str, float] = {"bars_per_step": 21.0, "signal_horizon": 21.0}
     bt_df_gp = bt_df.copy()
     if {"alpha_5d", "alpha_21d", "alpha_63d"} <= set(combs_hist.columns):
         gp_blend = pd.Series(0.0, index=bt_df.index, dtype=float)
         gp_has = pd.Series(False, index=bt_df.index, dtype=bool)
         for s_key in ("alpha_5d", "alpha_21d", "alpha_63d"):
-            m_k = GarleanuPedersenOptimizer.compute_persistence_multiplier(
-                HORIZON_DECAYS[s_key], gp_gamma, gp_kappa, gp_rho, gp_a
-            )
+            m_k = GarleanuPedersenOptimizer.step_multiplier(HORIZON_DECAYS[s_key], gp_gamma, gp_kappa, gp_rho, **gp_step)
             s_val = combs_hist[s_key].reindex(bt_df.index)
             gp_has = gp_has | s_val.notna()
             gp_blend = gp_blend + float(HORIZON_PRIORS[s_key] * m_k) * s_val.fillna(0.0)
@@ -6274,6 +6274,7 @@ def run_walk_forward_backtest_validation(
         tcost_aversion=gp_kappa,
         alpha_decay=0.0,
         discount_factor=gp_rho,
+        **gp_step,
         **common_bt_kw,
         **mandate_bt_kw,
     )
@@ -6440,6 +6441,7 @@ def run_walk_forward_backtest_validation(
                     tcost_aversion=gp_kappa,
                     alpha_decay=0.12,
                     discount_factor=gp_rho,
+                    **gp_step,
                     **common_bt_kw,
                     **mandate_bt_kw,
                 )
