@@ -8,11 +8,13 @@ import io
 import json
 import os
 import urllib.error
+import urllib.parse
 
 import numpy as np
 import pandas as pd
 import pytest
 
+from factorlab.data.sources._http import HttpClient
 from factorlab.data.sources import (
     FACTORLAB_THEME_TO_OPENAP,
     FINNHUB_API_KEY_ENV,
@@ -408,6 +410,35 @@ def test_finnhub_archive_does_not_freeze_a_month_that_is_still_open(tmp_path):
     assert panel.xs("AAPL", level="ticker")["finnhub_analyst_consensus"].loc["2027-01-06"] == pytest.approx(december)
     # November was first seen three weeks after it could be used: today's version standing in for history
     assert info["records_backfilled"]["recommendations"] == 1
+
+
+def test_a_large_universe_is_gone_through_in_turn_when_the_requests_are_limited(tmp_path):
+    # With a cap on requests the same first stocks of the alphabet were asked for every day and the rest never.
+    names = ["AAA", "BBB", "CCC"]
+    asked = []
+
+    def answer(url, headers, timeout):
+        asked.append(urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["symbol"][0])
+        if "recommendation" in url:
+            return json.dumps([_rec("2026-10-01", 10, 10, 5)]).encode()
+        return b'{"data": []}' if "insider" in url else b"[]"
+
+    client = FinnhubClient(api_key="k", cache_dir=tmp_path, http=HttpClient(cache_dir=tmp_path, transport=answer))
+    client._today = lambda: pd.Timestamp("2026-12-10")
+    sessions = pd.bdate_range("2026-11-02", "2026-12-10")
+    covered = []
+    for run in range(4):
+        asked.clear()
+        panel, info = finnhub_pit_panel(client, names, sessions, max_requests=3)
+        assert asked == [names[run % 3]] * 3 and info["requests_spent"] == 3
+        assert info["tickers_queried"] == 1 and info["tickers_from_archive"] == 2 and not info["quota_stopped"]
+        assert client.archive_only is False
+        have = panel["finnhub_analyst_consensus"].groupby(level="ticker").count()
+        covered.append(int((have > 0).sum()))
+        for path in tmp_path.rglob("*"):              # the next day: every stored answer is a day older
+            if path.is_file():
+                os.utime(path, (path.stat().st_mtime - 90_000.0,) * 2)
+    assert covered == [1, 2, 3, 3]                    # what was collected before stays in use
 
 
 def test_finnhub_archive_is_replaced_in_one_step_and_an_unreadable_file_is_kept(tmp_path, monkeypatch):

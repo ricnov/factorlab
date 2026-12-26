@@ -270,7 +270,13 @@ python examples/daily_alpha_forecast_and_portfolio.py --market us_50 \
 
 # Offline deterministic smoke test (no network required)
 python examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offline
+
+# Top picks for one private account in euro at FinecoBank: US and euro-area shares and ETFs in one ranking, all fees and taxes
+python examples/daily_alpha_forecast_and_portfolio.py --account fineco --holdings my_account.csv
 ```
+
+The last command is a mode of its own, described in [A private account in euro](private_account.md). The rest of this
+page is about one portfolio in one market.
 
 What `daily_alpha_forecast_and_portfolio.py` adds on top of the signal monitor:
 

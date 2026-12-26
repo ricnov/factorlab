@@ -37,6 +37,7 @@ Source                      What it provides
 ``fetch_delisting_aware_prices``  Yahoo first, then Tiingo and Massive for the
                             stocks Yahoo no longer has
 ``fetch_sp500_universe``    S&P 500 membership through time, from Wikipedia
+``fetch_us_large_universe`` S&P 500 and Nasdaq-100 through time as one universe
 ``load_us_equity_panel``    All of the above joined into a ``(date, ticker)``
                             panel, with a survivorship audit attached
 ``SyntheticYahoo``          A simulated market with the ``yfinance`` interface,
@@ -129,7 +130,15 @@ from factorlab.data.sources.openap import (
     parse_openap_ls_wide,
     parse_openap_signal_doc,
 )
+from factorlab.data.sources.nasdaq100 import (
+    NASDAQ100_MEMBERS,
+    fetch_nasdaq100_universe,
+    fetch_us_large_universe,
+    nasdaq100_universe,
+)
 from factorlab.data.sources.sp500 import fetch_sp500_universe, read_sp500_tables, sp500_universe
+from factorlab.data.sources.former_members import FORMER_MEMBER_SECTORS
+from factorlab.data.sources.weights import SHARE_CLASSES, cap_weight_basis
 from factorlab.data.sources.synthetic import (
     SyntheticMarket,
     SyntheticYahoo,
@@ -235,6 +244,9 @@ __all__ = [
     "DEFAULT_PANEL_FIELDS",
     "build_equity_panel",
     "load_us_equity_panel",
+    "FORMER_MEMBER_SECTORS",
+    "SHARE_CLASSES",
+    "cap_weight_basis",
     "market_cap",
     "FredClient",
     "US_MACRO_SERIES",
@@ -262,6 +274,10 @@ __all__ = [
     "SIC_DIVISIONS",
     "parse_sic_definitions",
     "sic_to_industry",
+    "NASDAQ100_MEMBERS",
+    "fetch_nasdaq100_universe",
+    "fetch_us_large_universe",
+    "nasdaq100_universe",
     "fetch_sp500_universe",
     "read_sp500_tables",
     "sp500_universe",

@@ -350,3 +350,93 @@ def test_cutting_the_feed_at_any_date_never_changes_the_past(seed):
         partial = point_in_time_fundamentals(facts[facts["filed"] <= cut], fields=["revenue"])
         expected = full[full["filed"] <= cut].reset_index(drop=True)
         pd.testing.assert_frame_equal(partial.reset_index(drop=True), expected, check_dtype=False)
+
+
+# ----------------------------------------------------------- a run every day
+
+
+def test_a_daily_run_downloads_and_reads_the_facts_only_after_a_new_filing(tmp_path, monkeypatch):
+    import json
+    import time
+
+    from factorlab.data.sources import edgar as module
+
+    routes = edgar_routes()
+    facts_url = f"https://data.sec.gov/api/xbrl/companyfacts/CIK{ACME_CIK}.json"
+    list_url = f"https://data.sec.gov/submissions/CIK{ACME_CIK}.json"
+    http = make_http(routes, cache_dir=tmp_path)
+    asked = http._transport.calls
+    dates = pd.bdate_range("2022-01-03", "2023-12-29")
+    read = []
+    original = module._flatten_facts
+    monkeypatch.setattr(module, "_flatten_facts", lambda *a, **k: read.append(1) or original(*a, **k))
+
+    def run():
+        asked.clear()
+        read.clear()
+        return EdgarClient(http=http).fundamentals([ACME_CIK], dates, fields=FIELDS)
+
+    now = time.time
+
+    def days_later(days):
+        monkeypatch.setattr(time, "time", lambda: now() + days * 86400.0)
+
+    first = run()
+    assert asked.count(facts_url) == 1 and len(read) == 1
+    pd.testing.assert_frame_equal(run(), first)                         # the same day: nothing asked, nothing read again
+    assert facts_url not in asked and not read
+
+    # the next day: only the small filing list is downloaded, and it names nothing new
+    days_later(2)
+    pd.testing.assert_frame_equal(run(), first)
+    assert facts_url not in asked and list_url in asked and not read
+
+    # a new report: the facts are downloaded and read again
+    submissions = json.loads(routes[list_url])
+    recent = submissions["filings"]["recent"]
+    n = len(recent["filingDate"])
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    for key, values in recent.items():
+        if len(values) == n:
+            recent[key] = [today if key == "filingDate" else values[0], *values]
+    http._transport.routes[list_url] = json.dumps(submissions).encode()
+    days_later(4)
+    facts = json.loads(routes[facts_url])
+    facts["facts"]["us-gaap"]["Assets"]["units"]["USD"].append(
+        {"end": "2023-06-30", "val": 123.0, "accn": "9999", "fy": 2023, "fp": "Q2", "form": "10-Q", "filed": "2023-08-01"}
+    )
+    http._transport.routes[facts_url] = json.dumps(facts).encode()
+    changed = run()
+    assert facts_url in asked and read
+    assert changed["total_assets"].dropna().iloc[-1] == 123.0 != first["total_assets"].dropna().iloc[-1]
+
+    # other settings are another result, and a damaged file is worked out again
+    lagged = EdgarClient(http=http).fundamentals([ACME_CIK], dates, fields=FIELDS, availability_lag=5)
+    assert not lagged.equals(changed)
+    for path in (tmp_path / "edgar_derived").iterdir():
+        path.write_bytes(b"not a pickle")
+    pd.testing.assert_frame_equal(run(), changed)
+
+
+def test_a_stored_result_is_the_one_of_this_code(tmp_path, monkeypatch):
+    from factorlab.data.sources import edgar as module
+
+    client = EdgarClient(http=make_http(edgar_routes(), cache_dir=tmp_path))
+    calls = []
+
+    def count(facts):
+        calls.append(len(facts))
+        return facts.head(1)
+
+    a = client.from_facts(ACME_CIK, count)
+    pd.testing.assert_frame_equal(client.from_facts(ACME_CIK, count), a)
+    assert len(calls) == 1
+    client.from_facts(ACME_CIK, count, key="other")
+    assert len(calls) == 2
+    monkeypatch.setattr(module, "_SOURCE_DIGESTS", {module.__file__: "changed"})      # a new version of the module
+    client.from_facts(ACME_CIK, count)
+    assert len(calls) == 3
+    # without a cache there is nothing to keep it in
+    plain = EdgarClient(http=make_http(edgar_routes()))
+    plain.from_facts(ACME_CIK, count), plain.from_facts(ACME_CIK, count)
+    assert len(calls) == 5

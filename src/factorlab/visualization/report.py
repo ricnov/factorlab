@@ -61,6 +61,7 @@ table { border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabu
 th, td { padding: 6px 10px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 thead th { text-align: right; font-weight: 600; color: var(--muted); border-bottom: 1px solid #c4c4c4; }
 thead th.text, tbody th, td.text { text-align: left; }
+td.long { white-space: normal; min-width: 18em; }
 tbody th { font-weight: 600; }
 td { text-align: right; }
 figure { margin: 16px 0 6px; }
@@ -193,7 +194,9 @@ class HtmlReport:
         for i, label in enumerate(shown.index):
             row = [f"<th>{_text(_format_cell(label, None)[0])}</th>"] if index else []
             for col in columns:
-                cls = ' class="text"' if is_text[col] else ""
+                cls = ""
+                if is_text[col]:
+                    cls = ' class="text long"' if len(cells[col][i][0]) > 40 else ' class="text"'
                 row.append(f"<td{cls}>{_text(cells[col][i][0])}</td>")
             body.append("<tr>" + "".join(row) + "</tr>")
         block = '<div class="table-wrap"><table><thead><tr>' + "".join(head) + "</tr></thead><tbody>" + "".join(body) + "</tbody></table></div>"

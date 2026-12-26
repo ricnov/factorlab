@@ -97,6 +97,8 @@ Three things this cannot repair:
 - **New shares in a merger.** They are counted from the next filing on.
 - **Value ratios after a spin-off.** The market value drops on the day; the book value and the earnings on file still include the company that left, until the next report. Book-to-market of the parent is too high in between.
 
+**Weights need a rule for the stocks without a count.** Free share counts start late and arrive one company at a time (Yahoo's statements reach back about four years; Berkshire Hathaway reports no single count at all). Weights that are the capitalisation where it is known and nothing elsewhere turn the weeks in which the first counts of a history arrive into an index of one stock. `cap_weight_basis(panel)` returns a positive number to weight by on every row: the capitalisation once at least half the universe (and three stocks) have one, the median of the known ones for a stock without, and 1.0 for every stock on the dates before. Use it for index weights and for the `weight_col` of `FactorRiskModel`; keep `mkt_cap` itself for the size and valuation factors, where a median is no measurement.
+
 ## Point-in-time universes
 
 `PointInTimeUniverse` holds membership as half-open intervals `[start, end)` per asset. Members that left stay in the object.
