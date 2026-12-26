@@ -24,7 +24,8 @@ Traps, handled here:
   new ones (Arch Coal, October 2016): a new series starts.
 * A company can go on under another SEC number (Google and Alphabet, BlackRock in 2024). The series goes on too; ``company`` gives the number of the day.
 * Many new security numbers open with a price of 1.00 that nobody paid. It is left out, like single prices far from both neighbours.
-* Lists of splits and dividends name the ticker of the day, or the latest one, or both. The prices decide which split is true and where it goes.
+* Lists of splits and dividends name the ticker of the day, or the latest one, or both. The prices decide which split is true and where it goes, and
+  the amounts whose dividend it was when two companies had the ticker one after the other.
 * Between two companies with one ticker the name decides. 99% of the pairs found on 2013 to 2026 agree in their names.
 
 What the files cannot tell: volume, prices of days without a fail, spin-offs (a spin-off looks like a loss), and what holders were paid
@@ -184,6 +185,12 @@ def companies_of_cusips(fails: pd.DataFrame, issuers: pd.DataFrame, quarters: in
 
 
 # ---------------------------------------------------------------------------------------------------------- prices
+def _dates(values: Any) -> pd.Series:
+    """Days without a time or a zone."""
+    out = pd.Series(pd.to_datetime(values))
+    return (out if out.dt.tz is None else out.dt.tz_localize(None)).dt.normalize()
+
+
 def _apart(one: Any, other: Any) -> Any:
     """Distance of two prices in logs."""
     return np.abs(np.log(np.asarray(one, dtype="float64") / np.asarray(other, dtype="float64")))
@@ -238,7 +245,8 @@ def _one_class(quotes: pd.DataFrame, size: Optional[pd.Series], gap: int) -> Set
     kept = set(lives.index) - set(several.index)
     part = quotes[quotes["cusip"].isin(several.index)]
     price = {c: g.set_index("place")["price"] for c, g in part.groupby("cusip", sort=False)}
-    keys = {c: set(g) for c, g in part.groupby("cusip", sort=False)["key"]}
+    used = {c: g.value_counts(normalize=True) for c, g in part.groupby("cusip", sort=False)["key"]}
+    keys = {c: set(share.index) for c, share in used.items()}
 
     def same_class(old: str, new: str) -> bool:
         common = price[old].index.intersection(price[new].index)
@@ -249,8 +257,9 @@ def _one_class(quotes: pd.DataFrame, size: Optional[pd.Series], gap: int) -> Set
         for c, row in group.iterrows():                                                      # DDPRA next to DD, SQFTP next to SQFT
             days = price[c].index
             beside = set().union(*(keys[o] for o in group.index if o != c and ((days >= group.at[o, "first"]) & (days <= group.at[o, "last"])).mean() > 0.5))
-            bases = [re.fullmatch(r"(\w+?)(?:PR[A-Z]?|P)", k) for k in keys[c]]
-            preferred.append(all((b and b.group(1) in beside) or re.fullmatch(_NOT_COMMON_TICKER, k) for b, k in zip(bases, keys[c])))
+            bases = [re.fullmatch(r"(\w+?)(?:PR[A-Z]?|P)", k) for k in used[c].index]
+            other = [bool((b and b.group(1) in beside) or re.fullmatch(_NOT_COMMON_TICKER, k)) for b, k in zip(bases, used[c].index)]
+            preferred.append(float(used[c][other].sum()) > 0.5)                              # units carry the ticker of the shares for some weeks
         if not all(preferred):
             group = group[~np.array(preferred)]
         kept.update(_main_line(group, gap // 4, same_class))
@@ -261,40 +270,45 @@ def _false_prices(name: np.ndarray, cusip: np.ndarray, place: np.ndarray, price:
     """
     Prices that nobody paid, in series of companies one below the other.
 
-    A single price far from both neighbours that agree with each other, and the first prices of a new number (often 1.00) when the next ones agree
-    with each other on something else. About one in five of the single prices is a true jump that was gone at the next price (compared with Yahoo).
+    A price far from both neighbours that agree with each other is left out: from a factor of 1.8 on, 1.4 when it is repeated to the cent three times
+    or more, 3 below a dollar. So are the first prices of a new number (often 1.00) when the next ones agree with each other on something else.
+    About one in ten of them was a true jump, gone at the next price (compared with Yahoo).
     """
     n = len(price)
     false = np.zeros(n, dtype=bool)
     if n < 3:
         return false
-    inside = np.r_[False, (name[2:] == name[:-2]), False]
-    before, after = np.r_[price[0], price[:-1]], np.r_[price[1:], price[-1]]
-    span = np.r_[0, place[2:] - place[:-2], 0]
-    away = np.minimum(_apart(price, before), _apart(price, after))
-    around = _apart(after, before)
-    false |= inside & (((away > np.log(1.4)) & (around < np.log(1.05)) & (span <= 10)) | ((away > np.log(3.0)) & (around < np.log(1.25))))
-    false |= inside & (price < before) & (price < after) & (away > np.log(3.0)) & (around < 0.5 * away)
+    head = np.flatnonzero(np.r_[True, (name[1:] != name[:-1]) | (np.abs(price[1:] - price[:-1]) > 1e-9)])      # equal prices in a row are one
+    tail = np.r_[head[1:], n] - 1
+    if len(head) >= 3:
+        now, before, after = price[head[1:-1]], price[head[:-2]], price[head[2:]]
+        inside = (name[head[:-2]] == name[head[1:-1]]) & (name[head[2:]] == name[head[1:-1]])
+        times = tail[1:-1] - head[1:-1] + 1
+        away, around = np.minimum(_apart(now, before), _apart(now, after)), _apart(after, before)
+        far = np.where(np.maximum(now, before) < 1.0, np.log(3.0), np.where(times < 3, np.log(1.8), np.log(1.4)))
+        close = np.where(times == 1, (around < np.log(1.05)) & (place[head[2:]] - place[tail[:-2]] <= 10), around < np.log(1.1))
+        wrong = close & (away > far)
+        wrong |= (away > np.log(3.0)) & ((around < np.log(1.25)) | ((now < before) & (now < after) & (around < 0.5 * away)))
+        chosen = -2
+        for r in np.flatnonzero(wrong & inside):                                                 # of two levels that take turns the first one is kept
+            if r != chosen + 1:
+                false[head[r + 1]:tail[r + 1] + 1] = True
+                chosen = r
     left = np.flatnonzero(~false)
-    start = left[np.r_[True, cusip[left[1:]] != cusip[left[:-1]]]]
-    for i in start:
-        rows = left[np.searchsorted(left, i):np.searchsorted(left, i) + 9]
-        rows = rows[(cusip[rows] == cusip[i]) & (name[rows] == name[i])]
-        old = left[np.searchsorted(left, i) - 1] if np.searchsorted(left, i) > 0 else -1
-        known = old >= 0 and name[old] == name[i]                                                # the company had another number before
-        for k in range(1, min(6, len(rows))):
-            lead, then = price[rows[:k]], price[rows[k:k + 3]]
-            steady = len(then) >= 2 and then.max() < 1.15 * then.min()
-            gap = _apart(then[0], lead[0])
-            ones = np.allclose(lead, 1.0)
-            if known and ones:
-                wrong = gap > np.log(1.2) and _apart(1.0, price[old]) > np.log(1.2)
-            elif known:
-                wrong = steady and lead.max() < 1.5 * lead.min() and gap > np.log(1.5 if lead.max() == lead.min() else 3.0)
-            else:
-                wrong = ones and gap > np.log(3.0)
-            if wrong:
-                false[rows[:k]] = True
+    start = np.flatnonzero(np.r_[True, cusip[left[1:]] != cusip[left[:-1]]])
+    for s, e in zip(start, np.r_[start[1:], len(left)]):
+        own = price[left[s:e]]                                                                   # the prices of one number
+        known = s > 0 and name[left[s - 1]] == name[left[s]]                                     # the company had another number before
+        old = price[left[s - 1]]
+        ones = int(np.argmax(own != 1.0)) if own[0] == 1.0 and (own != 1.0).any() else 0         # some stay at 1.00 for weeks
+        if ones and _apart(own[ones], 1.0) > np.log(1.2 if known else 3.0) and (not known or _apart(old, 1.0) > np.log(1.2)):
+            false[left[s:s + ones]] = True
+            continue
+        for k in range(1, min(6, len(own) - 1) if known else 0):
+            lead, then = own[:k], own[k:k + 3]
+            flat = lead.max() == lead.min()
+            if then.max() < 1.15 * then.min() and lead.max() < 1.5 * lead.min() and _apart(then[0], lead[0]) > np.log(1.5 if flat else 3.0) and lead[0] != 1.0:
+                false[left[s:s + k]] = True
                 break
     return false
 
@@ -305,14 +319,16 @@ def _is_at(day: Any, before: Any, after: Any) -> Any:
 
 
 def _place_splits(place: np.ndarray, price: np.ndarray, change: np.ndarray, when: np.ndarray, ratio: np.ndarray, paid: np.ndarray,
-                  paid_day: np.ndarray, early: int = 3, late: int = 10, small: float = 1.1) -> np.ndarray:
+                  paid_day: np.ndarray, early: int = 3, late: int = 10, small: float = 1.1, pause: int = 20) -> np.ndarray:
     """
     The first price after each split of one company (-1: no step confirms it).
 
     The files can show the old price after the ex-date, so a split goes where it leaves the smallest unexplained moves around that day. Splits close
     to each other are placed together, later ones on what earlier ones have left. A stock dividend of up to 10% is no larger than a day's move and is
     taken at its ex-date. A reverse split brings a new security number and is taken there, unless the old number shows the new price already or the
-    new number still shows the old one.
+    new number still shows the old one, or the price speaks clearly for no split (lists have the first half of a 1:8000 with 800:1 only). A split in a
+    pause of more than ``pause`` sessions is taken after it unless the price speaks against it by more than 50 to 1: the list is right more often than
+    that. A split that is listed up to ``late + 15`` sessions early (some lists give the record date) needs a step that explains three quarters of it.
 
     ``change`` marks the first price under a new number, ``paid`` the dividend per share (as announced) between a price and the one before.
     """
@@ -352,15 +368,27 @@ def _place_splits(place: np.ndarray, price: np.ndarray, change: np.ndarray, when
             at_change = [int(i) for i in new if _is_at(when[k], place[i - 1], place[i])]
             open_long = [int(i) for i in new if place[i] <= when[k] + 60 and place[0] < when[k] and not ((when > when[k]) & (when <= place[i] + 1)).any()]
             spots = sorted({*range(lo, min(hi, len(place))), *at_change, *open_long})
-            if ratio[k] < 1.0 and at_change:
-                fit = {i: left(i, tuple(i if a == 0 else -1 for a in alone)) for i in spots}
-                gain = {i: np.sqrt(left(i, (-1,) * len(group))) - np.sqrt(fit[i]) for i in spots}
-                i = min(at_change, key=lambda at: fit[at])
+            i = int(np.searchsorted(place, when[k]))
+            certain = at_change if ratio[k] < 1.0 else []
+            if not certain and 0 < i < len(place) and place[i] - place[i - 1] > pause:
+                certain = [i]
+            if certain:
+                fit = {i: left(i, tuple(i if a == 0 else -1 for a in alone)) for i in {*spots, *certain}}
+                none = {i: left(i, (-1,) * len(group)) for i in fit}
+                gain = {i: np.sqrt(none[i]) - np.sqrt(fit[i]) for i in fit}
+                i = min(certain, key=lambda at: fit[at])
                 near = [s for s in spots if place[i] - early <= place[s] <= place[i] + early + 2 and gain[s] > gain[i] + 0.3]
-                choices.append([max(near, key=lambda at: gain[at]) if near else i])               # the old number shows the new price, or the new one the old
-                sure = True
-            else:
-                choices.append([-1, *spots])
+                i = max(near, key=lambda at: gain[at]) if near else i                                # the old number shows the new price, or the new one the old
+                gap = place[i] - place[i - 1]
+                if i in at_change:                                                                   # after a long gap a true loss
+                    clear = gap > pause or fit[i] <= none[i] + np.log(3.0)
+                else:                                                                                # a day's move of 4%, and one split in fifty is wrong
+                    clear = fit[i] ** 2 - none[i] ** 2 < 2.0 * gap * 0.04 ** 2 * np.log(50.0)
+                if clear:
+                    choices.append([i])
+                    sure = True
+                    continue
+            choices.append([-1, *spots])
         places = sorted({s for c in choices for s in c if s >= 0})
         if not places:
             continue
@@ -379,7 +407,68 @@ def _place_splits(place: np.ndarray, price: np.ndarray, change: np.ndarray, when
             if s >= 0:
                 found[k] = s
                 taken[s] *= ratio[k]
+    for k in order[~tiny[order] & (found[order] < 0)]:
+        for i in range(int(np.searchsorted(place, when[k] + late + 1)), int(np.searchsorted(place, when[k] + late + 16))):
+            move = np.log(taken[i] * price[i] / price[i - 1]) if i > 0 and when[k] > place[0] else 0.0
+            if abs(move + np.log(ratio[k])) < min(0.25 * abs(np.log(ratio[k])), 0.1):
+                found[k] = i
+                taken[i] *= ratio[k]
+                break
     return found
+
+
+def _under_a_later_name(rows: pd.DataFrame, holder: Dict[int, Any], used: pd.DataFrame, own: pd.DataFrame, longest: int = 210) -> Dict[int, Any]:
+    """
+    Dividends of one company that a list keeps under its LATEST ticker while another company used that ticker: the company they belong to.
+
+    Laclede took the ticker SR in 2016 and its dividends since 2013 stand under SR; until 2015 that was Standard Register, a share of 7 dollars. The rows go to
+    the later user of the ticker (``used``: ``key``, ``company``, ``first``, ``born``) when it had prices at the time, when the list shows no other dividends of it in
+    those years (``own``: ``company``, ``key``, ``day``, ``value``), and when the amounts run on into its later ones: walking back, each next one is the
+    latest within a quarter of the amount, or else within a factor of two, no more than ``longest`` sessions earlier. Amounts that belong to a second regular
+    payer stay with it. ``rows`` has ``line``, ``key``, ``day``, ``value``, and ``holder`` the company that used the ticker by line.
+    """
+    moved: Dict[int, Any] = {}
+    shared = used[used["key"].isin(set(rows["key"])) & (used.groupby("key")["company"].transform("size") > 1)].sort_values(["key", "first"], kind="stable")
+    listed = {k: g.sort_values(["day", "line"], kind="stable") for k, g in rows[rows["key"].isin(set(shared["key"]))].groupby("key", sort=False)}
+    paid = {c: g for c, g in own[own["company"].isin(set(shared["company"]))].groupby("company", sort=False)}
+    for key, company, first, born in zip(shared["key"], shared["company"], shared["first"], shared["born"]):
+        table = listed[key]
+        line, day, amount = (table[c].to_numpy() for c in ("line", "day", "value"))
+        user = np.array([holder.get(n) for n in line], dtype=object)
+        block = np.flatnonzero((day >= born) & (day < first) & np.array([u is not None and u != company for u in user], dtype=bool))
+        if not len(block):
+            continue
+        elsewhere = paid.get(company, own.iloc[:0])
+        elsewhere = elsewhere[elsewhere["key"] != key]
+        far, much = elsewhere["day"].to_numpy(), elsewhere["value"].to_numpy()
+        if ((far > day[block[0]]) & (far < day[block[-1]])).any():
+            continue
+
+        def link(when: float, value: float, within: float = 2.05) -> int:
+            """The dividend of the block before this one, -1 for none."""
+            near = block[(day[block] < when) & (day[block] >= when - longest)]
+            ratio = _apart(amount[near], value)
+            for most in (1.25, within):
+                fits = near[ratio < np.log(most)]
+                if len(fits):
+                    return int(fits[-1])
+            return -1
+
+        ahead = [(d, v) for d, v in zip(day, amount) if d > day[block[-1]]] + [(d, v) for d, v in zip(far, much) if d > day[block[-1]]]
+        at = next((i for i in (link(d, v) for d, v in sorted(ahead)[:3]) if i >= 0), -1)
+        if not ahead and first - day[block[-1]] <= 40:                                       # paid nothing since; the block went through two other companies
+            turn = [b for a, b in zip(block, block[1:]) if user[a] != user[b]]
+            at = int(block[-1]) if any(link(day[b], amount[b], 1.25) >= 0 for b in turn) else -1
+        chain = []
+        while at >= 0:
+            chain.append(at)
+            at = link(day[at], amount[at])
+        rest = [i for i in block if chain and i > chain[-1] and i not in chain]                 # a special dividend stands alone
+        chain += [i for i in rest if not any(j != i and abs(day[j] - day[i]) <= 100 and _apart(amount[j], amount[i]) < np.log(1.25) for j in rest)]
+        moved.update({line[i]: company for i in chain})
+        for i in chain:
+            holder[line[i]] = company
+    return moved
 
 
 def _events(table: Optional[pd.DataFrame], value: str, slack: int, calendar: pd.DatetimeIndex, quotes: pd.DataFrame,
@@ -390,12 +479,14 @@ def _events(table: Optional[pd.DataFrame], value: str, slack: int, calendar: pd.
     Some lists keep a company's whole history under its LATEST ticker (Ball's split of 2017, then BLL, under BALL). A row whose ticker none of the
     companies used around that day therefore goes to the one that took the ticker later, if it had prices then and no such row of its own within 45
     sessions. ``others`` (``key``, ``cusip``, ``min``, ``max``) are all securities with their tickers: a dividend is not given this way when another
-    security had the ticker at the time. A split is, because the prices have to confirm it.
+    security had the ticker at the time. A split is, because the prices have to confirm it; for the same reason a split of a ticker that changed hands is
+    offered to the later user as well (``spare``, with the ``line`` of the table). For dividends see :func:`_under_a_later_name`.
     """
-    nothing = pd.DataFrame({"company": pd.Series(dtype=object), "day": pd.Series(dtype="int64"), "value": pd.Series(dtype="float64")})
+    nothing = pd.DataFrame({"company": pd.Series(dtype=object), "day": pd.Series(dtype="int64"), "value": pd.Series(dtype="float64"),
+                            "line": pd.Series(dtype="int64"), "spare": pd.Series(dtype=bool)})
     if table is None or not len(table) or not len(quotes):
         return nothing
-    date = pd.to_datetime(table["date"])
+    date = _dates(table["date"])
     rows = pd.DataFrame({"day": calendar.searchsorted(date.to_numpy(), side="left"), "key": _letters(table["ticker"]).to_numpy(),
                          "plain": ~table["ticker"].astype(str).str.contains(r"[a-z]").to_numpy(),        # small letters mark preferred shares
                          "value": pd.to_numeric(table[value], errors="coerce").to_numpy(dtype="float64")})
@@ -411,9 +502,13 @@ def _events(table: Optional[pd.DataFrame], value: str, slack: int, calendar: pd.
     both = rows.merge(used, on="key")
     both["away"] = np.maximum(np.maximum(both["since"] - both["day"], both["day"] - both["until"]), 0)
     direct = both[both["away"] <= slack].sort_values(["line", "away"], kind="stable").drop_duplicates("line")
-    born = used.groupby("company", sort=False)["first"].min()
-    later = both[~both["line"].isin(direct["line"]) & (both["first"] > both["day"]) & (both["company"].map(born) <= both["day"])]
-    later = later.sort_values(["line", "away"], kind="stable").drop_duplicates("line")
+    used["born"] = used.groupby("company", sort=False)["first"].transform("min")
+    if value != "ratio":
+        renamed = _under_a_later_name(rows, dict(zip(direct["line"], direct["company"])), used, direct)
+        direct = direct.assign(company=[renamed.get(n, c) for n, c in zip(direct["line"], direct["company"])])
+    later = both[(both["first"] > both["day"]) & (both["company"].map(used.groupby("company")["born"].first()) <= both["day"])]
+    later = later.assign(spare=later["line"].isin(direct["line"]))
+    later = later[~later["spare"] | (value == "ratio")].sort_values(["line", "away"], kind="stable").drop_duplicates("line")
     own = {c: (g["day"].to_numpy(), g["value"].to_numpy()) for c, g in direct.groupby("company", sort=False)}
     free = []
     for c, day, amount in zip(later["company"], later["day"], later["value"]):
@@ -428,9 +523,9 @@ def _events(table: Optional[pd.DataFrame], value: str, slack: int, calendar: pd.
         rival = rival[(rival["min"] - 40 <= rival["day"]) & (rival["day"] <= rival["max"] + 40)]
         taken = {line for line, c, cusip in zip(rival["line"], rival["company"], rival["cusip"]) if cusip not in numbers[c]}
         later = later[~later["line"].isin(taken)]
-    out = pd.concat([direct, later], ignore_index=True)
+    out = pd.concat([direct.assign(spare=False), later], ignore_index=True)
     out = out.assign(about=np.log(out["value"]).round(2)).drop_duplicates(["company", "day", "about"], ignore_index=True)
-    return out[["company", "day", "value"]]
+    return out[["company", "day", "value", "line", "spare"]]
 
 
 def _dividend_factor(place: np.ndarray, price: np.ndarray, so_far: np.ndarray, days: np.ndarray, amounts: np.ndarray, splits: List[Tuple[int, float]],
@@ -440,7 +535,8 @@ def _dividend_factor(place: np.ndarray, price: np.ndarray, so_far: np.ndarray, d
 
     A dividend goes to the first price from its ex-date on. Lists have typing errors, and a payout can fall due weeks after its listed day. So one of
     more than 10% of the price is moved, by up to three sessions back or 40 ahead, or left out when the prices around its ex-date speak against it:
-    when they fit better without it by more than four usual moves of the stock over the same number of sessions.
+    when they fit better without it by more than four usual moves of the stock over the same number of sessions. It is moved only to a fall of which it
+    explains three quarters.
     """
     income, n, out = np.zeros(len(place)), 0, 0
     basis = price * np.exp(so_far)                                                               # price of the shares that one first share has become
@@ -460,10 +556,12 @@ def _dividend_factor(place: np.ndarray, price: np.ndarray, so_far: np.ndarray, d
             spots = np.arange(lo, hi)
             better = (_apart(basis[spots], basis[spots - 1]) - _apart(basis[spots] + cash, basis[spots - 1])) / usual[spots]
             if better[at - lo] < -4.0:
-                if better.max() < 2.0:
+                there = int(spots[int(np.argmax(better))])
+                fall = np.log(basis[there - 1] / basis[there])
+                if better.max() < 2.0 or not _apart(basis[there] + cash, basis[there - 1]) < 0.25 * fall:
                     out += 1
                     continue
-                at = int(spots[int(np.argmax(better))])
+                at = there
         income[at] += cash / basis[at]
         n += 1
     return income, n, out
@@ -513,10 +611,12 @@ def company_prices(fails: pd.DataFrame, companies: pd.DataFrame, sessions: Any =
     """
     if max_jump <= 1.0:
         raise ValueError("max_jump must be above 1.")
+    if len(fails) and not (pd.api.types.is_datetime64_dtype(fails["date"]) and fails["date"].iloc[0] == fails["date"].iloc[0].normalize()):
+        fails = fails.assign(date=_dates(fails["date"]).to_numpy())
     if sessions is None and len(fails):
         begin, end = fails["date"].min() - pd.Timedelta(days=7), fails["date"].max() - pd.Timedelta(days=1)
         sessions = pd.bdate_range(begin, end).difference(us_exchange_holidays(begin, end))
-    calendar = pd.DatetimeIndex(pd.to_datetime(pd.Index([] if sessions is None else sessions))).unique().sort_values()
+    calendar = pd.DatetimeIndex(_dates(pd.Index([] if sessions is None else sessions))).unique().sort_values()
     if not len(calendar):
         raise ValueError("sessions is empty.")
     pairs = companies.drop_duplicates("cusip")
@@ -580,10 +680,19 @@ def company_prices(fails: pd.DataFrame, companies: pd.DataFrame, sessions: Any =
         np.add.at(paid, a + at[inside], group["value"].to_numpy()[inside])
         paid_day[a + at[inside]] = group["day"].to_numpy()[inside]
     ratios["row"] = -1
-    for c, group in ratios.groupby("company", sort=False):
-        a, b = bounds[c]
-        rows = _place_splits(place[a:b], price[a:b], change[a:b], group["day"].to_numpy(), group["value"].to_numpy(dtype="float64"), paid[a:b], paid_day[a:b])
-        ratios.loc[group.index, "row"] = np.where(rows >= 0, a + rows, -1)
+
+    def place_all(table: pd.DataFrame) -> None:
+        for c, group in table.groupby("company", sort=False):
+            a, b = bounds[c]
+            rows = _place_splits(place[a:b], price[a:b], change[a:b], group["day"].to_numpy(), group["value"].to_numpy(dtype="float64"), paid[a:b], paid_day[a:b])
+            ratios.loc[group.index, "row"] = np.where(rows >= 0, a + rows, -1)
+
+    place_all(ratios[~ratios["spare"]])
+    open_lines = set(ratios.loc[~ratios["spare"] & (ratios["row"] < 0), "line"])
+    second = ratios["spare"] & ratios["line"].isin(open_lines)                                   # the user of the ticker did not split: did the later one?
+    place_all(ratios[ratios["company"].isin(set(ratios.loc[second, "company"])) & (~ratios["spare"] | second)])
+    found = ratios["spare"] & (ratios["row"] >= 0)
+    ratios = ratios[found | (~ratios["spare"] & ~ratios["line"].isin(set(ratios.loc[found, "line"])))].reset_index(drop=True)
     placed = ratios[ratios["row"] >= 0]
     np.multiply.at(factor, placed["row"].to_numpy(dtype="int64"), placed["value"].to_numpy(dtype="float64"))
 
@@ -631,7 +740,11 @@ def company_prices(fails: pd.DataFrame, companies: pd.DataFrame, sessions: Any =
     for s in in_time:                                                                            # a chain of successors is one series
         owner[s] = owner[owner[s]]
     number = pd.Series(name[head]).groupby(name[head]).cumcount().to_numpy()
-    label = np.array([f"{name[h]}" if n == 0 else f"{name[h]}/{n + 1}" for h, n in zip(head, number)], dtype=object)
+    label = np.array([f"{x}" for x in name[head]], dtype=object)
+    names = set(label)
+    for s in np.flatnonzero(number > 0):
+        label[s] = next(x for x in (f"{label[s]}/{n}" for n in itertools.count(2)) if x not in names)
+        names.add(label[s])
     latest = {owner[s]: s for s in in_time}
     asset = label[[latest[owner[s]] for s in piece]]
     counts.update({"series": len(latest), "new series after a jump": int((fresh & same).sum()), "joined under another SEC number": joined})

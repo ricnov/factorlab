@@ -322,6 +322,103 @@ def test_a_large_dividend_has_to_fit_the_prices():
 
 
 # ------------------------------------------------------------------------------------------------- numbers and false prices
+def _two_users(first_pays, second_pays, own_ticker_pays=()):
+    """Two companies with the ticker SR one after the other; the second was LG before. The list has all of SR's dividends under SR."""
+    days = range(20, 290, 30)
+    rows = [(SESSIONS[d], "SR", v) for v, d in zip(first_pays, days) if v] + [(SESSIONS[d + 5], "SR", v) for v, d in zip(second_pays, days) if v]
+    rows += [(SESSIONS[d + 5], "LG", v) for v, d in zip(own_ticker_pays, days) if v]
+    fails = _fails({(A + "1", "SR", "STANDARD CO"): _walk(51, 0, 150, 7.0), (B + "1", "LG", "LACLEDE CO"): _walk(52, 0, 180), (B + "2", "SR", "SPIRE CO"): _walk(52).iloc[180:]})
+    pairs = _companies(**{"_" + A + "1": "register", "_" + B + "1": "gas", "_" + B + "2": "gas"})
+    panel = company_prices(fails, pairs, SESSIONS, dividends=pd.DataFrame(rows, columns=["date", "ticker", "amount"]))
+    income = (np.log(panel["adj_close"]) - np.log(panel["close"])).groupby(level="asset").agg(lambda x: x.iloc[-1] - x.iloc[0])
+    return income["register"] > 1e-9, round(float(income["gas"]), 3), panel.attrs["prices"]["dividends"]
+
+
+def test_dividends_listed_under_a_ticker_that_was_another_company_s():
+    gas = [0.46, 0.46, 0.46, 0.46, 0.46, 0.49, 0.49, 0.49, 0.49]
+    none = [0.0] * 9
+    first, income, n = _two_users(none, gas)
+    assert not first and n == 9 and income > 0.07                                                # all of them are the later user's
+    first, income, n = _two_users([0.05] * 5, gas)                                               # two payers in one list
+    assert first and n == 14 and income > 0.07
+    special = [0.46, 0.46, 4.0, 0.46, 0.46, 0.49, 0.49, 0.49, 0.49]
+    first, more, n = _two_users(none, special)
+    assert not first and more > income + 0.05
+    first, income, n = _two_users([0.05] * 5, [0.0] * 6 + [0.49] * 3)                            # amounts that do not run on
+    assert first and n == 8
+    first, income, n = _two_users([0.46] * 5, [0.0] * 6 + [0.49] * 3, [0.44] * 6)                # the list has the later user's own under its old ticker
+    assert first and n == 14
+
+
+def test_a_split_of_a_ticker_that_was_another_company_s():
+    true = _walk(53, level=30.0)
+    traded = true.copy()
+    traded.iloc[:100] *= 2.0
+    fails = _fails({(A + "1", "WTW", "WEIGHT CO"): _walk(54, 0, 150), (B + "1", "WSH", "WILLIS CO"): traded.iloc[:180], (B + "2", "WTW", "WILLIS CO"): traded.iloc[180:]})
+    pairs = _companies(**{"_" + A + "1": "a", "_" + B + "1": "b", "_" + B + "2": "b"})
+    panel = company_prices(fails, pairs, SESSIONS, splits=pd.DataFrame({"date": [SESSIONS[100]], "ticker": ["WTW"], "ratio": [2.0]}))
+    np.testing.assert_allclose(panel["close"].xs("b", level="asset"), true)
+    assert (panel["split_factor"].xs("a", level="asset") == 1.0).all()
+    assert panel.attrs["prices"]["splits"] == panel.attrs["prices"]["splits placed"] == 1
+
+
+def test_half_of_a_reverse_and_forward_split():
+    old, new = _walk(55, 0, 150, 0.6), _walk(56, 150, 299, 7.0)
+    panel = _one_company({(A + "1", "FTLF", "X CO"): old, (A + "2", "FTLFD", "X CO"): new}, splits=[(SESSIONS[150], "FTLF", 1.0 / 8000.0)])
+    assert panel.index.get_level_values("asset").nunique() == 2 and _largest_step(panel) < 0.1                          # no loss of 99.8%
+
+
+def test_a_split_that_is_listed_weeks_early():
+    true = _walk(57)
+    traded = true.copy()
+    traded.iloc[114:] /= 1.5
+    panel = _one_company({(A + "1", "X", "X CO"): traded}, splits=[(SESSIONS[100], "X", 1.5)])
+    np.testing.assert_allclose(panel["close"], true / 1.5)
+    traded = true.copy()
+    traded.iloc[114:] /= 1.2                                                                     # a fall that the split does not explain
+    assert (_one_company({(A + "1", "X", "X CO"): traded}, splits=[(SESSIONS[100], "X", 1.5)])["split_factor"] == 1.0).all()
+
+
+@pytest.mark.parametrize("after, taken", [(0.65, True), (1.15, False)])
+def test_a_split_in_a_pause(after, taken):
+    price = pd.concat([_walk(58).iloc[:100], _walk(58).iloc[145:] * after])
+    panel = _one_company({(A + "1", "X", "X CO"): price}, splits=[(SESSIONS[120], "X", 2.0)])
+    assert panel["split_factor"].iloc[-1] == (2.0 if taken else 1.0)
+
+
+def test_a_large_dividend_does_not_hide_a_crash():
+    price = _walk(59, level=1.0)
+    price.iloc[110:] *= 0.4                                                                      # two weeks after a payout that is not this share's
+    panel = _one_company({(A + "1", "X", "X CO"): price}, dividends=[(SESSIONS[100], "X", 0.25)])
+    np.testing.assert_allclose(panel["adj_close"], panel["close"])
+
+
+def test_a_unit_that_becomes_a_warrant():
+    share, unit = _walk(60, level=10.0), _walk(61, 0, 200, 10.5)
+    share.iloc[:200] = share.iloc[:200].where(np.arange(200) % 3 == 0)
+    unit.iloc[40:] = 2.0 + 0.01 * np.arange(160)
+    panel = _one_company({(A + "1", "FEAC", "X CO"): share, (B + "1", "FEAC", "X CO"): unit.iloc[:40], (B + "1", "FEACWS", "X CO"): unit.iloc[40:]})
+    np.testing.assert_allclose(panel["close_unadj"], share.dropna())
+
+
+def test_days_with_a_zone_and_as_text():
+    price = _walk(62)
+    fails, pairs = _fails({(A + "1", "X", "X CO"): price}), _companies(**{"_" + A + "1": "x"})
+    splits = pd.DataFrame({"date": [SESSIONS[100]], "ticker": ["X"], "ratio": [1.05]})
+    plain = company_prices(fails, pairs, SESSIONS, splits=splits)
+    for some, days, table in ((fails.assign(date=fails["date"].dt.tz_localize("UTC")), SESSIONS.tz_localize("America/New_York"), splits),
+                              (fails, SESSIONS, splits.assign(date=splits["date"].dt.tz_localize("UTC"))),
+                              (fails.assign(date=fails["date"].astype(str)), SESSIONS.astype(str), splits.assign(date=splits["date"].astype(str)))):
+        pd.testing.assert_frame_equal(company_prices(some, pairs, days, splits=table), plain)
+
+
+def test_a_label_like_that_of_a_second_series():
+    risen = pd.concat([_walk(63).iloc[:150] / 50.0, _walk(63).iloc[150:]])
+    fails = _fails({(A + "1", "ONE", "ONE CO"): risen.iloc[:150], (A + "2", "ONE", "ONE CO"): risen.iloc[150:], (B + "1", "TWO", "TWO CO"): _walk(64)})
+    panel = company_prices(fails, _companies(**{"_" + A + "1": "a", "_" + A + "2": "a", "_" + B + "1": "a/2"}), SESSIONS)
+    assert panel.groupby(level="asset").size().to_dict() == {"a": 150, "a/2": 299, "a/3": 149}
+
+
 def test_two_numbers_of_one_class_side_by_side():
     price = _walk(41)
     panel = _one_company({(A + "1", "BALY", "X CO"): price.iloc[:137], (B + "1", "BALY", "X CO"): price.iloc[100:]})
@@ -344,15 +441,43 @@ def test_the_preferred_share_is_not_the_company():
 def test_a_single_price_that_nobody_paid():
     price = _walk(45)
     shown = price.copy()
-    shown.iloc[80] *= 1.6
+    shown.iloc[80] *= 1.9
     panel = _one_company({(A + "1", "X", "X CO"): shown})
     np.testing.assert_allclose(panel["close_unadj"], price.drop(SESSIONS[80]))
+    shown.iloc[80] = price.iloc[80] * 1.6                                                        # most of these are true
+    np.testing.assert_allclose(_one_company({(A + "1", "X", "X CO"): shown})["close_unadj"], shown)
     shown.iloc[80:] = price.iloc[80:] * 0.5
     shown.iloc[80] = 0.8                                                                         # below both, though the price halved around it
     assert len(_one_company({(A + "1", "X", "X CO"): shown})) == 298
     lasting = price.copy()
     lasting.iloc[80:] *= 1.6                                                                     # a jump that stays is true
     np.testing.assert_allclose(_one_company({(A + "1", "X", "X CO"): lasting})["close_unadj"], lasting)
+
+
+@pytest.mark.parametrize("level, times, left", [(30.0, 3, False), (30.0, 2, True), (20.0, 2, False), (51.0, 3, True)])
+def test_a_false_price_that_is_repeated(level, times, left):
+    price = _walk(45)
+    shown = price.copy()
+    shown.iloc[80:80 + times] = level
+    panel = _one_company({(A + "1", "X", "X CO"): shown})
+    np.testing.assert_allclose(panel["close_unadj"], shown if left else price.drop(SESSIONS[80:80 + times]))
+
+
+def test_of_two_levels_that_take_turns_one_stays():
+    price = pd.Series(10.0, index=SESSIONS[:299])
+    for at in range(20, 100, 10):
+        price.iloc[at:at + 4] = 25.0
+    assert (_one_company({(A + "1", "X", "X CO"): price})["close_unadj"] == 10.0).all()
+    cents = pd.Series(0.03, index=SESSIONS[:299])                                                # a cent is a large step there
+    cents.iloc[50:60] = 0.02
+    assert len(_one_company({(A + "1", "X", "X CO"): cents})) == 299
+
+
+def test_a_new_share_that_stays_at_one_dollar_for_weeks():
+    price = _walk(48)
+    shown = price.copy()
+    shown.iloc[:15] = 1.0
+    np.testing.assert_allclose(_one_company({(A + "1", "X", "X CO"): shown})["close_unadj"], price.iloc[15:])
 
 
 def test_nothing_to_price():
