@@ -113,7 +113,7 @@ def _gain_table(rule: SwitchRule) -> Tuple[np.ndarray, np.ndarray]:
 def _past_forecasts(m: MarketData, day: pd.Timestamp, style: str) -> pd.Series:
     """The forecasts of one market on a past day; kept, because every later day asks for the same ones again."""
     kept: Dict[Any, pd.Series] = m.__dict__.setdefault("_past_forecasts", {})
-    key = (pd.Timestamp(day), style)
+    key = (pd.Timestamp(day), style, m.alpha, m.sector_view)
     if key not in kept:
         try:
             told = market_forecast(m, key[0], style)
@@ -136,7 +136,7 @@ def forecast_half_life(
     ``default`` counts as much as four of the correlations, so that a short history does not decide on its own; every result lies
     within ``bounds``.
     """
-    lag, step = int(lag), int(step)
+    lag, step, samples = int(lag), int(step), int(samples)
     if lag < 1 or step < 1 or lag % step:
         raise ValueError("lag must be a multiple of step.")
     found: List[float] = []
@@ -144,15 +144,10 @@ def forecast_half_life(
         bars = m.close.index
         now = int(bars.searchsorted(pd.Timestamp(day), side="right")) - 1
         last = now - now % step                                             # the same days whenever one asks: they are computed once
-        mine = []
-        for p in range(last, lag - 1, -step):
-            if len(mine) == int(samples):
-                break
+        for p in range(last, max(last - samples * step, lag - 1), -step):
             pair = pd.concat([_past_forecasts(m, bars[p], style), _past_forecasts(m, bars[p - lag], style)], axis=1, join="inner").dropna()
-            if len(pair) < 10 or not float(pair.std().min()) > 0.0:
-                break                                                       # before the first forecasts
-            mine.append(float(pair.corr().iloc[0, 1]))
-        found += mine
+            if len(pair) >= 10 and float(pair.std().min()) > 1e-12:         # not before the first forecasts
+                found.append(float(pair.corr().iloc[0, 1]))
     prior = 0.5 ** (lag / float(default))
     rho = (sum(found) + 4.0 * prior) / (len(found) + 4.0)
     low, high = (0.5 ** (lag / float(b)) for b in bounds)

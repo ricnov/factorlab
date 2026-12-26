@@ -119,31 +119,38 @@ def test_the_hurdle_is_how_often_an_order_has_to_earn_its_costs():
     assert two.summary["costs"] <= one.summary["costs"] + 1e-9
 
 
-def two_shares(held_alpha, new_alpha, new="U1", hurdle=SWITCH, least=0.5):
+def two_shares(held_alpha, new_alpha, new="U1", hurdle=SWITCH, least=0.5, old="U0", multi=False, tax=0.0, cash=30.0):
     """An account full of one share, another one that can be bought, and nothing else to do with the money."""
-    table, risk = small_world(3, 3, 8, skill=0.0, price_range=(40.0, 60.0))
+    table, risk = small_world(3, 3, 8, skill=0.0, price_range=(4.0, 6.0))
     table["can_buy"] = table.index == new
     table["drag"] = 0.0
-    table.loc["U0", "alpha"], table.loc[new, "alpha"] = held_alpha, new_alpha
-    held = {"U0": round(2000.0 / table.price["U0"])}
+    table.loc[old, "alpha"], table.loc[new, "alpha"] = held_alpha, new_alpha
+    table.loc[new, "purchase_tax"] = tax
+    held = {old: round(2000.0 / table.price[old])}
+    fees = fineco_fees("under30").with_multicurrency() if multi else fineco_fees("under30")
     return optimize_account(
-        table, risk, fineco_fees("under30"), 30.0, held, spot=SPOT, hurdle=hurdle, max_stocks=1, max_stock_weight=1.0, risk_aversion=0.0,
+        table, risk, fees, cash, held, spot=SPOT, hurdle=hurdle, max_stocks=1, max_stock_weight=1.0, risk_aversion=0.0,
         min_stock_share=least, polish=False,
     ), table
 
 
-@pytest.mark.parametrize("new", ["U1", "E1.DE"])
-def test_a_switch_has_to_bring_the_gain_of_the_rule_and_no_more(new):
-    first, step = None, 0.0005
-    for ahead in np.arange(0.0, 0.08, step):
-        plan, table = two_shares(0.01, 0.01 + ahead, new)
-        if new in plan.orders.index:
-            first = ahead
-            break
+@pytest.mark.parametrize(
+    "old, new, multi, tax, dollars",
+    [
+        ("U0", "U1", False, 0.0, True), ("U0", "E1.DE", False, 0.0, True), ("E0.DE", "E1.DE", False, 0.006, True),
+        ("U0", "U1", True, 0.0, False), ("E0.DE", "U1", True, 0.0, True), ("E0.DE", "E1.DE", True, 0.0, True),
+    ],
+)
+def test_a_switch_has_to_bring_the_gain_of_the_rule_and_no_more(old, new, multi, tax, dollars):
+    step = 0.0005
+    first = next(a for a in np.arange(0.0, 0.08, step) if new in two_shares(0.01, 0.01 + a, new, old=old, multi=multi, tax=tax)[0].orders.index)
+    plan, table = two_shares(0.01, 0.01 + first, new, old=old, multi=multi, tax=tax)
+    # what buying and selling it again costs; dollars that a sale brought do not have to be bought, and stay dollars later
+    fees = fineco_fees("under30").with_multicurrency() if multi else fineco_fees("under30")
     shares = round(2000.0 / table.price[new])
-    both = [order_costs(table, fineco_fees("under30"), pd.Series({new: side * shares}), SPOT) for side in (1.0, -1.0)]
-    cost = sum(float(x["total"].sum()) for x in both) / (shares * table.price[new])
-    assert first == pytest.approx(float(SWITCH.gain(cost)), abs=3 * step)
+    buy, sell = (order_costs(table, fees, pd.Series({new: side * shares}), SPOT).iloc[0] for side in (1.0, -1.0))
+    cost = buy["total"] - (0.0 if dollars else buy["fx_cost"]) + sell["total"] - (sell["fx_cost"] if multi else 0.0)
+    assert first == pytest.approx(float(SWITCH.gain(cost / (shares * table.price[new]))), abs=2 * step)
     # what the switch costs today is in the plan as it is, not as the rule weighs it
     assert plan.summary["utility"]["costs_now"] == pytest.approx(-plan.orders["total"].sum() / plan.summary["capital"])
     assert plan.summary["hurdle"] is None
@@ -161,6 +168,34 @@ def test_a_sale_only_has_to_pay_for_itself():
     free, _ = two_shares(-0.08, -0.5, "U1", 1.0, 0.0)
     ruled, _ = two_shares(-0.08, -0.5, "U1", SWITCH, 0.0)
     assert free.orders["side"].tolist() == ["SELL"] and ruled.shares.to_dict() == free.shares.to_dict()
+
+    def first(hurdle):
+        return next(a for a in np.arange(0.0, 0.2, 0.001) if len(two_shares(-a, -0.5, "U1", hurdle, 0.0)[0].orders))
+
+    assert first(1.0) == first(SWITCH) < first(3.0)
+
+
+def test_a_small_order_has_to_promise_more_for_its_size():
+    # Cash for a tenth of a place comes in: its fees weigh ten times as much
+    def ahead(cash):
+        return next(a for a in np.arange(0.0, 0.3, 0.002) if "E1.DE" in two_shares(0.0, a, "E1.DE", 1.0 if cash < 0 else SWITCH, 0.0, "E0.DE", cash=abs(cash))[0].orders.index)
+
+    assert ahead(230.0) > ahead(-230.0)
+
+
+def test_an_infinite_gain_keeps_what_is_held_and_still_invests_free_cash():
+    table, risk = small_world(6, 6, 8, skill=0.02, price_range=(20.0, 60.0))
+    never = SwitchRule(places=6, candidates=12, place=2000.0, spread=0.02)
+    assert np.isinf(never.gain(0.005))
+    options = dict(spot=SPOT, max_stocks=6, max_stock_weight=0.2, risk_aversion=0.1, min_stock_share=0.9)
+    for days in (21.0, 63.0, 126.0):
+        plan = optimize_account(table, risk, fineco_fees("under30"), 12_000.0, {}, hurdle=never, holding_days=days, **options)
+        assert plan.summary["min_share_met"] and plan.summary["pick_share"] >= 0.9
+    held = {t: n for t, n in plan.shares.items() if n > 0}
+    better = table.assign(alpha=table["alpha"].where(table.index.isin(list(held)), 0.03), can_buy=~table["is_fund"])
+    again = optimize_account(better, risk, fineco_fees("under30"), plan.cash, held, hurdle=never, **options)
+    once = optimize_account(better, risk, fineco_fees("under30"), plan.cash, held, hurdle=1.0, **options)
+    assert again.orders.empty and len(once.orders) >= 4
 
 
 def test_does_nothing_when_nothing_helps():

@@ -271,11 +271,12 @@ class _Problem:
         self.rule = hurdle if isinstance(hurdle, SwitchRule) else None
         self.hurdle = 1.0 if self.rule is not None else float(hurdle)
         self.buy_u, self.sell_u = self.buy * self.hurdle, self.sell * self.hurdle
-        # With a rule for switches a purchase also has to bring what the rule asks for beyond the costs
-        self.extra = np.zeros(k)
-        if self.rule is not None:
-            self.extra = self._beyond_costs(self.buy)
-            self.buy_u[3] += self.extra
+        # With a rule for switches a purchase also has to bring what the rule asks for beyond the costs: so much for
+        # the order, and so much of its value
+        net = (self.m - float(cash_shortfall))[self.pick]
+        self.reach = float(net.max() - net.min()) if len(net) else 0.0
+        self.more = self._beyond_costs(self.buy) if self.rule is not None else np.zeros((2, k))
+        self.buy_u[[1, 3]] += self.more
         self.buy_rest = self.spread + tab["purchase_tax"].to_numpy(dtype=float)
         self.can_buy = tab["can_buy"].to_numpy(dtype=bool)
         w0 = n0 * self.p / self.C
@@ -295,11 +296,19 @@ class _Problem:
         self.least = 0.0                          # part of the capital that has to stay in picks
 
     def _beyond_costs(self, buy: np.ndarray) -> np.ndarray:
-        """What a purchase of each pick has to promise beyond its costs, as a share of its value; ``buy`` has the costs of buying."""
-        i, v = np.arange(len(self.p)), np.full(len(self.p), float(self.rule.place))
-        cost = np.maximum((self._fee(buy, i, v) + self._fee(self.exit, i, v)) / v, 0.0)
-        # Without forecasts the rule asks for more than any share can bring: 100% does as well, and can be added up
-        return np.where(self.pick, np.minimum(self.rule.gain(cost), 1.0 + cost) - cost, 0.0)
+        """
+        What the rule asks of a purchase of each pick beyond its costs: per order, and as a share of its value.
+
+        ``buy`` has the costs of buying. For an order of one place the two parts add up to what the rule says. They
+        are split as the costs are, so that a small order, dear for its size, has to promise more for its size too.
+        """
+        i, v = np.arange(len(self.p)), float(self.rule.place)
+        cost = np.maximum(self._fee(buy, i, np.full(len(i), v)) + self._fee(self.exit, i, np.full(len(i), v)), 0.0)
+        # More than the distance between the best and the worst forecast is never there: asking for it is enough to
+        # keep what is held, and still lets free cash be invested
+        more = np.minimum(self.rule.gain(cost / v) * v - cost, self.reach * v)
+        fixed = np.minimum(buy[1] + self.exit[1], cost) / np.where(cost > 0.0, cost, 1.0)
+        return np.where(self.pick, np.vstack([more * fixed, more * (1.0 - fixed) / v]), 0.0)
 
     def pick_share(self, n: np.ndarray) -> float:
         return float((n * self.p)[self.pick].sum() / self.C)
@@ -318,7 +327,7 @@ class _Problem:
         tax = np.where(d < 0.0, -d * self.gain_tax[i], 0.0)
         now = buy + sell + tax
         later = np.where(self.pick[i], self._fee(self.exit, i, n * self.p[i]), 0.0)
-        return self.hurdle * (buy + sell) + self.extra[i] * np.where(d > 0.0, v, 0.0) + self.deferral * tax + later, now
+        return self.hurdle * (buy + sell) + np.where(d > 0.0, self.more[0, i] + self.more[1, i] * v, 0.0) + self.deferral * tax + later, now
 
     def cash(self, n: np.ndarray) -> float:
         i = np.arange(len(n))
@@ -371,7 +380,8 @@ class _Problem:
                 bought = float(v[mine].sum())
                 if bought > 0.0:
                     table[3, mine] += rates[0] * min(max(done.get(c, 0.0), 0.0) / bought, 1.0)
-            value += float(((self.extra - self._beyond_costs(table)) * v).sum()) / self.C
+            less = self.more - self._beyond_costs(table)
+            value += float((np.where(v > 0.0, less[0], 0.0) + less[1] * v).sum()) / self.C
         return value
 
     def feasible(self, n: np.ndarray, tol: float = 1e-6) -> bool:

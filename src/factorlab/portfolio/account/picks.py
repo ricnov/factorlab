@@ -29,7 +29,8 @@ __all__ = ["STYLES", "decide", "index_rules", "pick_table", "top_list", "reasons
 
 STYLES = ("picks", "core")
 
-#: Times an order has to earn its costs when ``hurdle="auto"`` and no pick competes for a place: in an account of index funds.
+#: Times an order has to earn its costs when ``hurdle="auto"`` has nothing to work with: in an account of index funds, with
+#: places for half of the candidates, and when the forecasts do not tell them apart.
 CORE_HURDLE = 3.0
 
 #: Name of the group that limits the weight of one market: ``market:us``.
@@ -87,10 +88,12 @@ def decide(
     if auto:
         open_to = ranking[ranking["can_buy"].to_numpy(dtype=bool)]
         told = open_to["forecast"] - open_to["dividend_tax"]
-        rule = SwitchRule(places, max(len(told), 1), size, float(told.std(ddof=0)) if len(told) > 1 else 0.0, half_life, holding_days, look_every, trust)
+        spread = float(told.std(ddof=0)) if len(told) > 1 else 0.0
+    if auto and spread > 1e-9 and 2 * places < len(told):
+        rule = SwitchRule(places, len(told), size, spread, half_life, holding_days, look_every, trust)
         common["hurdle"] = rule
         middle = open_to.groupby(["market", "kind"])["cost"].median()
-        gains = dict(zip(middle.index, rule.gain(middle.to_numpy(dtype=float)))) if len(middle) else {}
+        gains = dict(zip(middle.index, rule.gain(middle.to_numpy(dtype=float))))
         switch = {
             "half_life": float(half_life), "spread": rule.spread, "candidates": rule.candidates, "look_every": float(look_every), "trust": float(trust),
             "groups": [{"market": m, "kind": kind, "cost": float(middle[m, kind]), "gain": float(g)} for (m, kind), g in gains.items()],

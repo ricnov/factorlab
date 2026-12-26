@@ -219,20 +219,17 @@ def _switch_words(s: Mapping[str, Any]) -> str:
     """What the better pick has to do before it replaces another one; ends the sentence."""
     rule = s.get("switch")
     if not rule:
-        return f"earns the cost of the switch {s['hurdle']:g} times."
-    asked = [g for g in rule["groups"] if math.isfinite(float(g["gain"]))]
-    if not asked:
-        return "is clearly ahead. Today the forecasts lie so close together that no exchange would pay."
-    each = [f"{_pct(g['gain'])} for a {MARKET_NAMES.get(g['market'], g['market']).replace(' ', '-')} {g['kind']}" for g in asked]
+        return "is far enough ahead." if s.get("hurdle") is None else f"earns the cost of the switch {s['hurdle']:g} times."
+    each = [f"{_pct(g['gain'])} for a {MARKET_NAMES.get(g['market'], g['market']).replace(' ', '-')} {g['kind']}" for g in rule["groups"]]
     return (
-        f"is forecast to bring enough more over the {s['holding_days']:.0f} trading days: today {', '.join(each)}, on top of its dividend tax. That is worked out "
+        f"is forecast to bring enough more over the {s['holding_days']:.0f} trading days: today {', '.join(each)}, on top of its dividend tax and of any tax on the gain of the one that is sold. That is worked out "
         f"from its costs, from how far the forecasts lie apart and from how long they last (half of one is gone after {rule['half_life']:.0f} trading days), "
         f"and plans with {rule['trust']:.0%} of what they promise."
     )
 
 
 def _kept_words(s: Mapping[str, Any]) -> str:
-    if not s.get("switch"):
+    if not s.get("switch") and s.get("hurdle") is not None:
         return f"Exchanging them would not earn the cost of the switch {s.get('hurdle', 1.0):g} times."
     return "No pick on the list is far enough ahead of them to pay for an exchange."
 

@@ -20,6 +20,7 @@ from factorlab.portfolio.account import (
     simulate_account,
 )
 from factorlab.portfolio.account.picks import CORE_HURDLE, index_rules
+from factorlab.portfolio.account.report import _kept_words, _switch_words
 from factorlab.portfolio.optimization.top_picks import replacement_band
 
 FEES = fineco_fees("under30")
@@ -62,6 +63,11 @@ def test_forecasts_that_keep_half_have_to_promise_twice_what_the_same_rule_wants
     np.testing.assert_allclose(half.gain([0.003, 0.01]) * 0.5, replace(RULE, spread=RULE.spread * 0.5).gain([0.003, 0.01]))
     assert (half.gain([0.003, 0.01]) > RULE.gain([0.003, 0.01])).all()
     assert half.gain(0.2) == pytest.approx(0.4)          # at least the cost has to come true
+
+
+def test_a_cost_beyond_the_table_and_the_least_gain():
+    assert RULE.gain(0.5) == pytest.approx(0.5) and replace(RULE, trust=0.5).gain(0.5) == pytest.approx(1.0)
+    assert 0.0 < RULE.gain(1e-6) < RULE.gain(1e-4)
 
 
 def test_without_forecasts_or_with_places_for_all_nothing_is_replaced():
@@ -107,6 +113,39 @@ def test_the_half_life_knows_nothing_of_the_future_and_has_a_default(world):
         forecast_half_life(world, day, lag=50, step=21)
 
 
+def test_one_day_without_forecasts_does_not_erase_the_others(world):
+    day = world.calendar()[-1]
+    found = forecast_half_life(world, day)
+    position = len(world.calendar()) - 1
+    grid = world.calendar()[position - position % 21]
+    broken = [replace(m, alpha=lambda d, a=m.alpha: a(d) * (pd.Timestamp(d) != grid)) for m in world.markets]
+    assert 0.6 * found < forecast_half_life(replace(world, markets=broken), day) < 1.6 * found
+    assert forecast_half_life(world, day) != 63.0 and forecast_half_life(replace(world, markets=broken), day) != 63.0
+
+
+def test_shares_outside_the_index_do_not_count(world):
+    day = world.calendar()[-1]
+    rng = np.random.default_rng(5)
+    markets = []
+    for m in world.markets:
+        out = m.close.columns[:20]
+        noise = pd.DataFrame(rng.standard_normal((len(m.close), 20)) * 0.05, m.close.index, out)
+        member = m.member.copy()
+        member[out] = False
+        markets.append((replace(m, member=member), replace(m, member=member, alpha=lambda d, a=m.alpha, x=noise: a(d).add(x.loc[:d].iloc[-1], fill_value=0.0))))
+    plain, noisy = (forecast_half_life(replace(world, markets=[pair[k] for pair in markets]), day) for k in (0, 1))
+    assert noisy == pytest.approx(plain)
+
+
+def test_new_forecasts_of_a_market_are_not_mixed_with_old_ones(world):
+    day, m = world.calendar()[-1], replace(world.markets[0])
+    before = forecast_half_life(replace(world, markets=[m]), day)
+    rng = np.random.default_rng(2)
+    noise = pd.DataFrame(rng.standard_normal(m.close.shape), m.close.index, m.close.columns)
+    m.alpha = lambda d: noise.loc[:d].iloc[-1]
+    assert forecast_half_life(replace(world, markets=[m]), day) < 0.8 * before
+
+
 # -- the account
 def test_the_account_uses_the_rule_and_says_what_it_asks_for(world):
     day = world.calendar()[-1]
@@ -137,14 +176,26 @@ def test_what_is_held_gives_way_only_to_a_gain_of_the_rule(world):
     shares = ideas[(ideas["kind"] == "share") & ideas["can_buy"]]
     new = [t for t in shares.index if t not in held and shares.at[t, "market"] == "eurozone"][0]
     worst = min((t for t in held if not inputs.assets.at[t, "is_fund"]), key=lambda t: ideas.at[t, "forecast"] - ideas.at[t, "dividend_tax"])
-    gain = next(g["gain"] for g in first.summary["switch"]["groups"] if g["market"] == "eurozone" and g["kind"] == "share")
+    said = first.summary["switch"]
+    gain = float(SwitchRule(10, said["candidates"], 2500.0, said["spread"], said["half_life"], 126.0, 5.0, said["trust"]).gain(ideas.at[new, "cost"]))
     done = {}
-    for part in (0.6, 1.6):
+    for part in (0.75, 1.25):
         table = inputs.assets.copy()
         table.loc[new, "alpha"] = ideas.at[worst, "forecast"] - ideas.at[worst, "dividend_tax"] + ideas.at[new, "dividend_tax"] + part * gain
         changed = replace(inputs, assets=table)
-        done[part] = new in decide(table, changed, FEES, first.cash, held, 126.0, **{**RULES, "max_sector_weight": None, "max_market_weight": None}).orders.index
-    assert done == {0.6: False, 1.6: True}
+        done[part] = new in decide(table, changed, FEES, 260.0, held, 126.0, **{**RULES, "max_sector_weight": None, "max_market_weight": None}).orders.index
+    assert done == {0.75: False, 1.25: True}
+
+
+def test_where_the_rule_has_nothing_to_work_with_an_order_earns_its_costs_three_times(world):
+    day = world.calendar()[-1]
+    inputs = account_inputs(world, day, style="picks")
+    alike = replace(inputs, assets=inputs.assets.assign(alpha=0.0, drag=0.0))
+    many = {**RULES, "max_stocks": 60, "max_stock_weight": 1.1 / 60}
+    for given, rules, cash in ((inputs, many, 60_000.0), (alike, RULES, 25_000.0), (inputs, {**RULES, "style": "core"}, 25_000.0)):
+        rules = {k: v for k, v in rules.items() if rules["style"] == "picks" or not k.startswith("max_")}
+        auto, three = (decide(given.assets, given, FEES, cash, {}, 126.0, **{**rules, "hurdle": h}) for h in ("auto", 3.0))
+        assert auto.shares.equals(three.shares) and auto.summary["hurdle"] == 3.0 and not auto.summary.get("switch")
 
 
 def test_the_index_account_keeps_a_number(world):
@@ -156,6 +207,7 @@ def test_the_simulation_measures_the_half_life_of_each_day_and_takes_its_own_ste
     seen = []
     result = simulate_account(world, FEES, 25_000.0, world.calendar()[-60], step=20, on_plan=lambda d, p: seen.append(p.summary["switch"]), **RULES)
     assert len(seen) == 3 and all(s["look_every"] == 20.0 for s in seen)
+    assert [s["half_life"] for s in seen] == [forecast_half_life(world, d) for d in result.plans.index]
     assert result.settings["hurdle"] == "auto" and "half_life" not in result.settings
     fixed = simulate_account(world, FEES, 25_000.0, world.calendar()[-60], step=20, half_life=30.0, on_plan=lambda d, p: seen.append(p.summary["switch"]), **RULES)
     assert [s["half_life"] for s in seen[3:]] == [30.0] * 3 and len(fixed.plans) == 3
@@ -174,10 +226,11 @@ def test_the_page_says_what_an_exchange_has_to_bring(world):
     assert "plans with 60% of what they promise" in html and " None times" not in html
     assert rule["half_life"] == pytest.approx(forecast_half_life(world, day.date))
     assert "earns the cost of the switch 3 times" in page(hurdle=3.0)[1]
-    # forecasts that are all alike
-    flat = replace(world, markets=[replace(m, alpha=lambda d, c=m.close.columns: pd.Series(0.0, c)) for m in world.markets])
-    day = plan_day(flat, FEES, Holdings(pd.Series(dtype=float), pd.Series(dtype=float)), capital=25_000.0, alternative_shares=(), **RULES)
-    assert day.plan.summary["pick_share"] > 0.8
+    for s, words, kept in (
+        (day.plan.summary, "is forecast to bring enough more", "No pick on the list is far enough ahead"), ({"hurdle": 3.0, "switch": {}}, "3 times", "3 times"),
+        ({"hurdle": None}, "far enough ahead", "far enough ahead"),
+    ):
+        assert words in _switch_words(s) and kept in _kept_words(s)
 
 
 def test_the_paper_account_follows_the_rule(world):
