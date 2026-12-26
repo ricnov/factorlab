@@ -10107,7 +10107,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help=(
             "Carry a hypothetical portfolio from run to run in <report-dir>/paper_portfolio.json: the previous run's "
             "orders are filled at the next close, the account is marked to market against the index fund, and "
-            "today's orders start from its positions (--capital only funds a new ledger; not with --holdings)."
+            "today's orders start from its positions (--capital only funds a new ledger; not with --holdings). "
+            "With --account fineco: a second, hypothetical account in <report-dir>/paper_account.json that places the orders of "
+            "every run, beside the real one of --holdings or on its own."
         ),
     )
     g_cal = p.add_argument_group("forecast calibration")

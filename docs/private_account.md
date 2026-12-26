@@ -1,12 +1,13 @@
-# A private account in euro: US and euro-area shares and ETFs at Fineco
+# A private account in euro: top picks among US and euro-area shares and ETFs, at Fineco
 
 `examples/daily_alpha_forecast_and_portfolio.py` normally plans one portfolio in one market. With
-`--account fineco` it plans **one private account**: long only, in euro, over the S&P 500, the Nasdaq-100, the 50
-large euro-area companies and 22 index funds a European investor can buy, in whole shares, with every fee, currency
-spread and tax of an account at FinecoBank (Italy).
+`--account fineco` it makes **one ranking and one account**: long only, in euro, over the S&P 500, the Nasdaq-100, the
+50 large euro-area companies and the UCITS ETFs on US sectors, the Nasdaq-100, euro-area countries and banks. Every
+share and ETF is compared by the return it is expected to have after every fee, currency spread and tax of an account
+at FinecoBank (Italy).
 
-It answers one question each time it runs: *which orders, if any, are worth their costs today?* For a small account
-the answer is often "none" or "the index fund", and the page says so.
+The page opens with the **ten candidates with the highest expected return over the next six months** and then lists
+the orders, in whole shares, that bring the account there. Broad index funds are the yardstick, not a pick.
 
 ## Quick start
 
@@ -23,6 +24,9 @@ python examples/daily_alpha_forecast_and_portfolio.py --account fineco --holding
 # 4. No money in yet: a hypothetical account that follows the orders day by day
 python examples/daily_alpha_forecast_and_portfolio.py --account fineco --capital 20000 --paper --report-dir paper_account
 ```
+
+**The account of this page is the money for picks.** Put into `--capital` or the holdings file only that part. An index
+fund you want to keep stays out of the file: an account of picks would sell it.
 
 On Windows write `examples\daily_alpha_forecast_and_portfolio.py`; the options are the same. Open
 `factorlab_account/latest.html` afterwards.
@@ -67,7 +71,7 @@ on shares but not against gains on funds. This is a cost model, not tax advice.
 
 ```text
 ticker;shares;avg_cost
-VUAA.MI;40;100,50
+QDVE.DE;60;33,50
 ENEL.MI;250;7,12
 AAPL;10;182,40
 CASH;1.500,00
@@ -75,12 +79,13 @@ CASH.USD;400
 ```
 
 - Start from [`examples/my_account_template.csv`](../examples/my_account_template.csv).
+- In a file with commas between the columns write decimal points: `7.12`, not `7,12`. If your spreadsheet writes decimal
+  commas, use semicolons between the columns, as above.
 - Tickers as on Yahoo Finance: `ENEL.MI` (Milan), `SAP.DE` (Xetra), `MC.PA` (Paris), `ASML.AS` (Amsterdam), `AAPL`.
 - `avg_cost` is the average purchase price **in euro**. It may be left out; a sale is then planned as if it had no
   gain to tax.
-- `CASH` is the money not invested. A file with semicolons, as Excel saves it in Italy, uses decimal commas; with
-  commas between the columns, use decimal points. A number that can be read two ways, such as `1.500` where no
-  decimal comma shows what the point means, is an error.
+- `CASH` is the money not invested. A number that can be read two ways, such as `1.500` where no decimal comma shows
+  what the point means, is an error.
 - Lines that start with `#` are notes. A share bought twice may have two lines.
 - A number or a column that cannot be read stops the run with the line that is wrong. Nothing is guessed.
 - A share outside the researched universe is listed, valued when Yahoo knows it, and left alone.
@@ -94,39 +99,65 @@ Update the file after every order that was really filled. The script never sees 
 
 | Part | What it tells you |
 |---|---|
-| Checks | Anything that speaks against trading today. **`DO NOT TRADE`** and exit code 3 mean the data are not good enough: prices days old, an incomplete download, no exchange rate, a share split the file does not know |
-| Orders | Sales first, because they pay for the purchases. The limit is 1% beyond the last close, on the exchange's price step |
+| `DO NOT TRADE` | Shown first, with exit code 3, when the data are not good enough: prices days old, an incomplete download, no exchange rate, a share split the file does not know, or a run that did not finish |
+| Top picks | The list, best first. *Above index fund* is what counts: how much the pick should beat the fund of its own market after buying, selling and tax. *Total return* adds what the whole market should earn and looks much better than it is. The text below says how many picks earn their costs, what the whole account should do against index funds, and the range that is normal |
+| Where each expected return comes from | Market, sector, the share's own signals, costs; and in words which groups of factors speak for and against it, and how many of the eight models agree |
+| Ranked higher, but not on the list | Who was kept out by a limit, and by which |
+| What such lists earned in the past | A list like today's for every month since late 2022, each held for six months. Read the sentence on US shares: only for them are the members of each past day known |
+| Orders | Sales first, because they pay for the purchases. The limit is 1% beyond the last close, on the exchange's price step. The day of that close is shown |
+| Checks | What to look at before you place them, and what the data of the day lack |
 | What the account holds afterwards | Every position with its forecast, what it needs to pay for itself, and the difference |
-| Investment ideas after all costs | Every researched share for one order: forecast, cost of buying and selling, dividend tax, and how much it has to beat its market by. `--ideas NVDA,ENEL.MI` puts your own ideas at the top; `--ticket 3000` sets the size of the order |
-| What the fees decide | The same day with index funds only, and with at least a quarter in single shares |
+| Sectors, from the top down | Which sectors are slightly favoured, and how much of the account is in each, also through ETFs |
+| The whole ranking | Every researched share and ETF. `--ideas NVDA,ENEL.MI` puts your own ideas at the top; `--ticket 3000` sets the size of the order they are costed at |
+| The same money in index funds | The account beside index funds only, and beside the same account with the Multicurrency service |
 | How much the forecasts can be trusted | The measured skill of the forecasts out of sample, with its t statistic |
 | The same rules in the past | From `--simulate`: the account against the same money in the core funds, after all fees and taxes |
 
-The same content is in `orders_<date>.md`, `latest_orders.csv`, `latest_ideas.csv`, `latest_positions.csv` and
-`latest.json`.
+The same content is in `latest_picks.csv`, `orders_<date>.md`, `latest_orders.csv`, `latest_ideas.csv`,
+`latest_positions.csv` and `latest.json`. The page of every day stays in the folder as `account_<date>.html`.
 
-## How the orders are chosen
+## How the picks are chosen
 
-1. **Forecasts.** Stages 1 to 4 of the script run for each market: factors, risk model, walk-forward combination,
-   and forecasts sized by the skill they have shown out of sample. A signal without a record gives a forecast of
-   zero. The forecasts are shifted so that the index of each market has an expected excess return of zero: holding
-   the index fund is worth nothing extra and costs nothing extra.
-2. **The yardstick** is a mix of index funds, 70% US and 30% euro area (`--us-share`).
-3. **The choice.** In whole shares, the account maximises, over a holding period of 126 trading days
-   (`--holding-days`): forecast, less dividend tax against holding the fund, less a charge for the distance from the
-   index mix (`--risk-aversion`), less today's order costs, less the cost of selling each share later. Funds are
-   looked through to their shares, and the dollar is a risk like any other. The search is checked against full
-   enumeration in small cases.
-4. **An order has to earn its costs twice** (`--hurdle 2`), for the reason in the next section.
+**From the bottom up.** Stages 1 to 4 of the script run for each market: up to 132 factors, a risk model, eight
+walk-forward models that combine the factors, and forecasts sized by the skill they have shown out of sample (rank
+correlation × the share's own volatility × its score). Both markets are measured with **one yardstick**: the euro-area
+list is the one of today, which already knows who did well, so a skill of its own would be too high and would fill the
+account with euro-area shares.
 
-A forecast of +1% over half a year for a share with 0.8% of costs is not a purchase. Most days end without an order.
+**From the top down.** The forecast of a share is split into its sector against the market and the share against its
+sector. Sectors that led over the past 6 to 12 months get a small extra return, at most 0.5% over half a year, and
+only for the part that the forecasts of their shares do not contain already. This is small because the effect is: on
+sector returns since 2000 the rank correlation is 0.03 to 0.04 with a t statistic of about 1. Countries, and the US
+against the euro area, showed nothing that could be used and get no view.
+
+**After costs.** The ranking goes by the sector part plus the own part, less buying now, selling later, and the tax on
+dividends. No candidate gets credit for a high beta. US shares carry about 0.9% for a round trip of €2,500 with the
+cheap price lists, two thirds of it for changing euros into dollars and back; euro-area shares and ETFs about 0.3%. That,
+and not a view on the markets, is why euro-area shares and ETFs do well in the ranking.
+
+**The list** has ten names (`--top`), at most three of one sector, seven of one market and three ETFs. Shares that swing
+more than twice as much as the middle share of their market stay out: a forecast grows with volatility, so without
+this limit the list would fill with the wildest shares whatever the signals say.
+
+**The account** holds the list in places of about the same size, at least 90% invested, in whole shares. It maximises
+forecast, less dividend tax, less a light charge for the distance from the index mix (`--risk-aversion`), less
+today's costs and the cost of selling later. ETFs are looked through to their shares and the dollar is a risk like any
+other. The search is checked against full enumeration in small cases. What is held stays until a better pick **earns
+the cost of the switch twice** (`--hurdle 2`). That gives about five orders a year, not a new list every month: a
+place on yesterday's list is no reason to buy, and falling off it is no reason to sell.
+
+### `--style core`
+
+The other style is an account of index funds in which a single share or a sector ETF has to earn its place. With a small
+account and forecasts like today's it holds mostly the two index funds. Choose it for money that must not fall behind
+the market.
 
 ## How often to look, and why an order has to earn its costs twice
 
 The forecasts move every day. An account that trades at the first gain that covers the fees will trade again before
 that gain has arrived. We measured it in simulated markets where the true skill of the forecasts is known (100
 shares, €20,000, the price list with €2.95 and $3.95, three markets of one year each). The table shows what is left
-after fees, a year, in percentage points:
+after fees, a year, in percentage points (an account of the `core` style):
 
 | Costs an order has to earn | Good forecasts: monthly | weekly | daily | The same, half as good as believed: monthly | weekly | daily |
 |---|---:|---:|---:|---:|---:|---:|
@@ -149,13 +180,31 @@ that is believed to be twice as good as it is, and holds mostly funds; at four t
 
 ## What to expect
 
-- With the fees of a small account and forecasts whose skill is not proven, the honest plan is **mostly index
-  funds**, with a single share now and then. That is the result of the arithmetic, not a fault. On 24 December 2026
-  the best of 100 researched shares was worth +0.4% over half a year after costs, and all but two were below zero.
-- `--stock-share 0.25` puts at least a quarter into single shares whatever the fees say. The page shows what that
-  is expected to cost. `--fund-menu core` keeps only the two market funds.
-- It takes years to tell skill from luck in one account. `--paper` keeps the record that would show it. It moves to
-  a day only when every market open on that day has closed, so a run at 19:00 brings it to the day before.
+**The list is the best guess of the models, and today that guess is weak.** On the prices of 24 December 2026, with the
+price list of €2.95 and $3.95, five or six of about 580 candidates were expected to beat the index fund of their
+market after costs, the best by 0.6% over half a year. The account of ten picks was expected to end where the index
+funds end, with anything from 11% below to 12% above as a normal result.
+
+| A new list every month, each held six months, December 2022 to December 2026 | Before costs | After costs | t statistic |
+|---|---:|---:|---:|
+| Both markets, ten names | +5.2% | +4.7% | +1.8 |
+| Both markets, fifty names | +2.2% | | |
+| US shares alone, ten names | +2.5% | +1.6% | +0.1 |
+| The same scores shuffled among the shares | -0.2% | | |
+
+The returns are against the indices of the markets, over six months. The first row looks good and is not proof: four
+years hold only eight half-years, two shares (Siemens Energy and Rheinmetall) made much of it, and the euro-area list
+contains only companies that are still in the index today. The US row has no such help, and there the lists have not
+beaten the index by more than chance.
+
+- **Put into picks only what you can leave behind the market for years.** For today's numbers the usual rule for mixing
+  picks with an index fund (Treynor and Black) puts nearly nothing into picks; the page shows the figure of the day.
+- **Ten names are a preference, not an optimum.** In tests with a planted signal, 10 and 20 names did equally well after
+  costs, 5 and 30 a little worse. Below €10,000 take `--top 8`: the fee of an order weighs more.
+- **The dollar exchange is the largest cost you can avoid.** With the Multicurrency service and `--multicurrency` a US
+  share needs about a third of the cost. The page shows what the same day would look like.
+- It takes years to tell skill from luck in one account. `--paper` keeps the record that would show it. It moves to a
+  day only when every market open on that day has closed, so a run at 19:00 brings it to the day before.
 
 ## What the model does not know
 
@@ -165,6 +214,8 @@ that is believed to be twice as good as it is, and holds mostly funds; at four t
   the difference to the fund's real returns is counted as extra risk.
 - **Who left the index.** US constituents are known day by day (removed companies included, when their prices can
   still be downloaded); the euro-area list is the one of today, which flatters its past.
+- **Which company is behind a new receipt.** Foreign companies quoted in New York through receipts for more or less than
+  one share (PDD, JD, NetEase, Baidu) are in a table, `SHARES_PER_RECEIPT`; a new one has to be added by hand.
 - **Your other accounts**, your tax credits from past losses, and stamp duty (0.2% a year whatever you hold).
 - **Execution.** Orders are assumed to fill near the close with half the usual spread. The 1% limits protect you from
   a jump overnight, not from a slow drift.
@@ -179,13 +230,17 @@ that is believed to be twice as good as it is, and holds mostly funds; at four t
 | `--holdings FILE` | | What the account holds. Without it `--capital` starts a new account |
 | `--account-markets` | `us,eurozone` | One or both markets |
 | `--us-universe` | `us_large` | S&P 500 and Nasdaq-100. `us_50`: fifty large companies, much faster |
+| `--style` | `picks` | `core`: index funds, and shares only where they pay for themselves |
+| `--top` | 10 | Number of picks, each about the same part of the account |
+| `--max-sector-weight` | 0.30 | Largest part of the picks in one sector, also through ETFs |
+| `--max-etf-share` | 0.30 | Largest part of the picks in ETFs |
 | `--us-share` | 0.70 | US part of the yardstick |
 | `--holding-days` | 126 | Trading days over which an order has to pay |
 | `--hurdle` | 2 | How many times an order has to earn its costs |
-| `--risk-aversion` | 3 | Charge for the distance from the index mix |
-| `--max-stock-weight` | 0.10 | Largest weight of a share when it is bought |
-| `--max-stocks` | none | Largest number of single shares |
-| `--stock-share` | 0 | Least part in single shares |
+| `--risk-aversion` | 1 (core: 3) | Charge for the distance from the index mix |
+| `--max-stock-weight` | 1.1 / `--top` (core: 0.10) | Largest weight of a pick when it is bought |
+| `--max-stocks` | `--top` (core: none) | Largest number of picks |
+| `--stock-share` | 0.9 (core: 0) | Least part of the account in picks |
 | `--cash-buffer` | 0.01 | Part kept in cash |
 | `--fund-menu` | `all` | `core`: only the market funds |
 | `--free-etfs` | | ETFs whose purchase is free this month |
@@ -198,8 +253,8 @@ that is believed to be twice as good as it is, and holds mostly funds; at four t
 
 ## In Python
 
-`factorlab.portfolio.account` has the parts on their own: `fineco_fees`, `optimize_account`, `simulate_account`,
-`plan_day`, `read_holdings`, `PaperAccount`. Another broker is one more `BrokerFees`; the group `phone` holds for
+`factorlab.portfolio.account` has the parts on their own: `fineco_fees`, `pick_table`, `top_list`, `decide`,
+`picks_record`, `sector_view`, `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`. Another broker is one more `BrokerFees`; the group `phone` holds for
 every exchange that is not named:
 
 ```python

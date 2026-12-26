@@ -8,6 +8,7 @@ import pytest
 from account_worlds import market_world
 
 from factorlab.portfolio.account import AccountBook, Holdings, PaperAccount, account_inputs, check_data, complete_through, fineco_fees, plan_day, run_state
+from factorlab.portfolio.account.report import to_json
 from factorlab.portfolio.account.simulation import AccountPrices
 
 FEES = fineco_fees("band4")
@@ -245,3 +246,14 @@ def test_the_paper_account_as_a_table(world):
     assert len(table) and set(table.index) >= set(paper.account.shares)
     held = next(iter(paper.account.shares))
     assert float(table.at[held, "Average cost"].replace(",", "")) == pytest.approx(paper.account.costs.average_cost(held), abs=0.006)
+
+
+def test_a_paper_account_goes_on_under_the_same_settings_only(tmp_path):
+    settings = {"max_stock_weight": 1.1 / 10, "max_stocks": 10, "max_sector_weight": 0.3, "markets": ["us", "eurozone"], "note": None}
+    path = tmp_path / "paper.json"
+    path.write_text(to_json(PaperAccount(20_000.0, settings).to_dict()), encoding="utf-8")
+    assert PaperAccount.load(path, 20_000.0, settings).capital == 20_000.0
+    with pytest.raises(ValueError, match="max_stocks"):
+        PaperAccount.load(path, None, {**settings, "max_stocks": 8})
+    with pytest.raises(ValueError, match="capital"):
+        PaperAccount.load(path, 10_000.0, settings)

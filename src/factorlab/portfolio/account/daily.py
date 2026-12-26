@@ -16,7 +16,7 @@ from factorlab.portfolio.account.holdings import Holdings, split_suspects
 from factorlab.portfolio.account.inputs import AccountData, AccountInputs, account_inputs
 from factorlab.portfolio.account.optimizer import AccountPlan
 from factorlab.portfolio.account.picks import decide, index_rules, pick_table
-from factorlab.portfolio.account.report import MARKET_NAMES, order_sheet
+from factorlab.portfolio.account.report import MARKET_NAMES, order_sheet, to_json
 from factorlab.portfolio.account.sessions import complete_through, last_completed_session, sessions_between
 from factorlab.portfolio.account.simulation import AccountBook, AccountPrices
 
@@ -397,7 +397,8 @@ class PaperAccount:
         raw = json.loads(source.read_text(encoding="utf-8"))
         if raw.get("version") != cls.VERSION:
             raise ValueError(f"{source} was written by another version of the paper account.")
-        changed = sorted(k for k in {*raw["settings"], *settings} if raw["settings"].get(k) != json.loads(json.dumps(settings.get(k))))
+        now = json.loads(to_json(dict(settings)))           # as the file has them: 1.1 / 10 is written as 0.11
+        changed = sorted(k for k in {*raw["settings"], *now} if raw["settings"].get(k) != now.get(k))
         if capital is not None and abs(float(raw["capital"]) - float(capital)) > 0.005:
             changed.append("capital")
         if changed:
