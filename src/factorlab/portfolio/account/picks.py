@@ -15,7 +15,7 @@ on long histories neither countries nor regions could be told apart in advance.
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -23,10 +23,14 @@ import pandas as pd
 from factorlab.portfolio.account.broker import BrokerFees
 from factorlab.portfolio.account.inputs import SAME_ISSUER, AccountData, AccountInputs, dividend_costs, market_forecast
 from factorlab.portfolio.account.optimizer import AccountPlan, optimize_account
+from factorlab.portfolio.account.switching import DEFAULT_HALF_LIFE, DEFAULT_TRUST, SwitchRule
 
 __all__ = ["STYLES", "decide", "index_rules", "pick_table", "top_list", "reasons", "picks_record"]
 
 STYLES = ("picks", "core")
+
+#: Times an order has to earn its costs when ``hurdle="auto"`` and no pick competes for a place: in an account of index funds.
+CORE_HURDLE = 3.0
 
 #: Name of the group that limits the weight of one market: ``market:us``.
 MARKET_GROUP = "market:"
@@ -45,6 +49,10 @@ def decide(
     max_sector_weight: Optional[float] = None,
     max_market_weight: Optional[float] = None,
     max_fund_share: Optional[float] = None,
+    hurdle: Union[str, float] = 1.0,
+    half_life: float = DEFAULT_HALF_LIFE,
+    look_every: float = 5.0,
+    trust: float = DEFAULT_TRUST,
     **rules: Any,
 ) -> AccountPlan:
     """
@@ -52,12 +60,18 @@ def decide(
 
     ``core`` is an account of index funds in which a share has to earn its place. ``picks`` is an account of
     ``max_stocks`` places. Only candidates at the top of today's ranking can be bought (:func:`top_list`, after costs
-    and within the limits for sectors, markets and funds), and what is held gives way when a better one earns
-    ``hurdle`` times the cost of the switch. ``summary["listed"]`` is the list, and ``summary["left_out"]`` says why
+    and within the limits for sectors, markets and funds), and what is held gives way when a better one brings enough
+    more. With ``hurdle="auto"`` a :class:`~factorlab.portfolio.account.switching.SwitchRule` says how much, from the costs
+    of the better one, the forecasts of the day, their ``half_life``, the trading days between two looks (``look_every``) and the
+    part of the forecasts that is expected to come true (``trust``); with a number the switch has to earn its costs that many times. ``summary["switch"]`` has the numbers.
+    ``summary["listed"]`` is the list, and ``summary["left_out"]`` says why
     others with a better place in the ranking are not on it. The limits also hold for the weights, through funds.
     ``rules`` are the optimizer's.
     """
-    common = dict(spot=inputs.spot, holding_days=holding_days, **rules)
+    auto = isinstance(hurdle, str)
+    if auto and hurdle != "auto":
+        raise ValueError(f"hurdle must be a number or 'auto', got {hurdle!r}.")
+    common = dict(spot=inputs.spot, holding_days=holding_days, hurdle=CORE_HURDLE if auto else float(hurdle), **rules)
     if style == "core":
         plan = optimize_account(table, inputs.risk, fees, cash, known, **common)
         plan.summary.update(style=style, listed=[])
@@ -69,6 +83,18 @@ def decide(
     wealth = float(cash) + sum(float(table.at[t, "price"]) * float(n) for t, n in known.items())
     size = max(wealth / places, 1.0)
     ranking = pick_table(inputs, fees, size)
+    switch: Dict[str, Any] = {}
+    if auto:
+        open_to = ranking[ranking["can_buy"].to_numpy(dtype=bool)]
+        told = open_to["forecast"] - open_to["dividend_tax"]
+        rule = SwitchRule(places, max(len(told), 1), size, float(told.std(ddof=0)) if len(told) > 1 else 0.0, half_life, holding_days, look_every, trust)
+        common["hurdle"] = rule
+        middle = open_to.groupby(["market", "kind"])["cost"].median()
+        gains = dict(zip(middle.index, rule.gain(middle.to_numpy(dtype=float)))) if len(middle) else {}
+        switch = {
+            "half_life": float(half_life), "spread": rule.spread, "candidates": rule.candidates, "look_every": float(look_every), "trust": float(trust),
+            "groups": [{"market": m, "kind": kind, "cost": float(middle[m, kind]), "gain": float(g)} for (m, kind), g in gains.items()],
+        }
     fits = ranking[(ranking["price"] <= most * wealth * (1.0 - float(rules.get("cash_buffer", 0.0)))).to_numpy()]
 
     exposures, limits = [], {}
@@ -118,7 +144,7 @@ def decide(
             left_out[str(t)] = _not_for_sale(str(t), bool(table.at[t, "is_fund"]), inputs)
         else:
             left_out[str(t)] = _why_full(full[-1], count) if full else "whole shares of the others fill the account better"
-    plan.summary.update(style=style, place_size=size, listed=listed, left_out=left_out)
+    plan.summary.update(style=style, place_size=size, listed=listed, left_out=left_out, switch=switch)
     return plan
 
 
@@ -154,6 +180,8 @@ def _not_for_sale(ticker: str, fund: bool, inputs: AccountInputs) -> str:
 def index_rules(rules: Mapping[str, Any]) -> Dict[str, Any]:
     """The rules of the account that only holds index funds, for comparison with one that follows ``rules``."""
     out = {k: v for k, v in rules.items() if k in ("cash_buffer", "cash_reserve", "hurdle", "gains_rate", "deferral_years", "equity_premium")}
+    if isinstance(out.get("hurdle"), str):
+        out["hurdle"] = CORE_HURDLE
     if rules.get("style", "core") == "core" and "risk_aversion" in rules:
         out["risk_aversion"] = max(float(rules["risk_aversion"]), 1.0)     # with less, the cheapest fund alone would be "the index"
     return {**out, "style": "core"}

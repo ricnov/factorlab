@@ -149,9 +149,12 @@ def test_the_rules_of_both_styles(account):
     rules = account.module.account_rules
     picks = rules()
     assert picks["max_stocks"] == 10 and picks["max_stock_weight"] == pytest.approx(0.11) and picks["min_stock_share"] == 0.9
-    assert picks["risk_aversion"] == 0.1 and picks["hurdle"] == 3.0  # picks are for their forecasts, not for the index
+    assert picks["risk_aversion"] == 0.1 and picks["hurdle"] == "auto"  # picks are for their forecasts, not for the index
     assert rules(top=8)["max_stock_weight"] == pytest.approx(1.1 / 8) and rules(top=1)["max_stock_weight"] == 1.0
     assert rules(top=10, max_stocks=6)["max_stocks"] == 6 and rules(risk_aversion=0.0)["risk_aversion"] == 0.0
+    assert rules(hurdle=2.0)["hurdle"] == 2.0 and rules("core", hurdle="auto")["hurdle"] == rules("core")["hurdle"] == 3.0
+    with pytest.raises(ValueError, match="hurdle"):
+        rules(hurdle="often")
     core = rules("core")
     assert core["min_stock_share"] == 0.0 and core["max_stocks"] is None and "max_sector_weight" not in core
     with pytest.raises(ValueError, match="style"):
@@ -285,6 +288,12 @@ def test_the_command_line_reaches_the_account(account, monkeypatch, tmp_path):
     account.module.main(["--account", "fineco", "--style", "core", "--top", "8", "--max-sector-weight", "0.4", "--max-etf-share", "0.1"])
     assert (seen["style"], seen["top"], seen["max_sector_weight"], seen["max_etf_share"]) == ("core", 8, 0.4, 0.1)
     assert seen["fineco_plan"] == "band2" and seen["multicurrency"] is False
+    for text, value in (("auto", "auto"), ("2.5", 2.5)):
+        account.module.main(["--account", "fineco", "--hurdle", text])
+        assert seen["hurdle"] == value
+    for text in ("0.5", "often", "nan"):
+        with pytest.raises(SystemExit):
+            account.module.main(["--account", "fineco", "--hurdle", text])
 
 
 def test_the_menu_of_funds_is_what_an_investor_in_the_eu_can_buy(first):

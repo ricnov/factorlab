@@ -42,13 +42,14 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
 from factorlab.portfolio.account.broker import BrokerFees
 from factorlab.portfolio.account.risk import AccountRisk
+from factorlab.portfolio.account.switching import SwitchRule
 
 __all__ = ["AccountPlan", "conversions", "optimize_account", "order_costs"]
 
@@ -213,7 +214,7 @@ class _Problem:
         deferral: float,
         pockets: Optional[Mapping[str, float]] = None,
         exchange_price: float = 1.0,
-        hurdle: float = 1.0,
+        hurdle: Union[float, SwitchRule] = 1.0,
         groups: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     ) -> None:
         self.names = [str(t) for t in tab.index]
@@ -267,8 +268,14 @@ class _Problem:
                 self.exit[3, i] = float(row["half_spread"])
             self.buy[3, i] += float(row["purchase_tax"])
         # What today's orders weigh in the utility; ``buy`` and ``sell`` stay what leaves the account
-        self.hurdle = float(hurdle)
+        self.rule = hurdle if isinstance(hurdle, SwitchRule) else None
+        self.hurdle = 1.0 if self.rule is not None else float(hurdle)
         self.buy_u, self.sell_u = self.buy * self.hurdle, self.sell * self.hurdle
+        # With a rule for switches a purchase also has to bring what the rule asks for beyond the costs
+        self.extra = np.zeros(k)
+        if self.rule is not None:
+            self.extra = self._beyond_costs(self.buy)
+            self.buy_u[3] += self.extra
         self.buy_rest = self.spread + tab["purchase_tax"].to_numpy(dtype=float)
         self.can_buy = tab["can_buy"].to_numpy(dtype=bool)
         w0 = n0 * self.p / self.C
@@ -287,6 +294,13 @@ class _Problem:
         self.deferral = float(deferral)
         self.least = 0.0                          # part of the capital that has to stay in picks
 
+    def _beyond_costs(self, buy: np.ndarray) -> np.ndarray:
+        """What a purchase of each pick has to promise beyond its costs, as a share of its value; ``buy`` has the costs of buying."""
+        i, v = np.arange(len(self.p)), np.full(len(self.p), float(self.rule.place))
+        cost = np.maximum((self._fee(buy, i, v) + self._fee(self.exit, i, v)) / v, 0.0)
+        # Without forecasts the rule asks for more than any share can bring: 100% does as well, and can be added up
+        return np.where(self.pick, np.minimum(self.rule.gain(cost), 1.0 + cost) - cost, 0.0)
+
     def pick_share(self, n: np.ndarray) -> float:
         return float((n * self.p)[self.pick].sum() / self.C)
 
@@ -304,7 +318,7 @@ class _Problem:
         tax = np.where(d < 0.0, -d * self.gain_tax[i], 0.0)
         now = buy + sell + tax
         later = np.where(self.pick[i], self._fee(self.exit, i, n * self.p[i]), 0.0)
-        return self.hurdle * (buy + sell) + self.deferral * tax + later, now
+        return self.hurdle * (buy + sell) + self.extra[i] * np.where(d > 0.0, v, 0.0) + self.deferral * tax + later, now
 
     def cash(self, n: np.ndarray) -> float:
         i = np.arange(len(n))
@@ -345,8 +359,20 @@ class _Problem:
     def true_utility(self, n: np.ndarray) -> float:
         if not self.multi:
             return self.utility(n)
-        _, paid, charged = self.exchange(n)
-        return self.utility(n) + self.hurdle * (charged - paid) / self.C
+        done, paid, charged = self.exchange(n)
+        value = self.utility(n) + self.hurdle * (charged - paid) / self.C
+        if self.rule is not None:
+            # A purchase that is paid with the dollars of a sale costs less, so less is asked of it: at the true cost as well
+            v = np.maximum(n - self.n0, 0.0) * self.p
+            table = self.buy.copy()
+            table[3] = self.buy_rest
+            for c, rates in self.fx_rates.items():
+                mine = self.ccy == c
+                bought = float(v[mine].sum())
+                if bought > 0.0:
+                    table[3, mine] += rates[0] * min(max(done.get(c, 0.0), 0.0) / bought, 1.0)
+            value += float(((self.extra - self._beyond_costs(table)) * v).sum()) / self.C
+        return value
 
     def feasible(self, n: np.ndarray, tol: float = 1e-6) -> bool:
         # An account that is short of the reserve today may stay so, but not buy: purchases need room for a worse price
@@ -531,7 +557,7 @@ def optimize_account(
     deferral_years: float = 5.0,
     polish: bool = True,
     pockets: Optional[Mapping[str, float]] = None,
-    hurdle: float = 1.0,
+    hurdle: Union[float, SwitchRule] = 1.0,
     exposures: Optional[pd.DataFrame] = None,
     limits: Optional[Mapping[str, float]] = None,
 ) -> AccountPlan:
@@ -580,11 +606,13 @@ def optimize_account(
     pockets : mapping, optional
         The part of ``cash`` that is held in foreign currency (currency -> value in the account's currency). Only with
         ``fees.multicurrency``.
-    hurdle : float
+    hurdle : float or SwitchRule
         Number of times today's order costs count in the decision. At 1 an order is placed when it pays for itself
         over the holding period. An account that is looked at every day can also wait: the forecasts change, and an
         order placed at the first small gain is often followed by the next one before it has earned its fees. A
-        value above 1 asks for the gain that makes acting now better than waiting.
+        value above 1 asks for the gain that makes acting now better than waiting. A
+        :class:`~factorlab.portfolio.account.switching.SwitchRule` works that gain out for each pick from its costs and from
+        how far apart and how lasting the forecasts are: a purchase then has to bring it, and a sale only what it costs.
     exposures, limits
         Table asset x group with the part of an asset that belongs to a group (1 for a share in its sector, the
         sector weights for a fund), and the largest weight of each group in the capital. A group that is above its
@@ -623,7 +651,8 @@ def optimize_account(
         raise ValueError(f"cash must be finite and >= 0, got {cash!r}.")
     for name, value, low in (
         ("holding_days", holding_days, 1.0), ("risk_aversion", risk_aversion, 0.0), ("cash_reserve", cash_reserve, 0.0),
-        ("max_stock_weight", max_stock_weight, 0.0), ("equity_premium", equity_premium, 0.0), ("hurdle", hurdle, 1.0),
+        ("max_stock_weight", max_stock_weight, 0.0), ("equity_premium", equity_premium, 0.0),
+        ("hurdle", 1.0 if isinstance(hurdle, SwitchRule) else hurdle, 1.0),
     ):
         if not math.isfinite(float(value)) or float(value) < low:
             raise ValueError(f"{name} must be finite and >= {low}, got {value!r}.")
@@ -654,7 +683,7 @@ def optimize_account(
         risk=risk, cash=float(cash), n0=n0, fees=fees, spot=spot, capital=capital, reserve=float(cash_reserve),
         years=years, risk_aversion=float(risk_aversion), cash_shortfall=float(equity_premium) * years,
         max_stock_weight=float(max_stock_weight), max_stocks=max_stocks, gains_rate=float(gains_rate),
-        deferral=1.0 - (1.0 + growth) ** (-float(deferral_years)), pockets=pockets, hurdle=float(hurdle), groups=groups,
+        deferral=1.0 - (1.0 + growth) ** (-float(deferral_years)), pockets=pockets, hurdle=hurdle, groups=groups,
     )
     prices_of_exchange = (1.0, 0.5, 0.0, -1.0) if fees.multicurrency else (1.0,)
 
@@ -830,7 +859,7 @@ def _plan(
     }
     summary = {
         "account_value": total, "capital": prob.C, "cash_before": prob.cash0, "cash_after": cash_after,
-        "holding_days": years * ANN_DAYS, "hurdle": prob.hurdle, "n_orders": int(len(orders)),
+        "holding_days": years * ANN_DAYS, "hurdle": None if prob.rule is not None else prob.hurdle, "n_orders": int(len(orders)),
         "n_stocks": int(((n > 0) & ~prob.is_fund).sum()), "n_funds": int(((n > 0) & prob.is_fund).sum()),
         "n_picks": int(((n > 0) & prob.pick).sum()), "pick_share": float((n * p)[prob.pick].sum() / prob.C),
         "stock_share": float((n * p)[~prob.is_fund].sum() / prob.C), "fund_share": float((n * p)[prob.is_fund].sum() / prob.C),
