@@ -1,6 +1,6 @@
 # A short list of top picks: how many, how much of each, and when to replace one
 
-A small account that wants the stocks with the highest expected returns, and not a copy of the index, ends up with a list of 5 to 30 names. With forecasts as weak as real ones, what happens to that list depends less on the forecasts than on three decisions: how far a pick may fall before it is replaced, how many names there are, and what the forecasts are weighed against. This guide answers them with a formula, with an upper limit that shows how good any rule can be, and with real returns into which a known skill was planted.
+A small account that wants the stocks with the highest expected returns, and not a copy of the index, ends up with a list of 5 to 30 names. With forecasts as weak as real ones, what happens to that list depends less on the forecasts than on three decisions: how far a pick may fall before it is replaced, how many names there are, and what the forecasts are weighed against. This guide answers them with a formula, with an upper limit that shows how good any rule can be, and with real returns into which a known skill was planted. Its companion, [a short list of stocks to buy](top_picks.md), tests a fixed selling limit on the scores of real models and asks whether what such a list earns is more than a bet on risk.
 
 | Question | Answer | Where |
 | :--- | :--- | :--- |

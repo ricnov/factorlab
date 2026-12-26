@@ -164,7 +164,7 @@ def test_build_equity_panel_joins_everything_point_in_time(fake_yf):
     assert panel.index.names == ["date", "ticker"]
     assert {"open", "high", "low", "close", "close_unadj", "dollar_volume", "revenue", "book_equity", "mkt_cap",
             "in_universe", "sic", "industry", "rf"} <= set(panel.columns)
-    assert not any(c.endswith("_period_end") for c in panel.columns)
+    assert not any(c.endswith(("_period_end", "_filed")) for c in panel.columns)
 
     acme = panel.xs("ACME", level=1)
     assert acme.loc[:"2020-02-20", "revenue"].isna().all()                     # nothing before the 10-K was public

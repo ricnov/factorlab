@@ -283,6 +283,8 @@ trees = walk_forward_combination(factors, panel["ret"], horizon=21, refit_every=
 positions = principal_portfolios(industry_momentum, industry_returns, horizon=21, window=756)   # dates x industries
 ```
 
+`walk_forward_combination(..., target=labels)` trains on a label of your own instead of the return rank. `hedged_labels` makes one with market and beta taken out, and `evaluate_factor_zoo(..., risk_model=model)` tests every factor through a hedged portfolio at constant forecast risk instead of the quintile spread; with `holding_bars=1, trade_rate=0.05` either portfolio trades a share of the gap every day instead of holding cohorts. [Teach the model what the portfolio earns](hedged_learning.md) shows what each of the two is worth.
+
 At a refit on day `t` the model sees only days `d` with `d + horizon + embargo <= t`. The tests change the future and compare the past for every method, and check the ridge against least squares on exactly the days it is allowed to use.
 
 ## 4. The S&P 500, 2016 to 2026
@@ -371,7 +373,7 @@ The Covid crash (49 days) and the tariff shock of April and May 2025 (42 days) a
 
 ### The run of 23 December 2026: 132 factors and 8 combinations
 
-The catalogue grew from 59 to 132 factors and the combinations from 6 to 8 after the run above. This is the same test on the same prices and the same window with every candidate of this release (a registry of its own). It was repeated twice on 25 December: after `trend_factor` was redefined (a regression on every bar, section 1), and after eight statement factors of change over a year were corrected for lines that drop out of the data (section 1). It was repeated once more on 26 December, after the market values had been corrected for the spin-offs that Yahoo lists as share splits (`docs/free_data_layer.md`). The figures below are those of the last run. The same factors are significant alone and the twelve best are the same in all four runs. The first repeat moved `trend_factor` and the combinations that read it. The second moved none of the eight corrected factors by more than 0.03 in net Sharpe ratio (`stakeholder_payout_yield` from 0.26 to 0.28, `beneish_m_score` from 0.26 to 0.23) and boosted trees from 0.22 to 0.19. The third moved no factor by more than 0.01 except two that are built on share issuance and had read a spin-off as a buyback for a year: `net_stock_issuance` goes from 0.12 to 0.07 and `stakeholder_payout_yield` from 0.28 to 0.25. `clientele_confirmed_value` goes from +0.01% to -0.03% a year, so 43 candidates and no longer 44 are positive without being significant. Of the combinations, `principal_industry_momentum` moves from -0.55 to -0.44 and boosted trees from 0.19 to 0.23.
+The catalogue grew from 59 to 132 factors and the combinations from 6 to 8 after the run above. This is the same test on the same prices and the same window with every candidate of this release (a registry of its own). It was repeated twice on 25 December: after `trend_factor` was redefined (a regression on every bar, section 1), and after eight statement factors of change over a year were corrected for lines that drop out of the data (section 1). It was repeated once more on 26 December, after the market values had been corrected for the spin-offs that Yahoo lists as share splits (`docs/free_data_layer.md`). The fifth run, the same day, also corrects the share counts that were filed after a split and had been multiplied by it a second time (eight companies, `docs/free_data_layer.md`). The figures below are those of the fifth run. The same factors are significant alone and the twelve best are the same in all five runs. The first repeat moved `trend_factor` and the combinations that read it. The second moved none of the eight corrected factors by more than 0.03 in net Sharpe ratio (`stakeholder_payout_yield` from 0.26 to 0.28, `beneish_m_score` from 0.26 to 0.23) and boosted trees from 0.22 to 0.19. The third moved no factor by more than 0.01 except two that are built on share issuance and had read a spin-off as a buyback for a year: `net_stock_issuance` goes from 0.12 to 0.07 and `stakeholder_payout_yield` from 0.28 to 0.25. `clientele_confirmed_value` goes from +0.01% to -0.03% a year, so 43 candidates and no longer 44 are positive without being significant. Of the combinations, `principal_industry_momentum` moves from -0.55 to -0.44 and boosted trees from 0.19 to 0.23. The fourth repeat changes no verdict. It moves no factor by more than 0.01 except `industry_momentum_1m` (by 0.03) and `stakeholder_payout_yield` (from 0.25 to 0.23), and boosted trees go from 0.23 to 0.18.
 
 | Setting | Value |
 | :--- | :--- |
@@ -388,7 +390,7 @@ The catalogue grew from 59 to 132 factors and the combinations from 6 to 8 after
 | positive, not significant | 43 | 31 published, 11 new, 1 style |
 | fails (net return at or below zero) | 95 | 55 published, 33 new, 7 style |
 
-The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. The twelve with the highest net Sharpe ratio:
+The median candidate has a Sharpe ratio of -0.01 before costs and -0.10 after. The twelve with the highest net Sharpe ratio:
 
 | Candidate | Origin | Gross | Net | Net Sharpe | t | Alpha t | Turnover a year | Break-even (bp) | Romano-Wolf p | Positive periods |
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -402,14 +404,14 @@ The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. T
 | `accruals` | published | 3.2 | 2.5 | 0.33 | 1.2 | 1.0 | 10.2x | 31 | 1.00 | 5/7 |
 | `cash_conversion_momentum` | new | 2.6 | 1.9 | 0.33 | 1.1 | 1.3 | 11.4x | 23 | 1.00 | 4/7 |
 | `abdi_ranaldo_spread` | published | 6.0 | 5.3 | 0.31 | 1.1 | -0.5 | 13.8x | 44 | 1.00 | 5/7 |
+| `coskewness` | published | 3.2 | 2.6 | 0.28 | 1.0 | 1.5 | 11.8x | 28 | 1.00 | 4/7 |
 | `net_payout_yield` | published | 4.4 | 3.8 | 0.28 | 1.0 | 2.6 | 9.7x | 46 | 1.00 | 5/7 |
-| `coskewness` | published | 3.2 | 2.6 | 0.28 | 1.0 | 1.5 | 11.8x | 27 | 1.00 | 4/7 |
 
 By the date a candidate entered the library:
 
 | Group | Candidates | Median Sharpe before costs | Median net Sharpe | Positive net return | Best (net Sharpe) |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| Factors of the run of 14 December | 59 | -0.04 | -0.11 | 18 | `rd_to_market` (0.77) |
+| Factors of the run of 14 December | 59 | -0.03 | -0.11 | 18 | `rd_to_market` (0.77) |
 | Factors added on 15 December | 26 | 0.01 | -0.13 | 9 | `rd_cash_self_funding` (0.34) |
 | Factors added on 21 and 22 December | 47 | 0.01 | -0.08 | 15 | `overnight_intraday_vol_ratio` (0.65) |
 
@@ -417,19 +419,19 @@ The eight combinations:
 
 | Combination | Gross | Net | Net Sharpe | t | Alpha t | Turnover a year | Rank of 140 |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `combo_boosted_trees` | 3.9 | 2.8 | 0.23 | 0.8 | 0.3 | 25.5x | 15 |
-| `combo_post2005_survivors` | 2.6 | 1.8 | 0.16 | 0.6 | 0.2 | 15.6x | 25 |
-| `combo_equal_weight` | 1.7 | 0.8 | 0.06 | 0.2 | 2.2 | 21.6x | 40 |
-| `combo_ridge` | -0.6 | -1.7 | -0.14 | -0.5 | -1.7 | 26.3x | 80 |
+| `combo_boosted_trees` | 3.4 | 2.3 | 0.18 | 0.6 | 0.1 | 25.7x | 19 |
+| `combo_post2005_survivors` | 2.5 | 1.7 | 0.15 | 0.5 | 0.1 | 15.6x | 25 |
+| `combo_equal_weight` | 1.7 | 0.7 | 0.06 | 0.2 | 2.2 | 21.6x | 40 |
+| `combo_ridge` | -0.6 | -1.7 | -0.14 | -0.5 | -1.7 | 26.2x | 80 |
 | `combo_cost_aware_sdf` | -2.3 | -3.4 | -0.24 | -0.9 | -2.1 | 24.6x | 103 |
-| `combo_nonlinear_rff_sdf` | -2.8 | -3.8 | -0.27 | -1.0 | -2.9 | 23.2x | 107 |
-| `combo_factor_momentum` | -5.1 | -6.3 | -0.33 | -1.2 | -1.0 | 26.9x | 121 |
-| `principal_industry_momentum` | -1.3 | -2.6 | -0.44 | -1.5 | -1.8 | 32.7x | 133 |
+| `combo_nonlinear_rff_sdf` | -2.7 | -3.7 | -0.26 | -1.0 | -2.9 | 23.1x | 107 |
+| `combo_factor_momentum` | -5.2 | -6.3 | -0.34 | -1.2 | -1.0 | 27.0x | 121 |
+| `principal_industry_momentum` | -1.2 | -2.5 | -0.42 | -1.4 | -1.7 | 32.7x | 130 |
 
 - **`rd_to_market` is where it was** (9.3% a year net, Sharpe ratio 0.77). Its Romano-Wolf p-value goes from 0.16 to 0.25 because it now stands among 140 candidates, and its deflated Sharpe ratio from 0.66 to 0.57.
 - **One of the 73 factors added since comes close**: `overnight_intraday_vol_ratio` (volatility of overnight returns over volatility of intraday returns) earns 7.7% a year net with a Sharpe ratio of 0.65, a t-statistic of 2.3, a positive return in six of seven periods and an alpha t-statistic of 2.9 against the market and the eight styles. That is below the 0.71 that luck explains among 140 trials (deflated Sharpe ratio 0.42): a second lead to follow forward, not a discovery.
 - **The rest of the 73**: 23 have a positive net return and none is significant. The two bid-ask spread estimators (`abdi_ranaldo_spread`, `high_low_spread`) earn 5.3% and 3.4% a year, but their alpha against the styles is negative (t of -0.5 and -1.6): among stocks this liquid a spread estimated from daily bars ranks volatility (rank correlation 0.98 in a simulation with one true spread for all stocks). `chs_distress_risk` and `organizational_capital` are among the fifteen worst, and `trend_factor` is the second worst of the 140: it loses 8.5% a year before costs (net Sharpe ratio -0.61, alpha t-statistic -2.7) and has no positive period out of seven. With the former definition, whose values depended on the first date of the panel, it stood at -0.38.
-- **The two combiners added with this release lose money before costs.** `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 2.3% and 2.8% a year gross and 3.4% and 3.8% net (ranks 103 and 107 of 140), below the ridge regression they extend (-1.7% net). The average rank of the 88 published factors, which estimates nothing, earns 0.8% (Sharpe ratio 0.06). With 132 inputs instead of 59, boosted trees go from a Sharpe ratio of 0.26 to 0.23. More inputs did not help the fitted combinations in this sample. Nor are the differences between them reliable: the new definition of one input out of 132, `trend_factor`, moved boosted trees from 0.11 to 0.22 and the ridge regression from -0.21 to -0.15 between the first two runs, and the correction of eight statement factors, which moved none of them by more than 0.03, took boosted trees to 0.19. The correction of the market values, which moved none of the twelve best factors by more than 0.01, took them back to 0.23.
+- **The two combiners added with this release lose money before costs.** `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 2.3% and 2.7% a year gross and 3.4% and 3.7% net (ranks 103 and 107 of 140), below the ridge regression they extend (-1.7% net). The average rank of the 88 published factors, which estimates nothing, earns 0.7% (Sharpe ratio 0.06). With 132 inputs instead of 59, boosted trees go from a Sharpe ratio of 0.26 to 0.18. More inputs did not help the fitted combinations in this sample. Nor are the differences between them reliable: the new definition of one input out of 132, `trend_factor`, moved boosted trees from 0.11 to 0.22 and the ridge regression from -0.21 to -0.15 between the first two runs, and the correction of eight statement factors, which moved none of them by more than 0.03, took boosted trees to 0.19. The two corrections of the market values, which moved none of the twelve best factors by more than 0.01, took them to 0.23 and then to 0.18.
 - **Factor momentum** agreed with a factor's published direction on 53% of the factor-days (54% in the first run).
 
 | Candidate | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
@@ -437,11 +439,11 @@ The eight combinations:
 | `rd_to_market` | 0.63 | 0.88 | 1.72 | -0.49 | 0.32 | 0.59 | 1.64 |
 | `overnight_intraday_vol_ratio` | 0.34 | -0.22 | 1.11 | 0.03 | 0.91 | 2.70 | 0.81 |
 | `tangibility` | 0.09 | -0.76 | 1.11 | 0.73 | -0.01 | -0.08 | 1.08 |
-| `combo_equal_weight` | -0.43 | 1.37 | -0.46 | 0.99 | 0.35 | -1.94 | 0.42 |
-| `combo_boosted_trees` | 0.08 | 1.89 | 0.88 | -1.21 | 0.70 | 4.77 | -0.20 |
-| `combo_ridge` | -0.02 | -1.90 | -0.04 | -1.50 | 0.27 | 3.49 | -0.40 |
-| `combo_cost_aware_sdf` | -0.15 | -0.33 | -0.25 | -1.38 | 0.02 | 2.96 | -0.35 |
-| `combo_nonlinear_rff_sdf` | -0.21 | 0.80 | -0.44 | -1.83 | 0.45 | 3.25 | -0.32 |
+| `combo_equal_weight` | -0.43 | 1.36 | -0.46 | 0.99 | 0.35 | -1.93 | 0.42 |
+| `combo_boosted_trees` | -0.01 | 1.70 | 0.91 | -1.13 | 0.59 | 4.84 | -0.29 |
+| `combo_ridge` | -0.03 | -1.88 | -0.04 | -1.50 | 0.28 | 3.48 | -0.40 |
+| `combo_cost_aware_sdf` | -0.16 | -0.32 | -0.25 | -1.37 | 0.03 | 2.98 | -0.34 |
+| `combo_nonlinear_rff_sdf` | -0.20 | 0.77 | -0.44 | -1.81 | 0.47 | 3.25 | -0.32 |
 | `trend_factor` | -0.21 | -3.34 | -0.90 | -0.73 | -0.34 | -1.85 | -0.50 |
 
 ### Checks on the test itself

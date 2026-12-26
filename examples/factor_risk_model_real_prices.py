@@ -119,8 +119,9 @@ four cores once the panel is cached, about as long again for section 5 and 8 min
 histories of earlier versions (`specific_structural=False`) is the first model of section 6. Section 1 is the
 panel as it was assembled on 13 December 2026: every departed ticker has been through the company-name check at
 Tiingo; none was left unfetched. Sections 1 to 4 were repeated on 26 December 2026 after the market values had been
-corrected for spin-offs that Yahoo lists as splits; sections 5 to 7 are from the runs before. No bias statistic moved
-by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the 50 days of the Covid crash.
+corrected for spin-offs that Yahoo lists as splits and for share counts filed after a split; sections 5 to 7 are from
+the runs before. No bias statistic moved by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the
+50 days of the Covid crash. Section 7 repeated with one placebo draw moves no tilt bias by more than 0.01.
 
     1. Survivorship since 04 January 2016
        724 companies were in the index, 221 have left it. 24 of those have no price at all and 35 lack some of their member
@@ -161,10 +162,10 @@ by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the 50 da
 
        Bias statistic, minimum-variance portfolio
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d               1.01           0.95         2.01           1.06    1.10           0.97          1.21         0.90
-       factor model, regime 21d               1.01           0.95         1.87           1.06    1.09           0.97          1.17         0.90
-       factor model, regime 10d               1.00           0.95         1.74           1.06    1.10           0.96          1.14         0.89
-       factor model, own market variance      0.97           0.95         2.26           0.88    1.05           0.90          1.44         0.79
+       factor model, regime 42d               1.01           0.95         2.01           1.05    1.10           0.97          1.21         0.90
+       factor model, regime 21d               1.01           0.95         1.87           1.06    1.10           0.97          1.17         0.90
+       factor model, regime 10d               1.00           0.95         1.74           1.06    1.10           0.97          1.14         0.89
+       factor model, own market variance      0.97           0.95         2.25           0.88    1.05           0.91          1.44         0.79
        sample covariance                    126.92          46.83       220.86          79.75   96.57         108.55        157.60       264.09
        Ledoit-Wolf                            2.78           2.65         8.46           1.91    2.92           2.79          3.70         2.07
        QIS shrinkage                          2.05           1.68         6.93           1.59    2.01           1.62          3.30         2.38
@@ -181,13 +182,13 @@ by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the 50 da
 
        QLIKE loss, capitalization-weighted index (lower is better)
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d              1.625          1.751        1.561          1.442   1.434          1.567         2.663        1.592
-       factor model, regime 21d              1.625          1.751        1.560          1.443   1.434          1.567         2.664        1.592
-       factor model, regime 10d              1.625          1.751        1.559          1.443   1.434          1.567         2.667        1.590
-       factor model, own market variance     1.807          1.907        3.754          1.715   1.361          1.591         3.605        1.792
-       sample covariance                     2.154          2.144       10.244          1.944   1.554          1.800         6.387        1.807
-       Ledoit-Wolf                           2.169          2.156       10.967          1.912   1.575          1.793         6.705        1.784
-       QIS shrinkage                         2.164          2.152       10.625          1.929   1.580          1.788         6.722        1.789
+       factor model, regime 42d              1.623          1.744        1.561          1.443   1.434          1.567         2.663        1.592
+       factor model, regime 21d              1.623          1.744        1.560          1.444   1.434          1.567         2.664        1.592
+       factor model, regime 10d              1.623          1.744        1.559          1.444   1.434          1.567         2.667        1.590
+       factor model, own market variance     1.804          1.900        3.753          1.717   1.361          1.591         3.605        1.792
+       sample covariance                     2.152          2.137       10.244          1.944   1.554          1.800         6.387        1.807
+       Ledoit-Wolf                           2.166          2.149       10.967          1.912   1.575          1.793         6.705        1.784
+       QIS shrinkage                         2.161          2.145       10.625          1.929   1.580          1.788         6.722        1.789
 
        Whole test period: realised and predicted volatility of the minimum-variance portfolio, Mahalanobis
        distance (1 is ideal), and the share of calendar quarters with a bias statistic between 0.8 and 1.2 (Q).
@@ -203,10 +204,10 @@ by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the 50 da
     3. Backtest: tracking-error limit 3%, industries within 3% and names within 1% of the benchmark, turnover cap
     10% per rebalance.
 
-       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.10, 76s
+       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.10, 85s
                              days  predicted TE  realised TE   bias
        all                   2751         2.95%        2.99%   1.01
-       2016-Feb 2020         1039         2.86%        2.83%   0.99
+       2016-Feb 2020         1039         2.86%        2.82%   0.99
        Covid crash             50         3.32%        4.17%   1.22
        May 2020-2021          422         3.01%        3.17%   1.05
        2022                   251         2.99%        2.87%   0.96
@@ -214,7 +215,7 @@ by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the 50 da
        Tariff shock            42         2.97%        3.24%   1.12
        Jun 2025 on            385         3.00%        2.87%   0.96
 
-       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.07, 94s
+       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.06, 92s
                              days  predicted TE  realised TE   bias
        all                   2751         2.94%        3.00%   1.02
        2016-Feb 2020         1039         2.84%        2.82%   0.99
@@ -222,18 +223,18 @@ by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the 50 da
        May 2020-2021          422         3.02%        3.30%   1.09
        2022                   251         2.99%        2.87%   0.96
        2023-Mar 2025          562         2.98%        3.07%   1.02
-       Tariff shock            42         2.96%        3.25%   1.14
+       Tariff shock            42         2.96%        3.24%   1.13
        Jun 2025 on            385         3.00%        2.88%   0.96
 
-       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.05, 85s
+       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.06, 91s
                              days  predicted TE  realised TE   bias
        all                   2751         2.94%        3.00%   1.02
-       2016-Feb 2020         1039         2.82%        2.83%   1.00
-       Covid crash             50         3.24%        3.31%   0.98
+       2016-Feb 2020         1039         2.82%        2.82%   1.00
+       Covid crash             50         3.24%        3.30%   0.98
        May 2020-2021          422         3.03%        3.32%   1.10
-       2022                   251         2.99%        2.91%   0.97
+       2022                   251         2.99%        2.90%   0.97
        2023-Mar 2025          562         2.98%        3.09%   1.03
-       Tariff shock            42         2.94%        3.37%   1.20
+       Tariff shock            42         2.94%        3.36%   1.20
        Jun 2025 on            385         3.00%        2.90%   0.97
 
     4. Tests of the USE4 notes. Rolling bias statistics over 252 forecasts: with a perfect forecast of normal
@@ -241,30 +242,30 @@ by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the 50 da
 
        MRAD by test portfolio
                                              index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d              0.079       0.084      0.094      0.071    0.081
+       factor model, regime 42d              0.079       0.084      0.093      0.071    0.081
        factor model, regime 21d              0.079       0.080      0.093      0.065    0.077
        factor model, regime 10d              0.079       0.079      0.094      0.062    0.073
-       factor model, own market variance     0.144       0.081      0.093      0.065    0.119
+       factor model, own market variance     0.144       0.081      0.093      0.065    0.120
        sample covariance                     0.336       0.125        nan    100.117  100.267
        Ledoit-Wolf                           0.347       0.122        nan      1.118    1.715
        QIS shrinkage                         0.345       0.123        nan      0.511    0.960
 
        Lowest rolling bias statistic
                                              index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d              0.740       0.880      0.988      0.857    0.800
-       factor model, regime 21d              0.740       0.919      0.995      0.893    0.794
-       factor model, regime 10d              0.740       0.951      0.997      0.926    0.790
-       factor model, own market variance     0.608       0.911      0.995      0.893    0.702
-       sample covariance                     0.447       0.763        nan     22.327   22.266
+       factor model, regime 42d              0.740       0.880      0.992      0.857    0.798
+       factor model, regime 21d              0.740       0.919      0.997      0.893    0.791
+       factor model, regime 10d              0.740       0.951      0.998      0.926    0.787
+       factor model, own market variance     0.608       0.911      0.997      0.893    0.701
+       sample covariance                     0.448       0.763        nan     22.327   22.266
        Ledoit-Wolf                           0.459       0.747        nan      1.289    1.479
        QIS shrinkage                         0.453       0.755        nan      1.074    1.240
 
        Highest rolling bias statistic
                                              index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d              1.190       1.191      1.218      1.186    1.329
-       factor model, regime 21d              1.191       1.169      1.199      1.153    1.297
+       factor model, regime 42d              1.190       1.191      1.216      1.186    1.328
+       factor model, regime 21d              1.191       1.169      1.199      1.153    1.296
        factor model, regime 10d              1.192       1.145      1.194      1.117    1.260
-       factor model, own market variance     1.266       1.182      1.198      1.153    1.324
+       factor model, own market variance     1.267       1.182      1.198      1.153    1.324
        sample covariance                     1.750       1.424        nan    304.440  314.765
        Ledoit-Wolf                           1.801       1.393        nan      2.605    4.476
        QIS shrinkage                         1.779       1.409        nan      3.453    3.536
@@ -293,7 +294,7 @@ by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the 50 da
        Specific risk by decile of predicted specific volatility (1: the calmest stocks). The robust statistic
        uses the median absolute standardized return, which a few extreme returns do not move.
                            1      2      3      4      5      6      7      8      9     10     all
-       bias             0.99   1.06   1.06   1.08   1.05   1.07   1.06   1.07   1.07   1.11    1.06
+       bias             0.99   1.06   1.06   1.08   1.04   1.07   1.06   1.07   1.07   1.11    1.06
        robust bias      0.77   0.79   0.79   0.78   0.77   0.77   0.76   0.76   0.77   0.80    0.78
        Bias by number of returns a stock has had:
        [0, 60) 1.07 (1,456 stock-days), [60, 252) 1.02 (5,111 stock-days), [252, inf) 1.06 (1,362,250 stock-days)
@@ -975,7 +976,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     if store.exists() and not refresh:
         with open(store, "rb") as handle:
             stored = pickle.load(handle)
-        if "share_factor" in stored[0].columns:      # else from a version that took spin-offs for share splits
+        if stored[1].get("counts_read_by") == "filing date":   # else from a version with errors in `mkt_cap` around splits
             return stored
     started = time.time()
 
@@ -991,6 +992,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
                             for key, value in prices.attrs.items()
                             if key in ("price_sources", "source_counts", "missing_tickers", "recycled_tickers",
                                        "name_mismatches", "ticker_aliases", "not_fetched", "partial_tickers")}
+    info["counts_read_by"] = "filing date"
     splits = pd.DataFrame(prices.attrs.get("split_events"))
     splits.columns = ["date", "ticker", "ratio"][: splits.shape[1]]
     prices.attrs = {}
@@ -1019,7 +1021,8 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     edgar = EdgarClient(user_agent=os.environ.get("SEC_USER_AGENT") or GENERIC_AGENT, requests_per_second=5.0,
                         max_age_days=30.0)
     kept = [f for f in fiscal_period_of if f in fields]
-    wanted = dict(fields=fields, period_end_for=list(dict.fromkeys(["shares_outstanding", "weighted_shares", *kept])))
+    counts = ["shares_outstanding", "weighted_shares"]
+    wanted = dict(fields=fields, period_end_for=list(dict.fromkeys([*counts, *kept])), filed_for=counts)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         companies = sorted(set(cik_of))
@@ -1039,7 +1042,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
                     earlier.append(_by_ticker(piece, pd.Series({ticker: cik})))
         for piece in earlier:
             fundamentals = fundamentals.combine_first(piece.reindex(columns=fundamentals.columns))
-    # `build_equity_panel` drops the `_period_end` columns once the capitalization is computed
+    # `build_equity_panel` drops the `_period_end` and `_filed` columns once the capitalization is computed
     for name in kept:
         if f"{name}_period_end" in fundamentals.columns:
             fundamentals[f"{name}_fiscal_period"] = fundamentals[f"{name}_period_end"]
