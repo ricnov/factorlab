@@ -206,14 +206,16 @@ def market_return(panel: pd.DataFrame) -> pd.Series:
 
 
 def delayed_ic(factors: pd.DataFrame, returns: pd.Series, universe: pd.Series, start: Any) -> pd.DataFrame:
-    """Mean daily rank correlation of the day before's value, signed, with the return over the holding period, and its t-statistic."""
+    """Mean daily rank correlation of the day before's value, signed, with the return over the holding period, and its
+    t-statistic. A factor the catalogue does not have counts as positive and held 21 days, as in `evaluate_factor_zoo`."""
     rows = {}
     for name in factors.columns:
-        spec = EQUITY_FACTORS[name]
-        signal = (factors[name] * spec.sign).where(universe).groupby(level=1).shift(1)
-        daily = cross_sectional_ic(signal.to_frame(name), forward_returns(returns, spec.holding_bars).reindex(factors.index))[name].dropna()
+        spec = EQUITY_FACTORS.get(name)
+        sign, hold = (spec.sign, spec.holding_bars) if spec else (1, 21)
+        signal = (factors[name] * sign).where(universe).groupby(level=1).shift(1)
+        daily = cross_sectional_ic(signal.to_frame(name), forward_returns(returns, hold).reindex(factors.index))[name].dropna()
         daily = daily[daily.index >= pd.Timestamp(start)]
-        fit = spanning_alpha(daily, pd.DataFrame(index=daily.index), lags=spec.holding_bars - 1) if len(daily) > 60 else {"alpha_t": np.nan}
+        fit = spanning_alpha(daily, pd.DataFrame(index=daily.index), lags=hold - 1) if len(daily) > 60 else {"alpha_t": np.nan}
         rows[name] = {"ic": float(daily.mean()), "ic_t": float(fit["alpha_t"])}
     return pd.DataFrame(rows).T
 

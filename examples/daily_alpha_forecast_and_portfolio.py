@@ -25,8 +25,8 @@ End-to-End Daily Workflow
      35-field multi-statement ``fetch_yahoo_pit_fundamentals`` extractor with
      EU/US publication lags, quarterly & semi-annual IFRS TTM aggregation,
      positive cash-outflow normalization, and IAS 21 FX translation into EUR.
-2. **Full 132-Factor Equity Catalogue, Optional Finnhub PIT Signals & Multi-Exchange Holiday Carry**:
-   - Computes every available factor in ``EQUITY_FACTORS`` (up to all 132 factors
+2. **Full Equity Factor Catalogue, Optional Finnhub PIT Signals & Multi-Exchange Holiday Carry**:
+   - Computes every available factor in ``EQUITY_FACTORS`` (up to 133 factors
      with SEC EDGAR; ~127 factors on Yahoo multi-statement panels including 8
      textbook styles, 88 published SOTA factors, and 36 novel FactorLab
      hypotheses spanning DuPont acceleration, cash-conversion & Cash-ROIC
@@ -1833,7 +1833,7 @@ def ingest_market_and_pit_panel(
 
 
 # ---------------------------------------------------------------------------
-# Stage 2: Full 132-Factor Equity Catalogue & Closed-Exchange Holiday Carry
+# Stage 2: Full Equity Factor Catalogue & Closed-Exchange Holiday Carry
 # ---------------------------------------------------------------------------
 
 
@@ -1842,7 +1842,7 @@ def compute_full_factor_catalogue(
     market: EquityMarket,
 ) -> Dict[str, Any]:
     """
-    Compute all available equity factors from the 132-factor ``EQUITY_FACTORS`` catalogue
+    Compute all available equity factors from the ``EQUITY_FACTORS`` catalogue
     plus any active Finnhub PIT consensus/insider columns on the panel.
 
     Raw factor values are returned alongside their pre-committed ``signs`` and
@@ -2124,6 +2124,7 @@ THEME_GROUPS: Dict[str, Tuple[str, ...]] = {
     "volume": ("volume",),
     "reversal": ("reversal",),
     "events_peers": ("peers", "earnings", "seasonality", "filings"),
+    "ownership": ("ownership",),  # insiders (Form 4) and fund managers (Form 13F): a sleeve only when the panel has their columns
     "shorting": ("shorting",),  # FINRA short-selling factors: a sleeve only when the panel has their columns
 }
 
@@ -7823,7 +7824,7 @@ def run_daily_alpha_forecast_and_portfolio(
         "source": "market default (BROKER_COMMISSIONS)" if commission_bps is None and min_commission is None else "user",
     }
 
-    # Stage 2: Full 132-Factor Equity Catalogue (+ optional Finnhub consensus/insider columns)
+    # Stage 2: Full Equity Factor Catalogue (+ optional Finnhub consensus/insider columns)
     factor_bundle = compute_full_factor_catalogue(panel, mkt)
 
     # Stage 3: Fundamental FactorRiskModel & Online Regime Detection
