@@ -464,6 +464,62 @@ def test_wrong_numbers_of_shares_are_found_by_the_value():
         fund_books(filings, holdings, cusip_map, panel, price_band=1.0)
 
 
+def test_the_quarter_before_settles_which_of_two_numbers_is_wrong():
+    filings, holdings, cusip_map, panel, ends = fund_market({f"m{i}": holder for i in range(8)})
+    clean = fund_books(filings, holdings, cusip_map, panel)
+    aaa = holdings["cusip"] == CUSIPS["AAA"]
+    # a split ten days after the quarter's end: m1 already counts the new shares, and still holds the stock
+    counted_later = holdings.copy()
+    counted_later.loc[(counted_later["accession"] == "m1-3") & aaa, "shares"] *= 3
+    # m2 types one value ten times too high; every value of m3 is ten times too high, the total too
+    wrong = counted_later.copy()
+    wrong.loc[(wrong["accession"] == "m2-3") & aaa, "value"] *= 10
+    wrong.loc[wrong["accession"] == "m3-3", "value"] *= 10
+    book = np.where(filings["accession"] == "m3-3", 10.0 * filings["book_value"], filings["book_value"])
+    books = fund_books(filings.assign(book_value=book), wrong, cusip_map, panel)
+    np.testing.assert_allclose(books.ownership[ends[3]].toarray(), clean.ownership[ends[3]].toarray())
+    np.testing.assert_allclose(books.weight[ends[3]].toarray(), clean.weight[ends[3]].toarray())
+    assert books.filed.all().all() and books.counts["positions with a wrong value or number of shares"] == 5
+    assert (books.counts["of these settled by the value"], books.counts["of these settled by the shares"]) == (1, 4)
+    assert (fund_ownership_table(books)["ownership_breadth_change"].dropna() == 0.0).all()
+    # in the first quarter there is nothing to compare with
+    first = holdings.copy()
+    first.loc[(first["accession"] == "m1-0") & aaa, "shares"] *= 3
+    assert fund_books(filings, first, cusip_map, panel).ownership[ends[0]].toarray()[1].tolist() == [0.0, 0.03, 0.03]
+
+
+def test_a_map_may_know_more_assets_than_the_panel():
+    filings, holdings, cusip_map, panel, ends = fund_market({f"m{i}": trader for i in range(4)})
+    whole = fund_books(filings, holdings, cusip_map, panel)
+    part = fund_books(filings, holdings, cusip_map, panel[panel.index.get_level_values(1) != "CCC"])
+    assert list(part.assets) == ["AAA", "BBB"] and part.cap.notna().all().all()
+    for end in ends:
+        np.testing.assert_allclose(part.ownership[end].toarray(), whole.ownership[end].toarray()[:, :2])
+
+
+def test_an_old_number_of_shares_below_the_limit_is_found_by_the_quarter_before():
+    # four managers hold 20% each; a merger paid in shares adds 40% to the company and to what they hold: 112% of the old number
+    filings, holdings, cusip_map, panel, ends = fund_market({f"m{i}": (lambda q, k: 280.0 if (k == 0 and q >= 3) else 200.0) for i in range(4)})
+    days, tickers = panel.index.get_level_values(0), panel.index.get_level_values(1)
+    late = panel.copy()
+    late.loc[(tickers == "AAA") & (days > ends[3]), "mkt_cap"] *= 1.4
+    books = fund_books(filings, holdings, cusip_map, late)
+    for end in ends:
+        np.testing.assert_allclose(books.ownership[end].toarray()[:, 0], 0.2)
+    assert books.counts["stocks with a late number of shares"] == 1
+    # the same later number after a purchase by the managers alone, or because of a split, replaces nothing
+    fewer = holdings.copy()
+    fewer.loc[(fewer["cusip"] == CUSIPS["AAA"]) & (fewer["shares"] == 280.0), ["shares", "value"]] = [200.0, 2000.0]
+    issued = fund_books(filings, fewer, cusip_map, late)
+    assert issued.counts["stocks with a late number of shares"] == 0 and issued.cap.loc[ends[3], "AAA"] == 10_000.0
+    halved = panel.copy()
+    halved.loc[(tickers == "AAA") & (days > ends[3]), "close_unadj"] /= 1.4
+    doubled = holdings.copy()
+    after = doubled["accession"].str[-1].astype(int) > 3
+    doubled.loc[(doubled["cusip"] == CUSIPS["AAA"]) & after, "shares"] *= 1.4
+    assert fund_books(filings, doubled, cusip_map, halved).counts["stocks with a late number of shares"] == 0
+
+
 def test_an_old_number_of_shares_outstanding_is_replaced_or_missing():
     # everybody holds 40% of a company that has just doubled its shares to pay for another one: 160% of the old number
     filings, holdings, cusip_map, panel, ends = fund_market({f"m{i}": (lambda q, k: 400.0 if (k == 0 and q == 3) else 200.0) for i in range(4)})

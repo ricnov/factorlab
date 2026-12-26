@@ -310,12 +310,17 @@ def fund_books(
         A position above this share of the company is left out: it is a typing error or a parent company.
     max_total : float
         Largest share of a company that all managers together can report (more than one, as lent shares are reported twice). Above
-        it the number of shares outstanding is out of date, which happens after a merger paid in shares: the number of the first
-        session after the reporting deadline is used instead, and if that is no better the stock is missing for the quarter.
+        it the number of shares outstanding is out of date (a merger paid in shares, a second share class): the number of the
+        first session after the reporting deadline is used instead, and if that is no better the stock is missing for the quarter.
+        The later number also replaces one that hides below the limit: it is more than 15% higher, no split explains it, and with
+        it the managers' total is closer to the quarter before.
     price_band : float
-        A position is kept when its value over its number of shares is within this factor of the stock's price, in the unit of the
-        report (dollars or thousands of dollars, whichever fits the median position), or one unit off. A report or a stock for
-        which most positions fail is left out whole.
+        A position is right when its value over its number of shares is within this factor of the stock's price, in the unit of the
+        report (dollars or thousands of dollars, whichever fits the median position), or one unit off. When it is not, one of the
+        two numbers is wrong, and the manager's report of the quarter before says which: the one within a factor of 1.5 of the
+        share of the company it held then is used (the value, for instance, when the shares were counted after a split that came
+        after the quarter's end). Without such a match the position is left out. A stock for which most positions fail, and a
+        report for which most positions fail and are not settled, are left out whole.
 
     A report counts when it was filed by the deadline (:func:`filing_deadline_13f`); of several by one manager for one quarter,
     corrected ones included, the last one. Amendments that only add holdings are left out.
@@ -334,7 +339,9 @@ def fund_books(
     chosen = filings[(original | corrected) & quarter_end & filings["positions"].notna()]
     deadline = {p: filing_deadline_13f(p) for p in chosen["period"].unique()}
     on_time = chosen["filed"] <= chosen["period"].map(deadline)
-    counts = {"reports": len(filings), "other amendments": int((~original & ~corrected).sum()), "late": int((~on_time).sum())}
+    notice = filings["form"].astype(str).str.startswith("13F-NT")
+    counts = {"reports": len(filings), "notices without positions": int(notice.sum()),
+              "other amendments": int((~original & ~corrected & ~notice).sum()), "late": int((~on_time).sum())}
     chosen = chosen[on_time].sort_values(["filed", "form", "accession"]).drop_duplicates(["cik", "period"], keep="last")   # 13F-HR before 13F-HR/A
     dates = panel.index.get_level_values(0)
     sessions = pd.DatetimeIndex(dates.unique()).sort_values()
@@ -351,14 +358,17 @@ def fund_books(
     lines = lines.assign(period=lines["accession"].astype(str).map(report["period"]).to_numpy(), cusip=lines["cusip"].astype(str))
     ownership, weight, caps, unusable = {}, {}, {}, []
     shape = (len(managers), len(assets))
-    left_out = {"positions with a wrong value or number of shares": 0, "positions too large": 0, "stocks with a wrong price": 0,
-                "stocks with a late number of shares": 0, "stocks above the largest total": 0}
+    left_out = {"positions with a wrong value or number of shares": 0, "of these settled by the value": 0, "of these settled by the shares": 0,
+                "positions too large": 0, "stocks with a wrong price": 0, "stocks with a late number of shares": 0,
+                "stocks above the largest total": 0}
     groups = dict(tuple(lines.groupby("period", sort=True)))
     prices, values = (panel[c].where(panel[c] > 0.0) for c in (price_col, cap_col))
-    for period in periods:
+    for k, period in enumerate(periods):
+        past = ownership[periods[k - 1]] if k > 0 and _quarters_between(periods[k - 1], period) == 1 else sparse.csr_matrix(shape)
         day = sessions[sessions.searchsorted(period, side="right") - 1]
         after = sessions[min(sessions.searchsorted(deadline[period], side="right"), len(sessions) - 1)]
         numbers = _assets_of_cusips(cusip_map, period, grace_days)
+        numbers = numbers[numbers["asset"].isin(assets)]                                    # the map may know more assets than the panel
         known_number = assets.isin(numbers["asset"])
         price = prices[dates == day].droplevel(0).reindex(assets).to_numpy(dtype="float64")
         outstanding = np.where(known_number, values[dates == day].droplevel(0).reindex(assets).to_numpy(dtype="float64") / price, np.nan)
@@ -367,8 +377,8 @@ def fund_books(
         column = assets.get_indexer(part["asset"])
         name = part["accession"].astype(str)
         row = managers.get_indexer(name.map(report["cik"]))
-        held, value = part["shares"].to_numpy(dtype="float64"), part["value"].to_numpy(dtype="float64")
-        size = value / name.map(report["book_value"]).where(lambda v: v > 0.0).to_numpy(dtype="float64")
+        held, value = part["shares"].to_numpy(dtype="float64", copy=True), part["value"].to_numpy(dtype="float64")
+        size = value / name.map(report["book_value"]).where(lambda v: v > 0.0).to_numpy(dtype="float64", copy=True)
         fits = (row >= 0) & np.isfinite(outstanding[column])
         # the value against the shares, in the unit of the report
         with np.errstate(divide="ignore", invalid="ignore"):
@@ -383,14 +393,37 @@ def fund_books(
         wrong_price = wrong_price.index[wrong_price < 0.5].to_numpy(dtype=int)
         outstanding[wrong_price] = np.nan
         left_out["stocks with a wrong price"] += len(wrong_price)
-        checked = checked[~checked["column"].isin(wrong_price)]
-        right = checked.groupby("row")["agrees"].mean()
+        fits &= np.isfinite(outstanding[column])
+        # one of the two numbers is wrong: the quarter before says which
+        doubtful = np.flatnonzero(fits & ~agrees)
+        before = np.asarray(past[row[doubtful], column[doubtful]]).ravel() if len(doubtful) else np.zeros(0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            from_value = value / unit / price[column]
+            distance = np.abs(np.log(np.vstack([from_value[doubtful], held[doubtful]]) / outstanding[column[doubtful]] / before))
+        distance = np.where((before > 0.0) & np.isfinite(distance), distance, np.inf)
+        settled = distance.min(axis=0) <= np.log(1.5)
+        by_value = doubtful[settled & (distance[0] <= distance[1])]
+        by_shares = doubtful[settled & (distance[0] > distance[1])]
+        left_out["of these settled by the value"] += len(by_value)
+        left_out["of these settled by the shares"] += len(by_shares)
+        usually = pd.Series(agrees[fits]).groupby(row[fits]).mean()
+        odd_unit = np.isin(row[by_shares], usually.index[usually < 0.5].to_numpy(dtype=int))      # the whole book in one odd unit: weights are right
+        size[by_shares] = np.where(odd_unit, size[by_shares], size[by_shares] * expected[by_shares] / value[by_shares])
+        held[by_value] = from_value[by_value]
+        agrees[by_value], agrees[by_shares] = True, True
+        right = pd.Series(agrees[fits]).groupby(row[fits]).mean()
         poor = right.index[right < 0.5].to_numpy(dtype=int)
-        unusable.extend((period, managers[k]) for k in poor)
+        unusable.extend((period, managers[j]) for j in poor)
         good = fits & agrees & ~np.isin(row, poor)
         total = np.bincount(column[good], held[good], minlength=len(assets))
+        usual_total = np.asarray(past.sum(axis=0)).ravel()
         with np.errstate(divide="ignore", invalid="ignore"):
             late = total / outstanding > max_total
+            jump = np.log(later / outstanding)
+            quotes = np.log(prices[(dates >= day) & (dates <= after)].unstack().reindex(columns=assets).to_numpy(dtype="float64"))
+            split = (np.abs(np.diff(quotes, axis=0) + jump) < 0.25 * np.abs(jump)).any(axis=0)         # one session's fall undoes it
+            closer = np.abs(np.log(total / later / usual_total)) < np.abs(np.log(total / outstanding / usual_total))
+            late |= (jump > np.log(1.15)) & ~split & closer & (usual_total > 0.0)
             outstanding = np.where(late, later, outstanding)
             impossible = total / outstanding > max_total
             outstanding = np.where(impossible, np.nan, outstanding)
