@@ -79,6 +79,10 @@ def simulate_factor_panel(
     n_macro: int = 0,
     macro_vol: float = 0.004,
     macro_market_corr: float = 0.0,
+    event_every: int = 0,
+    event_multiple: float = 16.0,
+    event_after: float = 2.0,
+    event_spread: float = 0.0,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     """
     Simulate daily returns of ``n_assets`` stocks driven by a market factor, industries and styles,
@@ -188,13 +192,33 @@ def simulate_factor_panel(
         and one without the market mixes the stock's beta into it. The
         common movement is one a model with the panel's industries and
         styles cannot see. Default 0: no such series.
+    event_every : int
+        Bars between two scheduled events of a stock, such as the release of
+        its quarterly results (63). Every stock gets its own first event bar.
+        On an event bar the stock's specific return is drawn with
+        ``event_multiple`` times the variance of an ordinary bar, and on the
+        bar after with ``event_after`` times. The panel then has the column
+        ``bars_to_event``: the number of bars from the row's date to the
+        stock's next event bar (1 on the bar before it), which is what the
+        date of a scheduled release tells the day before. It is what
+        ``FactorRiskModel(event_col=...)`` reads. Default 0: no events, and
+        no such column.
+    event_multiple, event_after : float
+        Specific variance on the event bar and on the bar after it, as
+        multiples of the variance of an ordinary bar.
+    event_spread : float
+        Standard deviation, across stocks, of the logarithm of a stock's own
+        multiple on its event bars: the stocks then differ in how much their
+        events move them, around the same mean ``event_multiple``
+        (``truth["event_multiples"]``). Default 0: one multiple for all.
 
     Returns
     -------
     panel : pd.DataFrame
         Indexed by ``(date, ticker)`` with ``ret``, ``close``, ``mkt_cap``,
         ``industry``, ``subindustry`` and ``country`` when asked for, the raw
-        characteristics ``style0``, ``style1``, ... and ``signal``.
+        characteristics ``style0``, ``style1``, ..., ``signal`` and, with
+        ``event_every``, ``bars_to_event``.
     truth : dict
         ``factors`` (names: ``"market"``, the industries, the finer
         industries, the countries, the styles), ``factor_cov`` (covariance
@@ -208,8 +232,10 @@ def simulate_factor_panel(
         before), ``exposures`` (array dates x assets x
         factors; row ``t`` drives the returns of ``t + 1``), ``industry``,
         ``subindustry``, ``country`` (label per asset, ``None`` when absent),
-        ``subindustry_parent`` (industry of each finer industry), ``ic``, and
-        ``macro_shocks`` and ``macro_loadings`` (``None`` without ``n_macro``).
+        ``subindustry_parent`` (industry of each finer industry), ``ic``,
+        ``macro_shocks`` and ``macro_loadings`` (``None`` without ``n_macro``),
+        ``event_bars`` (dates x assets: True on a stock's event bars; all
+        False without events) and ``event_multiples`` (per asset).
 
     Notes
     -----
@@ -237,6 +263,9 @@ def simulate_factor_panel(
     shocks as they are and changes the characteristics. The macroeconomic
     series draw from a stream of their own too: they add a term to the
     returns and leave every other shock as it is.
+    ``event_every`` draws the first event bars and the multiples from a
+    stream of its own and scales the specific returns of the bars of an
+    event window: the shocks are the same with and without events.
     """
     T, N, J, Ks = int(n_dates), int(n_assets), int(n_industries), int(n_styles)
     S, C = int(n_subindustries), int(n_countries)
@@ -267,6 +296,11 @@ def simulate_factor_panel(
         raise ValueError("style_structure must be in [0, 1).")
     if vol_slope != 0.0 and Ks < 1:
         raise ValueError("specific_vol_style needs n_styles >= 1.")
+    every, ev_spread = int(event_every), float(event_spread)
+    if every < 0 or (every and every < 3):
+        raise ValueError("event_every must be 0 (no events) or at least 3 bars.")
+    if not (float(event_multiple) > 0.0 and float(event_after) > 0.0) or ev_spread < 0.0:
+        raise ValueError("event_multiple and event_after must be > 0 and event_spread >= 0.")
     garch: Optional[Tuple[float, float, float]] = None
     if market_garch is not None:
         values = [float(v) for v in market_garch]
@@ -359,6 +393,24 @@ def simulate_factor_panel(
         z = rng.normal(size=(T, N))
     z = _ar1(z, s_ar)
     eps = z * spec[None, :] * scale[:, None]
+    event_bar = np.zeros((T, N), dtype=bool)
+    event_gain: Optional[np.ndarray] = None
+    own_multiple = np.full(N, float(event_multiple) if every else 1.0)
+    countdown: Optional[np.ndarray] = None
+    if every:
+        happenings = np.random.default_rng([int(seed), 4])
+        first = happenings.integers(1, every + 1, size=N)          # the first bar has no return
+        if ev_spread > 0.0:
+            own_multiple = float(event_multiple) * np.exp(ev_spread * happenings.normal(size=N) - 0.5 * ev_spread ** 2)
+        bars = np.arange(T)[:, None]
+        elapsed = bars - first[None, :]
+        event_bar = (elapsed >= 0) & (elapsed % every == 0)
+        event_gain = np.ones((T, N))
+        event_gain[1:][event_bar[:-1]] = np.sqrt(float(event_after))
+        event_gain = np.where(event_bar, np.sqrt(own_multiple)[None, :], event_gain)
+        eps = eps * event_gain
+        # bars to the next event bar, as the calendar tells at the close of each date
+        countdown = np.where(elapsed < 0, -elapsed, every - elapsed % every).astype(float)
 
     phi = float(style_persistence)
     raw = np.zeros((T, N, Ks))
@@ -394,6 +446,8 @@ def simulate_factor_panel(
                 share = cty_dummies.T @ cap[t - 1]
                 f[t, X0 + S:X0 + S + C] -= float(f[t, X0 + S:X0 + S + C] @ share) / float(share.sum())
             spec_path[t] = spec * scale[t]
+            if event_gain is not None:
+                spec_path[t] *= event_gain[t]
             if vol_slope != 0.0:
                 tilt = np.exp(vol_slope * B[t - 1, :, K - Ks])
                 tilt /= np.sqrt(np.mean(tilt ** 2))             # the average variance of the cross-section is kept
@@ -434,6 +488,8 @@ def simulate_factor_panel(
         # raw characteristics on an arbitrary scale: the model has to standardize them
         columns[name] = (5.0 + 2.0 * (k + 1) * raw[:, :, k]).ravel()
     columns["signal"] = signal.ravel()
+    if countdown is not None:
+        columns["bars_to_event"] = countdown.ravel()
     panel = pd.DataFrame({k: v for k, v in columns.items() if v is not None}, index=index)
 
     alive = np.ones((T, N), dtype=bool)
@@ -466,5 +522,7 @@ def simulate_factor_panel(
         "ic": float(ic),
         "macro_shocks": pd.DataFrame(macro_series, index=dates, columns=macro_names) if M else None,
         "macro_loadings": pd.DataFrame(macro_load, index=assets, columns=macro_names) if M else None,
+        "event_bars": pd.DataFrame(event_bar, index=dates, columns=assets),
+        "event_multiples": pd.Series(own_multiple, index=assets, name="event_multiple"),
     }
     return panel, truth
