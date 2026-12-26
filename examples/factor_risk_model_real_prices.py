@@ -82,7 +82,11 @@ question: is the model calibrated on real stocks, with factors that only approxi
    sensitivities to `N_PLACEBO` series of random numbers, built in the same way, as candidates and as a model
    of their own. `--placebo-draws N` scores N such models, which gives the range a gain has to leave before it
    says anything about the macro series. `--styles wide` is the setting to run it with: the model before is
-   then the one with the fifteen styles that are not candidates.
+   then the one with the fifteen styles that are not candidates. Every model is also asked what its residuals
+   still share, with the mosaic permutation test of Spector, Barber, Hastie, Kahn & Candès (2024)
+   (`mosaic_residuals`, `mosaic_permutation_test`; `--shuffles N` sets the number of shuffled copies and 0
+   leaves the test out): an exact test of the model's claim that what the factors leave is specific to each
+   stock, on all the dates and year by year.
 
 Run:  python examples/factor_risk_model_real_prices.py              (sections 1 to 4; about 30 minutes the first time)
       python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
@@ -444,7 +448,7 @@ Section 6 (`--short-histories`), same run:
        size-decile median 1.040, library defaults 1.040 (QLIKE -0.00000, t -0.0), fitted exposures 1.040 (QLIKE -0.00013, t -2.4)
 
 Section 7 (`--new-factors --styles wide --placebo-draws 11`), run of 25 December 2026 on the same panel and the
-same defaults (about 12 minutes on four cores for its fifteen models):
+same defaults (about 20 minutes on four cores for its fifteen models):
 
     7. New factors: 2,752 forecast dates (first half 1,376, second half 1,376).
        The model 'styles before' has 15 style factors. The others add:
@@ -490,6 +494,19 @@ same defaults (about 12 minutes on four cores for its fifteen models):
        and the t-statistic of the QLIKE of the long-short portfolios from -0.4 to +2.7.
        '+ macro': -6.0% and -6.1.
        '+ accounts, macro': -5.7% and -6.5.
+
+       What the specific returns still share: the mosaic permutation test (3 groups of stocks, tiles of 2
+       days, the exposures of the close before a tile held through it). The share of the variance of each model's
+       residuals on their first principal component, and its mean over 200 copies with the dates of every tile
+       shuffled. Excess: the first over the second, less one; p: the share of the copies that reach the model's
+       figure, which is exact if the specific returns are independent across stocks.
+                                 styles before      + accounts         + macro            + accounts, macro  + placebo
+       first component           1.82%              1.76%              1.36%              1.34%              1.64%
+       shuffled copies           1.36%              1.31%              1.19%              1.17%              1.24%
+       excess                    +33.8% (p 0.005)   +33.9% (p 0.005)   +15.0% (p 0.005)   +14.9% (p 0.005)   +32.0% (p 0.005)
+       by year                   +25.1%, 10 of 10   +24.5%, 9 of 10    +17.5%, 9 of 10    +16.8%, 9 of 10    +23.1%, 9 of 10
+       (by year: mean excess over windows of 252 days that do not overlap, and the windows with p of 0.05 or less)
+       The placebo's excess over its 11 draws: +27.6% to +32.8% (mean +30.8%). '+ macro' is below every draw in 6 of 10 years.
 
        The added factors, each in the first model that has it: share of the days its return is significant (|t| > 2),
        in the whole test and in each half; annual volatility of the factor; correlation of the exposures a month apart;
@@ -572,7 +589,11 @@ What it shows, in short (the full reading is in README section 7.5):
   eleven placebo models). The minimum-variance portfolio realises 6.0% less variance with them (t -2.1),
   nearly all of it before mid-2021; a placebo model gives -4.1% to +0.6%, so the macro series do more than
   every draw by a margin that eleven years do not settle. They are a function of the library
-  (`macro_sensitivities`), not a default.
+  (`macro_sensitivities`), not a default. The mosaic permutation test refuses every model (p = 0.005, the
+  lowest 200 copies give, and in nine or ten years of ten): the specific returns are not independent. The
+  first component of the residuals stands 34% above its shuffled copies before, 15% with the three
+  sensitivities, 28% to 33% with a placebo and 34% with the account styles, so the sensitivities take away
+  more than half of what the test sees and a placebo a tenth.
 - Specific risk is 6% too low on average and a fifth too high on an ordinary day (robust statistic 0.78): the
   few days with company news make up the difference.
 - The model's betas are right where the variance is (weighted slope 1.01) and too close together in a typical
@@ -600,7 +621,8 @@ from factorlab.backtesting.cpcv import PrecomputedPipeline
 from factorlab.portfolio.optimization import ConstrainedMeanVarianceOptimizer
 from factorlab.risk import (FactorRiskModel, RollingCovariance, calibrated_bias, compare_risk_models,
                             evaluate_factor_forecasts, evaluate_predicted_beta, evaluate_risk_model,
-                            evaluate_specific_risk, fold_thin_groups, simulate_factor_panel, tilt_portfolios)
+                            evaluate_specific_risk, fold_thin_groups, mosaic_permutation_test, mosaic_residuals,
+                            simulate_factor_panel, tilt_portfolios)
 from factorlab.risk.characteristics import (CORE_STYLES, STYLE_CHARACTERISTICS, macro_sensitivities, macro_shocks,
                                             style_characteristics)
 from factorlab.strategy.strategy import Strategy
@@ -661,6 +683,8 @@ BEFORE = "styles before"
 ACCOUNT_STYLES = ("earnings_quality", "earnings_variability", "investment_quality")
 WITH_ACCOUNTS, WITH_MACRO, WITH_BOTH, WITH_PLACEBO = "+ accounts", "+ macro", "+ accounts, macro", "+ placebo"
 N_PLACEBO = 3                              # series of random numbers, as many as there are macro series
+SHUFFLES = 200                             # shuffled copies of the mosaic permutation test
+MOSAIC_BATCH = 2                           # days in a tile of the mosaic test, which holds the exposures through it
 SENSITIVITY_WINDOW, SENSITIVITY_BARS = 252, 5      # the regression behind a sensitivity: bars, and bars per return
 NEW_FACTOR_TESTS = {"cap_weight": "index", "random_long_short": "long-short", "optimized": "optimized",
                     "eigenfactors_low": "eigen low", "min_variance": "min-variance"}
@@ -1841,7 +1865,7 @@ def placebo_shocks(dates: pd.DatetimeIndex, n: int = N_PLACEBO, seed: int = 7) -
     return pd.DataFrame(values, index=dates, columns=[f"placebo{k + 1}" for k in range(int(n))])
 
 
-def _score_new(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any], pd.DataFrame]:
+def _score_new(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any], pd.DataFrame, Optional[Dict[str, Any]]]:
     s = _SHARED
     added = s["sets"][name]
     with warnings.catch_warnings():
@@ -1853,6 +1877,21 @@ def _score_new(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any], pd.DataFra
         diagnostics = model.exposure_diagnostics(step=21, start=s["first"])
     attrs = dict(table.attrs)
     table.attrs = {}
+    # what the specific returns still share: the mosaic permutation test, on all the dates and by year
+    mosaic: Optional[Dict[str, Any]] = None
+    if s["shuffles"]:
+        try:
+            days = s["wide"]["returns"].index                       # the returns after the first forecast date
+            residuals = mosaic_residuals(s["wide"]["returns"], model, universe=s["wide"]["eligible"],
+                                         start=days[min(days.searchsorted(s["first"], side="right"), len(days) - 1)],
+                                         batch=MOSAIC_BATCH, n_groups=s["groups"], seed=0)
+            mosaic = {"all": mosaic_permutation_test(residuals, "top_eigenvalue", n_permutations=s["shuffles"]).iloc[0]}
+            if len(residuals) >= 2 * ANN:
+                mosaic["windows"] = mosaic_permutation_test(residuals, "top_eigenvalue", n_permutations=s["shuffles"],
+                                                            window=ANN)
+                mosaic["windows"].attrs = {}                            # tables in attrs do not survive pd.concat
+        except ValueError as error:                                     # too few stocks in a group for this many factors
+            mosaic = {"error": str(error)}
     # the factors: how often each is significant on a day, how much it moves in a year, how stable its exposures are
     styles = s["base"] + added
     t_stats = model.t_stats_.loc[s["first"]:, styles]
@@ -1862,13 +1901,14 @@ def _score_new(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any], pd.DataFra
         factors[f"significant, {period}" if period != "all" else "significant"] = (part.abs() > 2.0).sum() / part.notna().sum()
     factors["volatility"] = model.factor_returns_.loc[s["first"]:, styles].std() * np.sqrt(ANN)
     factors = factors.join(diagnostics[["coverage", "stability", "vif"]])
-    return name, table, attrs, factors
+    return name, table, attrs, factors, mosaic
 
 
 def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.DataFrame] = None,
                 first: Any = None, window: int = WINDOW, n_placebo: int = N_PLACEBO, placebo_draws: int = 1,
                 seed: int = 7, sensitivity_window: int = SENSITIVITY_WINDOW, return_bars: int = SENSITIVITY_BARS,
-                n_random: int = 100, n_optimized: int = N_OPTIMIZED, processes: int = 1) -> pd.DataFrame:
+                n_random: int = 100, n_optimized: int = N_OPTIMIZED, processes: int = 1,
+                shuffles: int = SHUFFLES) -> pd.DataFrame:
     """
     Test characteristics the model does not have yet: do they carry risk it lacks, and is the model better with them?
 
@@ -1894,6 +1934,20 @@ def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.
     its exposures, `.attrs["sets"]` the columns each model adds, `.attrs["candidates"]` the candidates by kind and
     `.attrs["placebo_models"]` the names of the placebo models, one per draw. Models whose columns the panel lacks
     are left out.
+
+    Each model is also asked what its specific returns still share, with the mosaic permutation test
+    (`mosaic_residuals`, `mosaic_permutation_test`, `shuffles` shuffled copies; 0 leaves it out). The test holds the
+    exposures of a model through a tile, so the tiles are two days long: the exposures are then one day old on every
+    second day and never older, where longer tiles would count what the exposures move by against the model. The
+    statistic is the share of the variance of the residuals on their first principal component, and `excess` how
+    far it is above its mean over the copies. A copy of a tile of two days is the tile itself half of the time, so
+    the copies keep half of what the tiles share and the excess reads about half of the distance to independent
+    specific returns; the p-value is exact. Every model is tested on the same split of the stocks into groups, the
+    one the model before would get, so that the figures compare.
+    `.attrs["mosaic"]` has one row per model (`statistic`, `null_mean`, `excess`, `p_value`, ...) and, when the test
+    spans two years and more, `.attrs["mosaic_windows"]` the same by window of a year, indexed by `(model, date)`.
+    When a group has too few stocks for the factors of one of the models, no model is tested and
+    `.attrs["mosaic_error"]` says why.
     """
     styles = list(styles)
     accounts = [name for name in styles if name in ACCOUNT_STYLES]
@@ -1933,22 +1987,35 @@ def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.
     halves = {"first half": (scored[0], scored[scored.searchsorted(middle) - 1]), "second half": (middle, None)}
     settings = factor_settings(data, base)
     keep = list(dict.fromkeys(["ret", "mkt_cap", settings["industry_col"], *([universe] if universe else []), *base, *added]))
+    # groups of the mosaic test: about five stocks per factor of the model before, and the same split for every model
+    n_stocks = int(wide["eligible"].loc[first:].sum(axis=1).median())
+    groups = max(2, n_stocks // (5 * (int(data[settings["industry_col"]].nunique()) + len(base))))
     _SHARED.update(panel=data[keep], wide=wide, sets=sets, base=base, settings=settings, tilts=tilts, first=first,
-                   periods=halves, n_random=n_random, n_optimized=n_optimized)
+                   periods=halves, n_random=n_random, n_optimized=n_optimized, shuffles=int(shuffles), groups=groups)
     try:
         finished = _run(_score_new, list(sets), processes)
     finally:
         _SHARED.clear()
     cards = {}
-    for name, table, attrs, _ in finished:
+    for name, table, attrs, _, _ in finished:
         table.attrs = attrs
         cards[name] = table
     out = compare_risk_models(cards, baseline=BEFORE, periods=halves)
     out.attrs = {"precision": out.attrs["precision"], "baseline": BEFORE, "sets": sets, "candidates": kinds,
                  "placebo_models": placebo_models,
-                 "factors": pd.concat({name: factors for name, _, _, factors in finished}, names=["model"]),
+                 "factors": pd.concat({name: factors for name, _, _, factors, _ in finished}, names=["model"]),
                  "n_dates": {period: int(values["n_dates"]) for period, values in cards[BEFORE].attrs["periods"].items()},
                  "sensitivity": (int(sensitivity_window), int(return_bars))}
+    tested = {name: mosaic for name, _, _, _, mosaic in finished if mosaic is not None}
+    failed = {name: mosaic["error"] for name, mosaic in tested.items() if "error" in mosaic}
+    if failed:                                  # one model cannot be tested: no figure would compare, so none is given
+        out.attrs["mosaic_error"] = failed
+    elif tested:
+        out.attrs["mosaic"] = pd.DataFrame({name: mosaic["all"] for name, mosaic in tested.items()}).T.rename_axis("model")
+        out.attrs["mosaic_setup"] = {"groups": groups, "shuffles": int(shuffles), "batch": MOSAIC_BATCH,
+                                     "window": ANN // MOSAIC_BATCH * MOSAIC_BATCH}
+        if all("windows" in mosaic for mosaic in tested.values()):
+            out.attrs["mosaic_windows"] = pd.concat({name: mosaic["windows"] for name, mosaic in tested.items()}, names=["model"])
     return out
 
 
@@ -2273,6 +2340,42 @@ def print_new_factors(result: pd.DataFrame) -> None:
                 say(f"   '{name}': {100.0 * (precision.loc[(name, 'all'), 'min_variance_var_ratio'] - 1.0):+.1f}% and "
                     f"{result.loc[(name, 'all', 'random_long_short'), 'qlike_t']:+.1f}.")
 
+    if "mosaic" in attrs:
+        mosaic, setup = attrs["mosaic"], attrs["mosaic_setup"]
+        say(f"\n   What the specific returns still share: the mosaic permutation test ({setup['groups']} groups of stocks, tiles of "
+            f"{setup['batch']}")
+        say("   days, the exposures of the close before a tile held through it). The share of the variance of each model's")
+        say(f"   residuals on their first principal component, and its mean over {setup['shuffles']} copies with the dates of every tile")
+        say("   shuffled. Excess: the first over the second, less one; p: the share of the copies that reach the model's")
+        say("   figure, which is exact if the specific returns are independent across stocks.")
+        row("", models)
+        row("first component", [f"{mosaic.loc[model, 'statistic']:.2%}" for model in models])
+        row("shuffled copies", [f"{mosaic.loc[model, 'null_mean']:.2%}" for model in models])
+        row("excess", [f"{mosaic.loc[model, 'excess']:+.1%} (p {mosaic.loc[model, 'p_value']:.3f})" for model in models])
+        if "mosaic_windows" in attrs:
+            windows = attrs["mosaic_windows"]
+            cells = []
+            for model in models:
+                part = windows.xs(model, level="model")
+                cells.append(f"{part['excess'].mean():+.1%}, {int((part['p_value'] <= 0.05).sum())} of {len(part)}")
+            row("by year", cells)
+            say(f"   (by year: mean excess over windows of {setup['window']} days that do not overlap, and the windows with p of "
+                "0.05 or less)")
+        if len(draws) > 1:
+            excess = mosaic.loc[draws, "excess"]
+            line = f"   The placebo's excess over its {len(draws)} draws: {excess.min():+.1%} to {excess.max():+.1%} (mean {excess.mean():+.1%})."
+            if "mosaic_windows" in attrs:
+                by_year = attrs["mosaic_windows"]["excess"].unstack("model")
+                for name in (WITH_MACRO,):
+                    if name in by_year:
+                        below = int((by_year[name] < by_year[draws].min(axis=1)).sum())
+                        line += f" '{name}' is below every draw in {below} of {len(by_year)} years."
+            say(line)
+    elif "mosaic_error" in attrs:
+        model, error = next(iter(attrs["mosaic_error"].items()))
+        say(f"\n   The mosaic permutation test of the residuals was left out: '{model}' cannot be tested.")
+        say(textwrap.fill(error, width=118, initial_indent="   ", subsequent_indent="   "))
+
     say("\n   The added factors, each in the first model that has it: share of the days its return is significant (|t| > 2),")
     say("   in the whole test and in each half; annual volatility of the factor; correlation of the exposures a month apart;")
     say("   variance inflation factor (how much of the exposure the other factors already give); share of stocks with a value")
@@ -2328,6 +2431,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser.add_argument("--placebo-draws", type=int, default=1,
                         help="section 7: times the placebo is drawn, each with other series of random numbers "
                              "(default %(default)s; a draw adds a model, about a minute on real prices)")
+    parser.add_argument("--shuffles", type=int, default=SHUFFLES,
+                        help="section 7: shuffled copies of the mosaic permutation test of each model's residuals "
+                             "(default %(default)s; 0 leaves the test out)")
     parser.add_argument("--save", default=None, metavar="FILE",
                         help="pickle the scorecard, the survivorship report and the daily backtest frames to FILE")
     parser.add_argument("--backtest-half-lives", type=float, nargs="*", default=None,
@@ -2423,7 +2529,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
                 shocks = None
                 say(f"\n   FRED did not answer ({error}); section 7 runs without the macro sensitivities and the placebo.")
         out["new_factors"] = new_factors(panel, styles, shocks, first=first, window=window, processes=args.processes,
-                                         placebo_draws=args.placebo_draws,
+                                         placebo_draws=args.placebo_draws, shuffles=args.shuffles,
                                          sensitivity_window=window // 2 if args.offline else SENSITIVITY_WINDOW)
         print_new_factors(out["new_factors"])
     if args.save:

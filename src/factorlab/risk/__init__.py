@@ -27,6 +27,7 @@ from factorlab.risk.minimum_variance import (
     minimum_variance_weights,
     variance_difference_test,
 )
+from factorlab.risk.mosaic import MOSAIC_STATISTICS, mosaic_permutation_test, mosaic_residuals
 from factorlab.risk.simulation import simulate_factor_panel
 from factorlab.risk.structure import STYLE_PRIORITY, FactorStructure, size_factor_structure, style_stability
 from factorlab.risk.volatility import (
@@ -56,6 +57,9 @@ __all__ = [
     "FactorStructure",
     "style_stability",
     "STYLE_PRIORITY",
+    "mosaic_residuals",
+    "mosaic_permutation_test",
+    "MOSAIC_STATISTICS",
     "simulate_factor_panel",
     "GarchVolatility",
     "GarchParameters",
