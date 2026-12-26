@@ -1604,7 +1604,7 @@ def ingest_market_and_pit_panel(
         "fundamentals": fundamentals_source,
         "source": f"simulated(seed={source.seed},rich={source.rich_statements})" if simulated else "yahoo_v3",
         "price_source": price_mode,
-        "share_basis": 2,      # raise it when a stored panel would hold other share counts or market values
+        "share_basis": 3,      # raise it when a stored panel would hold other share counts or market values
     }
     if price_mode == "delisting_aware":
         cache_key["delisting_providers"] = {
@@ -1864,6 +1864,7 @@ def ingest_market_and_pit_panel(
             trading_dates,
             fields=all_concepts,
             period_end_for=("shares_outstanding", "weighted_shares", "net_income", "revenue", "public_float"),
+            filed_for=("shares_outstanding", "weighted_shares"),        # which splits a count holds depends on the day it was filed
             universe=pit_universe if universe_mode in PIT_UNIVERSE_MODES else None,
         )
         fund, joined_accounts = _join_predecessor_accounts(
@@ -1874,6 +1875,7 @@ def ingest_market_and_pit_panel(
             pit_universe if universe_mode in PIT_UNIVERSE_MODES else None,
             fields=all_concepts,
             period_end_for=("shares_outstanding", "weighted_shares", "net_income", "revenue", "public_float"),
+            filed_for=("shares_outstanding", "weighted_shares"),
         )
         if not fund.empty:
             for p_src, p_dst in (
@@ -1929,7 +1931,7 @@ def ingest_market_and_pit_panel(
                     panel.loc[wrong, sh_col] = panel.loc[wrong, sh_col] * (panel["mkt_cap"] / filed_cap)[wrong]
                 caps_repaired = sorted(repaired.loc[repaired["last"] == trading_dates[-1], "ticker"].astype(str))
                 caps_from_float = _fill_missing_caps(panel, full_close)
-            panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end")])
+            panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end") or c in ("shares_outstanding_filed", "weighted_shares_filed")])
         try:
             sic_series = client.sic_codes(held, universe=pit_universe if universe_mode in PIT_UNIVERSE_MODES else None)
         except Exception:

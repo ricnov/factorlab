@@ -169,7 +169,7 @@ def test_a_spin_off_listed_as_a_split_changes_the_value_and_no_share_count(daily
             return frame
 
     class Filings:
-        def fundamentals(self, ids, dates, fields=(), period_end_for=(), universe=None):
+        def fundamentals(self, ids, dates, fields=(), period_end_for=(), universe=None, filed_for=()):
             index = pd.MultiIndex.from_product([dates, ids], names=["date", "ticker"])
             when = index.get_level_values(0)
             # a count of January 2024, and the next one only in August 2025
@@ -1972,7 +1972,7 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
     called_ciks: Dict[str, Any] = {}
 
     class _FakeEdgar:
-        def fundamentals(self, tickers, trading_dates, fields=None, period_end_for=(), universe=None):
+        def fundamentals(self, tickers, trading_dates, fields=None, period_end_for=(), universe=None, filed_for=()):
             idx_e = pd.MultiIndex.from_product([trading_dates, list(tickers)], names=["date", "ticker"])
             return pd.DataFrame(
                 {"book_equity": 100.0, "total_assets": 250.0, "revenue": 150.0, "net_income": 25.0, "shares_outstanding": 10.0},
