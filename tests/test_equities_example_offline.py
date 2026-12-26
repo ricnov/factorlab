@@ -103,13 +103,13 @@ def test_cache_is_reused_the_same_day_and_refreshed_the_next(example, tmp_path):
     # A cache written before the panel gained columns (the split factors) is downloaded again.
     meta_path = closed_dir / "yf_cache_meta.json"
     meta = json.loads(meta_path.read_text())
-    assert meta["panel_columns"] == example.PANEL_COLUMNS_VERSION == 3
+    assert meta["panel_columns"] == example.PANEL_COLUMNS_VERSION == 4
     meta["panel_columns"] = 2
     meta_path.write_text(json.dumps(meta))
     older = _yahoo(example, today="2026-12-14")
     rebuilt, *_ = _fetch(example, older, cache_dir=str(closed_dir), end="2026-06-30", as_of="2026-12-14")
     assert len(older.calls) > 0 and {"dividends", "pit_total_assets", "share_factor"} <= set(rebuilt.columns)
-    assert json.loads(meta_path.read_text())["panel_columns"] == 3
+    assert json.loads(meta_path.read_text())["panel_columns"] == 4
     served, *_ = _fetch(example, _yahoo(example, today="2026-12-14"), cache_dir=str(closed_dir), end="2026-06-30", as_of="2026-12-14")
     pd.testing.assert_frame_equal(served, rebuilt, check_freq=False)           # the two new columns survive the cache
 
@@ -291,8 +291,9 @@ def test_edgar_fundamentals_are_used_when_a_client_is_given(example):
             self.requests = []
             self.with_assets = with_assets
 
-        def fundamentals(self, ids, dates, fields=None, period_end_for=()):
-            self.requests.append({"ids": list(ids), "fields": list(fields), "period_end_for": tuple(period_end_for)})
+        def fundamentals(self, ids, dates, fields=None, period_end_for=(), filed_for=()):
+            self.requests.append({"ids": list(ids), "fields": list(fields), "period_end_for": tuple(period_end_for),
+                                  "filed_for": tuple(filed_for)})
             dates = pd.DatetimeIndex(dates)
             index = pd.MultiIndex.from_product([dates, ["AAPL", "MSFT"]], names=["date", "ticker"])
             frame = pd.DataFrame(index=index).reset_index()
@@ -321,6 +322,7 @@ def test_edgar_fundamentals_are_used_when_a_client_is_given(example):
     assert panel.attrs["fundamentals_source"] == "edgar"
     assert edgar.requests[0]["ids"] == list(EQUITIES)
     assert "shares_outstanding" in edgar.requests[0]["period_end_for"]
+    assert "shares_outstanding" in edgar.requests[0]["filed_for"]
 
     apple = panel.xs("AAPL", level=1)
     assert apple.loc[:"2023-08-03", "mkt_cap"].isna().all() and apple.loc["2023-08-04":, "mkt_cap"].notna().all()

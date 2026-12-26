@@ -24,9 +24,9 @@ from factorlab.data.share_basis import (
     add_share_factor,
     filed_share_counts,
     listed_split_events,
+    reported_split_product,
     share_split_events,
     spin_off_product_after,
-    split_product_after,
 )
 from factorlab.data.sources.edgar import EdgarClient
 from factorlab.data.sources.industries import sic_to_industry
@@ -70,11 +70,18 @@ def market_cap(
     Point-in-time market capitalisation: traded price times shares outstanding.
 
     The subtlety is share splits. Yahoo's ``close`` is restated for every
-    split up to today, while a share count from a filing is as reported on its
-    date. Multiplying the two is wrong by the split ratio for every date
-    before a split. Here the reported share count is first restated for the
-    splits that happened *after its own date*, which puts price and shares on
-    the same basis and gives exactly ``price traded x shares outstanding``.
+    split up to today, while a share count from a filing is as reported.
+    Multiplying the two is wrong by the split ratio for every date before a
+    split. Here the reported share count is first restated for the splits that
+    it *does not hold yet*, which puts price and shares on the same basis and
+    gives exactly ``price traded x shares outstanding``.
+
+    Which splits a count holds depends on when it was reported, not only on
+    the date it is a count of: accounts released after a split state all their
+    share counts on the new basis. Alphabet split 20 for 1 on 18 July 2022 and
+    filed the count of 30 June on 26 July. Restated for that split once more,
+    it made the company 20 times too large until the next filing.
+    :func:`~factorlab.data.share_basis.reported_split_product` has the rules.
 
     Yahoo lists the price adjustment for a spin-off in the same column, and a
     spin-off changes no share count. Such ratios are taken out of the price
@@ -90,8 +97,11 @@ def market_cap(
     panel : pd.DataFrame
         ``(date, ticker)`` panel with a split-adjusted ``price_col`` (not
         dividend-adjusted), ``shares_col`` and, ideally,
-        ``<shares_col>_period_end`` (the date of the share count). Without the
-        date column the share count is taken to be as of each row's date.
+        ``<shares_col>_period_end`` (the date of the share count) and
+        ``<shares_col>_filed`` (the date it was published). Without the second
+        a count is taken as published on the first row that shows it, and on
+        a stock's first row as of its own date. Without both the share count
+        is taken to be as of each row's date.
     split_events : pd.DataFrame or list of tuples, optional
         ``date``, ``ticker``, ``ratio`` and optionally ``share_ratio`` (what
         one share became: 1 for a spin-off), which is then not worked out
@@ -114,12 +124,8 @@ def market_cap(
 
     def _restated(column: str) -> pd.Series:
         shares = panel[column].astype(float)
-        asof_col = f"{column}_period_end"
-        if asof_col in panel.columns:
-            asof = calendar_days(panel[asof_col]).to_numpy()
-        else:
-            asof = row_dates
-        return shares * split_product_after(events, tickers, asof, column="share_ratio")
+        counted, filed = (panel.get(f"{column}_{what}") for what in ("period_end", "filed"))
+        return shares * reported_split_product(events, tickers, row_dates, shares, counted=counted, filed=filed)
 
     shares = _restated(shares_col)
     if fallback_shares_col and fallback_shares_col in panel.columns:
@@ -231,7 +237,8 @@ def build_equity_panel(
             panel["mkt_cap"] = market_cap(
                 working, split_events=split_events, shares_col="weighted_shares", fallback_shares_col=None
             )
-        panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end")])
+        panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end")
+                                    or c in ("shares_outstanding_filed", "weighted_shares_filed")])
     if "split_factor" in panel.columns:
         panel["share_factor"] = add_share_factor(panel[["split_factor"]], split_events)["share_factor"]
 
@@ -338,9 +345,10 @@ def load_us_equity_panel(
     sic = None
     if edgar is not None:
         if fields:
+            counts = [f for f in ("shares_outstanding", "weighted_shares") if f in fields]
             fundamentals = edgar.fundamentals(
                 ids, trading_days, fields=list(fields),
-                period_end_for=[f for f in ("shares_outstanding", "weighted_shares") if f in fields],
+                period_end_for=counts, filed_for=counts,
                 progress=progress,
                 universe=universe,
             )
