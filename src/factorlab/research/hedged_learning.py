@@ -126,16 +126,56 @@ def _model_dates(risk_model: Any, dates: pd.Index) -> np.ndarray:
     return dates.isin(pd.Index(known))
 
 
-def _structure(risk_model: Any, date: Any, assets: pd.Index) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
-    """``(positions in assets, B, F, d)`` of the stocks the model covers on ``date``, or None before its first covariance."""
-    try:
-        b, f, d = risk_model.factor_structure(date, assets, "drop")
-    except ValueError:
-        return None
-    pos = assets.get_indexer(b.index)
-    d = d.to_numpy(dtype=float)
-    ok = (d > 0.0) & np.isfinite(b.to_numpy(dtype=float)).all(axis=1)
-    return pos[ok], b.to_numpy(dtype=float)[ok], f.to_numpy(dtype=float), d[ok]
+class _Snapshots:
+    """
+    The risk model's forecasts by date, as arrays, kept while several portfolios are built on the same dates.
+
+    What is kept is bounded (``budget`` bytes): dates beyond it are read from the model again every time.
+    """
+
+    def __init__(self, risk_model: Any, budget: float = 1e9) -> None:
+        self._model, self._kept, self._room = risk_model, {}, float(budget)
+        self._number: Dict[Any, int] = {}                           # a number for every asset name seen
+        self.dates_ = getattr(risk_model, "dates_", None)
+        self.factors_ = risk_model.factors_
+        self.factor_groups_ = getattr(risk_model, "factor_groups_", None)
+
+    @classmethod
+    def of(cls, risk_model: Any) -> "_Snapshots":
+        return risk_model if isinstance(risk_model, cls) else cls(risk_model)
+
+    def numbers(self, assets: pd.Index) -> np.ndarray:
+        """The assets as numbers, to be passed to :meth:`structure`: names are compared once, not on every date."""
+        return np.fromiter((self._number.setdefault(a, len(self._number)) for a in assets), dtype=np.int64, count=len(assets))
+
+    def _day(self, date: Any) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        if date in self._kept:
+            return self._kept[date]
+        try:
+            exposures, covariance, specific = self._model.factor_structure(date)
+        except ValueError:                                          # before the model's first covariance
+            day, size = None, 0
+        else:
+            b, d = exposures.to_numpy(dtype=float), specific.to_numpy(dtype=float)
+            ok = (d > 0.0) & np.isfinite(b).all(axis=1)
+            day = (self.numbers(exposures.index[ok]), b[ok], covariance.to_numpy(dtype=float), d[ok])
+            size = day[1].nbytes + day[2].nbytes
+        if size <= self._room:
+            self._room -= size
+            self._kept[date] = day
+        return day
+
+    def structure(self, date: Any, assets: np.ndarray) -> Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]]:
+        """``(positions in assets, B, F, d)`` of the stocks among ``assets`` the model covers on ``date``, if any."""
+        day = self._day(date)
+        if day is None:
+            return None
+        known, b, f, d = day
+        row = np.full(len(self._number), -1)
+        row[known] = np.arange(len(known))
+        at = row[assets]
+        pos = np.flatnonzero(at >= 0)
+        return (pos, b[at[pos]], f, d[at[pos]]) if len(pos) else None
 
 
 def _variance(x: np.ndarray, b: np.ndarray, f: np.ndarray, d: np.ndarray) -> float:
@@ -284,19 +324,20 @@ def hedged_portfolio_weights(
         target_vol = _positive(target_vol, "target_vol")
     if max_gross is not None:
         max_gross = _positive(max_gross, "max_gross")
+    risk_model = _Snapshots.of(risk_model)
     cols = _hedge_columns(risk_model, hedge)
     need = max(int(min_assets), len(cols) + 2)
     grid = _Grid(scores.index)
     member = grid.flags(universe)
     raw = np.where(member, grid.wide(scores.to_numpy(dtype=float)), np.nan)
     raw[~np.isfinite(raw)] = np.nan
-    known = _model_dates(risk_model, grid.dates)
+    known, numbers = _model_dates(risk_model, grid.dates), risk_model.numbers(grid.assets)
     out = np.full(grid.shape, np.nan)
     for t in range(grid.shape[0]):
         rows = np.flatnonzero(np.isfinite(raw[t]))
         if not known[t] or len(rows) < need:
             continue
-        parts = _structure(risk_model, grid.dates[t], grid.assets[rows])
+        parts = risk_model.structure(grid.dates[t], numbers[rows])
         if parts is None or len(parts[0]) < need:
             continue
         pos, b, f, d = parts
@@ -341,15 +382,16 @@ def constant_risk_weights(
         max_gross = _positive(max_gross, "max_gross")
     if not 0.0 < float(min_coverage) <= 1.0:
         raise ValueError("min_coverage must be above 0 and at most 1.")
+    risk_model = _Snapshots.of(risk_model)
     values = weights.to_numpy(dtype=float)
     out = np.full(values.shape, np.nan)
-    known = _model_dates(risk_model, weights.index)
+    known, numbers = _model_dates(risk_model, weights.index), risk_model.numbers(weights.columns)
     for t in range(values.shape[0]):
         rows = np.flatnonzero(np.isfinite(values[t]) & (values[t] != 0.0))
         if not known[t] or not len(rows):
             continue
-        parts = _structure(risk_model, weights.index[t], weights.columns[rows])
-        if parts is None or not len(parts[0]):
+        parts = risk_model.structure(weights.index[t], numbers[rows])
+        if parts is None:
             continue
         pos, b, f, d = parts
         x = values[t, rows[pos]]
@@ -444,6 +486,7 @@ def design_ladder(
     borrow = float(borrow_bps)
     if not np.isfinite(borrow) or borrow < 0.0:
         raise ValueError("borrow_bps must be finite and not negative.")
+    risk_model = _Snapshots.of(risk_model)                          # eight portfolios read the same dates
     results: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for label, score in scores.items():
         if universe is not None:

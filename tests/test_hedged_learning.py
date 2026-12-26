@@ -3,6 +3,8 @@ Tests of `factorlab.research.hedged_learning`: the identity that ties the label 
 day, planted effects, and for every function that a change in the future never changes a value of the past.
 """
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -25,7 +27,7 @@ class Exposures:
 
     def _rows(self, date, assets):
         t = self.dates_.get_loc(date)
-        pos = self._assets.get_indexer(pd.Index(assets))
+        pos = self._assets.get_indexer(self._assets if assets is None else pd.Index(assets))
         return t, pos[(pos >= 0) & np.isfinite(self._v[t, pos])]
 
     def exposures(self, date, assets=None, on_missing="raise"):
@@ -358,3 +360,21 @@ def test_net_portfolio_returns_by_hand():
     for kwargs in ({"borrow_bps": -1.0}, {"holding_period": 0}, {"lag": -1}, {"delisting_return": -2.0}):
         with pytest.raises(ValueError):
             net_portfolio_returns(w, r.stack(), **kwargs)
+
+
+# -------------------------------------------------------------------------------------------------- the factor zoo
+def test_factor_zoo_with_hedged_portfolios():
+    from factorlab.research import evaluate_factor_zoo
+
+    factors, returns, model = world(n_dates=600, premium=0.03, seed=2)
+    kw = dict(holding_bars=5, cost_bps=0.0, borrow_bps=0.0, start="2020-03-02", n_boot=200)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        plain = evaluate_factor_zoo(factors, returns, **kw)
+        hedged = evaluate_factor_zoo(factors, returns, risk_model=model, **kw)
+    assert hedged.table.loc["a", "net_t"] > plain.table.loc["a", "net_t"] + 1.0
+    assert set(hedged.table["weighting"]) == {"hedged"} and hedged.settings["portfolio"] == "hedged"
+    assert plain.settings["portfolio"] == "quantiles" and set(plain.table["weighting"]) == {"top-bottom 1/5"}
+    direct = net_portfolio_returns(hedged_portfolio_weights(factors["a"], model), returns, cost_bps=0.0, holding_period=5, lag=1)
+    assert np.allclose(hedged.net_returns["a"], direct["net_series"].reindex(hedged.net_returns.index))
+    assert (hedged.net_returns["a"].std() * np.sqrt(252)) == pytest.approx(0.10, abs=0.02)

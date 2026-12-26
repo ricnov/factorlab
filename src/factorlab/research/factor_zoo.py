@@ -38,7 +38,8 @@ import numpy as np
 import pandas as pd
 
 from factorlab.factors.analysis.ic import _newey_west_se_mean
-from factorlab.factors.analysis.net_of_cost import net_factor_returns
+from factorlab.factors.analysis.net_of_cost import net_factor_returns, net_portfolio_returns
+from factorlab.research.hedged_learning import _Snapshots, hedged_portfolio_weights
 from factorlab.research.overfitting import TrialRegistry
 from factorlab.research.signal_monitor import cross_sectional_ic
 
@@ -199,6 +200,9 @@ def evaluate_factor_zoo(
     delisting_return: Optional[float] = None,
     random_state: int = 42,
     trial_params: Optional[Mapping[str, Any]] = None,
+    risk_model: Optional[Any] = None,
+    hedge: Union[None, str, Sequence[str]] = ("market", "beta"),
+    target_vol: float = 0.10,
 ) -> FactorZooResult:
     """
     Trade every factor net of costs, log every trial, and judge each one against the whole set.
@@ -253,6 +257,14 @@ def evaluate_factor_zoo(
         hand raises a warning when it makes the "holds" verdict unreachable.
     trial_params : mapping, optional
         Added to the parameters of every logged trial (for example the universe and the cost model).
+    risk_model : FactorRiskModel, optional
+        Trade every factor as a hedged portfolio at constant forecast risk
+        (:func:`~factorlab.research.hedged_learning.hedged_portfolio_weights`) instead of the top minus the bottom
+        quantile: ``quantiles`` and ``discrete`` then play no part. Market and beta moves are most of the noise of a
+        quantile spread, so the same factor gets a sharper test, at about twice the turnover. Choose the portfolio
+        before looking: testing every factor both ways doubles the number of trials.
+    hedge, target_vol
+        Risk factors to hedge and yearly forecast volatility of the portfolios, with ``risk_model``.
 
     Returns
     -------
@@ -303,20 +315,28 @@ def evaluate_factor_zoo(
         keep = u_al.where(u_al.notna(), False).astype(bool).to_numpy()
     cost_text = f"{float(cost_bps):g} bps" if np.isscalar(cost_bps) else "per asset and date"
 
+    forecasts = None if risk_model is None else _Snapshots.of(risk_model)   # read once, used by every factor
     gross, net, net_active, gross_active, rows = {}, {}, {}, {}, {}
     for name in names:
         sign, hold = sign_of[name], hold_of[name]
         values = factors[name].astype("float64") * sign
         if keep is not None:
             values = values.where(keep)
-        weighting = "rank" if name in ties else "equal"
+        weighting = "hedged" if risk_model is not None else "rank" if name in ties else "equal"
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
-            res = net_factor_returns(values, returns, quantiles=quantiles, cost_bps=cost_bps, holding_period=hold,
-                                     weighting=weighting, lag=lag, ann_factor=ann_factor, delisting_return=delisting_return)
+            if risk_model is None:
+                res = net_factor_returns(values, returns, quantiles=quantiles, cost_bps=cost_bps, holding_period=hold,
+                                         weighting=weighting, lag=lag, ann_factor=ann_factor, delisting_return=delisting_return)
+                fee = float(borrow_bps) / 1e4 / ann_factor
+            else:                                                   # the short side varies: its fee is in the net return
+                weights = hedged_portfolio_weights(values, forecasts, hedge=hedge, target_vol=target_vol, ann_factor=ann_factor)
+                res = net_portfolio_returns(weights, returns, cost_bps=cost_bps, holding_period=hold, lag=lag,
+                                            borrow_bps=float(borrow_bps), ann_factor=ann_factor, delisting_return=delisting_return)
+                fee = 0.0
         g = res["gross_series"].reindex(window)
         invested = g.notna()
-        n_net = (res["net_series"].reindex(window) - float(borrow_bps) / 1e4 / ann_factor).where(invested)
+        n_net = (res["net_series"].reindex(window) - fee).where(invested)
         turnover = res["turnover_series"].reindex(window)
         gross_active[name], net_active[name] = g, n_net
         gross[name], net[name] = g.fillna(0.0), n_net.fillna(0.0)
@@ -328,7 +348,7 @@ def evaluate_factor_zoo(
             return float(x.mean() / sd * np.sqrt(ann_factor)) if sd > 0.0 else np.nan
 
         rows[name] = {
-            "sign": sign, "holding_bars": hold, "weighting": "rank" if name in ties else f"top-bottom 1/{quantiles}",
+            "sign": sign, "holding_bars": hold, "weighting": f"top-bottom 1/{quantiles}" if weighting == "equal" else weighting,
             "coverage": float(invested.mean()),
             "ann_gross": float(g_live.mean() * ann_factor) if len(g_live) else np.nan,
             "ann_net": float(n_live.mean() * ann_factor) if len(n_live) else np.nan,
@@ -340,6 +360,9 @@ def evaluate_factor_zoo(
         params = {"sign": sign, "holding_bars": hold, "weighting": weighting, "quantiles": int(quantiles), "lag": int(lag),
                   "cost": cost_text, "borrow_bps": float(borrow_bps), "window": [str(window[0].date()), str(window[-1].date())],
                   **dict(trial_params or {})}
+        if risk_model is not None:
+            params.update({"hedge": "none" if hedge is None else hedge if isinstance(hedge, str) else list(hedge),
+                           "target_vol": float(target_vol)})
         tags = [str(t) for t in (cat_labels.loc[name].tolist() if name in cat_labels.index else [])]
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
@@ -430,6 +453,7 @@ def evaluate_factor_zoo(
         "n_trials_registry": int(len(reg)), "n_effective": summary.attrs.get("n_effective"),
         "expected_max_sharpe": summary.attrs.get("expected_max_sharpe"), "pbo": summary.attrs.get("pbo"),
         "cost": cost_text, "borrow_bps": float(borrow_bps), "quantiles": int(quantiles), "lag": int(lag), "fdr": float(fdr),
+        "portfolio": "quantiles" if risk_model is None else "hedged",
         "controls": control_names, "sharpe_for_t3": 3.0 / np.sqrt(years), "n_boot": draws, "q_floor": floor,
     }
     return FactorZooResult(table=table, by_period=by_period.reindex(table.index), net_returns=net_frame,

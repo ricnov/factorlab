@@ -28,6 +28,8 @@ Built around a strict scikit-learn-style `fit()` / `transform()` pipeline contra
    - [5.13 Free Equity Data Layer & Survivorship-Bias Controls](#513-free-equity-data-layer--survivorship-bias-controls)
    - [5.14 Signal Monitor & Daily Report](#514-signal-monitor--daily-report)
    - [5.15 Equity Factor Library, Factor Zoo Test & Combinations](#515-equity-factor-library-factor-zoo-test--combinations)
+   - [5.16 Sharpe Inference, Selection Controls, Adaptive Covariance & Portfolio Shrinkage](#516-sharpe-inference-selection-controls-adaptive-covariance--portfolio-shrinkage)
+   - [5.17 Hedged Labels & Hedged Portfolios for Machine Learning](#517-hedged-labels--hedged-portfolios-for-machine-learning)
 6. [Quickstart Walkthroughs](#6-quickstart-walkthroughs)
 7. [Comprehensive End-to-End Showcases (`examples/`)](#7-comprehensive-end-to-end-showcases-examples)
 8. [Repository Structure & Test Suite](#8-repository-structure--test-suite)
@@ -1264,9 +1266,9 @@ filings = sec_filing_panel(EdgarClient(), {"AAPL": "0000320193"}, sessions)     
 
 `EdgarClient.filings` lists a company's filings with their acceptance time, which makes 8-K item 2.02 a free point-in-time earnings calendar. `EXTENDED_CONCEPTS` adds 17 fundamentals. `simulate_equity_panel` is a simulated market with every column the catalogue reads and one planted effect.
 
-**`factorlab.research.evaluate_factor_zoo`**: trades every factor net of per-stock costs and a borrow fee, one bar after it is observed, logs each trial to the `TrialRegistry` and judges it against all trials: Benjamini-Yekutieli q-value, Romano-Wolf p-value, deflated Sharpe ratio, alpha against control factors, Sharpe ratio by market period, and a verdict (`holds`, `holds, explained by the controls`, `significant alone, not after correction`, `positive, not significant`, `fails`). The bootstrap is sized from the number of trials (`bootstrap_draws`).
+**`factorlab.research.evaluate_factor_zoo`**: trades every factor net of per-stock costs and a borrow fee, one bar after it is observed, logs each trial to the `TrialRegistry` and judges it against all trials: Benjamini-Yekutieli q-value, Romano-Wolf p-value, deflated Sharpe ratio, alpha against control factors, Sharpe ratio by market period, and a verdict (`holds`, `holds, explained by the controls`, `significant alone, not after correction`, `positive, not significant`, `fails`). With `risk_model=` every factor is traded as a hedged portfolio at constant forecast risk (section 5.17) instead of the quintile spread. The bootstrap is sized from the number of trials (`bootstrap_draws`).
 
-**`factorlab.research.factor_combination`**: `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (ridge in closed form or any scikit-learn regressor, refitted on days whose outcome was known before the refit, supporting multi-exchange `allow_closed_bars`), `cost_aware_ridge_combination` (pooled ridge regression of return ranks on factor ranks with a trade penalty weighted by the cost, shrinkage towards the published signs and a tilt towards the principal components that did well; called `cost_aware_sdf_combination` until December 2026, a name that still works), `random_feature_ridge_combination` (the same regression on random Fourier features of the ranks, after Didisheim, Ke, Kelly & Malamud 2024, with `n_draws` to average several draws of features; formerly `nonlinear_rff_sdf_combination`), and `principal_portfolios` (Kelly, Malamud and Pedersen 2023, with optional Frobenius singular-value shrinkage `singular_value_weighted=True`). A combination is a factor like any other and goes through the same test.
+**`factorlab.research.factor_combination`**: `equal_weight_composite`, `factor_momentum_composite`, `walk_forward_combination` (ridge in closed form or any scikit-learn regressor, refitted on days whose outcome was known before the refit, on the return rank or on labels of your own with `target=`, supporting multi-exchange `allow_closed_bars`), `cost_aware_ridge_combination` (pooled ridge regression of return ranks on factor ranks with a trade penalty weighted by the cost, shrinkage towards the published signs and a tilt towards the principal components that did well; called `cost_aware_sdf_combination` until December 2026, a name that still works), `random_feature_ridge_combination` (the same regression on random Fourier features of the ranks, after Didisheim, Ke, Kelly & Malamud 2024, with `n_draws` to average several draws of features; formerly `nonlinear_rff_sdf_combination`), and `principal_portfolios` (Kelly, Malamud and Pedersen 2023, with optional Frobenius singular-value shrinkage `singular_value_weighted=True`). A combination is a factor like any other and goes through the same test.
 
 ```python
 from factorlab.research import TrialRegistry, evaluate_factor_zoo, walk_forward_combination
@@ -1305,6 +1307,30 @@ result["summary"], result["tests"]
 ```
 
 On the point-in-time S&P 500 from 2016 to December 2026: fat tails and serial correlation move the standard error of the 120 factors' Sharpe ratios by 2% at the median, and the binding problem is power (eleven years detect a true annual Sharpe ratio of 0.5 about half of the time). The dispersion of the 120 t-statistics is below what noise alone gives, so the empirical-Bayes shrinkage is total and no factor passes the Rademacher bound. Six portfolio rules on the factor returns before costs are within one standard error of each other (Sharpe ratio 0.07 for equal weights, 0.45 for the three-fund rule), and combining returns net of costs is a trap that the guide explains. In the minimum-variance test of eight risk models, shrinkage is worth 70 points of volatility in the unconstrained portfolio and nothing once it is long-only, while a covariance that adapts to the market helps: a plain exponentially weighted covariance lowers the variance of the long-only portfolio by 13% and of the capped one by 4% against the sample covariance (Holm-adjusted p 0.048 and 0.021). The adaptive factor covariance lowers them by 8% and 4% against the plain factor model, which a test that keeps its size under volatility clustering does not yet tell from noise long-only (p 0.21) and finds at p 0.03 before and 0.14 after the adjustment for seven comparisons in the capped portfolio.
+
+### 5.17 Hedged Labels & Hedged Portfolios for Machine Learning
+
+Guide: `docs/hedged_learning.md`, with the formulas, every variant that was tried, and what each step is worth on the S&P 500 and on 195 Ken French portfolios since 1966.
+
+| Function (`factorlab.research`) | What it does | Reference |
+| :--- | :--- | :--- |
+| `hedged_labels(returns, risk_model)` | The label a hedged portfolio is paid for: the forward return with market and beta (or any factors of the risk model) taken out, in units of the stock's own risk | **Kozak & Nagel (2023)**, Gehling (2026, not refereed) |
+| `hedged_portfolio_weights(scores, risk_model)` | The matching portfolio: no exposure to the hedge factors, constant forecast volatility. What it earns is exactly the covariance of the score with the label | **Ledoit, Wolf & Zhao (2019)** for single anomalies |
+| `constant_risk_weights(weights, risk_model)` | Any portfolio resized every day to the same forecast volatility | **Barroso & Santa-Clara (2015)**, **Moreira & Muir (2017)** |
+| `design_ladder(scores, returns, risk_model)` | The same scores through four portfolios that change one thing at a time, net of costs, with a paired test for every step | FactorLab |
+| `walk_forward_combination(..., target=labels)` | The walk-forward ridge or any scikit-learn regressor on labels of your own | FactorLab |
+| `evaluate_factor_zoo(..., risk_model=model)` | Every factor tested through its hedged portfolio instead of the quintile spread | FactorLab |
+
+`factorlab.factors.analysis.net_portfolio_returns` runs any table of weights through the cost accounting of `net_factor_returns`.
+
+```python
+labels = hedged_labels(panel["ret"], risk_model, horizon=21, lag=1, universe=panel["in_universe"])
+score = walk_forward_combination(factors, panel["ret"], target=labels, horizon=21, lag=1, universe=panel["in_universe"])
+ladder = design_ladder({"return rank": old_score, "hedged label": score}, panel["ret"], risk_model, cost_bps=costs)
+ladder.table, ladder.steps
+```
+
+@@README_RESULT@@
 
 ---
 
@@ -1850,6 +1876,7 @@ factorlab/
 │   ├── factor_risk_model_real_prices.py      # The same scorecard and backtest on the point-in-time S&P 500 (or --offline)
 │   ├── factor_risk_model_industries_countries.py # Finer industries, folded thin industries and country factors against a known truth
 │   ├── equity_factor_zoo_real_prices.py      # 132 equity factors and eight combinations net of costs, judged together (or --offline)
+│   ├── hedged_learning_real_prices.py        # Ridge and boosted trees trained on hedged labels, four portfolios compared step by step (or --offline)
 │   ├── short_selling_factors_real_prices.py  # The five short selling factors on FINRA's data, net of costs, rules fixed first (or --offline)
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
@@ -1869,7 +1896,7 @@ factorlab/
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, TransactionTax, Composite
 │   │   └── optimization/                     # 17 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, ConstrainedMVO, EPO, GarleanuPedersen, ...)
-│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report), factor_zoo.py (factors net of costs, judged together), factor_combination.py (composites, cost-aware & nonlinear RFF SDF, walk-forward models, principal portfolios)
+│   ├── research/                             # sota.py (LW2022 QIS/LIS/GIS, Gerber, Tail Dep, Romano-Wolf, PBO), overfitting.py (TrialRegistry, DSR), regime.py (SJM), signal_monitor.py (daily signal report), factor_zoo.py (factors net of costs, judged together), factor_combination.py (composites, cost-aware & nonlinear RFF SDF, walk-forward models, principal portfolios), hedged_learning.py (hedged labels and portfolios, design ladder)
 │   ├── risk/                                 # FactorRiskModel (industries, countries, styles, GARCH forecast of the market factor, specific risk around scheduled events), thin-group folding, style characteristics, scorecard, GARCH volatility, event calendar helpers, simulated factor panel
 │   ├── risk/estimators/                      # RiskMetrics shrinkage, Gerber, tail dependence, MP denoising & Turbulence
 │   ├── signals/                              # OptimalICFactorCombiner, Score/Rank/Quantile/DiscreteSignal, DualSignal
@@ -1929,6 +1956,8 @@ factorlab/
 │   ├── test_equity_factor_library.py         # Every equity factor (137): closed forms, no future data, filings, simulated market
 │   ├── test_factor_zoo.py                    # Planted factor found, noise not, costs, corrections, registry
 │   ├── test_factor_combination.py            # Composites, cost-aware & nonlinear RFF SDF, walk-forward models and principal portfolios against known answers
+│   ├── test_hedged_learning.py               # Label and portfolio identity, forecast risk, no future data, planted effect, costs of given weights
+│   ├── test_hedged_learning_example.py       # The hedged learning example offline
 │   ├── test_equity_factor_zoo_example.py     # The factor zoo example offline, its cost model, panel assembly without network
 │   └── test_yfinance_end_to_end_example.py   # Live yfinance 11-stage end-to-end integration test
 └── pyproject.toml
@@ -1975,6 +2004,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Bailey, D. H., Borwein, J., López de Prado, M., & Zhu, Q. J. (2017).** *The Probability of Backtest Overfitting (`CSCV PBO`).* Journal of Computational Finance, 20(4), 39–69.
 - **Bali, T. G., Cakici, N., & Whitelaw, R. F. (2011).** *Maxing out: Stocks as lotteries and the cross-section of expected returns.* Journal of Financial Economics, 99(2), 427–446.
 - **Barra (2004).** *Barra Risk Model Handbook ("Covariance matrix scaling: computing market volatility", `market_vol`).* Barra, Inc.
+- **Barroso, P., & Santa-Clara, P. (2015).** *Momentum has its moments (`constant_risk_weights`).* Journal of Financial Economics, 116(1), 111–120.
 - **Beaver, W. H. (1968).** *The Information Content of Annual Earnings Announcements (`event_col`).* Journal of Accounting Research, 6, 67–92.
 - **Beaver, W. H., McNichols, M. F., & Wang, Z. Z. (2018).** *The information content of earnings announcements: new insights from intertemporal and cross-sectional behavior (`event_col`).* Review of Accounting Studies, 23(1), 95–135.
 - **Black, F., & Litterman, R. (1992).** *Global Portfolio Optimization (`BlackLittermanOptimizer`).* Financial Analysts Journal, 48(5), 28–43.
@@ -2024,6 +2054,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Kelly, B., Malamud, S., Pourmohammadi, M., & Trojani, F. (2026).** *Universal Portfolio Shrinkage (`upsa_weights`).* Review of Financial Studies, doi 10.1093/rfs/hhag084.
 - **Kinlaw, W., & Turkington, D. (2013).** *Correlation Surprise.* Journal of Asset Management, 14(6), 385–399.
 - **Klein, R. F., & Chow, V. (2013).** *Orthogonalized Factors and Systematic Risk Decompositions (Symmetric Löwdin Orthogonalization).* Quarterly Review of Economics and Finance, 53(2), 175–187.
+- **Kozak, S., & Nagel, S. (2023).** *When do cross-sectional asset pricing factors span the stochastic discount factor? (`hedged_labels`, `hedged_portfolio_weights`).* NBER Working Paper 31275.
 - **Kritzman, M., & Li, Y. (2010).** *Skulls, Financial Turbulence, and Risk Management.* Financial Analysts Journal, 66(5), 30–41.
 - **Lakonishok, J., Shleifer, A., & Vishny, R. W. (1994).** *Contrarian Investment, Extrapolation, and Risk (`sales_growth`, `cash_flow_yield`, `free_cash_flow_yield`).* Journal of Finance, 49(5), 1541–1578.
 - **Lassance, N., Vanderveken, R., & Vrins, F. (2024).** *On the Combination of Naive and Mean-Variance Portfolio Strategies (`three_fund_rule`).* Journal of Business & Economic Statistics, 42(3), 875–889.
@@ -2032,6 +2063,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Ledoit, O., & Wolf, M. (2011).** *Robust Performances Hypothesis Testing with the Variance (`variance_difference_test`).* Wilmott, 2011(55), 86–89.
 - **Ledoit, O., & Wolf, M. (2020).** *Analytical nonlinear shrinkage of large-dimensional covariance matrices.* Annals of Statistics, 48(5), 3043–3065.
 - **Ledoit, O., & Wolf, M. (2022).** *Quadratic shrinkage for large covariance matrices (`QIS`, `LIS`, `GIS`).* Bernoulli, 28(3), 1519–1547.
+- **Ledoit, O., Wolf, M., & Zhao, Z. (2019).** *Efficient sorting: a more powerful test for cross-sectional anomalies.* Journal of Financial Econometrics, 17(4), 645–686.
 - **López de Prado, M. (2016).** *Building Diversified Portfolios that Outperform Out-of-Sample (`HRP`).* Journal of Portfolio Management, 42(4), 59–69.
 - **López de Prado, M. (2018).** *Advances in Financial Machine Learning* (Triple-Barrier Method, Purged K-Fold, CPCV). Wiley.
 - **López de Prado, M. (2019).** *A Robust Estimator of the Efficient Frontier (`NCO`).* SSRN Working Paper 3469961.
@@ -2041,6 +2073,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Lou, D., Polk, C., & Skouras, S. (2019).** *A Tug of War: Overnight Versus Intraday Expected Returns (`OvernightMomentum`, `overnight_reversal_1m`).* Journal of Financial Economics, 134(1), 192–213.
 - **Menchero, J., Orr, D. J., & Wang, J. (2011).** *The Barra US Equity Model (USE4): Methodology Notes (`FactorRiskModel`).* MSCI.
 - **Menchero, J., Wang, J., & Orr, D. J. (2012).** *Improving Risk Forecasts for Optimized Portfolios (eigenfactor adjustment).* Financial Analysts Journal, 68(3), 40–50.
+- **Moreira, A., & Muir, T. (2017).** *Volatility-managed portfolios (`constant_risk_weights`).* Journal of Finance, 72(4), 1611–1644.
 - **Newey, W. K., & West, K. D. (1987).** *A Simple, Positive Semi-Definite, Heteroskedasticity and Autocorrelation Consistent Covariance Matrix (`nw_lags`, `corr_nw_lags`, `specific_nw_lags`).* Econometrica, 55(3), 703–708.
 - **Newey, W. K., & West, K. D. (1994).** *Automatic Lag Selection in Covariance Matrix Estimation (lags of the paired tests).* Review of Economic Studies, 61(4), 631–653.
 - **Novy-Marx, R., & Velikov, M. (2016).** *A Taxonomy of Anomalies and Their Trading Costs (`net_factor_returns`, `cost_sensitivity`).* Review of Financial Studies, 29(1), 104–147.
