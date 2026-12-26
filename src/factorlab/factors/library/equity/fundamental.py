@@ -141,19 +141,28 @@ def _traded_price(v: PanelView) -> Optional[np.ndarray]:
     """
     The price paid on the day, on today's split basis: ``close_unadj / split_factor``. None when the panel has
     no unadjusted close. The total-return price is no substitute where a LEVEL is needed: it is scaled down by
-    every dividend paid after the date, so a yield over it knows the dividends of the following years.
+    every dividend paid after the date, so a yield over it knows the dividends of the following years. None as
+    well for a panel that has ``splits`` or a ``share_factor`` and no ``split_factor``: it says that there were
+    splits, and not which basis its prices and dividends are on.
     """
     if v.has("close_unadj", "split_factor"):
         return ratio(v.wide("close_unadj"), v.wide("split_factor"))
-    if v.has("close_unadj") and not v.has("splits"):
+    if v.has("close_unadj") and not v.has("splits") and not v.has("share_factor"):
         return v.wide("close_unadj")
     return None
 
 
 def _shares(v: PanelView) -> np.ndarray:
-    """Shares outstanding on today's split basis: capitalization over the split-adjusted price."""
+    """
+    Shares outstanding on one split basis: capitalization over the traded price, restated for share splits. The
+    ratio of a spin-off, which price sources list among the splits, is left out: no share count changed, and
+    counting it would show the parent as having bought back a fifth of its shares.
+    """
+    if v.has("close_unadj") and (v.has("split_factor") or v.has("share_factor")):
+        return ratio(v.cap, ratio(v.wide("close_unadj"), v.share_basis))
     traded = _traded_price(v)
-    return ratio(v.cap, v.price if traded is None else traded)
+    # without the traded price: the adjusted one, in which a spin-off counts as a split
+    return ratio(v.cap, v.price if traded is None else traded) * v.spin_offs
 
 
 def net_stock_issuance(v: PanelView) -> np.ndarray:
@@ -856,7 +865,7 @@ def dividend_yield(v: PanelView, min_coverage: float = 0.90) -> np.ndarray:
     price = _traded_price(v)
     if price is None:
         raise KeyError("dividend_yield needs the unadjusted close 'close_unadj' (and 'split_factor' where the "
-                       "panel has a 'splits' column).")
+                       "panel has a 'splits' or a 'share_factor' column).")
     total, count = window_sum(raw, YEAR)
     return np.where(count >= min_coverage * YEAR, ratio(total, price), np.nan)
 

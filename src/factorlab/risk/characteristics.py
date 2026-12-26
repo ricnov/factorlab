@@ -96,6 +96,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import pandas as pd
 
+from factorlab.data.share_basis import spin_offs_so_far
 from factorlab.risk.factor_model import _standardize
 
 __all__ = [
@@ -468,6 +469,7 @@ def style_characteristics(
     long_term_skip: int = 252,
     descriptor_weights: Optional[Mapping[str, Mapping[str, float]]] = None,
     descriptors: bool = False,
+    share_factor_col: str = "share_factor",
 ) -> pd.DataFrame:
     """
     Raw style characteristics of every ``(date, asset)`` row of a panel.
@@ -553,6 +555,11 @@ def style_characteristics(
         ``variability_of_sales``, ``variability_of_earnings``,
         ``variability_of_cash_flow``, ``asset_growth``, ``net_issuance``),
         after the styles.
+    share_factor_col : str
+        What one share of each date has become today through share splits, as
+        the data layer writes it: ``split_factor`` without the spin-offs. For
+        the share count of ``investment_quality``. Without the column it is
+        worked out from ``split_factor_col``.
 
     Returns
     -------
@@ -614,9 +621,11 @@ def style_characteristics(
     ``investment_quality`` is minus the log growth of total assets over the
     last year (Cooper, Gulen & Schill 2008) and minus the log growth of the
     share count (Pontiff & Woodgate 2008). The share count is the
-    capitalization over the price on the split basis of today
-    (``raw_price_col`` over ``split_factor_col``), so a split is not an
-    issue; without those columns the style is the asset growth alone.
+    capitalization over the traded price, restated for share splits, so a
+    split is not an issue and a spin-off, which price sources list among
+    the splits, is not a buyback (``share_factor_col``, or
+    ``split_factor_col`` with the spin-offs told from their ratios); without
+    ``raw_price_col`` the style is the asset growth alone.
     Commercial models use trends over five years and add the growth of
     capital expenditure, which free filings give for five companies in six:
     on the S&P 500 the portfolio sorted on the one-year measures was the one
@@ -854,11 +863,15 @@ def style_characteristics(
             assets = positive(assets_col)
             parts = {"asset_growth": -np.log(assets / _shifted(assets, year))}
             if cap is not None and has(raw_price_col):
-                # shares on the split basis of today, so that a split is not read as an issue
-                split_price = positive(raw_price_col)
+                # shares on one split basis, so that a split is not read as an issue, nor a spin-off as a buyback
+                share_price = positive(raw_price_col)
                 if has(split_factor_col):
-                    split_price = split_price / positive(split_factor_col)
-                shares = cap / split_price
+                    factor = positive(split_factor_col)
+                    said = positive(share_factor_col) if has(share_factor_col) else None
+                    share_price = share_price / (factor * spin_offs_so_far(factor, grid.assets, dates, share_factor=said))
+                elif has(share_factor_col):
+                    share_price = share_price / positive(share_factor_col)
+                shares = cap / share_price
                 parts["net_issuance"] = -np.log(shares / _shifted(shares, year))
             result["investment_quality"] = _composite(
                 [(v, weights_of["investment_quality"][k]) for k, v in parts.items()], univ, cap)

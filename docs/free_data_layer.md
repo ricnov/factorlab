@@ -54,7 +54,37 @@ panel = EdgarClient().fundamentals(["AAPL", "MSFT"], dates, fields=["inventory",
 
 Yahoo's `close` is restated for every split up to the day you download it. A share count from a filing is as reported on its own date. Multiplying the two is wrong by the split ratio for every date before a split.
 
-`market_cap` first restates the reported share count for the splits that happened after the share count's own date, which puts price and shares on the same basis. The result equals traded price times shares outstanding on every date and uses nothing that was unknown that day. `fetch_yfinance_prices` downloads through today and adds `split_factor` so that `close * split_factor` is the price that actually traded.
+`market_cap` first restates the reported share count for the splits that happened after the share count's own date, which puts price and shares on the same basis. The result equals traded price times shares outstanding on every date. It uses nothing that was unknown that day, with one exception: what kind of event a split entry stands for can be read from a later filing (rule 5 below). `fetch_yfinance_prices` downloads through today and adds `split_factor` so that `close * split_factor` is the price that actually traded.
+
+### Spin-offs are listed as splits
+
+For US and Canadian stocks Yahoo puts spin-offs into the same column as splits. On 2 April 2024, when General Electric handed out GE Vernova, it says 1.253: older prices are divided by that number, but nobody's number of shares changed. Counting it as a split makes the share count 25% too high until the next filing. The market values of S&P 500 members were wrong 87 times since 2013 for this reason, and the next filing came 47 trading days later at the median.
+
+Each event therefore has two numbers (CRSP keeps the same two apart):
+
+| Number | Meaning | GE, April 2024 | A 4-for-1 split |
+| :--- | :--- | ---: | ---: |
+| `ratio` | what older prices were divided by; multiplied up in `split_factor` | 1.253 | 4 |
+| `share_ratio` | what one share became; multiplied up in `share_factor` | 1 | 4 |
+
+`market_cap` and `build_equity_panel` work out `share_ratio` themselves, `build_equity_panel` adds the column `share_factor`, and the factors and risk styles on share issuance use it. The rules are in `factorlab.data.share_basis`:
+
+1. A `share_ratio` you give in `split_events` is kept.
+2. Outside North America the ratio is a share ratio. Yahoo lists no spin-offs there, so an odd ratio is a bonus issue or a stock dividend (Air Liquide, 11 for 10).
+3. A ratio that a split has (2, 10, 1/8, 3/2, 4/5) is a split.
+4. A few events with two parts are listed by hand in `KNOWN_SHARE_RATIOS`. Honeywell did a 1-for-2 reverse split and a spin-off on 29 June 2026, and Yahoo shows one number, 0.9535. SL Green paid a dividend in shares in January 2021 and made it good with a reverse split; Yahoo shows the reverse split alone.
+5. The share counts filed before and after the event decide, if they clearly fit one reading. The terms were public on the day; the later count only tells which of them Yahoo's number stands for. An average count (`weighted_shares`) is read where a company files no other. It may be restated already, so only a change in it counts.
+6. Otherwise a ratio above one is a spin-off. A ratio below one is taken as it is, with a warning, because a spin-off or a stock dividend on the same day would be hidden in it. Pass a `share_ratio` to settle it.
+
+Rule 6 is a guess, and until a later share count settles it the guess can be wrong. A US split that few companies choose (6 for 5, 7 for 2) and a small stock dividend look like a spin-off: the capitalization is then too low by that ratio until the next filing. A ratio above one can also hide a reverse split, if the spin-off was the larger part. The shares of a stock dividend are issued weeks after the day it is listed on, and a count dated in between speaks for a spin-off (Iron Mountain in 2014, now in the table).
+
+`fetch_yahoo_pit_fundamentals` applies the same rules with the share counts of Yahoo's statements, which are sometimes restated for later splits and sometimes not. Where they are, they settle nothing, and the capitalization before a split of an unusual ratio is too high by that ratio.
+
+Three things this cannot repair:
+
+- **Spin-offs in Europe.** Yahoo adjusts older prices for them (Siemens Energy, Daimler Truck) and lists nothing. The market value before such a spin-off is too low by the value that was handed out.
+- **New shares in a merger.** They are counted from the next filing on.
+- **Value ratios after a spin-off.** The market value drops on the day; the book value and the earnings on file still include the company that left, until the next report. Book-to-market of the parent is too high in between.
 
 ## Point-in-time universes
 
