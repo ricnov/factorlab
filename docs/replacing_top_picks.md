@@ -9,6 +9,7 @@ A small account that wants the stocks with the highest expected returns, and not
 | What if some markets cost more to trade? | Use the cost of the stock that is bought. One hurdle for the average cost loses up to half of the return. | section 3 |
 | How many names, and what can they earn? | Fewer names earn more and swing more; between 5 and 20 names the odds of being ahead are about the same. The table shows returns, costs, risk, the odds and the skill at which the list only breaks even. | `plan_top_picks`, section 4 |
 | How do I build the list? | `TopPicksOptimizer` | section 5 |
+| And in whole shares, with a broker's fixed fees? | `--account fineco --hurdle auto` of the daily alpha script, or `SwitchRule` in `factorlab.portfolio.account` | [private account](private_account.md#working-out-what-a-switch-has-to-bring---hurdle-auto) |
 | How do I compare two rules when the skill is so small? | Plant a known skill into real returns and compare with the same noise without it. | `PlantedSignals`, `skill_kept`, section 6 |
 
 ## 1. The rule

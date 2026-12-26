@@ -175,12 +175,34 @@ def test_a_sale_only_has_to_pay_for_itself():
     assert first(1.0) == first(SWITCH) < first(3.0)
 
 
-def test_a_small_order_has_to_promise_more_for_its_size():
-    # Cash for a tenth of a place comes in: its fees weigh ten times as much
-    def ahead(cash):
-        return next(a for a in np.arange(0.0, 0.3, 0.002) if "E1.DE" in two_shares(0.0, a, "E1.DE", 1.0 if cash < 0 else SWITCH, 0.0, "E0.DE", cash=abs(cash))[0].orders.index)
+@pytest.mark.parametrize("cash", [220.0, 2000.0])
+def test_new_cash_buys_more_of_a_pick_for_what_the_rule_asks_of_an_order_of_that_size(cash):
+    table, risk = small_world(3, 3, 8, skill=0.0, price_range=(4.0, 6.0))
+    table["can_buy"], table["drag"] = table.index == "E0.DE", 0.0
+    table.loc["U2", "alpha"] = -0.5                       # the distance between the best and the worst forecast must not decide
+    held, fees = {"E0.DE": 400}, fineco_fees("under30")
 
-    assert ahead(230.0) > ahead(-230.0)
+    def first(hurdle):
+        for a in np.arange(-0.03, 0.2, 0.0005):
+            table.loc["E0.DE", "alpha"] = a
+            plan = optimize_account(table, risk, fees, cash, held, spot=SPOT, hurdle=hurdle, max_stock_weight=1.0, risk_aversion=0.0, polish=False)
+            if "BUY" in plan.orders["side"].tolist():
+                return a, plan.orders.iloc[0]
+
+    (free, _), (asked, order) = first(1.0), first(SWITCH)
+    assert order["value"] > 0.8 * cash
+    cost = 2.0 * order["total"] / order["value"]
+    assert asked - free == pytest.approx(float(SWITCH.gain(cost)) - cost, abs=0.002)
+
+
+def test_an_index_fund_only_has_to_earn_its_own_costs():
+    table, risk = small_world(4, 4, 2, skill=0.02, price_range=(4.0, 6.0))
+    table["can_buy"] = table.index == "SPX.MI"
+    for alpha in np.arange(-0.03, 0.03, 0.001):
+        table.loc["SPX.MI", "alpha"] = alpha
+        once, ruled = (optimize_account(table, risk, fineco_fees("under30"), 3000.0, {}, spot=SPOT, hurdle=h, polish=False) for h in (1.0, SWITCH))
+        assert once.shares.equals(ruled.shares)
+    assert once.shares.sum() > 0
 
 
 def test_an_infinite_gain_keeps_what_is_held_and_still_invests_free_cash():

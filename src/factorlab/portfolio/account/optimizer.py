@@ -299,16 +299,21 @@ class _Problem:
         """
         What the rule asks of a purchase of each pick beyond its costs: per order, and as a share of its value.
 
-        ``buy`` has the costs of buying. For an order of one place the two parts add up to what the rule says. They
-        are split as the costs are, so that a small order, dear for its size, has to promise more for its size too.
+        ``buy`` has the costs of buying. A small order is dear for its size and has to promise more. The two parts
+        are set so that they add up to what the rule says for an order of one place and of a tenth of it.
         """
-        i, v = np.arange(len(self.p)), float(self.rule.place)
-        cost = np.maximum(self._fee(buy, i, np.full(len(i), v)) + self._fee(self.exit, i, np.full(len(i), v)), 0.0)
-        # More than the distance between the best and the worst forecast is never there: asking for it is enough to
-        # keep what is held, and still lets free cash be invested
-        more = np.minimum(self.rule.gain(cost / v) * v - cost, self.reach * v)
-        fixed = np.minimum(buy[1] + self.exit[1], cost) / np.where(cost > 0.0, cost, 1.0)
-        return np.where(self.pick, np.vstack([more * fixed, more * (1.0 - fixed) / v]), 0.0)
+        i, place = np.arange(len(self.p)), float(self.rule.place)
+
+        def asked(value: float) -> np.ndarray:
+            v = np.full(len(i), value)
+            cost = np.maximum(self._fee(buy, i, v) + self._fee(self.exit, i, v), 0.0)
+            # More than the distance between the best and the worst forecast is never there: asking for it is enough
+            # to keep what is held, and still lets free cash be invested
+            return np.minimum(self.rule.gain(cost / value) * value - cost, self.reach * value)
+
+        whole, tenth = asked(place), asked(0.1 * place)
+        rate = np.clip((whole - tenth) / (0.9 * place), 0.0, whole / place)
+        return np.where(self.pick, np.vstack([whole - rate * place, rate]), 0.0)
 
     def pick_share(self, n: np.ndarray) -> float:
         return float((n * self.p)[self.pick].sum() / self.C)
