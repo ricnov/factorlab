@@ -23,6 +23,7 @@ from factorlab.risk.dynamic import (
 )
 from factorlab.risk.events import bars_to_next_event, reaction_dates
 from factorlab.risk.groups import fold_thin_groups
+from factorlab.risk.linking import link_factor_covariances
 from factorlab.risk.minimum_variance import (
     holm_adjust,
     minimum_variance_test,
@@ -55,6 +56,7 @@ __all__ = [
     "bias_statistic",
     "qlike",
     "fold_thin_groups",
+    "link_factor_covariances",
     "size_factor_structure",
     "FactorStructure",
     "style_stability",

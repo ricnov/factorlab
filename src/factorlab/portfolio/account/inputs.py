@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from factorlab.portfolio.account.funds import CORE_FUNDS, UCITS_FUNDS, IndexFund, fund_basis, look_through
-from factorlab.portfolio.account.risk import AccountRisk, Sleeve, build_account_risk
+from factorlab.portfolio.account.risk import AccountRisk, MarketFactors, Sleeve, build_account_risk
 from factorlab.portfolio.account.taxes import ITALIAN_RATE, PurchaseTaxes, dividend_drag
 
 __all__ = ["MarketData", "AccountData", "AccountInputs", "SAME_ISSUER", "account_inputs", "market_forecast", "dividends_per_share", "blend_alpha"]
@@ -70,6 +70,9 @@ class MarketData:
         True when ``member`` is the list of today for every past day. Such a list knows who did well.
     expected : sequence of str, optional
         Every share that should have a price today: a download that left some out is noticed by comparing with it.
+    factors : callable, optional
+        Date -> the factors behind the covariance matrix of that date (:class:`~factorlab.portfolio.account.risk.MarketFactors`).
+        When every market has them the account's risk knows that industries and styles of two markets move together.
     """
 
     key: str
@@ -90,6 +93,7 @@ class MarketData:
     detail: Optional[Callable[[pd.Timestamp], pd.DataFrame]] = None
     fixed_members: bool = False
     expected: Sequence[str] = ()
+    factors: Optional[Callable[[pd.Timestamp], Optional[MarketFactors]]] = None
 
     def __post_init__(self) -> None:
         self.dividends = dividends_per_share(self.close, self.ret)
@@ -305,6 +309,7 @@ def account_inputs(
     style: str = "core",
     max_volatility: float = 2.0,
     min_history: int = 120,
+    link: bool = True,
 ) -> AccountInputs:
     """
     Asset table and account risk on ``date``.
@@ -334,6 +339,9 @@ def account_inputs(
     min_history : int
         A share with fewer daily returns than this in the past year, a new listing, is not bought: its forecast and its
         risk are not known yet.
+    link : bool
+        Join the markets through the factors of their risk models when every market has them (``MarketData.factors``);
+        False joins them through their indices alone. ``info["linked"]`` says what was done.
     """
     if style not in ("core", "picks"):
         raise ValueError(f"style must be 'core' or 'picks', got {style!r}.")
@@ -470,15 +478,19 @@ def account_inputs(
                 )
                 parts[t] = {str(m.sectors.get(t, "") or "other"): 1.0}
         listed.update(px.index)
+        behind = m.factors(day) if m.factors is not None and len(data.markets) > 1 else None
+        if behind is not None and not set(names) <= set(behind.exposures.index.astype(str)):
+            behind = None                                      # shares without exposures: join through the indices
         sleeves.append(
-            Sleeve(m.key, ccy, float(data.mix.get(m.key, 0.0)), cov, bench, sleeve_funds, bases)
+            Sleeve(m.key, ccy, float(data.mix.get(m.key, 0.0)), cov, bench, sleeve_funds, bases, behind)
         )
         macro[m.key] = m.index_ret.loc[:day].iloc[-int(macro_window):]
         if ccy != home and f"FX:{ccy}" not in macro:
             q = data.fx[ccy].loc[:day].iloc[-int(macro_window) - 1:].astype(float)
             macro[f"FX:{ccy}"] = (q.shift(1) / q - 1.0).iloc[1:]
 
-    risk = build_account_risk(sleeves, pd.DataFrame(macro), account_currency=home)
+    risk = build_account_risk(sleeves, pd.DataFrame(macro), account_currency=home, link=link)
+    info["linked"] = risk.linked
     assets = pd.DataFrame(rows).set_index("ticker")
     assets = assets[~assets.index.duplicated(keep="first")]
     late = assets["price_date"].map(lambda d: int(np.busday_count(pd.Timestamp(d).date(), day.date())) if pd.notna(d) else 99)

@@ -228,6 +228,7 @@ from factorlab.portfolio.account import (
     BrokerFees,
     Holdings,
     MarketData,
+    MarketFactors,
     PaperAccount,
     PurchaseTaxes,
     account_html,
@@ -9384,20 +9385,30 @@ def account_market_data(
         extra = later.reindex(columns=names)
         close = pd.concat([close, extra.loc[extra.index > dates[-1]].dropna(how="all")])
 
-    def covariance(day: pd.Timestamp) -> pd.DataFrame:
-        """Annual covariance; a share without a bar on ``day`` is found in the matrix of one of the days before."""
+    def model_on(day: pd.Timestamp) -> Tuple[pd.Timestamp, pd.DataFrame]:
+        """Covariance per bar and its date; a share without a bar on ``day`` is found in the matrix of one of the days before."""
         pos = int(dates.searchsorted(pd.Timestamp(day), side="right")) - 1
         want = set(names[priced.iloc[max(pos - 4, 0) : pos + 1].any().to_numpy()])
-        best = pd.DataFrame()
+        best, on = pd.DataFrame(), dates[max(pos, 0)]
         for back in range(5):
             if pos - back < 0:
                 break
             cov = model.covariance(dates[pos - back], on_missing="drop")
             if len(cov) > len(best):
-                best = cov
+                best, on = cov, dates[pos - back]
             if len(want - set(best.index)) == 0:
                 break
-        return best * float(ANN_FACTOR)
+        return on, best
+
+    def covariance(day: pd.Timestamp) -> pd.DataFrame:
+        """Annual covariance matrix."""
+        return model_on(day)[1] * float(ANN_FACTOR)
+
+    def factors(day: pd.Timestamp) -> MarketFactors:
+        """What is behind that matrix, so that the account knows which risks two markets share."""
+        on, _ = model_on(day)
+        exposures, factor_cov, _ = model.factor_structure(on, on_missing="drop")
+        return MarketFactors(exposures, factor_cov * float(ANN_FACTOR), model.factor_returns_.loc[:on])
 
     company = {**dict(panel.attrs.get("company_names", {})), **dict(mkt.names)}
     fixed = bool(research["ingested"]["universe"].is_survivor_only)      # today's list for every past day
@@ -9412,6 +9423,7 @@ def account_market_data(
         member=wide(panel["in_universe"]).astype(float).ffill(limit=3).fillna(0.0) > 0.5,
         alpha=alpha,
         covariance=covariance,
+        factors=factors,
         half_spread=wide(panel["half_spread"]),
         names={str(t): str(company.get(t, t)) for t in names},
         # "Unknown" marks companies that have left the index: as a sector of its own it would tell the past who was going to leave
