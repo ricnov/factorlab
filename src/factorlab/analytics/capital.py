@@ -68,6 +68,7 @@ def growth_optimal_volatility(
     years: float,
     prior_mean: float = 0.0,
     prior_sd: float = 0.3,
+    periods_per_year: float = 252.0,
 ) -> pd.Series:
     """
     The annual volatility with the highest expected growth, for a Sharpe ratio measured over ``years``.
@@ -78,10 +79,13 @@ def growth_optimal_volatility(
         Annual Sharpe ratio of the record, net of costs. If it is the best of several, correct it first
         (:mod:`factorlab.research.data_snooping`).
     years : float
-        Length of the record. The variance of the measured ratio is ``(1 + S^2 / 2) / years``.
+        Length of the record. The variance of the measured ratio is ``(1 + S^2 / (2 p)) / years`` with ``p`` returns a
+        year: more frequent returns measure the volatility better, not the mean.
     prior_mean, prior_sd : float
         What was plausible before the record: normal, by default 0 with a standard deviation of 0.3 a year, about the
         range of long-only strategies against their index.
+    periods_per_year : float
+        How often the record was measured: 252 for daily returns, 12 for monthly ones.
 
     Returns
     -------
@@ -93,7 +97,7 @@ def growth_optimal_volatility(
     s, n, sd = float(sharpe), _positive(years, "years"), _positive(prior_sd, "prior_sd")
     if not np.isfinite(s):
         raise ValueError("sharpe must be finite.")
-    noise = (1.0 + 0.5 * s ** 2) / n
+    noise = (1.0 + 0.5 * s ** 2 / _positive(periods_per_year, "periods_per_year")) / n
     weight = sd ** 2 / (sd ** 2 + noise)
     mean = float(prior_mean) + weight * (s - float(prior_mean))
     spread = np.sqrt(weight * noise)

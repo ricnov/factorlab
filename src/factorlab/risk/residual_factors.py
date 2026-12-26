@@ -106,9 +106,13 @@ class ResidualFactorOverlay:
     def assets_(self) -> Any:
         return self.model.assets_
 
-    @property
-    def first_date(self) -> Any:
-        return self.model.first_date
+    def first_date(self) -> pd.Timestamp:
+        """First date with a forecast: the model has one and enough assets have ``min_obs`` specific returns."""
+        start = max(0, int(self._dates.searchsorted(pd.Timestamp(self.model.first_date()), side="left")))
+        for t in range(start, len(self._dates)):
+            if len(self._kept(t)) >= self._needed:
+                return self._dates[t]
+        raise ValueError(f"Never do {self._needed} assets have {self.min_obs} specific returns within {self.lookback} bars.")
 
     @property
     def factors_(self) -> List[str]:
@@ -119,6 +123,16 @@ class ResidualFactorOverlay:
         return [f"residual_{k + 1}" for k in range(self.n_factors)]
 
     # -------------------------------------------------------------------------- residual factors
+    @property
+    def _needed(self) -> int:
+        return max(_MIN_ASSETS, 2 * self.n_factors)
+
+    def _kept(self, t: int) -> np.ndarray:
+        """Positions of the assets with enough specific returns on bar ``t`` that still trade."""
+        seen = np.isfinite(self._z[max(0, t - self.lookback + 1): t + 1])
+        # an asset that has left has no recent returns and would only take up a component
+        return np.flatnonzero((seen.sum(axis=0) >= self.min_obs) & seen[-min(21, len(seen)):].any(axis=0))
+
     def residual_loadings(self, date: Any) -> pd.DataFrame:
         """
         Loadings of the standardized specific returns on the components (assets x ``residual_k``), as of ``date``.
@@ -126,17 +140,18 @@ class ResidualFactorOverlay:
         The squares of a row add up to the share of the asset's specific variance that the components hold. Assets
         without enough history are left out.
         """
+        if date is None or pd.isna(date):
+            raise ValueError("date is missing.")
         t = int(self._dates.searchsorted(pd.Timestamp(date), side="right")) - 1
         if t < 0:
             raise ValueError(f"No specific returns on or before {date}.")
         if self._cache[0] == t:
-            return self._cache[1]
+            return self._cache[1].copy()
         z = self._z[max(0, t - self.lookback + 1): t + 1]
         z = np.where(np.isfinite(z), np.clip(z, -_CLIP, _CLIP), np.nan)
         seen = np.isfinite(z)
-        # an asset that has left has no recent returns and would only take up a component
-        keep = np.flatnonzero((seen.sum(axis=0) >= self.min_obs) & seen[-min(21, len(z)):].any(axis=0))
-        if len(keep) < max(_MIN_ASSETS, 2 * self.n_factors):
+        keep = self._kept(t)
+        if len(keep) < self._needed:
             raise ValueError(f"Only {len(keep)} assets have {self.min_obs} specific returns before {self._dates[t].date()}.")
         z, seen = z[:, keep], seen[:, keep].astype(float)
         root = np.sqrt(0.5 ** (np.arange(len(z) - 1, -1, -1, dtype=float) / self.half_life))[:, None]
@@ -154,7 +169,7 @@ class ResidualFactorOverlay:
         loadings *= np.where(loadings.sum(axis=0) < 0.0, -1.0, 1.0)
         out = pd.DataFrame(loadings, index=self._columns[keep], columns=self._names())
         self._cache = (t, out)
-        return out
+        return out.copy()
 
     def factor_structure(
         self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise"
@@ -172,6 +187,20 @@ class ResidualFactorOverlay:
         joint.loc[names, names] = np.eye(len(names))
         left = own * (1.0 - (loadings ** 2).sum(axis=1))
         return pd.concat([exposures, extra], axis=1), joint, left.rename("specific_variance")
+
+    def score_volatility(self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise") -> pd.DataFrame:
+        """
+        Volatility per bar (``"total"``, ``"specific"``) by which an optimizer multiplies a score: the model's own.
+
+        The components only split the specific variance of a stock in two. What a stock does apart from the model's
+        factors is still all of it, so expected returns of ``ic * specific volatility * score`` keep their size.
+        """
+        if hasattr(self.model, "score_volatility"):
+            return self.model.score_volatility(date, assets, on_missing)
+        exposures, factor_cov, own = self.model.factor_structure(date, assets, on_missing)
+        b, d = exposures.to_numpy(dtype=float), own.to_numpy(dtype=float)
+        common = np.einsum("ij,jk,ik->i", b, factor_cov.to_numpy(dtype=float), b)
+        return pd.DataFrame({"total": np.sqrt(common + d), "specific": np.sqrt(d)}, index=exposures.index)
 
     def factor_covariance(self, date: Any) -> pd.DataFrame:
         """The model's factor covariance per bar, with the components as uncorrelated factors of variance one."""

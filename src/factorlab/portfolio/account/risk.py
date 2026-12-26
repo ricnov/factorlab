@@ -29,7 +29,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from factorlab.risk.linking import link_factor_covariances
+from factorlab.risk.linking import _by_day, _common_history, link_factor_covariances
 
 __all__ = ["MarketFactors", "Sleeve", "AccountRisk", "macro_covariance", "build_account_risk"]
 
@@ -183,6 +183,16 @@ def _unit(weights: pd.Series, names: pd.Index) -> pd.Series:
     return w / total
 
 
+def _shared_days(sleeves: Sequence[Sleeve], currencies: pd.DataFrame) -> int:
+    """Days on which all markets, and the exchange rates when there are any, have a return; 0 when one has no factors."""
+    if any(s.factors is None for s in sleeves):
+        return 0
+    parts = [_by_day(s.factors.returns, s.key) for s in sleeves]
+    if currencies.shape[1]:
+        parts.append(_by_day(currencies, "the exchange rates"))
+    return _common_history(parts)[1]
+
+
 def _linked(
     sleeves: Sequence[Sleeve], macro_returns: pd.DataFrame, bench: Mapping[str, pd.Series], account_currency: str,
     horizon: int, half_life: float, ann_factor: float, strength: float,
@@ -274,8 +284,9 @@ def build_account_risk(
     account's (positive when the dollar gains against the euro).
 
     With ``link`` the markets are joined through their factors when there is more than one market and every sleeve
-    has them (``Sleeve.factors``) with a year of returns; ``link_strength`` multiplies what the factors of two markets
-    share, from 0 to 1. ``link=False`` joins them through the indices alone.
+    has them (``Sleeve.factors``), with a year of days on which all markets and exchange rates have a return.
+    ``link_strength``, from 0 to 1, multiplies all that two markets share and what they share with the exchange rates,
+    so 0 takes away the correlation of the indices too. ``link=False`` joins the markets through the indices alone.
     """
     if not sleeves:
         raise ValueError("The account needs at least one market.")
@@ -310,9 +321,7 @@ def build_account_risk(
         bench[s.key] = b
         index_vol[s.key] = float(np.sqrt(var))
 
-    joined = link and len(sleeves) > 1 and all(
-        s.factors is not None and len(s.factors.returns.dropna(how="all")) >= _LINK_MIN_DAYS for s in sleeves
-    )
+    joined = link and len(sleeves) > 1 and _shared_days(sleeves, macro_returns[macro_names[len(sleeves):]]) >= _LINK_MIN_DAYS
     cross: Dict[Tuple[str, str], np.ndarray] = {}
     if joined:
         macro, cross = _linked(sleeves, macro_returns, bench, account_currency, horizon, half_life, ann_factor, link_strength)

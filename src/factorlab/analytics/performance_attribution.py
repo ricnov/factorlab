@@ -164,7 +164,7 @@ class PerformanceAttribution:
     ----------
     pnl : DataFrame
         ``total``, ``factor``, ``specific`` (with a benchmark also ``specific_held`` and ``specific_not_held``),
-        ``uncovered`` (positions the model has no exposures for) and, when the portfolio's own returns were given,
+        ``uncovered`` (positions the model has no exposures for, and bars on which it has no factor returns) and, when the portfolio's own returns were given,
         ``trading`` (what they have beyond the positions: costs, fees, trades within the day). ``total`` is the sum of the
         rest.
     factor_pnl : DataFrame
@@ -214,8 +214,14 @@ class PerformanceAttribution:
             "sharpe": float(v.mean()) / sd * np.sqrt(a) if sd > 0.0 else np.nan,
             "std_error": se * a,
             "t_stat": float(v.mean()) / se if se > 0.0 else np.nan,
-            "split_error": np.nan if error is None else float(np.sqrt(np.sum(error.to_numpy(dtype=float) ** 2))) / n * a,
+            "split_error": np.nan if error is None else self._mean_error(error.to_numpy(dtype=float)) * a,
         }
+
+    @staticmethod
+    def _mean_error(error: np.ndarray) -> float:
+        """Error of the mean over all bars; a bar whose error is not known counts as an average one."""
+        known = error[np.isfinite(error)]
+        return float(np.sqrt(np.mean(known ** 2) / len(error))) if len(known) else np.nan
 
     def summary(self) -> pd.DataFrame:
         """
@@ -267,12 +273,17 @@ class PerformanceAttribution:
 
         ``return`` is the annual return of each part, ``ratio`` its contribution to the information ratio at constant risk
         (timing has none), with the standard error of the mean over time and its t-statistic. ``.attrs`` holds ``breadth``
-        (mean effective number of positions), ``positions``, ``hit_rate``, ``risk`` (mean annual specific risk) and
-        ``needed_years``: how long a record with this information ratio has to be for a t-statistic of two.
+        (mean effective number of positions), ``positions``, ``hit_rate``, ``risk`` (mean annual specific risk),
+        ``invested`` (share of the bars with a position) and ``needed_years``: how long a record with this information
+        ratio has to be for a t-statistic of two.
+
+        The split is made on the bars with a position. Returns, errors and ratios are per calendar year all the same, so
+        ``specific`` agrees with :meth:`summary` for a portfolio that is sometimes in cash.
         """
         s = self.skill
         a = float(self.ann_factor)
         risk = float(s["risk"].mean())
+        share = len(s) / max(len(self.pnl), 1)
         parts = {
             "selection": s["selection"] * s["breadth"],
             "sizing": s["sizing"],
@@ -281,16 +292,26 @@ class PerformanceAttribution:
         for name, y in parts.items():
             se = _hac_se(y.to_numpy(dtype=float), self.lags)
             m = float(y.mean())
-            rows[name] = {"return": risk * m * a, "ratio": m * np.sqrt(a), "std_error": risk * se * a, "t_stat": m / se if se > 0.0 else np.nan}
+            rows[name] = {
+                "return": risk * m * a * share,
+                "ratio": m * np.sqrt(a * share),
+                "std_error": risk * se * a * share,
+                "t_stat": m / se if se > 0.0 else np.nan,
+            }
         y = (s["risk"] - risk) * (s["ratio"] - s["ratio"].mean())
         se = _hac_se(y.to_numpy(dtype=float), self.lags)
-        rows["timing"] = {"return": float(y.mean()) * a, "ratio": np.nan, "std_error": se * a, "t_stat": float(y.mean()) / se if se > 0.0 else np.nan}
+        rows["timing"] = {
+            "return": float(y.mean()) * a * share,
+            "ratio": np.nan,
+            "std_error": se * a * share,
+            "t_stat": float(y.mean()) / se if se > 0.0 else np.nan,
+        }
         total = s["ratio"] * s["risk"]
         se = _hac_se(total.to_numpy(dtype=float), self.lags)
         rows["specific"] = {
-            "return": float(total.mean()) * a,
-            "ratio": float(s["ratio"].mean()) * np.sqrt(a),
-            "std_error": se * a,
+            "return": float(total.mean()) * a * share,
+            "ratio": float(s["ratio"].mean()) * np.sqrt(a * share),
+            "std_error": se * a * share,
             "t_stat": float(total.mean()) / se if se > 0.0 else np.nan,
         }
         out = pd.DataFrame(rows).T
@@ -298,6 +319,7 @@ class PerformanceAttribution:
         out.attrs.update(
             breadth=float((s["breadth"] ** 2).mean()),
             positions=float(s["positions"].mean()),
+            invested=share,
             hit_rate=float(s["hit_rate"].mean()),
             risk=risk * np.sqrt(a),
             needed_years=float(4.0 / ir ** 2) if ir != 0.0 else np.inf,
@@ -407,9 +429,11 @@ def attribute_performance(
     err, pvol = np.zeros(T), np.zeros((T, 2))
     sk = np.full((T, 9), np.nan)
     by_asset = np.zeros((len(names), 4))
-    f_all = model.factor_returns_.reindex(index=earned, columns=factors).fillna(0.0).to_numpy(dtype=float)
+    estimated = model.factor_returns_.reindex(index=earned, columns=factors)
+    silent = estimated.isna().all(axis=1).to_numpy()    # too few stocks traded for a regression: nothing can be split
+    f_all = estimated.fillna(0.0).to_numpy(dtype=float)
     h_all, w_all = active.to_numpy(), held.to_numpy()
-    n_missing = 0
+    n_missing = n_silent = 0
     column = {a: j for j, a in enumerate(names)}
     for i, t in enumerate(at):
         day = dates[t]
@@ -424,6 +448,11 @@ def attribute_performance(
         hv = h[own]
         contribution = hv * r
         pnl[i, 0] = contribution.sum()
+        if silent[i]:
+            pnl[i, 5] = pnl[i, 0]
+            err[i], n_err[i] = np.nan, np.nan
+            n_silent += 1
+            continue
         B, F, d = model.factor_structure(day, list(names[own]), on_missing="drop")
         inside = np.fromiter((column[a] for a in B.index), dtype=int, count=len(B))
         known = np.isin(own, inside)
@@ -448,11 +477,15 @@ def attribute_performance(
         pnl[i, 3], pnl[i, 4] = part[mine].sum(), part[~mine].sum()
         coef = _nested_coefficients(x_live, Fm, stage_pos)
         n_pnl[i] = coef @ f
-        P = model.pure_factor_portfolios(day)
-        dp = model.specific_variance(day, list(P.columns), on_missing="drop").reindex(P.columns).fillna(0.0).to_numpy()
-        noise = (P.to_numpy() * dp) @ P.to_numpy().T
-        err[i] = float(np.sqrt(max(x_live @ noise @ x_live, 0.0)))
-        n_err[i] = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", coef, noise, coef), 0.0))
+        try:
+            P = model.pure_factor_portfolios(day)
+        except ValueError:                              # too few stocks on the day before for the portfolios of the regression
+            err[i], n_err[i] = np.nan, np.nan
+        else:
+            dp = model.specific_variance(day, list(P.columns), on_missing="drop").reindex(P.columns).fillna(0.0).to_numpy()
+            noise = (P.to_numpy() * dp) @ P.to_numpy().T
+            err[i] = float(np.sqrt(max(x_live @ noise @ x_live, 0.0)))
+            n_err[i] = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", coef, noise, coef), 0.0))
         pvol[i] = [np.sqrt(max(float(x @ Fm @ x), 0.0)), np.sqrt(float(np.sum(hk ** 2 * dv)))]
         by_asset[inside, 0] += part
         by_asset[inside, 1] += hk * rk - part
@@ -477,6 +510,9 @@ def attribute_performance(
             ]
     if n_missing:
         warnings.warn(f"{n_missing} position(s) had no return on the next bar; they count as zero return.", stacklevel=2)
+
+    if n_silent:
+        warnings.warn(f"{n_silent} bar(s) without factor returns (too few stocks traded) are booked as uncovered.", stacklevel=2)
 
     frame = pd.DataFrame(pnl, index=earned, columns=cols)
     if benchmark is None:
@@ -511,5 +547,5 @@ def attribute_performance(
         assets=assets,
         ann_factor=float(getattr(model, "ann_factor", 252)),
         lags=lags,
-        notes={"missing_returns": n_missing},
+        notes={"missing_returns": n_missing, "bars_without_factor_returns": n_silent},
     )

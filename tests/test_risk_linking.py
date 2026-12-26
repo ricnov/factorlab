@@ -65,10 +65,24 @@ def test_bad_input_is_refused():
         link_factor_covariances(good, {"us": us, "eu": eu[["market"]]})
     with pytest.raises(ValueError, match="strength"):
         link_factor_covariances(good, {"us": us, "eu": eu}, strength=1.2)
-    with pytest.raises(ValueError, match="days of factor returns"):
+    with pytest.raises(ValueError, match="days with factor returns"):
         link_factor_covariances(good, {"us": us.iloc[:40], "eu": eu.iloc[:40]})
     with pytest.raises(ValueError, match="empty"):
         link_factor_covariances({}, {})
+
+
+def test_rows_are_matched_by_calendar_day():
+    us, eu, cov, _ = _worlds(days=400)
+    own = pd.DataFrame(cov, us.columns, us.columns)
+    want = link_factor_covariances({"us": own, "eu": own}, {"us": us, "eu": eu})
+    clock = us.set_axis((us.index + pd.Timedelta(hours=16)).tz_localize("America/New_York")).iloc[::-1]
+    got = link_factor_covariances({"us": own, "eu": own}, {"us": clock, "eu": eu})
+    pd.testing.assert_frame_equal(got, want)
+    with pytest.raises(ValueError, match="more than one row"):
+        link_factor_covariances({"us": own, "eu": own}, {"us": pd.concat([us, us.iloc[-1:]]), "eu": eu})
+    apart = eu.set_axis(eu.index + pd.Timedelta(days=3650))
+    with pytest.raises(ValueError, match="days with factor returns of every market, got 0"):
+        link_factor_covariances({"us": own, "eu": own}, {"us": us, "eu": apart})
 
 
 def _account(currencies=("USD", "EUR"), seed=0, strength=1.0, link=True, factors=True, n=(12, 9), specific=(0.2, 0.4)):
@@ -151,6 +165,15 @@ def test_a_short_history_or_missing_exposures_do_not_link():
     short = MarketFactors(s.factors.exposures, s.factors.covariance, s.factors.returns.iloc[-100:])
     young = [Sleeve(s.key, s.currency, s.weight, s.covariance, s.benchmark, s.funds, s.fund_basis, short), sleeves[1]]
     assert not build_account_risk(young, macro).linked
+    # long histories that overlap for less than a year, and an exchange rate that begins late
+    early = MarketFactors(s.factors.exposures, s.factors.covariance, s.factors.returns.iloc[:1000])
+    o = sleeves[1]
+    late = MarketFactors(o.factors.exposures, o.factors.covariance, o.factors.returns.iloc[900:])
+    pair = [Sleeve(x.key, x.currency, x.weight, x.covariance, x.benchmark, x.funds, x.fund_basis, f) for x, f in ((s, early), (o, late))]
+    assert not build_account_risk(pair, macro).linked
+    gone = macro.copy()
+    gone.iloc[:-200, gone.columns.get_loc("FX:USD")] = np.nan
+    assert not build_account_risk(sleeves, gone).linked and build_account_risk(sleeves, macro).linked
     holes = MarketFactors(s.factors.exposures.iloc[1:], s.factors.covariance, s.factors.returns)
     with pytest.raises(ValueError, match="exposures of us lack"):
         build_account_risk([Sleeve(s.key, s.currency, s.weight, s.covariance, s.benchmark, factors=holes), sleeves[1]], macro)

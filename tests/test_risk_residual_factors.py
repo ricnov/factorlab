@@ -3,6 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from factorlab.portfolio.optimization import ConstrainedMeanVarianceOptimizer
 from factorlab.risk import FactorRiskModel, ResidualFactorOverlay, simulate_factor_panel
 
 
@@ -77,6 +78,42 @@ def test_nothing_later_is_used_and_young_stocks_stay_independent(world):
     b, _, own = overlay.factor_structure(day)
     assert not b.loc["A0003", [c for c in b.columns if c.startswith("residual_")]].any()
     assert own["A0003"] == pytest.approx(young.factor_structure(day)[2]["A0003"])
+
+
+def test_a_score_is_worth_what_it_is_worth_with_the_model_alone(world):
+    _, _, model = world
+    overlay, day = ResidualFactorOverlay(model, n_factors=8), model.dates_[-1]
+    b, f, own = model.factor_structure(day)
+    got = overlay.score_volatility(day)
+    assert np.allclose(got["specific"] ** 2, own) and np.allclose(got["total"] ** 2, np.diag(model.covariance(day)))
+    names = list(b.index[:20])
+    score = pd.Series(np.linspace(-1, 1, 20), names)
+    kw = dict(ic=0.05, alpha_uncertainty=1.0, min_weight=0.0, max_weight=0.2, risk_aversion=5.0)
+    penalty = {}
+    for key, risk in (("model", model), ("overlay", overlay)):
+        opt = ConstrainedMeanVarianceOptimizer(risk_model=risk, **kw)
+        returns = pd.DataFrame(0.0, index=model.dates_, columns=names)
+        w = opt.fit(returns).transform(score, None)
+        x = w - (own[names] @ w) / own[names].sum()
+        penalty[key] = opt.diagnostics_["alpha_uncertainty_penalty"] / (0.05 * np.sqrt((own[names] * x**2).sum()))
+    assert penalty["model"] == pytest.approx(1.0, rel=1e-6) and penalty["overlay"] == pytest.approx(1.0, rel=1e-6)
+
+
+def test_the_first_date_and_the_loadings_can_be_used_safely(world):
+    _, _, model = world
+    overlay = ResidualFactorOverlay(model, n_factors=8)
+    first = overlay.first_date()
+    assert first > model.first_date() and overlay.factor_structure(first)[0].shape[1] == len(overlay.factors_)
+    with pytest.raises(ValueError, match="specific returns before"):
+        overlay.factor_structure(model.dates_[model.dates_.get_loc(first) - 1])
+    day = model.dates_[-1]
+    before = overlay.covariance(day)
+    mine = overlay.residual_loadings(day)
+    mine.loc[:, :] = 0.0
+    pd.testing.assert_frame_equal(overlay.covariance(day), before)
+    for missing in (None, pd.NaT):
+        with pytest.raises(ValueError, match="missing"):
+            overlay.residual_loadings(missing)
 
 
 def test_bad_settings_are_refused(world):

@@ -31,7 +31,7 @@ References
 """
 from __future__ import annotations
 
-from typing import Dict, List, Mapping, Optional, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -49,6 +49,30 @@ def _root(matrix: np.ndarray, power: float) -> np.ndarray:
     if not top > 0.0:
         raise ValueError("A block of factor returns has no variance.")
     return (vectors * np.maximum(values, _FLOOR * top) ** power) @ vectors.T
+
+
+def _by_day(returns: pd.DataFrame, name: str) -> pd.DataFrame:
+    """Returns in time order, one row per calendar day without time of day or zone; days without any return left out."""
+    out = returns.replace([np.inf, -np.inf], np.nan).dropna(how="all")
+    if isinstance(out.index, pd.DatetimeIndex):
+        out = out.set_axis(out.index.tz_localize(None).normalize())
+    if out.index.has_duplicates:
+        raise ValueError(f"The factor returns of {name} have more than one row on {out.index[out.index.duplicated()][0]}.")
+    return out.sort_index()
+
+
+def _common_history(parts: Sequence[pd.DataFrame]) -> Tuple[pd.DataFrame, int]:
+    """
+    The returns of all markets side by side from the day the last one begins, and on how many days all have one.
+
+    ``parts`` come from ``_by_day``.
+    """
+    joined = pd.concat(list(parts), axis=1, keys=range(len(parts)), sort=True)
+    if any(p.empty for p in parts):
+        return joined.iloc[:0], 0
+    joined = joined.loc[max(p.index[0] for p in parts):]
+    has = [joined[k].notna().any(axis=1).to_numpy() for k in range(len(parts))]
+    return joined, int(np.logical_and.reduce(has).sum())
 
 
 def link_factor_covariances(
@@ -71,16 +95,20 @@ def link_factor_covariances(
     factor_returns : mapping
         Market -> daily factor returns (dates x factors), only up to the date of the forecast. The columns must
         contain the factors of the market's covariance matrix. A day on which one market was closed counts as zero
-        there; the sums over ``horizon`` days pick up the return of the next day.
+        there; the sums over ``horizon`` days pick up the return of the next day. Only calendar days count, not times
+        of day or time zones. The common history begins with the market that starts last; a single factor that starts
+        later counts as zero before, so its links are too weak by the square root of the share it misses.
     horizon : int
         Days per sum. New York closes after Europe, so on daily returns the two markets look less related than they
         are.
     half_life, lookback : float, int
         Exponential weights of the sums, in days, and how many days are used at most.
     strength : float
-        Multiplies the blocks between markets, from 0 to 1.
+        Multiplies the blocks between markets, from 0 to 1: all that the factors of two markets share, their market
+        factors included, and what they share with the exchange rates.
     ann_factor : float
-        Bars per year when ``covariances`` are annual, 1 when they are per bar. Only blocks given as ``None`` need it.
+        Bars per year when ``covariances`` are annual, 1 when they are per bar. Blocks given as ``None`` and
+        ``attrs["change"]`` need it.
 
     Returns
     -------
@@ -114,16 +142,15 @@ def link_factor_covariances(
             raise ValueError(f"The factor covariance of {key} must have the same rows and columns.")
         where[str(key)] = slice(len(keys), len(keys) + len(names))
         keys += [(str(key), str(n)) for n in names]
-        parts.append(frame[names].astype(float))
+        parts.append(_by_day(frame[names].astype(float), str(key)))
 
-    joined = pd.concat(parts, axis=1, keys=range(len(parts))).sort_index()
-    joined = joined.replace([np.inf, -np.inf], np.nan).dropna(how="all")
-    first = max(p.first_valid_index() or joined.index[-1] for p in parts) if len(joined) else None
-    joined = joined.loc[first:] if first is not None else joined
+    joined, common = _common_history(parts)
     values = joined.fillna(0.0).to_numpy()[-int(lookback):]
     h = int(horizon)
-    if len(values) - h + 1 < _MIN_SUMS:
-        raise ValueError(f"Linking needs {_MIN_SUMS + h - 1} days of factor returns of every market, got {len(values)}.")
+    if min(len(values), common) - h + 1 < _MIN_SUMS:
+        raise ValueError(
+            f"Linking needs {_MIN_SUMS + h - 1} days with factor returns of every market, got {min(len(values), common)}."
+        )
     total = np.vstack([np.zeros(values.shape[1]), np.cumsum(values, axis=0)])
     sums = total[h:] - total[:-h]
     w = 0.5 ** (np.arange(len(sums) - 1, -1, -1, dtype=float) / float(half_life))

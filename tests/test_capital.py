@@ -32,6 +32,18 @@ def test_posterior_volatility_beats_the_measured_one_on_average():
     assert of(best) > of(0.7 * best) and of(best) > of(1.4 * best)
 
 
+def test_a_better_daily_record_never_gets_less_risk():
+    """The error of an annual Sharpe ratio from daily returns hardly grows with the ratio."""
+    rng = np.random.default_rng(3)
+    r = 2.0 / np.sqrt(252) + rng.standard_normal((4000, 5 * 252))
+    seen = r.mean(axis=1) / r.std(axis=1, ddof=1) * np.sqrt(252)
+    out = growth_optimal_volatility(2.0, 5.0, prior_sd=1e3)
+    assert (out["high"] - out["low"]) / (2 * 1.6449) == pytest.approx(seen.std(), rel=0.03)
+    best = [growth_optimal_volatility(s, 5.0)["volatility"] for s in np.linspace(0.0, 4.0, 41)]
+    assert np.all(np.diff(best) > 0.0)
+    assert growth_optimal_volatility(1.0, 5.0, periods_per_year=1)["volatility"] < growth_optimal_volatility(1.0, 5.0)["volatility"]
+
+
 def test_posterior_volatility_limits():
     long = growth_optimal_volatility(0.8, 1e6)
     assert long["volatility"] == pytest.approx(0.8, abs=1e-3)

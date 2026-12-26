@@ -561,3 +561,55 @@ def test_antiserum_blocks_keep_the_estimate_and_scale_the_error():
     assert ten["estimation_error"].iloc[0] == pytest.approx(one["estimation_error"].iloc[0], rel=0.25)
     with pytest.raises(ValueError, match="block"):
         rademacher_antiserum(returns, block=200)
+
+
+def test_simultaneous_bounds_give_no_bound_to_a_trial_with_few_blocks_of_its_own():
+    """Late trials of overlapping returns: with the standard error of a handful of blocks they would pass for skill."""
+    rng = np.random.default_rng(5)
+    wrong = 0
+    for _ in range(40):
+        e = rng.standard_normal((2020, 30))
+        x = pd.DataFrame(e).rolling(21).mean().dropna().reset_index(drop=True)
+        x.iloc[:-300, :15] = np.nan
+        with pytest.warns(UserWarning, match="15 trial"):
+            out = simultaneous_bounds(x, kind="mean", block=42, n_boot=400)
+        assert out["lower_bound"].iloc[:15].isna().all() and out["lower_bound"].iloc[15:].notna().all()
+        assert not out["significant"].iloc[:15].any() and out.attrs["n_trials"] == 15
+        wrong += bool(out["significant"].any())
+    assert wrong <= 6                                          # 5% of 40 samples, with room for luck
+
+
+def test_a_shorter_trial_pays_a_higher_critical_value():
+    rng = np.random.default_rng(6)
+    x = pd.DataFrame(rng.standard_normal((2000, 6)))
+    x.iloc[:-300, 0] = np.nan
+    out = simultaneous_bounds(x, kind="mean", block=10, n_boot=4000)
+    paid = (out["estimate"] - out["lower_bound"]) / out["std_error"]
+    assert paid[0] > paid[1] + 0.05
+    assert np.allclose(paid[1:], out.attrs["critical_value"])
+
+
+def test_bounds_put_the_dates_in_order_and_refuse_doubles():
+    rng = np.random.default_rng(7)
+    x = pd.DataFrame(rng.standard_normal((1200, 5)), index=pd.bdate_range("2020-01-01", periods=1200)).rolling(21).mean().dropna()
+    mixed = x.sample(frac=1.0, random_state=1)
+    pd.testing.assert_frame_equal(simultaneous_bounds(x, kind="mean", block=24), simultaneous_bounds(mixed, kind="mean", block=24))
+    pd.testing.assert_frame_equal(
+        rademacher_antiserum(x, kind="bounded", block=42), rademacher_antiserum(mixed, kind="bounded", block=42)
+    )
+    with pytest.raises(ValueError, match="same date"):
+        simultaneous_bounds(pd.concat([x, x.iloc[:1]]))
+
+
+def test_bounds_say_when_the_sample_is_too_short_for_its_blocks():
+    rng = np.random.default_rng(8)
+    x = pd.DataFrame(rng.standard_normal((620, 20))).rolling(21).mean().dropna()
+    with pytest.warns(UserWarning, match="too narrow"):
+        out = simultaneous_bounds(x, kind="mean")
+    assert out.attrs["block"] == 15 < out.attrs["block_wanted"]
+
+
+def test_rademacher_blocks_keep_the_latest_periods():
+    x = pd.DataFrame({"a": np.r_[np.full(39, -1.0), np.tile([0.5, -0.5], 480)]})
+    out = rademacher_antiserum(x, kind="bounded", block=48)
+    assert out.attrs["n_left_out"] == 39 and out["estimate"].iloc[0] == pytest.approx(0.0, abs=1e-12)

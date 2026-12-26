@@ -23,7 +23,7 @@ The parts add up exactly. Four things are reported that the plain sum leaves ope
 - **The error of the split.** Factor returns are estimates. A part of the specific return ends up in the factors and back, with standard error `sqrt(b' P D P' b)` per day (`b` the exposures, `P` the factor portfolios of the regression, `D` the specific variances). A specific return within two of these errors of zero cannot be told from factor return even after the fact.
 - **Luck.** `std_error` and `t_stat` are about the mean over time (Newey-West). This is a different and larger uncertainty, and it is the one that says whether there was skill.
 - **The order of credit.** Factors move together. The nested split goes through market, industries, countries and styles: each group takes all that its factors explain of what is left, and passes on a rest that is uncorrelated with it.
-- **The kind of skill.** `skill_table` writes the specific return, without a rest, as *selection* (being on the right side) times breadth, *sizing* (being large when right) and *timing* (more risk on the days that pay). `needed_years` says how long a record with this information ratio has to be for a t-statistic of two.
+- **The kind of skill.** `skill_table` writes the specific return, without a rest, as *selection* (being on the right side) times breadth, *sizing* (being large when right) and *timing* (more risk on the days that pay). `needed_years` says how long a record with this information ratio has to be for a t-statistic of two. Days in cash count in the returns and ratios of this table; days on which too few stocks traded for a regression are booked as *uncovered*.
 
 With a benchmark all of this is about the active weights, and the specific return is divided into the names that are held and those that are not.
 
@@ -34,12 +34,12 @@ With a benchmark all of this is about the active weights, and the specific retur
 ```python
 from factorlab.analytics import growth_optimal_volatility, drawdown_odds, drawdown_control_exposure, smallest_account
 
-growth_optimal_volatility(sharpe=0.4, years=12)        # 0.20 a year, not 0.40
+growth_optimal_volatility(sharpe=0.4, years=12)        # 0.21 a year, not 0.40
 drawdown_odds(sharpe=0.5, volatility=0.18, years=10)
 smallest_account(orders_per_year=24, fee=3.5, information_ratio=0.3, tracking_error=0.10)     # 3,360
 ```
 
-**How much.** Wealth grows fastest when the volatility equals the Sharpe ratio, and the growth is gone at twice that. The Sharpe ratio is an estimate, and growth is linear in it, so the best volatility is the posterior mean: with a prior of 0 and a standard deviation of 0.3, a Sharpe ratio of 0.4 over twelve years deserves a volatility of 0.20, and taking 0.4 at its word has an expected growth of zero.
+**How much.** Wealth grows fastest when the volatility equals the Sharpe ratio, and the growth is gone at twice that. The Sharpe ratio is an estimate, and growth is linear in it, so the best volatility is the posterior mean: with a prior of 0 and a standard deviation of 0.3, a Sharpe ratio of 0.4 over twelve years deserves a volatility of 0.21, and taking 0.4 at its word has an expected growth of nearly zero.
 
 **How deep.** A strategy with a Sharpe ratio of 0.5 and a volatility of 18% that works exactly as assumed:
 

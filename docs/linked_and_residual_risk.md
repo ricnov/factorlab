@@ -19,7 +19,7 @@ from factorlab.risk import link_factor_covariances
 
 joint = link_factor_covariances(                      # rows and columns: (market, factor)
     {"us": us_model.factor_covariance(day), "euro_area": ea_model.factor_covariance(day)},
-    {"us": us_model.factor_returns_, "euro_area": ea_model.factor_returns_},
+    {"us": us_model.factor_returns_.loc[:day], "euro_area": ea_model.factor_returns_.loc[:day]},   # nothing later
 )
 ```
 

@@ -242,3 +242,45 @@ def test_empty_days_are_allowed(market):
     assert (out.pnl.iloc[5:10] == 0.0).all().all()
     assert len(out.skill) == 25
     assert np.isfinite(out.summary()["return"]).all()
+
+
+def test_skill_table_agrees_with_the_summary_for_a_portfolio_that_is_often_in_cash():
+    panel, _ = simulate_factor_panel(n_dates=320, n_assets=60, seed=4)
+    model = FactorRiskModel(style_factors=["style0", "style1", "style2"], industry_col="industry", weight_col="mkt_cap").fit(panel)
+    returns = panel["ret"].unstack()
+    days = returns.index[200:-1]
+    weights = pd.DataFrame(0.0, index=days, columns=returns.columns)
+    weights.iloc[:, :8] = 1 / 8
+    weights.iloc[np.arange(len(days)) % 4 != 0] = 0.0
+    out = attribute_performance(weights, model, returns)
+    table, line = out.skill_table(), out.summary().loc["specific"]
+    assert table.loc["specific", "return"] == pytest.approx(line["return"])
+    assert table.loc[["selection", "sizing", "timing"], "return"].sum() == pytest.approx(line["return"])
+    assert table.attrs["invested"] == pytest.approx(0.25, abs=0.01)
+    assert table.attrs["needed_years"] == pytest.approx(4.0 / table.loc["specific", "ratio"] ** 2)
+    assert table.loc["specific", "ratio"] == pytest.approx(line["sharpe"], rel=0.25)
+
+
+def test_a_day_with_too_few_stocks_is_booked_as_uncovered():
+    panel, _ = simulate_factor_panel(n_dates=320, n_assets=100, seed=3)
+    names = panel.index.get_level_values(1).unique()
+    dates = panel.index.get_level_values(0).unique()
+    bad = dates[250]
+    few = panel.index.get_level_values(1).isin(names[:8])
+    today = panel.index.get_level_values(0) == bad
+    panel.loc[today & few, "ret"] = -0.05
+    kwargs = dict(style_factors=["style0", "style1", "style2"], industry_col="industry", weight_col="mkt_cap")
+    silent = panel.copy()
+    silent.loc[today & ~few, "ret"] = np.nan          # the others are in the panel without a return
+    # ... or they are not in the panel at all, and then the next day has no exposures either
+    for data, n in ((silent, 1), (panel[~(today & ~few)], 2)):
+        model = FactorRiskModel(**kwargs).fit(data)
+        returns = data["ret"].unstack()
+        weights = pd.DataFrame(0.0, index=returns.index[200:-1], columns=returns.columns)
+        weights.iloc[:, :8] = 1 / 8
+        with pytest.warns(UserWarning, match="without factor returns"):
+            out = attribute_performance(weights, model, returns)
+        assert out.pnl.loc[bad, "uncovered"] == pytest.approx(-0.05)
+        assert out.pnl.loc[bad, "specific"] == 0.0 and bad not in out.skill.index
+        assert np.isfinite(out.summary().loc[["factor", "specific"], "split_error"]).all()
+        assert out.notes["bars_without_factor_returns"] == n

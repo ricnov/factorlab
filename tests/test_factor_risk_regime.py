@@ -70,6 +70,45 @@ def test_a_longer_horizon_brings_the_multiplier_closer_to_one(panel):
     assert np.allclose(month - 1, fade * (tomorrow - 1), rtol=0.02)
 
 
+def test_past_bars_are_measured_with_the_multiplier_of_one_bar_whatever_the_horizon():
+    events, _ = simulate_factor_panel(n_assets=60, n_dates=420, n_industries=4, seed=3, event_every=63, event_multiple=16.0, event_spread=0.5)
+    days = events.index.get_level_values(0).unique()
+    events.loc[events.index.get_level_values(0) >= days[380], "ret"] *= 4.0          # a shock, so the multiplier is far from one
+    options = dict(event_col="bars_to_event", regime_persistence=0.9, regime_gain=0.15)
+    tomorrow, month = _fit(events, **options), _fit(events, horizon=21, **options)
+    last = days[-1]
+    assert tomorrow.regime_multiplier_.loc[last, "specific"] > 1.5 * month.regime_multiplier_.loc[last, "specific"]
+    pd.testing.assert_frame_equal(tomorrow.event_multiplier_, month.event_multiplier_)
+    pd.testing.assert_frame_equal(tomorrow.factor_returns_, month.factor_returns_)
+    # the factor variances before the multiplier, from which the noise of single bars' factor returns was taken out
+    before = [m.factor_covariance(last) / m.regime_multiplier_.loc[last, "factor"] for m in (tomorrow, month)]
+    pd.testing.assert_frame_equal(before[0], before[1])
+
+
+def test_an_event_tomorrow_counts_for_more_than_a_later_one_while_the_multiplier_fades():
+    events, _ = simulate_factor_panel(n_assets=60, n_dates=420, n_industries=4, seed=3, event_every=63, event_multiple=16.0, event_spread=0.5)
+    days = events.index.get_level_values(0).unique()
+    events.loc[events.index.get_level_values(0) >= days[380], "ret"] *= 4.0
+    phi, h, last = 0.9, 21, days[-1]
+    model = _fit(events, event_col="bars_to_event", event_shrinkage=None, regime_persistence=phi, regime_gain=0.15, horizon=h)
+    inside = model.event_multipliers().loc[last]
+    away = events.xs(last, level=0)["bars_to_event"].reindex(inside.index)
+    month = model.regime_multiplier_.loc[last, "specific"]
+    first = 1 + (month - 1) * h * (1 - phi) / (1 - phi**h)                          # the multiplier of the next bar
+    path = 1 + (first - 1) * phi ** np.arange(h)
+    assert path.mean() == pytest.approx(month) and first > 1.5
+    window = model.event_multiplier_.loc[last]                                     # by bar: 0 is the event
+    ratio = {}
+    for asset, bars in away.items():
+        if not 1 - window.index[0] <= bars <= h - window.index[-1]:                # the whole window lies in the horizon
+            continue
+        bar = np.ones(h)
+        bar[int(bars) - 1 + window.index.to_numpy()] = window.to_numpy()
+        assert inside[asset] == pytest.approx((path * bar).mean() / path.mean())
+        ratio[bars] = inside[asset] - 1
+    assert len(ratio) >= 5 and ratio[min(ratio)] > 1.2 * ratio[max(ratio)]
+
+
 def test_a_forecast_does_not_use_later_returns(panel):
     days = panel.index.get_level_values(0).unique()
     options = dict(regime_persistence=0.95, regime_gain=0.1)

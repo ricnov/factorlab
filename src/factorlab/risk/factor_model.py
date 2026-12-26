@@ -133,6 +133,7 @@ class _Regime:
     the multiplier for the bars that follow. Without ``persistence`` it is an exponential average that keeps its last
     value for every horizon. With it the multiplier is a first-order process around 1: the news of the bar moves it by
     ``gain`` and the distance from 1 shrinks by ``persistence`` a bar, so the forecast is the mean over ``horizon`` bars.
+    ``next_bar`` is the forecast for the next bar alone, the yardstick for the return of that bar.
     """
 
     def __init__(self, half_life: float, persistence: Optional[float] = None, gain: float = 0.1, horizon: int = 1):
@@ -143,6 +144,10 @@ class _Regime:
         self.expected = 1.0
         h = int(horizon)
         self.fade = 1.0 if self.phi is None or self.phi == 1.0 else (1.0 - self.phi ** h) / (h * (1.0 - self.phi))
+
+    @property
+    def next_bar(self) -> float:
+        return self.num / self.den if self.phi is None else self.expected
 
     def update(self, b2: Optional[float]) -> float:
         if self.phi is None:
@@ -628,11 +633,12 @@ class FactorRiskModel:
         the forecast for that bar alone. With ``regime_persistence`` the
         regime multiplier fades over the horizon too. So any value but 1
         needs a market factor with a forecast of its own (``market_vol``), a
-        calendar (``event_col``) or ``regime_persistence``. The variances of
-        the single factors are held: letting them return to a long-run level over
-        the horizon was tried on S&P 500 stocks, 2016 to 2026, and gave no
-        clear gain. Serial correlation over the horizon is a separate matter:
-        see ``nw_lags``.
+        calendar (``event_col``) or ``regime_persistence``. With the last two
+        an event tomorrow weighs more than one next month while volatility is
+        high. The variances of the single factors are held: letting them return
+        to a long-run level over the horizon was tried on S&P 500 stocks, 2016
+        to 2026, and gave no clear gain. Serial correlation over the horizon is
+        a separate matter: see ``nw_lags``.
     corr_nw_lags : int, optional
         Newey-West lags for factor correlations. Default: ``nw_lags``. USE4
         uses fewer lags for correlations (2) than for volatilities (5). A lag
@@ -1535,11 +1541,11 @@ class FactorRiskModel:
         return out
 
     def _specific(self, d: _Data, E: np.ndarray, H: np.ndarray, structural: bool = False,
-                  fcov: Optional[np.ndarray] = None, events: bool = False
+                  fcov: Optional[np.ndarray] = None, events: bool = False, one_bar: bool = False
                   ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray],
                              Optional[Tuple[np.ndarray, np.ndarray]]]:
         """
-        Specific variances of one bar (dates x assets), the variance multiplier of the regime adjustment and,
+        Specific variances per bar (dates x assets), the variance multiplier of the regime adjustment and,
         with Newey-West lags, what serial correlation adds: the variance per bar of a return over several
         bars as a multiple of the variance of one bar (``None`` without lags). With ``structural``, short
         histories are blended with the structural variance where one can be fitted, and the fourth value is
@@ -1547,6 +1553,9 @@ class FactorRiskModel:
         covariance ``fcov``; ``None`` otherwise). It is returned apart, because neither the regime multiplier
         nor the serial correlation of specific returns scales it. The regime multiplier is then read from the
         assets whose forecast has no structural part, when ``_STRUCTURAL_MIN_ASSETS`` of them have a return.
+
+        A multiplier that fades (``regime_persistence``) is averaged over the horizon. With ``one_bar`` it is the
+        multiplier of the next bar, for the regression weights and the sampling error of the factor returns of a bar.
 
         With ``events`` and an event calendar, the variances are those of an ordinary bar, and what the
         calendar puts into each forecast comes last and apart (``_event_multipliers``; ``None`` otherwise).
@@ -1560,22 +1569,26 @@ class FactorRiskModel:
         multipliers are then measured once more against the final variances.
         """
         place = d.event_offset if events else None
-        pre, mult, serial, added, share = self._specific_pass(d, E, H, structural, fcov, place, None)
+        pre, mult, serial, added, share, next_bar = self._specific_pass(d, E, H, structural, fcov, place, None)
+        if one_bar:
+            mult = next_bar
         if place is None:
             return pre * mult[:, None], mult, serial, added, None
-        event = self._event_multipliers(d, E, H, pre, mult, added, share)
+        event = self._event_multipliers(d, E, H, pre, next_bar, added, share)
         if bool(((place != _NO_EVENT) & (place != 0)).any()):
-            pre, mult, serial, added, share = self._specific_pass(d, E, H, structural, fcov, place, event[1])
-            event = self._event_multipliers(d, E, H, pre, mult, added, share)
+            pre, mult, serial, added, share, next_bar = self._specific_pass(d, E, H, structural, fcov, place, event[1])
+            event = self._event_multipliers(d, E, H, pre, next_bar, added, share)
         return pre * mult[:, None], mult, serial, added, event
 
     def _specific_pass(self, d: _Data, E: np.ndarray, H: np.ndarray, structural: bool, fcov: Optional[np.ndarray],
                        place: Optional[np.ndarray], seasonal: Optional[np.ndarray]
-                       ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray]]:
+                       ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray], Optional[np.ndarray],
+                                  np.ndarray]:
         """
         One estimate of the specific variances of an ordinary bar, before the regime multiplier (see
         ``_specific``): the variances, the regime multiplier, the serial-correlation multiple, the risk of the
-        missing exposures and the share of the structural variance in each forecast.
+        missing exposures, the share of the structural variance in each forecast and the regime multiplier of the
+        next bar alone, which is another one only when the multiplier fades over a horizon.
 
         ``place`` is the place of every bar in its asset's event window (``None`` without a calendar). Without
         ``seasonal`` the bars of a window are left out of the variances and of the regime adjustment. With it
@@ -1738,7 +1751,7 @@ class FactorRiskModel:
         # Volatility regime adjustment: realised over predicted cross-sectional variance, exponentially weighted.
         # It compares the return of one bar with the variance predicted for one bar, before the serial-correlation
         # multiple: measured against a variance that includes it, the adjustment would take the multiple back out.
-        mult = np.ones(T)
+        mult, next_bar = np.ones(T), np.ones(T)
         regime = self._new_regime()
         if regime is not None:
             for t in range(1, T):
@@ -1765,7 +1778,7 @@ class FactorRiskModel:
                     if added is not None:
                         # an asset is scored against all of its forecast: for one without its exposures that
                         # includes the factor risk in its specific return, which the multiplier does not scale
-                        predicted = predicted + added[t - 1, ok] / mult[t - 1]
+                        predicted = predicted + added[t - 1, ok] / next_bar[t - 1]
                     z2 = np.minimum(adj[t, ok] ** 2 / predicted, _Z_CLIP ** 2)
                     cw = None
                     if d.cap is not None:
@@ -1786,7 +1799,8 @@ class FactorRiskModel:
                     else:
                         b2 = float(z2.mean())
                 mult[t] = regime.update(b2)
-        return pre, mult, serial, added, share
+                next_bar[t] = regime.next_bar
+        return pre, mult, serial, added, share, next_bar
 
     def _new_regime(self) -> Optional[_Regime]:
         if self.regime_half_life is None:
@@ -1810,14 +1824,15 @@ class FactorRiskModel:
         lev = np.minimum(leverage.astype(float), _MAX_LEVERAGE)
         return (1.0 - lev) * multiplier + lev
 
-    def _event_multipliers(self, d: _Data, E: np.ndarray, H: np.ndarray, pre: np.ndarray, mult: np.ndarray,
+    def _event_multipliers(self, d: _Data, E: np.ndarray, H: np.ndarray, pre: np.ndarray, next_bar: np.ndarray,
                            added: Optional[np.ndarray], share: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
         """
         What the event calendar puts into the specific variances.
 
         Returns, both as known at the close of each date: the multiple of an ordinary bar's variance inside each
         asset's forecast (dates x assets; the mean over the bars of the horizon, 1 where none of them is in an
-        event window) and the multiplier of every bar of the window, common to all assets (dates x bars of the
+        event window, each bar with its own regime multiplier when that fades: ``next_bar`` is the multiplier of the
+        first one) and the multiplier of every bar of the window, common to all assets (dates x bars of the
         window).
 
         A multiplier is the mean, exponentially weighted over time, of the squared specific returns of past bars
@@ -1855,7 +1870,7 @@ class FactorRiskModel:
                     seen &= share[t - 1] <= 0.0
                 if seen.any():
                     idx = np.flatnonzero(seen)
-                    predicted = pre[t - 1, idx] * mult[t - 1]
+                    predicted = pre[t - 1, idx] * next_bar[t - 1]
                     if added is not None:
                         predicted = predicted + added[t - 1, idx]
                     ratio = E[t, idx] ** 2 / predicted
@@ -1888,6 +1903,9 @@ class FactorRiskModel:
             common[t] = m_now
             # the forecast of this date: the bars of its horizon that are in an event window
             extra = np.zeros(N)
+            fading = self.regime_half_life is not None and self.regime_persistence is not None
+            path = 1.0 + (next_bar[t] - 1.0) * self.regime_persistence ** np.arange(h) if fading else np.ones(h)
+            path = path / path.mean()                       # a jump in volatility counts most for the first bars
             for j in range(1, h + 1):
                 ahead = self._event_place(t + j, d.event_next[t], d.event_last[t])
                 hit = np.flatnonzero(ahead != _NO_EVENT)
@@ -1897,7 +1915,7 @@ class FactorRiskModel:
                 m = m_now[k]
                 if kappa is not None:
                     m = np.where(k == before, np.maximum(m * intensity(hit), _EVENT_FLOOR), m)
-                extra[hit] += m - 1.0
+                extra[hit] += (m - 1.0) * path[j - 1]
             inside[t] = 1.0 + extra / h
         return inside, common
 
@@ -2215,7 +2233,7 @@ class FactorRiskModel:
         # The variances that are published come last, and serial correlation is put on them at the end.
         weight_var = None                                       # the variances the published regressions were weighted by
         if mode == "inv_specific_var" or self.bias_correction:
-            weight_var = self._specific(d, res["E"], res["H"])[0]
+            weight_var = self._specific(d, res["E"], res["H"], one_bar=True)[0]
             res = self._regress(d, mode, weight_var, want_err=self.bias_correction)
         forecaster, market_var = None, None
         if self.market_vol is not None:
