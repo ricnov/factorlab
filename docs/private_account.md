@@ -152,7 +152,8 @@ equal, because the aim is to beat the index and not to follow it. With `--risk-a
 the index and sometimes sells a good pick for that reason alone. ETFs are looked through to their shares, and the search
 is checked against full enumeration in small cases. What is held stays until a better pick **earns
 the cost of the switch three times** (`--hurdle 3`). That gives about four orders a year, not a new list every month: a
-place on yesterday's list is no reason to buy, and falling off it is no reason to sell.
+place on yesterday's list is no reason to buy, and falling off it is no reason to sell. A small account can let the
+script work out what a switch has to bring ([`--hurdle auto`](#working-out-what-a-switch-has-to-bring---hurdle-auto)).
 
 **An index fund you already hold** is sold to make room for the picks, and the bank then takes 26% of its gain. The page
 warns when that is more than 1% of the account. A gain that stays in the fund is taxed later or never, so with a large
@@ -189,6 +190,34 @@ that was believed to be twice as good as it is, and held mostly funds; at four t
   that looks every week then loses money by trading, and three times is the best row.
 - These markets are a test bench for the rules, not a promise. The skill measured on real data is lower and
   uncertain; see the page's own table.
+
+### Working out what a switch has to bring: `--hurdle auto`
+
+Three times the costs is a number that fits most accounts and no account exactly. With `--hurdle auto` the script asks
+every day how much more a better pick has to promise over the next 126 trading days. Four things decide:
+
+- **What it costs to buy the new share and to sell it again.** A switch that costs three times as much needs a larger
+  gain, but not three times as large.
+- **How far the forecasts of today's candidates lie apart.** Weak forecasts lie close together. A gain that no candidate
+  promises is never reached, and nothing is traded.
+- **How long a forecast lasts**, measured on the forecasts until that day.
+- **How often you look.** The page and the paper account take a week; the past simulation takes its own step.
+
+It plans with 60% of what the forecasts promise, because that did best when they were worth all, half or none of it. On 24 December 2026, with €2,500 a place and the price list of €2.95 and
+$3.95, the forecasts lay 0.4% apart, half of one was gone after 105 trading days, and the best was 0.9%:
+
+| A switch into a | Costs, buying and selling | Has to promise | Three times the costs would be |
+|---|---:|---:|---:|
+| share on Xetra | 0.3% | 0.7% more | 0.8% |
+| ETF | 0.3% | 0.8% more | 0.9% |
+| share in Milan | 0.5% | 1.0% more | 1.4% |
+| US share | 0.9% | 1.6% more | 2.8% |
+| share in Paris | 1.2% | 2.0% more | 3.7% |
+
+@@EVAL@@
+With places for half of the candidates, or forecasts that do not tell them apart, the rule has nothing to work with and
+three times the costs apply. The mathematics, and how close it comes to the best that any rule can do, are in
+[Replacing top picks](replacing_top_picks.md).
 
 ## What to expect
 
@@ -252,7 +281,7 @@ models in both markets; the page shows it beside the record every day.
 | `--max-etf-share` | 0.30 | The same for ETFs; 0 for no ETF at all |
 | `--us-share` | 0.70 | US part of the yardstick |
 | `--holding-days` | 126 | Trading days over which an order has to pay |
-| `--hurdle` | 3 | How many times an order has to earn its costs |
+| `--hurdle` | 3 | How many times an order has to earn its costs. `auto`, for picks: worked out every day |
 | `--risk-aversion` | 0.1 (core: 3) | Charge for the distance from the index mix |
 | `--max-stock-weight` | 1.1 / `--top` (core: 0.10) | Largest weight of a pick when it is bought |
 | `--max-stocks` | `--top` (core: none) | Largest number of picks |

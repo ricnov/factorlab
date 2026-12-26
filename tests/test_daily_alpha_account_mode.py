@@ -149,12 +149,13 @@ def test_the_rules_of_both_styles(account):
     rules = account.module.account_rules
     picks = rules()
     assert picks["max_stocks"] == 10 and picks["max_stock_weight"] == pytest.approx(0.11) and picks["min_stock_share"] == 0.9
-    assert picks["risk_aversion"] == 0.1 and picks["hurdle"] == "auto"  # picks are for their forecasts, not for the index
+    assert picks["risk_aversion"] == 0.1 and picks["hurdle"] == 3.0  # picks are for their forecasts, not for the index
     assert rules(top=8)["max_stock_weight"] == pytest.approx(1.1 / 8) and rules(top=1)["max_stock_weight"] == 1.0
     assert rules(top=10, max_stocks=6)["max_stocks"] == 6 and rules(risk_aversion=0.0)["risk_aversion"] == 0.0
-    assert rules(hurdle=2.0)["hurdle"] == 2.0 and rules("core", hurdle="auto")["hurdle"] == rules("core")["hurdle"] == 3.0
-    with pytest.raises(ValueError, match="hurdle"):
-        rules(hurdle="often")
+    assert rules(hurdle=2.0)["hurdle"] == 2.0 and rules(hurdle="auto")["hurdle"] == "auto" and rules("core")["hurdle"] == 3.0
+    for style, wrong in (("picks", "often"), ("core", "auto")):
+        with pytest.raises(ValueError, match="hurdle"):
+            rules(style, hurdle=wrong)
     core = rules("core")
     assert core["min_stock_share"] == 0.0 and core["max_stocks"] is None and "max_sector_weight" not in core
     with pytest.raises(ValueError, match="style"):

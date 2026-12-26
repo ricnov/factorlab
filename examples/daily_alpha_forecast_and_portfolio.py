@@ -302,7 +302,7 @@ MAX_MIN_COMMISSION_SHARE = 0.01
 PAPER_LEDGER_NAME = "paper_portfolio.json"           # --paper: positions, cash, pending orders, history, forecasts
 PAPER_HISTORY_NAME = "paper_portfolio_history.csv"   # --paper: daily value of the paper and benchmark accounts
 ACCOUNT_REPORT_DIR = "factorlab_account"             # --account fineco: default output folder
-ACCOUNT_HURDLE = 3.0                                 # --account --style core: times an order has to earn its costs before it is placed
+ACCOUNT_HURDLE = 3.0                                 # --account: times an order has to earn its costs before it is placed
 ACCOUNT_LEAST_SKILL = 0.005                          # --account: rank correlation behind the list of picks while none has been measured
 #: Endings of Yahoo's tickers on exchanges that quote in euro
 EURO_LISTINGS = ("MI", "DE", "PA", "AS", "BR", "MC", "HE", "VI", "LS", "IR", "F", "AT")
@@ -9506,8 +9506,8 @@ def account_rules(
 
     ``picks``: ``top`` places of about the same size, nearly all of the money in them, at most 30% in one sector, 30%
     in funds and 70% in one market. ``core``: index funds, and single shares only where they pay for themselves.
-    ``hurdle="auto"``, the default for picks, works out from the costs and the forecasts of the day what an exchange has
-    to bring (:class:`~factorlab.portfolio.account.SwitchRule`); a number asks for that many times the costs.
+    ``hurdle`` is how many times an order has to earn its costs. ``"auto"`` works out from the costs and the forecasts of
+    the day what the exchange of a pick has to bring (:class:`~factorlab.portfolio.account.SwitchRule`).
     """
     if isinstance(hurdle, str) and hurdle != "auto":
         raise ValueError(f"hurdle must be a number or 'auto', got {hurdle!r}.")
@@ -9516,7 +9516,7 @@ def account_rules(
 
     if style == "core":
         if hurdle == "auto":
-            hurdle = None
+            raise ValueError("hurdle='auto' is for the exchange of picks: give an account of index funds a number.")
         return {
             "style": "core", "risk_aversion": pick(risk_aversion, 3.0), "max_stock_weight": pick(max_stock_weight, 0.10), "max_stocks": max_stocks,
             "min_stock_share": pick(stock_share, 0.0), "cash_buffer": float(cash_buffer), "hurdle": pick(hurdle, ACCOUNT_HURDLE),
@@ -9530,7 +9530,7 @@ def account_rules(
     return {
         "style": "picks", "risk_aversion": pick(risk_aversion, 0.1), "max_stock_weight": pick(max_stock_weight, min(1.1 / places, 1.0)),
         "max_stocks": places, "min_stock_share": pick(stock_share, 0.9), "cash_buffer": float(cash_buffer),
-        "hurdle": "auto" if hurdle is None or hurdle == "auto" else float(hurdle),
+        "hurdle": "auto" if hurdle == "auto" else pick(hurdle, ACCOUNT_HURDLE),
         "max_sector_weight": pick(max_sector_weight, 0.30), "max_market_weight": float(max_market_weight), "max_fund_share": float(max_etf_share),
     }
 
@@ -9606,10 +9606,11 @@ def run_private_account(
     ``multicurrency=True`` is for an account that keeps dollars: a sale of a US share pays for the next one, and the
     ``CASH.USD`` row of the holdings file is used before euros are changed.
 
-    ``hurdle`` decides when an order is worth its costs. An account that trades at the first small gain trades again
-    when the forecasts have moved on, and the fees eat what the forecasts add. ``"auto"``, the default for picks, works out
-    each day what the exchange of a pick has to bring; a number asks for that many times the costs (``core``: 3). See
-    ``docs/private_account.md`` for the measurements behind both.
+    ``hurdle`` is how many times an order has to earn its costs before it is placed. At 1 an account that is looked at
+    every day trades at the first small gain and again when the forecasts have moved on, and the fees eat what the
+    forecasts add. ``"auto"`` works out each day what the exchange of a pick has to bring, from its costs and the
+    forecasts; it is meant for accounts of less than about 10,000 euro. ``docs/private_account.md`` has the measurements
+    behind both.
 
     The account is what ``holdings_path`` says. Without a file it is a new one that starts with ``capital`` in cash.
 
@@ -10229,7 +10230,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_acc.add_argument("--max-stocks", type=int, default=None, help="Largest number of single shares (core), or the same as --top.")
     g_acc.add_argument("--stock-share", type=float, default=None, help="Least part of the account in picks, whatever the fees (default 0.9 for picks, 0 for core).")
     g_acc.add_argument("--cash-buffer", type=float, default=0.01, help="Part of the account kept in cash (default 0.01).")
-    g_acc.add_argument("--hurdle", type=_hurdle_arg, default=None, metavar="auto|N", help=f"What an exchange has to bring over the holding period. 'auto' (default for picks) works it out every day from the costs of the share to buy and from how far apart and how lasting the forecasts are; a number asks for that many times the costs (default for core: {ACCOUNT_HURDLE:g}; 1 trades more often and leaves less after fees, higher waits for clearer forecasts).")
+    g_acc.add_argument("--hurdle", type=_hurdle_arg, default=None, metavar="auto|N", help=f"How many times an order has to earn its costs over the holding period before it is placed (default {ACCOUNT_HURDLE:g}; 1 trades more often and leaves less after fees, higher waits for clearer forecasts). 'auto', for picks, works out every day what an exchange has to bring, from the costs of the share to buy and from how far apart and how lasting the forecasts are.")
     g_acc.add_argument("--fund-menu", choices=("all", "core"), default="all", help="'all': also Nasdaq-100, sector and country funds; 'core': one fund for each market.")
     g_acc.add_argument("--free-etfs", default=None, help="Comma-separated ETF tickers whose purchase is free this month (Fineco's list changes every month).")
     g_acc.add_argument("--multicurrency", action="store_true", help="The account keeps dollars (Fineco's Multicurrency service): the currency spread is paid only on the net amount changed. Put the dollars in a CASH.USD row of --holdings.")
