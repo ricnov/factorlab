@@ -1,0 +1,387 @@
+"""
+The daily page of a private account: what to buy and sell, what it costs, what is held and why, and whether to act.
+"""
+from __future__ import annotations
+
+import json
+import math
+import os
+import tempfile
+from pathlib import Path
+from typing import Any, Mapping, Optional, Sequence, Tuple, Union
+
+import numpy as np
+import pandas as pd
+
+from factorlab.portfolio.account.broker import BrokerFees
+from factorlab.portfolio.account.inputs import AccountInputs
+from factorlab.portfolio.account.optimizer import AccountPlan
+from factorlab.portfolio.account.sessions import limit_price
+
+__all__ = ["order_sheet", "idea_table", "orders_markdown", "account_html", "to_json", "write_text_atomic"]
+
+_SYMBOL = {"EUR": "€", "USD": "$", "GBP": "£", "CHF": "CHF "}
+
+
+def write_text_atomic(path: Union[str, Path], text: str) -> Path:
+    """Write a file so that a reader sees the old one or the new one, never half of it."""
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    handle, temp = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.")
+    try:
+        with os.fdopen(handle, "w", encoding="utf-8", newline="") as stream:
+            stream.write(text)
+        os.replace(temp, target)
+    except BaseException:
+        if os.path.exists(temp):
+            os.unlink(temp)
+        raise
+    return target
+
+
+def _sym(currency: str) -> str:
+    return _SYMBOL.get(str(currency).upper(), f"{currency} ")
+
+
+def order_sheet(plan: AccountPlan, inputs: AccountInputs, limit_buffer: float = 0.01) -> pd.DataFrame:
+    """
+    The orders of a plan with what the broker's order ticket asks for.
+
+    One row per order, sales first: ``name, side, shares, currency, last_close, limit, value`` (in the account's
+    currency), the parts of the cost, ``cost_pct``, ``position_after`` (weight), ``why``.
+    """
+    if plan.orders.empty:
+        return pd.DataFrame(
+            columns=["name", "market", "side", "shares", "currency", "last_close", "limit", "value", "commission", "fx_cost",
+                     "tax", "spread", "total", "cost_pct", "gains_tax", "position_after", "why"],
+            index=pd.Index([], name="ticker"),
+        )
+    a = inputs.assets
+    rows = []
+    for ticker, o in plan.orders.iterrows():
+        info = a.loc[ticker]
+        ccy = str(info["currency"]).upper()
+        rate = 1.0 if ccy == plan.summary["currency"] else float(inputs.spot[ccy])
+        close = float(o["price"]) * rate
+        buy = o["side"] == "BUY"
+        after = float(plan.positions.at[ticker, "weight"]) if ticker in plan.positions.index else 0.0
+        before = float(plan.positions.at[ticker, "weight_before"]) if ticker in plan.positions.index else 0.0
+        if bool(info["is_fund"]):
+            if str(info.get("rule", "")) == "all":
+                why = "core fund: the market itself"
+            else:
+                why = f"fund with a forecast of {float(info['alpha']) * 100:+.1f}% against its market over {plan.summary['holding_days']:.0f} trading days"
+            if not buy:
+                why = "less of this fund: the money does more elsewhere" if after > 0 else "closed: the money does more elsewhere"
+        elif buy:
+            net = float(plan.positions.at[ticker, "net_alpha"]) if ticker in plan.positions.index else float("nan")
+            why = (
+                f"forecast {float(info['alpha']) * 100:+.1f}% against its market over {plan.summary['holding_days']:.0f} trading days, "
+                f"{net * 100:+.1f}% after buying, selling and dividend tax"
+            )
+        else:
+            why = f"forecast now {float(info['alpha']) * 100:+.1f}%: " + ("smaller position" if after > 0 else "no longer worth its risk")
+        rows.append(
+            {
+                "ticker": ticker, "name": str(info["name"]), "market": str(info["market"]), "side": o["side"],
+                "shares": int(round(float(o["shares"]))), "currency": ccy, "last_close": close,
+                "limit": limit_price(close, buy, limit_buffer, us="." not in str(ticker)), "value": float(o["value"]),
+                "commission": float(o["commission"]), "fx_cost": float(o["fx_cost"]), "tax": float(o["tax"]),
+                "spread": float(o["spread"]), "total": float(o["total"]), "cost_pct": float(o["total"]) / float(o["value"]) * 100.0,
+                "gains_tax": float(o["gains_tax"]), "position_before": before, "position_after": after, "why": why,
+            }
+        )
+    return pd.DataFrame(rows).set_index("ticker")
+
+
+def idea_table(inputs: AccountInputs, fees: BrokerFees, ticket: float, plan: Optional[AccountPlan] = None) -> pd.DataFrame:
+    """
+    Every share of the table as an investment idea for an order of about ``ticket`` in the account's currency.
+
+    The order is the whole number of shares closest to the ticket (at least one). ``forecast`` is the expected return
+    above the market of the share over the holding period, ``cost`` what buying it now and selling it later takes,
+    ``dividend_tax`` what its dividends cost against holding the fund, and ``net`` what is left. ``break_even`` is
+    how much the share has to beat its market by for the idea to pay.
+    """
+    a = inputs.assets[~inputs.assets["is_fund"].astype(bool)].copy()
+    years = float(inputs.info.get("years", 0.5))
+    held = plan.shares if plan is not None else pd.Series(dtype=float)
+    rows = []
+    for t, r in a.iterrows():
+        price = float(r["price"])
+        n = max(int(round(float(ticket) / price)), 1)
+        value = n * price
+        ccy = str(r["currency"]).upper()
+        rate = inputs.spot.get(ccy, 1.0)
+        cost = {}
+        for side, buy in (("buy", True), ("sell", False)):
+            fee_ccy = fees.fee_for(str(t), buy=buy).currency.upper()
+            fee = float(fees.commission(str(t), value, spot=inputs.spot.get(fee_ccy, 1.0), buy=buy))
+            cost[side] = fee + value * ((fees.fx_rate(ccy, rate, buy=buy) if buy or not fees.multicurrency else 0.0) + float(r["half_spread"]) + (float(r["purchase_tax"]) if buy else 0.0))
+        round_trip = (cost["buy"] + cost["sell"]) / value
+        drag = float(r["drag"]) * years
+        rows.append(
+            {
+                "ticker": t, "name": r["name"], "market": r["market"], "sector": r["sector"], "country": r["country"],
+                "price": price * rate, "currency": ccy, "shares": n, "value": value, "forecast": float(r["alpha"]),
+                "cost": round_trip, "dividend_tax": drag, "break_even": round_trip + drag,
+                "net": float(r["alpha"]) - round_trip - drag, "dividend_yield": float(r["dividend_yield"]),
+                "index_weight": float(r["index_weight"]), "held": float(held.get(t, 0.0)),
+            }
+        )
+    return pd.DataFrame(rows).set_index("ticker").sort_values("net", ascending=False)
+
+
+def _cell(value: Any) -> str:
+    return str(value).replace("|", "/").replace("\n", " ")
+
+
+def orders_markdown(
+    sheet: pd.DataFrame, plan: AccountPlan, fees: BrokerFees, as_of: Mapping[str, str], blocking: Sequence[str] = (),
+    warnings: Sequence[str] = (), spot: Optional[Mapping[str, float]] = None, limit_buffer: float = 0.01,
+) -> str:
+    """The order sheet as a page of Markdown: sales first, each with its costs."""
+    s = plan.summary
+    home = _sym(s["currency"])
+    n_sell, n_buy = int((sheet["side"] == "SELL").sum()), int((sheet["side"] == "BUY").sum())
+    lines = [f"# Orders for the account, prices of {', '.join(f'{k} {v}' for k, v in as_of.items())}", ""]
+    if blocking:
+        lines += ["## DO NOT TRADE ON THIS SHEET", "", *[f"- {_cell(b)}" for b in blocking], ""]
+    lines += [
+        "| | |", "|---|---:|",
+        f"| Account value | {home}{s['account_value']:,.2f} |",
+        f"| Cash before | {home}{s['cash_before']:,.2f} |",
+        f"| Cash after (estimate) | {home}{s['cash_after']:,.2f} |",
+        f"| Orders | {n_sell} sales, {n_buy} purchases |",
+        f"| Cost of the orders | {home}{s['costs']:,.2f} ({s['costs'] / s['account_value'] * 100:.2f}% of the account) |",
+        *([f"| Tax on realised gains (estimate) | {home}{s['gains_tax']:,.2f} |"] if s["gains_tax"] > 0 else []),
+        f"| Price list | {_cell(fees.name)} |",
+        *[
+            f"| {'Change into' if v > 0 else 'Change back from'} {k} | {home}{abs(v):,.2f} |"
+            for k, v in dict(s.get("exchanged") or {}).items() if abs(v) >= 0.5
+        ],
+        *[f"| Exchange rate used | 1 {s['currency']} = {float(v):.4f} {k} |" for k, v in dict(spot or {}).items()],
+        "",
+    ]
+    if warnings:
+        lines += ["## Please read", "", *[f"- {_cell(w)}" for w in warnings], ""]
+    if sheet.empty:
+        lines += ["## No orders today", "", "What the account holds is the best it can do after costs.", ""]
+        return "\n".join(lines) + "\n"
+    number = 1
+    for side, title in (("SELL", "Sales (enter these first, they pay for the purchases)"), ("BUY", "Purchases")):
+        part = sheet[sheet["side"] == side]
+        if part.empty:
+            continue
+        lines += [
+            f"## {title}", "",
+            f"| # | Ticker | Name | Shares | Limit | Last close | Value ({home.strip()}) | Commission | Currency | Tax | Spread | Cost | Why |",
+            "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|",
+        ]
+        for t, r in part.iterrows():
+            c = _sym(r["currency"])
+            lines.append(
+                f"| {number} | **{_cell(t)}** | {_cell(r['name'])} | {int(r['shares'])} | {c}{r['limit']:,.10g} | {c}{r['last_close']:,.2f} | "
+                f"{r['value']:,.2f} | {r['commission']:.2f} | {r['fx_cost']:.2f} | {r['tax'] + r['gains_tax']:.2f} | {r['spread']:.2f} | "
+                f"{r['cost_pct']:.2f}% | {_cell(r['why'])} |"
+            )
+            number += 1
+        lines.append("")
+    lines += [
+        "## How to place them", "",
+        f"1. Limit orders, valid for the day. The limits allow {limit_buffer * 100:.1f}% beyond the last close; if the price has moved "
+        "further, leave the order out and run the script again the next evening.",
+        "2. European shares and ETFs trade from 9:00 to 17:30 Italian time, US shares from 15:30 to 22:00. Avoid the first and the "
+        "last minutes; an ETF on US shares has the smallest spread after 15:30.",
+        "3. Compare commission and exchange rate with the preview of the bank's order ticket before the first order.",
+        *(["4. Choose the share's own currency for the settlement of US orders, so that the dollars of a sale stay in the account."]
+          if fees.multicurrency else []),
+        f"{5 if fees.multicurrency else 4}. Afterwards write what was really bought and sold, and the cash, into the holdings file.",
+        "",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def _pct(x: Any, digits: int = 1, sign: bool = False) -> str:
+    v = float(x)
+    if not math.isfinite(v):
+        return "n/a"
+    return f"{v * 100:{'+' if sign else ''}.{digits}f}%"
+
+
+def account_html(
+    plan: AccountPlan,
+    inputs: AccountInputs,
+    sheet: pd.DataFrame,
+    ideas: pd.DataFrame,
+    fees: BrokerFees,
+    as_of: Mapping[str, str],
+    mix: Mapping[str, float],
+    status: Sequence[Tuple[str, str]] = (),
+    evidence: Optional[pd.DataFrame] = None,
+    alternatives: Optional[pd.DataFrame] = None,
+    simulation: Optional[Mapping[str, Any]] = None,
+    unresearched: Optional[pd.DataFrame] = None,
+    my_ideas: Sequence[str] = (),
+    paper: Optional[Mapping[str, Any]] = None,
+    figures: Sequence[Tuple[Any, str]] = (),
+    title: str = "Daily account report",
+) -> str:
+    """The report as one self-contained HTML page."""
+    from factorlab.visualization.report import HtmlReport
+
+    s = plan.summary
+    home = _sym(s["currency"])
+    u = s["utility"]
+    months = s["holding_days"] / 21.0
+    page = HtmlReport(
+        title=title,
+        subtitle=f"Prices of {', '.join(f'{k} {v}' for k, v in as_of.items())}. {fees.name}. Long only, whole shares.",
+        footer=f"Fees: {fees.source}, {fees.as_of}. A model's output, not investment advice.",
+    )
+    page.key_figures(
+        [
+            ("Account", f"{home}{s['account_value']:,.0f}", f"cash after the orders {home}{s['cash_after']:,.0f}"),
+            ("Orders", f"{int((sheet['side'] == 'SELL').sum())} sell, {int((sheet['side'] == 'BUY').sum())} buy", f"cost {home}{s['costs']:,.2f}"),
+            ("In index funds", _pct(s["fund_share"], 0), f"single shares {_pct(s['stock_share'], 0)} ({s['n_stocks']})"),
+            ("Distance from the index mix", _pct(s["te_after"]), f"tracking error a year; before {_pct(s['te_before'])}"),
+            ("Volatility", _pct(s["vol_after"]), f"index mix {_pct(s['vol_reference'])}"),
+            (
+                f"Expected gain over the mix, {months:.0f} months", _pct(u["alpha"] + u["dividend_tax"] + u["costs_now"] + u["costs_later"], 2, True),
+                f"forecast {_pct(u['alpha'], 2, True)}, costs and dividend tax {_pct(u['dividend_tax'] + u['costs_now'] + u['costs_later'], 2, True)}",
+            ),
+        ]
+    )
+    if status:
+        page.heading("Checks")
+        page.status_list(status)
+
+    page.heading("Orders")
+    if sheet.empty:
+        page.paragraph("No orders today. What the account holds is the best it can do after costs.")
+    else:
+        page.table(
+            sheet[["name", "side", "shares", "limit", "currency", "value", "commission", "fx_cost", "tax", "spread", "cost_pct", "why"]],
+            formats={
+                "shares": "{:,.0f}", "limit": "{:,.2f}", "value": "{:,.2f}", "commission": "{:.2f}", "fx_cost": "{:.2f}",
+                "tax": "{:.2f}", "spread": "{:.2f}", "cost_pct": "{:.2f}%",
+            },
+            rename={
+                "name": "Name", "side": "Side", "shares": "Shares", "limit": "Limit", "currency": "Quoted in", "value": f"Value ({home.strip()})",
+                "commission": "Commission", "fx_cost": "Currency", "tax": "Purchase tax", "spread": "Spread", "cost_pct": "Cost", "why": "Why",
+            },
+            caption=f"Sales first. Costs in {home.strip()}; the limit is in the currency of the quotation.",
+        )
+        if s["gains_tax"] > 0:
+            page.paragraph(f"The sales realise gains: the bank withholds about {home}{s['gains_tax']:,.2f} of tax on them.", muted=True)
+
+    page.heading("What the account holds afterwards")
+    pos = plan.positions[plan.positions["shares"] > 0].copy()
+    if len(pos):
+        pos["name"] = inputs.assets["name"].reindex(pos.index)
+        pos = pos.sort_values(["is_fund", "value"], ascending=[False, False])
+        pos["what"] = np.where(pos["is_fund"], "fund", "share")
+        pos.loc[pos["is_fund"].astype(bool), ["break_even", "net_alpha"]] = np.nan
+        for c in ("weight", "alpha", "break_even", "net_alpha"):
+            pos[c] = pos[c] * 100.0
+        page.table(
+            pos[["name", "what", "shares", "value", "weight", "alpha", "break_even", "net_alpha"]],
+            formats={"shares": "{:,.0f}", "value": "{:,.0f}", "weight": "{:.1f}%", "alpha": "{:+.2f}%", "break_even": "{:.2f}%", "net_alpha": "{:+.2f}%"},
+            rename={
+                "name": "Name", "what": "Kind", "shares": "Shares", "value": f"Value ({home.strip()})", "weight": "Weight",
+                "alpha": "Forecast", "break_even": "Needs", "net_alpha": "Net",
+            },
+            caption=(
+                f"Forecast: expected return above its market over {s['holding_days']:.0f} trading days. Needs: what the share must beat its "
+                "market by to pay for its orders and dividend tax. Net: the difference."
+            ),
+        )
+    split = inputs.risk.split(pos["value"] / s["capital"]) if len(pos) else {}
+    weights = pos.groupby(inputs.assets["market"].reindex(pos.index))["value"].sum() / s["account_value"] if len(pos) else pd.Series(dtype=float)
+    total_mix = float(sum(mix.values())) or 1.0
+    rows = []
+    for key in mix:
+        rows.append({"market": key, "weight": float(weights.get(key, 0.0)) * 100, "mix": float(mix[key]) / total_mix * 100})
+    if rows:
+        page.table(
+            pd.DataFrame(rows).set_index("market"), formats={"weight": "{:.1f}%", "mix": "{:.1f}%"},
+            rename={"weight": "Account", "mix": "Index mix"}, index_label="Market",
+            caption="Where the money is, by market of the shares held (also through funds). Funds on US shares carry the dollar like the shares do.",
+        )
+    if split:
+        names = {k: ("own risk of shares and funds" if k == "own" else ("dollar" if k == "FX:USD" else f"{k} market")) for k in split}
+        page.paragraph("Where the risk comes from: " + ", ".join(f"{names[k]} {_pct(v, 0)}" for k, v in split.items()) + ".", muted=True)
+    if unresearched is not None and len(unresearched):
+        page.heading("Held but not researched", level=3)
+        page.paragraph("These holdings are outside the researched shares and funds. They are left alone and not counted in the plan.")
+        page.table(unresearched)
+
+    page.heading("Investment ideas after all costs")
+    page.paragraph(
+        f"Every researched share for an order of about {home}{float(ideas['value'].median()) if len(ideas) else 0:,.0f}, held for "
+        f"{s['holding_days']:.0f} trading days. An idea of your own pays when you expect more than the column 'Needs' above the "
+        "market of the share.",
+    )
+    show = ideas[["name", "sector", "price", "currency", "forecast", "cost", "dividend_tax", "break_even", "net", "held"]].copy()
+    for c in ("forecast", "cost", "dividend_tax", "break_even", "net"):
+        show[c] = show[c] * 100.0
+    fmt = {"price": "{:,.2f}", "forecast": "{:+.2f}%", "cost": "{:.2f}%", "dividend_tax": "{:+.2f}%", "break_even": "{:.2f}%", "net": "{:+.2f}%", "held": "{:,.0f}"}
+    names = {
+        "name": "Name", "sector": "Sector", "price": "Price", "currency": "Quoted in", "forecast": "Forecast", "cost": "Buy and sell",
+        "dividend_tax": "Dividend tax", "break_even": "Needs", "net": "Net", "held": "Held",
+    }
+    mine = [t for t in my_ideas if t in show.index]
+    if mine:
+        page.table(show.loc[mine], formats=fmt, rename=names, caption="Your ideas")
+    absent = [t for t in my_ideas if t not in show.index]
+    if absent:
+        page.paragraph(f"Not among the researched shares: {', '.join(absent)}.", muted=True)
+    page.table(show.head(15), formats=fmt, rename=names, caption="Best after costs")
+    page.table(show.tail(10).iloc[::-1], formats=fmt, rename=names, caption="Worst after costs", collapsed="Show the ten worst")
+
+    if alternatives is not None and len(alternatives):
+        page.heading("What the fees decide")
+        page.table(alternatives, caption="The same forecasts and the same account under other price lists or shares of single stocks.")
+    if evidence is not None and len(evidence):
+        page.heading("How much the forecasts can be trusted")
+        page.table(evidence)
+    if simulation:
+        page.heading("The same rules in the past")
+        page.paragraph(str(simulation.get("text", "")))
+        if isinstance(simulation.get("table"), pd.DataFrame):
+            page.table(simulation["table"])
+    if paper:
+        page.heading("Paper account")
+        page.paragraph(str(paper.get("text", "")))
+        if isinstance(paper.get("table"), pd.DataFrame):
+            page.table(paper["table"])
+    for fig, caption in figures:
+        page.figure(fig, caption=caption)
+    return page.to_html()
+
+
+def to_json(data: Any) -> str:
+    """JSON with plain numbers; what JSON has no word for (nan, infinity) becomes null."""
+
+    def clean(x: Any) -> Any:
+        if isinstance(x, Mapping):
+            return {str(k): clean(v) for k, v in x.items()}
+        if isinstance(x, (list, tuple, set)):
+            return [clean(v) for v in x]
+        if isinstance(x, (bool, np.bool_)):
+            return bool(x)
+        if isinstance(x, (int, np.integer)):
+            return int(x)
+        if isinstance(x, (float, np.floating)):
+            return round(float(x), 8) if math.isfinite(float(x)) else None
+        if isinstance(x, pd.Timestamp):
+            return x.strftime("%Y-%m-%d")
+        if isinstance(x, pd.DataFrame):
+            return [clean({"ticker": i, **r}) for i, r in x.to_dict(orient="index").items()]
+        if isinstance(x, pd.Series):
+            return clean(x.to_dict())
+        if x is None or isinstance(x, str):
+            return x
+        return str(x)
+
+    return json.dumps(clean(data), indent=2, allow_nan=False)

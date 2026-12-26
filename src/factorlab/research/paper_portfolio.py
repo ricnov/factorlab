@@ -203,9 +203,28 @@ def _nav(ledger: Mapping[str, Any]) -> float:
     return float(ledger.get("cash", 0.0)) + invested
 
 
-def _apply_share_basis(ledger: Dict[str, Any], closes: pd.DataFrame, mark_date: pd.Timestamp) -> List[Dict[str, Any]]:
-    """Rescale shares (and pending orders) of stocks whose stored close no longer matches the panel's."""
+def _apply_share_basis(
+    ledger: Dict[str, Any],
+    closes: pd.DataFrame,
+    mark_date: pd.Timestamp,
+    splits: Optional[pd.DataFrame] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Bring the ledger onto the panel's price basis of today.
+
+    ``closes`` are split-adjusted, so a split after the mark date moves the close of the mark date too. The shares
+    (and the pending orders) are rescaled by the ratio in ``splits`` when the event is listed there, otherwise by
+    the ratio of the two prices when it is above ``SPLIT_TOLERANCE``. A smaller difference is a corrected close:
+    the holding is marked again at the corrected price. Without that, the next day's return, which starts from the
+    corrected close, would be read as a dividend or miss a part of the move.
+    """
     events: List[Dict[str, Any]] = []
+    remarked = False
+    listed: Dict[str, float] = {}
+    if splits is not None and len(splits):
+        later = splits.loc[(splits.index > mark_date) & (splits.index <= closes.index.max())]
+        factors = later.where(np.isfinite(later) & (later > 0.0), 1.0).prod()
+        listed = {str(t): float(v) for t, v in factors.items() if abs(float(v) - 1.0) > 1e-9}
     if mark_date not in closes.index:
         return events
     row = closes.loc[mark_date]
@@ -223,7 +242,12 @@ def _apply_share_basis(ledger: Dict[str, Any], closes: pd.DataFrame, mark_date: 
         if old_px is None or not np.isfinite(new_px) or float(new_px) <= 0.0 or float(old_px) <= 0.0:
             continue
         ratio = float(old_px) / float(new_px)
-        if abs(ratio - 1.0) <= SPLIT_TOLERANCE:
+        if t in listed and abs(ratio / listed[t] - 1.0) <= SPLIT_TOLERANCE:
+            ratio = listed[t]
+        elif abs(ratio - 1.0) <= SPLIT_TOLERANCE:
+            if t in ledger["last_prices"] and abs(ratio - 1.0) > 1e-9:
+                ledger["last_prices"][t] = float(new_px)
+                remarked = True
             continue
         cash_in_lieu = 0.0
         if t in ledger["positions"]:
@@ -246,12 +270,20 @@ def _apply_share_basis(ledger: Dict[str, Any], closes: pd.DataFrame, mark_date: 
                 ledger,
                 mark_date,
                 "split",
-                f"{t}: share basis changed by a factor {ratio:.4g} (split or stock dividend)",
+                f"{t}: share basis changed by a factor {ratio:.4g} (split, stock dividend or spin-off)",
                 ticker=t,
                 ratio=_f(ratio),
                 cash_in_lieu=_f(cash_in_lieu, 2),
             )
         )
+    history = ledger.get("history", [])
+    if remarked and history and _ts(history[-1]["date"]) == mark_date:
+        # The value of the last day changes with the corrected closes, and its return with it
+        nav = _nav(ledger)
+        history[-1]["nav"] = _f(nav, 4)
+        history[-1]["invested"] = _f(nav - float(ledger["cash"]), 4)
+        if len(history) > 1 and float(history[-2].get("nav") or 0.0) > 0.0 and history[-1].get("ret") is not None:
+            history[-1]["ret"] = _f(nav / float(history[-2]["nav"]) - 1.0, 8)
     return events
 
 
@@ -513,6 +545,7 @@ def roll_forward(
     total_returns: Optional[pd.DataFrame],
     benchmark_ret: Optional[pd.Series],
     as_of: Any,
+    splits: Optional[pd.DataFrame] = None,
 ) -> Dict[str, Any]:
     """
     Advance the ledger from its last mark date to ``as_of`` along the dates of ``closes``.
@@ -520,6 +553,10 @@ def roll_forward(
     On each new date, in this order: dividends of the shares held overnight are credited, the pending
     orders decided on an earlier date are filled at that date's close, and the account is marked to market.
     The benchmark account starts to earn ``benchmark_ret`` on the day after the first fills.
+
+    ``closes`` are split-adjusted closes of finished sessions; ``splits`` (optional, same shape, the ratio on the
+    day of the event and 0 or missing otherwise) gives the exact ratio of a split. A close that the source has
+    corrected since the last run is marked again.
 
     Returns ``{"n_days", "fills", "dividends", "events"}`` for the days added. A run on the last mark date
     adds nothing; a run on an earlier date raises ``ValueError`` (the ledger cannot be rewound).
@@ -543,7 +580,11 @@ def roll_forward(
         benchmark_ret.index = pd.DatetimeIndex(benchmark_ret.index).normalize()
 
     out: Dict[str, Any] = {"n_days": 0, "fills": [], "dividends": 0.0, "events": []}
-    out["events"].extend(_apply_share_basis(ledger, closes, last))
+    if splits is not None:
+        splits = splits.sort_index()
+        splits.index = pd.DatetimeIndex(splits.index).normalize()
+        splits.columns = splits.columns.astype(str)
+    out["events"].extend(_apply_share_basis(ledger, closes, last, splits))
     new_dates = [d for d in closes.index if last < d <= as_of_ts]
     risk_fc = ledger.get("risk_forecast")
     evidence = ledger.setdefault("evidence", _empty_evidence())
@@ -1083,7 +1124,9 @@ def paper_scorecard(
     nav_path = hist["nav"].dropna() if len(hist) else pd.Series(dtype=float)
     drawdown = float((nav_path / nav_path.cummax() - 1.0).min()) if len(nav_path) else 0.0
     traded = float(hist["traded"].fillna(0.0).sum()) if len(hist) else 0.0
-    avg_nav = float(hist["nav"].mean()) if len(hist) else cap0
+    # Turnover of the invested portfolio: the first purchases put the cash to work and are not turnover
+    traded_later = float(inv["traded"].fillna(0.0).sum()) if n_inv else 0.0
+    avg_nav = float(inv["nav"].mean()) if n_inv else cap0
     years = max(n_inv, 1) / float(ANN_FACTOR)
     # Capital the benchmark account had when it was invested (the paper account's value on its first fill date)
     bench_base = cap0
@@ -1113,7 +1156,7 @@ def paper_scorecard(
         # Two-sided 95% band of the bias statistic of a well-calibrated model with n observations
         "bias_band": [_f(1.0 - math.sqrt(2.0 / n_bt), 4), _f(1.0 + math.sqrt(2.0 / n_bt), 4)] if n_bt >= 8 else None,
         "max_drawdown": _f(drawdown),
-        "turnover_one_way_ann": _f(0.5 * traded / avg_nav / years) if (avg_nav > 0.0 and n_inv >= 20) else None,
+        "turnover_one_way_ann": _f(0.5 * traded_later / avg_nav / years) if (avg_nav > 0.0 and n_inv >= 20) else None,
         "traded_value": _f(traded, 2),
         "total_costs": _f(hist["costs"].fillna(0.0).sum(), 2) if len(hist) else 0.0,
         "total_dividends": _f(hist["dividends"].fillna(0.0).sum(), 2) if len(hist) else 0.0,
