@@ -453,6 +453,30 @@ class PointInTimeUniverse:
         metadata = self.metadata.loc[self.metadata.index.isin(keep)] if self.metadata is not None else None
         return self._replace(frame, metadata=metadata)
 
+    def union(self, other: "PointInTimeUniverse", name: Optional[str] = None) -> "PointInTimeUniverse":
+        """
+        Members of either universe: an asset belongs on every day on which it belongs to at least one of the two.
+
+        The result is known only where both are. Where both describe an asset, the metadata of this universe comes
+        first and gaps are filled from ``other``.
+        """
+        frame = pd.concat([self.to_frame()[_INTERVAL_COLUMNS], other.to_frame()[_INTERVAL_COLUMNS]], ignore_index=True)
+        starts = [d for d in (self.known_from, other.known_from) if not pd.isna(d)]
+        ends = [d for d in (self.known_through, other.known_through) if not pd.isna(d)]
+        metadata = self.metadata
+        if other.metadata is not None:
+            metadata = other.metadata.copy() if metadata is None else metadata.combine_first(other.metadata)
+        return PointInTimeUniverse(
+            frame,
+            name=name or f"{self.name} or {other.name}",
+            survivor_only=self.survivor_only and other.survivor_only,
+            known_from=max(starts) if starts else None,
+            known_through=min(ends) if ends else None,
+            metadata=metadata,
+            source="; ".join(dict.fromkeys(s for s in (self.source, other.source) if s)) or None,
+            notes=[*self.notes, *other.notes],
+        )
+
     def _replace(self, frame: pd.DataFrame, metadata: Optional[pd.DataFrame]) -> "PointInTimeUniverse":
         return PointInTimeUniverse(
             frame,

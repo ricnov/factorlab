@@ -1904,9 +1904,14 @@ python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone \
 python3 examples/daily_alpha_forecast_and_portfolio.py --market us_50 --portfolio-mode long_only \
     --capital 50000 --max-names 20 --paper --report-dir reports/us_paper
 
+# Top picks for one private account in euro at FinecoBank: US and euro-area shares and ETFs in one ranking, every fee and tax
+python3 examples/daily_alpha_forecast_and_portfolio.py --account fineco --holdings my_account.csv
+
 # Offline deterministic smoke test (no network required)
 python3 examples/daily_alpha_forecast_and_portfolio.py --market eurozone --offline
 ```
+
+`--account fineco` ranks the S&P 500, the Nasdaq-100, the large euro-area companies and the UCITS ETFs on sectors, countries and the Nasdaq-100 in one list, by the return expected after fees, the currency spread, the tax on buying and the tax on dividends, and plans one long-only account in euro that holds the ten best (`--style core`: an account of index funds). The page shows where each expected return comes from (market, sector, the share's own signals, costs), what such lists earned in the past, and the orders. The parts are in `factorlab.portfolio.account`: the bank's price lists with their minimum fees and currency spread, Italian taxes, a joint risk model in euro that looks through the funds, a whole-share optimizer that asks whether each order is worth its fees, and the same rules in the past. See [docs/private_account.md](docs/private_account.md).
 
 The theme tilts `--jkp-prior` and `--openap-prior` are not in these commands. Both sources publish their whole history once a year, while the example counts a month as known 70 business days after it ends, so the history of the tilt uses months that were not public; the tilted blend is 0.99 correlated with the equal-weight one; and the JKP data is licensed for non-commercial use (CC BY-NC 4.0). The flags remain for research.
 
@@ -1948,6 +1953,7 @@ factorlab/
 │   ├── features/                             # Betas, Residuals, Ratios + transforms/ (normalization, Lowdin orth, etc.)
 │   ├── learning/                             # IPCA, RandomFourierFeaturesRidge, PurgedKFold, CPCV, Regression, SPCA, PPCA, TSA
 │   ├── portfolio/
+│   │   ├── account/                          # One private account: broker fees and taxes, UCITS funds, euro risk, whole-share orders, simulation, daily page
 │   │   ├── construction/                     # PortfolioSort, FMP, PortfolioAnalysis, Weights
 │   │   ├── cost_models/                      # FixedCommission, Spread, SquareRootImpact, Funding, TransactionTax, Composite
 │   │   └── optimization/                     # 17 optimizers (MinVol, RiskParity, MaxDiv, HRP, HERC, NCO, CVaR, CDaR, BL, MVO, ConstrainedMVO, EPO, GarleanuPedersen, ...), few names with a certified gap, constraint attribution
@@ -2009,6 +2015,9 @@ factorlab/
 │   ├── test_eurozone_example_offline.py      # The Eurozone run offline: calendar, ECB rate and fallbacks, currencies, taxes, daily run over a Milan holiday
 │   ├── test_eurozone_end_to_end_live.py      # Live Eurozone daily run (Yahoo and the ECB), skipped when a host is unreachable
 │   ├── test_daily_alpha_forecast_and_portfolio.py # Multi-statement Yahoo PIT + IAS 21 FX, GarleanuPedersenOptimizer & daily alpha runner (US & Eurozone)
+│   ├── account/                              # Private account: fees and taxes against hand calculations, whole-share optimizer against full enumeration, no later data in the simulation, holdings file
+│   ├── test_daily_alpha_account_mode.py      # --account fineco offline from prices to orders, files and exit code, settings refused before any work
+│   ├── test_daily_alpha_data_and_orders.py   # Missing bars and capitalizations, companies with a new SEC number, idle cash, holdings without a price, keys kept out of messages
 │   ├── test_research_charts.py               # Research charts and their colour rules
 │   ├── test_signal_monitor.py                # Factor evidence, snapshot, what-is-new logic, state file, HTML report
 │   ├── test_equity_factor_library.py         # Every equity factor (137): closed forms, no future data, filings, simulated market

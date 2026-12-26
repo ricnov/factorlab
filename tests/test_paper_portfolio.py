@@ -116,6 +116,44 @@ def test_split_between_two_runs_rescales_shares_and_pending_orders():
     assert led["history"][-1]["nav"] == pytest.approx(nav_before, abs=1e-6)  # no jump in value from the split
 
 
+def test_a_corrected_close_is_marked_again_and_is_not_a_dividend():
+    d = _dates(3)
+    first = pd.DataFrame({"AAA": [100.0, 100.0]}, index=d[:2])
+    led = pp.new_ledger("us", "USD", 1_000.0, d[0])
+    pp.set_pending_orders(led, _orders({"AAA": 5}, {"AAA": 100.0}), d[0])
+    pp.roll_forward(led, first, first.pct_change(), None, d[1])
+    assert led["history"][-1]["nav"] == pytest.approx(1_000.0)
+    # the source corrects yesterday's close from 100 to 99; today it is 100
+    fixed = pd.DataFrame({"AAA": [100.0, 99.0, 100.0]}, index=d)
+    out = pp.roll_forward(led, fixed, fixed.pct_change(), None, d[2])
+    assert out["dividends"] == 0.0 and out["events"] == []
+    assert [h["nav"] for h in led["history"]][-2:] == pytest.approx([995.0, 1_000.0])
+    assert led["history"][-1]["ret"] == pytest.approx(1_000.0 / 995.0 - 1.0)
+
+
+def test_a_small_stock_dividend_is_a_split_when_the_event_is_listed():
+    d = _dates(3)
+    before = pd.DataFrame({"AAA": [104.0, 104.0]}, index=d[:2])
+    led = pp.new_ledger("us", "USD", 10_400.0, d[0], fractional=True)
+    pp.set_pending_orders(led, _orders({"AAA": 50}, {"AAA": 104.0}), d[0])
+    pp.roll_forward(led, before, before.pct_change(), None, d[1])
+    # 4% more shares on the third day: every earlier close is restated by 1/1.04, less than a price jump would show
+    after = pd.DataFrame({"AAA": [100.0, 100.0, 101.0]}, index=d)
+    splits = pd.DataFrame({"AAA": [0.0, 0.0, 1.04]}, index=d)
+    out = pp.roll_forward(led, after, after.pct_change(), None, d[2], splits=splits)
+    assert led["positions"]["AAA"] == pytest.approx(52.0) and out["dividends"] == 0.0
+    assert led["history"][-1]["nav"] == pytest.approx(10_400.0 - 5_200.0 + 52.0 * 101.0)
+
+
+def test_the_first_purchases_are_not_turnover():
+    d = _dates(40)
+    closes = pd.DataFrame({"AAA": 100.0, "BBB": 50.0}, index=d)
+    led = pp.new_ledger("us", "USD", 10_000.0, d[0])
+    pp.set_pending_orders(led, _orders({"AAA": 90}, {"AAA": 100.0}), d[0])
+    pp.roll_forward(led, closes, closes.pct_change(), None, d[-1])
+    assert pp.paper_scorecard(led)["turnover_one_way_ann"] == pytest.approx(0.0)
+
+
 def test_ledger_cannot_be_rewound_and_orders_need_the_mark_date():
     d = _dates(3)
     closes = pd.DataFrame({"AAA": [10.0, 11.0, 12.0]}, index=d)

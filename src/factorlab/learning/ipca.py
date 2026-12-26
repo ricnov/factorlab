@@ -9,6 +9,7 @@ Reference:
 
 from __future__ import annotations
 
+import warnings
 from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import pandas as pd
@@ -72,6 +73,7 @@ class IPCA(BaseTransform):
         self.factors_: Optional[pd.DataFrame] = None
         self.factor_premia_: Optional[pd.Series] = None
         self.n_iter_: int = 0
+        self._converged = True
         self._train_total_r2: Optional[float] = None
         self._train_pred_r2: Optional[float] = None
 
@@ -246,6 +248,8 @@ class IPCA(BaseTransform):
             if max(diff_b, diff_a) < self.tol:
                 break
 
+        self._converged = bool(max(diff_b, diff_a) < self.tol)
+
         # Final synchronized Step-A GLS solve for f_t given converged (Gamma_beta, Gamma_alpha),
         # followed by orthogonal eigen-ordering (which commutes exactly with trace-scaled Step A)
         f_mat = _solve_step_a(gb, ga)
@@ -305,6 +309,11 @@ class IPCA(BaseTransform):
         self.factors_ = pd.DataFrame(f_mat, index=pd.Index(dates_list, name="date"), columns=fac_cols)
         self.factor_premia_ = self.factors_.mean(axis=0).rename("factor_premia")
         self.n_iter_ = n_it
+        if not self._converged:
+            warnings.warn(
+                f"IPCA stopped after max_iter={self.max_iter} steps before the coefficients settled (tol={self.tol:g}); raise max_iter.",
+                RuntimeWarning, stacklevel=2,
+            )
 
         # Compute Kelly-Pruitt-Su uncentered Total R^2 and Predictive R^2 on training sample
         f_map = {dates_list[i]: f_mat[i, :] for i in range(len(dates_list))}
@@ -430,6 +439,7 @@ class IPCA(BaseTransform):
         h = self.horizon
         w = int(window_size)
         m_dates = max(int(min_obs), self.n_factors + 2, 5)
+        n_fits = n_open = 0
 
         for i in range(n_dates):
             max_train_i = i - h
@@ -449,6 +459,8 @@ class IPCA(BaseTransform):
                 )
                 curr_coef = ga + (gb @ np.mean(f_mat, axis=0))
                 steps_since_fit = 0
+                n_fits += 1
+                n_open += not self._converged
 
             s_pos, e_pos = date_starts[i], date_ends[i]
             ok_z = z_row_ok[s_pos:e_pos]
@@ -458,4 +470,10 @@ class IPCA(BaseTransform):
                 pred_vals[s_pos:e_pos] = sub_pred
             steps_since_fit += 1
 
+        if n_open:
+            warnings.warn(
+                f"{n_open} of {n_fits} IPCA refits stopped after max_iter={self.max_iter} steps before the coefficients settled; "
+                "the forecasts depend on where they stopped. Raise max_iter.",
+                RuntimeWarning, stacklevel=2,
+            )
         return pd.Series(pred_vals, index=df_s.index, name=self.output_col, dtype=float).reindex(X.index)

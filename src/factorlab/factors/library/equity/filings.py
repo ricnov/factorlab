@@ -285,10 +285,15 @@ def sec_filing_panel(
             flags = red_flag_filings(filings)
             frame["sec_red_flags"] = as_of_filing(flags, sessions, date_col="available", lag=0,
                                                   count_window=red_flag_window)["count"].to_numpy()
-            facts = [fetch(client.company_facts, code) for code in codes]
-            facts = [f for f in facts if f is not None and len(f)]
-            if facts:
-                structure = filing_structure(pd.concat(facts, ignore_index=True))
+            structure = None
+            if len(codes) == 1 and hasattr(client, "from_facts"):       # kept on disk until the company files again
+                structure = fetch(client.from_facts, codes[0], filing_structure)
+            else:
+                facts = [fetch(client.company_facts, code) for code in codes]
+                facts = [f for f in facts if f is not None and len(f)]
+                if facts:
+                    structure = filing_structure(pd.concat(facts, ignore_index=True))
+            if structure is not None and len(structure):
                 daily = as_of_filing(structure, sessions, columns=list(STRUCTURE_COLUMNS))
                 for column in STRUCTURE_COLUMNS:
                     name = column if column.startswith("filing_") else f"filing_{column}"
