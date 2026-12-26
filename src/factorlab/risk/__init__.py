@@ -33,6 +33,7 @@ from factorlab.risk.minimum_variance import (
 from factorlab.risk.mosaic import MOSAIC_STATISTICS, mosaic_permutation_test, mosaic_residuals
 from factorlab.risk.residual_factors import ResidualFactorOverlay
 from factorlab.risk.simulation import simulate_factor_panel
+from factorlab.risk.statistical import AveragedRiskModel, StatisticalRiskModel, spiked_eigenvalues
 from factorlab.risk.structure import STYLE_PRIORITY, FactorStructure, size_factor_structure, style_stability
 from factorlab.risk.volatility import (
     GarchParameters,
@@ -81,6 +82,9 @@ __all__ = [
     "CombinedIEWMA",
     "FactorCovarianceOverlay",
     "ResidualFactorOverlay",
+    "StatisticalRiskModel",
+    "AveragedRiskModel",
+    "spiked_eigenvalues",
     "log_likelihood_regret",
     "PAPER_HALF_LIVES",
     "unspanned_signal",

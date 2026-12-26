@@ -159,6 +159,42 @@ def test_linking_adds_the_risk_that_two_markets_share_and_changes_nothing_inside
     assert weak.linked and weak.covariance.loc[tech[0], tech[1]] == pytest.approx(0.0, abs=1e-12)
 
 
+def test_an_average_of_models_is_the_average_of_the_accounts_made_with_each():
+    risk, sleeves, _, macro = _account()
+    other = _account(seed=3)[1]
+
+    def with_factors(factors, covariances):
+        return [Sleeve(s.key, s.currency, s.weight, c, s.benchmark, s.funds, s.fund_basis, f) for s, f, c in zip(sleeves, factors, covariances)]
+
+    def renamed(f, s, weight):
+        k = [f"pc_{i}" for i in range(4)]
+        return MarketFactors(f.exposures.set_axis(k, axis=1).set_axis(s.covariance.index), f.covariance.set_axis(k).set_axis(k, axis=1),
+                             f.returns.set_axis(k, axis=1), weight)
+
+    second = [renamed(o.factors, s, 1.0) for o, s in zip(other, sleeves)]
+    cov2 = [f.exposures @ f.covariance @ f.exposures.T + np.eye(len(f.exposures)) * 0.05 for f in second]
+    alone = build_account_risk(with_factors(second, cov2), macro)
+    first = [MarketFactors(s.factors.exposures, s.factors.covariance, s.factors.returns, 3.0) for s in sleeves]
+    mixed = [0.75 * s.covariance + 0.25 * c for s, c in zip(sleeves, cov2)]
+    got = build_account_risk(with_factors([[a, b] for a, b in zip(first, second)], mixed), macro)
+    assert got.linked
+    pd.testing.assert_frame_equal(got.covariance, 0.75 * risk.covariance + 0.25 * alone.covariance, atol=1e-12)
+    pd.testing.assert_series_equal(got.benchmark_cov, 0.75 * risk.benchmark_cov + 0.25 * alone.benchmark_cov, atol=1e-12)
+    assert got.benchmark_var == pytest.approx(0.75 * risk.benchmark_var + 0.25 * alone.benchmark_var)
+    # a market with one model beside a market with two
+    half = [[first[0], second[0]], sleeves[1].factors]
+    got = build_account_risk(with_factors(half, [mixed[0], sleeves[1].covariance]), macro)
+    names = list(sleeves[1].covariance.index)
+    assert got.linked and np.allclose(got.covariance.loc[names, names], risk.covariance.loc[names, names])
+    assert np.linalg.eigvalsh(got.covariance).min() > -1e-10
+    three = [[first[0]] * 3, [second[1]] * 2]
+    with pytest.raises(ValueError, match="give one or 3"):
+        build_account_risk(with_factors(three, [mixed[0], mixed[1]]), macro)
+    unequal = [[first[0], second[0]], [second[1], second[1]]]
+    with pytest.raises(ValueError, match="different weights"):
+        build_account_risk(with_factors(unequal, mixed), macro)
+
+
 def test_a_short_history_or_missing_exposures_do_not_link():
     _, sleeves, _, macro = _account()
     s = sleeves[0]

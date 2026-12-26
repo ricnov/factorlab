@@ -72,6 +72,9 @@ class _Fit(NamedTuple):
     specific: np.ndarray      # specific variance of each asset
     alignment: np.ndarray     # squared cosine of each factor
     core: np.ndarray          # was the asset in the PCA?
+    axes: np.ndarray          # eigenvectors over the assets of the PCA, in the order of ``columns``
+    sigma: np.ndarray         # volatility each of them was divided by
+    columns: np.ndarray       # their columns of the returns
 
 
 def _components(x: np.ndarray, k: int) -> Tuple[np.ndarray, np.ndarray, float]:
@@ -125,6 +128,10 @@ class StatisticalRiskModel:
     at the end. After a jump of the market's volatility this model is slow; :class:`~factorlab.risk.FactorRiskModel` is not.
 
     The components are refitted on every date and have no fixed meaning: do not bound or attribute them one by one.
+
+    Use it in an average (:class:`AveragedRiskModel`) rather than alone. It makes good minimum variance portfolios, but
+    for lists of 20 stocks its forecast was worse than the fundamental model's, most of all for lists of last year's
+    winners against the average stock (QLIKE +0.16 in the US, t 2.8, and +0.14 in the euro area, t 2.5).
     """
 
     def __init__(
@@ -301,6 +308,9 @@ class StatisticalRiskModel:
             specific=specific[order],
             alignment=alignment,
             core=inside[order],
+            axes=axes,
+            sigma=sigma,
+            columns=core,
         )
         if len(self._cache) >= 4:
             self._cache.pop(next(iter(self._cache)))
@@ -350,6 +360,29 @@ class StatisticalRiskModel:
         """Asset covariance per bar as of ``date``."""
         return _assemble(*self.factor_structure(date, assets, on_missing))
 
+    def factor_returns(self, date: Any, lookback: int = 756) -> pd.DataFrame:
+        """
+        Past returns of the components of ``date``, dates x ``pc_k``: what they would have earned with today's loadings.
+
+        One regression per bar of the standardized returns on today's eigenvectors, over the assets with a return on it.
+        The components are found again on every date, so there is no history of factor returns that fits all dates; this
+        one is made for ``date``, for example to link the model with that of another market
+        (:func:`~factorlab.risk.link_factor_covariances`).
+        """
+        t = self._locate(date)
+        fit = self._fit_at(t)
+        first = max(0, t - int(lookback) + 1)
+        z = self._returns[first: t + 1][:, fit.columns] / fit.sigma
+        if self.clip is not None:
+            z = np.clip(z, -self.clip, self.clip)
+        seen = np.isfinite(z)
+        k = fit.axes.shape[1]
+        out = np.full((len(z), k), np.nan)
+        for row in np.flatnonzero(seen.sum(axis=1) >= 2 * k):
+            a = fit.axes[seen[row]]
+            out[row] = np.linalg.solve(a.T @ a + 1e-9 * np.eye(k), a.T @ z[row, seen[row]])
+        return pd.DataFrame(out / np.sqrt(len(fit.columns)), index=self.dates_[first: t + 1], columns=self.factors_)
+
     def factor_table(self, date: Any) -> pd.DataFrame:
         """
         One row per component: ``volatility`` it gives the average asset (per year), its ``share`` of the average asset's
@@ -371,18 +404,40 @@ def _assemble(exposures: pd.DataFrame, factor_cov: pd.DataFrame, own: pd.Series)
     return pd.DataFrame(0.5 * (cov + cov.T), index=exposures.index, columns=exposures.index)
 
 
+def _filled(
+    structure: Tuple[pd.DataFrame, pd.DataFrame, pd.Series], variance: pd.Series
+) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
+    """A model's structure over ``variance.index``; what it lacks gets its mean loadings and the given total variance."""
+    exposures, factor_cov, own = structure
+    b, d = exposures.reindex(variance.index), own.reindex(variance.index)
+    gap = d.isna().to_numpy()
+    if gap.any():
+        mean = exposures.mean().to_numpy()
+        common = float(mean @ factor_cov.to_numpy() @ mean)
+        total = variance.to_numpy(dtype=float)[gap]
+        scale = np.minimum(1.0, np.sqrt(0.9 * total / common)) if common > 0.0 else np.ones(len(total))
+        values, rest = b.to_numpy(dtype=float).copy(), d.to_numpy(dtype=float).copy()
+        values[gap] = scale[:, None] * mean
+        rest[gap] = total - scale ** 2 * common
+        b, d = pd.DataFrame(values, b.index, b.columns), pd.Series(rest, d.index, name=d.name)
+    return b, factor_cov, d
+
+
 class AveragedRiskModel:
     """
     Average of the covariances of several risk models, in factor form.
 
     The factors of all models stand side by side. Each model keeps its exposures, so limits on a fundamental model's
     exposures still work in an optimizer, and its factor covariance and specific variances are multiplied by its weight.
-    The covariance is then the weighted average. An asset needs a forecast from every model.
+    The covariance is then the weighted average.
 
     Parameters
     ----------
     models : fitted models with ``factor_structure``, ``dates_`` and ``first_date``: a list, or a dict of names.
     weights : one positive number per model; they are scaled to add up to one. Default: equal.
+    fill : what happens to an asset that the first model knows and another one does not, such as a new listing in a model
+        from returns. ``False``: the average has no forecast for it. ``True``: in the other model it gets the mean
+        loadings of all assets there and the variance that the first model gives it.
 
     Notes
     -----
@@ -390,9 +445,21 @@ class AveragedRiskModel:
       of the market's variance stands under ``market`` and half under the components. Attribute risk to factors with the
       fundamental model alone.
     * Factors that have the same name in two models are called ``name (model)``.
+    * Evidence, fundamental and statistical model with equal weights against the fundamental one, June 2016 (US: January)
+      to December 2026, every 21 days; rule written down before the euro area and the 24 US industries were looked at.
+      Realised variance of the minimum variance portfolio with short sales, without, and without and with a cap: euro area
+      -21%, -14%, -10% (p 0.003, 0.021, 0.003), S&P 500 -20%, -11%, -6% (p 0.022, 0.009, 0.005), lower in both halves
+      each time. Portfolios of up to 40 stocks with high momentum, weighted for the least active risk: active variance
+      -10% (t -8.6) and -9% (t -4.0).
+    * Most of that comes from any second model made from returns. The average with nonlinear shrinkage of the sample
+      covariance is behind by 1% to 4% (US without short sales p 0.002, euro area p 0.06).
+    * For a list that is already chosen the forecast is no better than the fundamental model's (nine kinds of lists,
+      largest t 1.6 against, 1.8 for): the gain is in choosing weights, not in measuring them.
     """
 
-    def __init__(self, models: Union[Mapping[str, Any], Sequence[Any]], weights: Optional[Sequence[float]] = None):
+    def __init__(
+        self, models: Union[Mapping[str, Any], Sequence[Any]], weights: Optional[Sequence[float]] = None, fill: bool = False
+    ):
         named = dict(models) if isinstance(models, Mapping) else {f"model_{i + 1}": m for i, m in enumerate(models)}
         if len(named) < 2:
             raise ValueError("Give at least two models.")
@@ -406,6 +473,7 @@ class AveragedRiskModel:
         if w.shape != (len(named),) or not np.all(np.isfinite(w)) or np.any(w <= 0.0):
             raise ValueError("weights must be one positive number per model.")
         self.models = named
+        self.fill = bool(fill)
         self.weights = pd.Series(w / w.sum(), index=list(named), name="weight")
 
     @property
@@ -438,25 +506,40 @@ class AveragedRiskModel:
                 count[name] = count.get(name, 0) + 1
         return {k: [f"{n} ({k})" if count[n] > 1 else n for n in names] for k, names in factors.items()}
 
+    def parts(
+        self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise"
+    ) -> Dict[str, Tuple[pd.DataFrame, pd.DataFrame, pd.Series]]:
+        """What each model says, not weighted: name -> ``(B, F, d)``, all over the same assets."""
+        found: Dict[str, Tuple[pd.DataFrame, pd.DataFrame, pd.Series]] = {}
+        for name, model in self.models.items():
+            if not (self.fill and found):
+                found[name] = model.factor_structure(date, assets, on_missing)
+                continue
+            exposures, factor_cov, own = next(iter(found.values()))
+            whole = pd.Series(np.einsum("ij,jk,ik->i", exposures, factor_cov, exposures), exposures.index) + own
+            found[name] = _filled(model.factor_structure(date, None, "drop"), whole)
+        common = next(iter(found.values()))[0].index
+        for exposures, _, _ in found.values():
+            common = common[common.isin(exposures.index)]
+        return {name: (b.loc[common], f, d.loc[common]) for name, (b, f, d) in found.items()}
+
     def factor_structure(
         self, date: Any, assets: Optional[Sequence[Any]] = None, on_missing: str = "raise"
     ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.Series]:
         """``(B, F, d)`` with ``B F B' + diag(d)`` the average covariance per bar."""
-        parts = {name: model.factor_structure(date, assets, on_missing) for name, model in self.models.items()}
+        parts = self.parts(date, assets, on_missing)
         common = next(iter(parts.values()))[0].index
-        for exposures, _, _ in parts.values():
-            common = common[common.isin(exposures.index)]
         names = self._names({k: list(p[1].columns) for k, p in parts.items()})
         every = [n for v in names.values() for n in v]
         joint = pd.DataFrame(0.0, index=every, columns=every)
         tables, own = [], pd.Series(0.0, index=common, name="specific_variance")
         for name, (exposures, factor_cov, specific) in parts.items():
             w = float(self.weights[name])
-            table = exposures.loc[common, factor_cov.columns].copy()
+            table = exposures[list(factor_cov.columns)].copy()
             table.columns = names[name]
             tables.append(table)
             joint.loc[names[name], names[name]] = w * factor_cov.to_numpy()
-            own = own + w * specific.loc[common]
+            own = own + w * specific
         return pd.concat(tables, axis=1), joint, own.rename("specific_variance")
 
     def factor_covariance(self, date: Any) -> pd.DataFrame:

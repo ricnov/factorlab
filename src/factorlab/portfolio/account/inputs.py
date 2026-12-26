@@ -7,7 +7,7 @@ they ask for, so what the simulation tests is what the live run does.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -71,7 +71,8 @@ class MarketData:
     expected : sequence of str, optional
         Every share that should have a price today: a download that left some out is noticed by comparing with it.
     factors : callable, optional
-        Date -> the factors behind the covariance matrix of that date (:class:`~factorlab.portfolio.account.risk.MarketFactors`).
+        Date -> the factors behind the covariance matrix of that date (:class:`~factorlab.portfolio.account.risk.MarketFactors`,
+        or a list with one per model when the matrix is an average of several).
         When every market has them the account's risk knows that industries and styles of two markets move together.
     """
 
@@ -93,7 +94,7 @@ class MarketData:
     detail: Optional[Callable[[pd.Timestamp], pd.DataFrame]] = None
     fixed_members: bool = False
     expected: Sequence[str] = ()
-    factors: Optional[Callable[[pd.Timestamp], Optional[MarketFactors]]] = None
+    factors: Optional[Callable[[pd.Timestamp], Union[MarketFactors, Sequence[MarketFactors], None]]] = None
 
     def __post_init__(self) -> None:
         self.dividends = dividends_per_share(self.close, self.ret)

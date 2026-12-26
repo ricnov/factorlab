@@ -24,7 +24,7 @@ risk, and buying a share while selling the fund leaves exactly the difference be
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -43,12 +43,14 @@ class MarketFactors:
     The factors behind a market's covariance matrix, as of one date.
 
     ``exposures`` is shares x factors, ``covariance`` the annual factor covariance matrix, ``returns`` the daily factor
-    returns up to the date, all in the currency of the market.
+    returns up to the date, all in the currency of the market. ``weight`` counts when the covariance matrix is an average
+    of several models: the weight of this one.
     """
 
     exposures: pd.DataFrame
     covariance: pd.DataFrame
     returns: pd.DataFrame
+    weight: float = 1.0
 
 
 @dataclass
@@ -74,9 +76,11 @@ class Sleeve:
     fund_basis : mapping
         Index fund -> annual volatility of its return around that of those shares, added as risk of its own. Leave
         out the fund that is the reference of the market.
-    factors : MarketFactors, optional
+    factors : MarketFactors or a list of them, optional
         The factors of the market's risk model. When every market has them, the markets are joined through all of
-        their factors and not only through the two indices.
+        their factors and not only through the two indices. When ``covariance`` is the average of several models, one per
+        model: the first of one market is joined with the first of the other, and so on, and the results are averaged. A
+        market with one model is joined with each model of the other.
     """
 
     key: str
@@ -86,7 +90,13 @@ class Sleeve:
     benchmark: pd.Series
     funds: Mapping[str, pd.Series] = field(default_factory=dict)
     fund_basis: Mapping[str, float] = field(default_factory=dict)
-    factors: Optional[MarketFactors] = None
+    factors: Union[MarketFactors, Sequence[MarketFactors], None] = None
+
+    def models(self) -> List[MarketFactors]:
+        """The factors of each model behind the covariance matrix."""
+        if self.factors is None:
+            return []
+        return [self.factors] if isinstance(self.factors, MarketFactors) else list(self.factors)
 
 
 @dataclass
@@ -185,12 +195,28 @@ def _unit(weights: pd.Series, names: pd.Index) -> pd.Series:
 
 def _shared_days(sleeves: Sequence[Sleeve], currencies: pd.DataFrame) -> int:
     """Days on which all markets, and the exchange rates when there are any, have a return; 0 when one has no factors."""
-    if any(s.factors is None for s in sleeves):
+    if any(not s.models() for s in sleeves):
         return 0
-    parts = [_by_day(s.factors.returns, s.key) for s in sleeves]
-    if currencies.shape[1]:
-        parts.append(_by_day(currencies, "the exchange rates"))
-    return _common_history(parts)[1]
+    parts = [_by_day(currencies, "the exchange rates")] if currencies.shape[1] else []
+    return min(_common_history([*parts, *(_by_day(f.returns, k) for k, f in joint.items())])[1] for joint, _ in _model_sets(sleeves))
+
+
+def _model_sets(sleeves: Sequence[Sleeve]) -> List[Tuple[Dict[str, MarketFactors], float]]:
+    """The models that are joined with each other, by market, and the weight of each set."""
+    each = {s.key: s.models() for s in sleeves}
+    count = max(len(v) for v in each.values())
+    weights = None
+    for key, models in each.items():
+        if len(models) not in (1, count):
+            raise ValueError(f"{key} has {len(models)} risk models and another market has {count}; give one or {count}.")
+        if len(models) == count:
+            w = np.array([float(f.weight) for f in models])
+            if not (np.isfinite(w).all() and (w > 0.0).all()):
+                raise ValueError(f"The weights of the risk models of {key} must be positive.")
+            if weights is not None and count > 1 and not np.allclose(weights, w / w.sum()):
+                raise ValueError("The markets give their risk models different weights.")
+            weights = w / w.sum()
+    return [({k: v[min(m, len(v) - 1)] for k, v in each.items()}, float(weights[m])) for m in range(count)]
 
 
 def _linked(
@@ -206,34 +232,41 @@ def _linked(
     their beta does not explain.
     """
     fx = sorted({f"FX:{s.currency.upper()}" for s in sleeves if s.currency.upper() != account_currency.upper()})
-    covariances: Dict[str, Optional[pd.DataFrame]] = {s.key: s.factors.covariance for s in sleeves}
-    returns: Dict[str, pd.DataFrame] = {s.key: s.factors.returns for s in sleeves}
-    if fx:
-        covariances["FX"] = None
-        returns["FX"] = macro_returns[fx]
-    joint = link_factor_covariances(
-        covariances, returns, horizon=horizon, half_life=half_life, strength=strength, ann_factor=ann_factor
-    )
-    values = joint.to_numpy()
-    market = joint.index.get_level_values(0)
     names = [s.key for s in sleeves] + fx
+    macro = np.zeros((len(names), len(names)))
+    to_index = {s.key: np.zeros((len(s.covariance), len(names))) for s in sleeves}    # shares x indices and currencies
+    between = {(s.key, o.key): np.zeros((len(s.covariance), len(o.covariance))) for s in sleeves for o in sleeves if s is not o}
+    for models, weight in _model_sets(sleeves):
+        covariances: Dict[str, Optional[pd.DataFrame]] = {k: f.covariance for k, f in models.items()}
+        returns: Dict[str, pd.DataFrame] = {k: f.returns for k, f in models.items()}
+        if fx:
+            covariances["FX"] = None
+            returns["FX"] = macro_returns[fx]
+        joint = link_factor_covariances(
+            covariances, returns, horizon=horizon, half_life=half_life, strength=strength, ann_factor=ann_factor
+        )
+        values = weight * joint.to_numpy()
+        market = joint.index.get_level_values(0)
+        exposures: Dict[str, np.ndarray] = {}
+        index_load = np.zeros((len(names), len(joint)))
+        for k, s in enumerate(sleeves):
+            shares = s.covariance.index.astype(str)
+            b = models[s.key].exposures
+            b = b.set_axis(b.index.astype(str)).reindex(shares)[list(models[s.key].covariance.columns)]
+            if b.isna().to_numpy().any():
+                raise ValueError(f"The factor exposures of {s.key} lack {list(b.index[b.isna().any(axis=1)][:5])}.")
+            full = np.zeros((len(shares), len(joint)))
+            full[:, np.flatnonzero(market == s.key)] = b.to_numpy(dtype=float)
+            exposures[s.key] = full
+            index_load[k] = bench[s.key].to_numpy(dtype=float) @ full
+        for k, name in enumerate(fx):
+            index_load[len(sleeves) + k, joint.index.get_loc(("FX", name))] = 1.0
+        macro += index_load @ values @ index_load.T
+        for s in sleeves:
+            to_index[s.key] += exposures[s.key] @ values @ index_load.T
+        for s_key, o_key in between:
+            between[(s_key, o_key)] += exposures[s_key] @ values @ exposures[o_key].T
 
-    exposures: Dict[str, np.ndarray] = {}
-    index_load = np.zeros((len(names), len(joint)))
-    for k, s in enumerate(sleeves):
-        shares = s.covariance.index.astype(str)
-        b = s.factors.exposures.set_axis(s.factors.exposures.index.astype(str)).reindex(shares)
-        b = b[list(s.factors.covariance.columns)]
-        if b.isna().to_numpy().any():
-            raise ValueError(f"The factor exposures of {s.key} lack {list(b.index[b.isna().any(axis=1)][:5])}.")
-        full = np.zeros((len(shares), len(joint)))
-        full[:, np.flatnonzero(market == s.key)] = b.to_numpy(dtype=float)
-        exposures[s.key] = full
-        index_load[k] = bench[s.key].to_numpy(dtype=float) @ full
-    for k, name in enumerate(fx):
-        index_load[len(sleeves) + k, joint.index.get_loc(("FX", name))] = 1.0
-
-    macro = index_load @ values @ index_load.T
     own_var: Dict[str, float] = {}
     for k, s in enumerate(sleeves):
         w = bench[s.key].to_numpy(dtype=float)
@@ -247,7 +280,6 @@ def _linked(
         name = f"FX:{s.currency.upper()}"
         return names.index(name) if name in names and s.currency.upper() != account_currency.upper() else None
 
-    to_index = {s.key: exposures[s.key] @ values @ index_load.T for s in sleeves}     # shares x indices and currencies
     cross: Dict[Tuple[str, str], np.ndarray] = {}
     for i, s in enumerate(sleeves):
         beta_s, fx_s = beta(s), currency(s)
@@ -255,7 +287,7 @@ def _linked(
             beta_o, fx_o = beta(o), currency(o)
             part = np.zeros((len(beta_s), len(beta_o)))
             if i != j:
-                part += exposures[s.key] @ values @ exposures[o.key].T - np.outer(beta_s, beta_o) * macro[i, j]
+                part += between[(s.key, o.key)] - np.outer(beta_s, beta_o) * macro[i, j]
             # the currency of one share against the local return of the other
             if fx_o is not None:
                 part += (to_index[s.key][:, fx_o] - beta_s * macro[i, fx_o])[:, None]

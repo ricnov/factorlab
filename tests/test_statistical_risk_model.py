@@ -5,8 +5,14 @@ import pandas as pd
 import pytest
 
 from factorlab.portfolio.optimization import ConstrainedMeanVarianceOptimizer
-from factorlab.risk import FactorRiskModel, minimum_variance_test, simulate_factor_panel
-from factorlab.risk.statistical import AveragedRiskModel, StatisticalRiskModel, spiked_eigenvalues
+from factorlab.risk import (
+    AveragedRiskModel,
+    FactorRiskModel,
+    StatisticalRiskModel,
+    minimum_variance_test,
+    simulate_factor_panel,
+    spiked_eigenvalues,
+)
 
 N, T = 120, 700
 
@@ -170,6 +176,47 @@ def test_average_is_the_weighted_mean_and_keeps_the_exposures(market, model):
         average.covariance(date, list(returns.columns))
     assert average.first_date() == max(model.first_date(), other.first_date())
     pd.testing.assert_frame_equal(average.factor_covariance(date), f)
+
+
+def test_factor_returns_are_those_of_todays_loadings(market, model):
+    returns, _ = market
+    day = returns.index[-1]
+    b, f, own = model.factor_structure(day)
+    got = model.factor_returns(day, lookback=400)
+    assert list(got.columns) == model.factors_ and got.index.equals(returns.index[-400:]) and got.notna().all().all()
+    # the regression that makes them, done from the public parts of the model
+    core = [a for a in b.index if returns[a].iloc[-504:].notna().all()]
+    scale = np.sqrt(own[core])
+    x, y = b.loc[core].div(scale, axis=0), returns.loc[got.index, core].div(scale, axis=1)
+    want = np.linalg.lstsq(x.to_numpy(), y.to_numpy().T, rcond=None)[0].T
+    gap = np.abs(got.to_numpy() - want).max(axis=1)
+    assert np.quantile(gap, 0.95) < 1e-8 and gap.max() < 0.05                # equal but for the few days with a clipped return
+    assert got["pc_1"].var() == pytest.approx(f.loc["pc_1", "pc_1"], rel=0.25)
+    early = StatisticalRiskModel(n_factors=6, n_first=3, fast_half_life=252).fit(returns.loc[: returns.index[600]])
+    pd.testing.assert_frame_equal(model.factor_returns(returns.index[600]), early.factor_returns(returns.index[600]))
+
+
+def test_an_asset_that_only_the_first_model_knows_can_stay_in_the_average(market, model):
+    returns, _ = market
+    day = returns.index[-1]
+    young = returns.copy()
+    young.iloc[:-60, 5] = np.nan
+    second = StatisticalRiskModel(n_factors=6, n_first=3, fast_half_life=252).fit(young)
+    name = young.columns[5]
+    assert name not in second.factor_structure(day)[0].index
+    without, filled = AveragedRiskModel({"a": model, "b": second}), AveragedRiskModel({"a": model, "b": second}, fill=True)
+    assert name not in without.covariance(day, on_missing="drop").index
+    cov = filled.covariance(day)
+    first = model.covariance(day)
+    assert list(cov.index) == list(first.index) and np.linalg.eigvalsh(cov).min() > 0.0
+    assert cov.loc[name, name] == pytest.approx(first.loc[name, name])       # the variance of the only model that has one
+    rest = cov.index.drop(name)
+    pd.testing.assert_frame_equal(cov.loc[rest, rest], without.covariance(day, on_missing="drop").loc[rest, rest])
+    b, f, d = filled.parts(day)["b"]
+    np.testing.assert_allclose(b.loc[name], second.factor_structure(day)[0].mean())
+    assert float(b.loc[name] @ f @ b.loc[name] + d[name]) == pytest.approx(first.loc[name, name])
+    some = [name, *rest[:3]]
+    pd.testing.assert_frame_equal(filled.covariance(day, some), cov.loc[some, some])
 
 
 def test_average_refuses_wrong_input(model):
