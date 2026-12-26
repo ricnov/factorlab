@@ -5,7 +5,8 @@ None of the catalogue's 137 factors held on the S&P 500 from 2016 to 2026 after 
 **Result: none of the ten passes.** The factors, their signs, the holding periods and the pass marks were written down on 26 December 2026 before any return was computed.
 
 - **`abnormal_fund_ownership` comes closest**: buy the stocks that hedge-fund-like managers hold more of than they used to, sell those they hold less of. It earned 3.1% a year after costs, Sharpe ratio 0.64, with an alpha against the market and eight styles at t = 2.8. Among the eight factors tried in its window, luck alone gives a result this good about one time in 12 (p = 0.08; the pass mark was 0.04). Across the 147 factors tried on these stocks so far, luck alone would give a best Sharpe ratio of 0.80.
-- The other nine are further away. Insiders' purchases and sales, broken selling habits and the breadth of ownership earn 1% to 2% a year with t-statistics below 1. The size of a position in the managers' books and the returns of companies with a similar business lose money.
+- The other nine are further away. Insiders' purchases and sales, broken selling habits and the breadth of ownership earn 1% to 2% a year with t-statistics of at most 1. The size of a position in the managers' books and the returns of companies with a similar business lose money.
+- For risk, one of four new exposures passes a test of its own: stocks crowded among these managers move together, by more than the risk model knew (section 5).
 - With 1.03 as the smallest true Sharpe ratio that this test finds with 80% certainty, "does not pass" means "not shown here".
 
 ## 1. The factors
@@ -114,7 +115,35 @@ What would settle it is time: the rule is fixed since 26 December 2026, and ever
 
 ## 5. Risk factors
 
-In preparation.
+A trait can matter for risk without earning anything: stocks that share it move together, and a risk model that doesn't know it promises too little risk. Four traits were added, one at a time, to the library's model (12 industries, 18 styles) on the S&P 500, with forecasts for the next day.
+
+| Exposure | Definition |
+| :--- | :--- |
+| `fund_crowding` | log of the days of trading that the focused managers' holdings amount to (Brown, Howard and Lundblad 2022) |
+| `ai_infrastructure` | log of 1 + words per 10,000 in the annual report that name the goods of the data-centre build-out (14 terms: data center, GPU, liquid cooling, switchgear and others) |
+| `china_exposure` | log of 1 + words per 10,000 that name China or its large cities, after the word counts of Hoberg and Moon (2017) |
+| `short_interest` | log of short interest over shares outstanding |
+
+The test looks at the portfolio that is long the fifth of the stocks with the most of the trait and short the fifth with the least. Its *bias* is realised risk over predicted risk: 1.00 is right, 1.25 is 25% more risk than promised. A trait is worth adding when its factor return is significant on more days, and its portfolio's forecast gains more, than for EVERY placebo, and other portfolios are not forecast worse. The gain is measured by QLIKE, the usual loss for forecasts of volatility. The placebos are 20 shuffled copies (each stock gets the values of another one of the same industry and size) and, for the two word lists, 20 lists of random words that are as frequent.
+
+| Exposure | From | Bias without | Bias with | Days with \|t\| > 2 | Best placebo | Gain (QLIKE) | Best placebo | Verdict |
+| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
+| `fund_crowding` | 2016 | 1.23 | 1.07 | 16% | 8% | 0.081 (t 5.5) | 0.014 | **passes** |
+| `ai_infrastructure` | 2016 | 1.26 | 1.13 | 26% | 17% | 0.096 (t 6.9) | 0.097 | does not pass |
+| `china_exposure` | 2016 | 1.29 | 1.11 | 23% | 18% | 0.137 (t 7.9) | 0.156 | does not pass |
+| `short_interest` | 2021 | 1.07 | 1.02 | 17% | 12% | 0.003 (t 0.4) | 0.006 | does not pass |
+
+- **Crowding passes.** The crowded stocks carry a common risk the model lacked. The gain shows in both halves of the period. It matters for portfolios that lean towards crowded stocks: random portfolios and the minimum-variance portfolio hardly change. The exposure is `factorlab.risk.fund_crowding`; it is an option and not one of the model's default styles.
+- **The word lists find real common risk, but lists of random words find as much.** One of 20 random lists gains more than the AI list and three of 20 gain more than the China list, though none is significant on as many days. Companies whose reports use the same words move together whatever the words are, so what the model lacks is a finer description of the business than 12 industries, not a factor for AI or China. An exposure built from the similarity of whole reports would be the thing to try.
+- **Short interest is in the model already.** Its portfolio was forecast well without it (bias 1.07), because the short sellers' favourites are small and heavily traded (rank correlation with `liquidity` 0.70, with `size` -0.62).
+
+```python
+from factorlab.risk import FactorRiskModel, fund_crowding
+
+panel = panel.join(fund_ownership_panel(panel.index, fund_ownership_table(books)))      # docs/free_data_layer.md
+panel = panel.join(fund_crowding(panel))
+model = FactorRiskModel(style_factors=styles + ["fund_crowding"], **settings).fit(panel)
+```
 
 ## 6. Corrections and limits
 
