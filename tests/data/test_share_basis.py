@@ -87,7 +87,8 @@ def test_a_spin_off_leaves_one_share_and_only_north_american_listings_have_them(
     assert share_ratio(0.9535, "HON", "2026-06-29") == 0.5 and share_ratio(0.9535, "HON", "2026-06-30") == 0.9535
     for (ticker, day), (listed, value) in KNOWN_SHARE_RATIOS.items():
         assert f"{pd.Timestamp(day):%Y-%m-%d}" == day and lists_spin_offs(ticker) and not is_share_split(listed)
-        assert 0.0 < value < 1.0 and listed / value > 0.999                    # what is left is a spin-off or nothing
+        # what is left is a spin-off, nothing, or the stock dividend that a reverse split of the same size made good
+        assert value > 0.0 and (listed / value > 0.999 or value == 1.0)
         assert share_ratio(listed, ticker, day) == value
     # a source that lists the two parts of DuPont's day one by one: a reverse split and a spin-off
     parts = share_split_events([("2019-06-03", "DD", 1.0 / 3.0), ("2019-06-03", "DD", 1.4175)])
@@ -109,6 +110,7 @@ def test_filed_counts_settle_what_the_ratio_leaves_open():
     assert settle(0.9535, 1000.0, 495.0) == (0.5, "counts")                    # 1 for 2, and a spin-off worth 1.907
     assert settle(0.4725, 1000.0, 331.0) == (1.0 / 3.0, "counts")
     assert settle(3.5, 1000.0, 3000.0) == (3.0, "counts")                      # 3 for 1, and a spin-off worth 1.167
+    assert settle(1.0417, 1000.0, 500.0) == (0.5, "counts")                    # 1 for 2, and more than half spun off
     # counts that fit no reading, lie too far away, or are missing on one side decide nothing
     assert settle(1.253, 1000.0, 1120.0) == (1.0, "spin-off")
     assert settle(0.9535, 1000.0, 740.0) == (0.9535, "assumed")
@@ -123,13 +125,32 @@ def test_counts_are_compared_without_what_other_events_did():
     counts = pd.DataFrame({"ticker": "ABC", "date": ["2024-01-31", "2024-04-30"], "shares": [1000.0, 1500.0]})
     events = share_split_events([("2024-02-15", "ABC", 1.5), ("2024-04-02", "ABC", 1.489)], counts=counts)
     assert events["share_ratio"].tolist() == [1.5, 1.0] and events["source"].tolist() == ["ratio", "counts"]
-    # Aimco, December 2020: a reverse split made good by a stock dividend, and a spin-off two weeks later
-    counts = pd.DataFrame({"ticker": "AIV", "date": pd.to_datetime(["2020-10-28", "2021-02-24"]), "shares": [148.866, 149.0]})
-    events = share_split_events([("2020-12-01", "AIV", 0.807), ("2020-12-15", "AIV", 9.295)], counts=counts)
+    # Aimco's December 2020 under another name: a reverse split made good by a stock dividend, and a spin-off two weeks later
+    counts = pd.DataFrame({"ticker": "ABC", "date": pd.to_datetime(["2020-10-28", "2021-02-24"]), "shares": [148.866, 149.0]})
+    events = share_split_events([("2020-12-01", "ABC", 0.807), ("2020-12-15", "ABC", 9.295)], counts=counts)
     assert events["share_ratio"].tolist() == [1.0, 1.0]
+    # a halving between two events that could each hold it stays open
+    counts = pd.DataFrame({"ticker": "ABC", "date": ["2024-01-31", "2024-04-30"], "shares": [1000.0, 500.0]})
+    events = share_split_events([("2024-02-15", "ABC", 1.0417), ("2024-04-02", "ABC", 1.489)], counts=counts)
+    assert (events["source"] == "spin-off").all()
     # two open reverse splits between the same two counts: neither can be read from them
-    events = share_split_events([("2020-12-01", "AIV", 0.807), ("2020-12-15", "AIV", 0.9)], counts=counts)
+    counts = pd.DataFrame({"ticker": "ABC", "date": ["2020-10-28", "2021-02-24"], "shares": [148.866, 149.0]})
+    events = share_split_events([("2020-12-01", "ABC", 0.807), ("2020-12-15", "ABC", 0.9)], counts=counts)
     assert events["share_ratio"].tolist() == [0.807, 0.9] and (events["source"] == "assumed").all()
+
+
+def test_a_count_that_may_be_restated_shows_a_change_and_never_that_there_was_none():
+    def settle(ratio, before, after, restated=True, more=()):
+        counts = pd.DataFrame({"ticker": "ABC", "date": ["2024-01-31", "2024-04-30"], "shares": [before, after], "restated": restated})
+        row = share_split_events([("2024-04-02", "ABC", ratio), *more], counts=counts).iloc[0]
+        return row["share_ratio"], row["source"]
+
+    assert settle(1.2, 1000.0, 1200.0) == (1.2, "counts") and settle(0.9535, 1000.0, 500.0) == (0.5, "counts")
+    assert settle(0.9, 1000.0, 1000.0) == (0.9, "assumed") and settle(0.9, 1000.0, 1000.0, restated=False) == (1.0, "counts")
+    assert settle(1.253, 1000.0, 1000.0) == (1.0, "spin-off")
+    # with another split between the two counts nobody knows which of them the first one already holds
+    assert settle(1.2, 1000.0, 2400.0, more=[("2024-04-10", "ABC", 2.0)]) == (1.0, "spin-off")
+    assert settle(1.2, 1000.0, 2400.0, restated=False, more=[("2024-04-10", "ABC", 2.0)]) == (1.2, "counts")
 
 
 def test_dates_with_a_time_zone_and_misnamed_columns():
@@ -140,6 +161,43 @@ def test_dates_with_a_time_zone_and_misnamed_columns():
     assert share_split_events(events)["date"].tolist() == [DAYS[EVENT]]
     with pytest.raises(KeyError, match="ratio"):
         market_cap(prices.join(filings), split_events=events.rename(columns={"ratio": "split_ratio"}))
+    with pytest.raises(ValueError, match="soon"):
+        share_split_events([("soon", "GE", 1.253)])
+
+
+@pytest.mark.parametrize("dates", [
+    ["2024-04-02", "2024-06-10"],
+    [pd.Timestamp("2024-04-02 09:30"), pd.Timestamp("2024-06-10 09:00")],
+    [pd.Period("2024-04-02", "D"), pd.Period("2024-06-10", "D")],
+    pd.PeriodIndex(["2024-04-02", "2024-06-10"], freq="D"),
+    [pd.Timestamp("2024-04-02", tz="America/New_York"), pd.Timestamp("2024-06-10", tz="Europe/Paris")],
+    pd.DatetimeIndex(["2024-04-02 04:00", "2024-06-09 22:00"], tz="UTC"),        # the same two midnights joined by pandas
+    [pd.Timestamp("2024-04-02 04:00", tz="UTC"), pd.Timestamp("2024-06-10", tz="Europe/Paris")],
+    [pd.Timestamp("2024-04-02").date(), pd.Timestamp("2024-06-10").date()],
+    ["2024-04-02", "2024-06-10 09:00:00"],
+    ["2024-04-02 00:00:00-04:00", "2024-06-10 00:00:00+02:00"],
+], ids=["text", "times", "periods", "period index", "two zones", "utc", "utc and a zone", "date objects", "two formats", "two offsets"])
+def test_dates_of_every_kind_are_days(dates):
+    want = [pd.Timestamp("2024-04-02"), pd.Timestamp("2024-06-10")]
+    assert share_split_events(pd.DataFrame({"date": dates, "ticker": ["GE", "AI.PA"], "ratio": [1.253, 1.1]}))["date"].tolist() == want
+    assert share_split_events(list(zip(dates, ["GE", "AI.PA"], [1.253, 1.1])))["date"].tolist() == want
+    table = pd.DataFrame({"GE": [1.253, np.nan], "AI.PA": [np.nan, 1.1]}, index=pd.Index(dates))
+    assert share_split_table(table).to_numpy()[[0, 1], [0, 1]].tolist() == [1.0, 1.1]
+    days = pd.bdate_range("2024-04-01", "2024-06-11")
+    assert np.allclose(spin_off_table(table, days)["GE"], np.where(days < want[0], 1.253, 1.0))
+
+
+@pytest.mark.parametrize("zone", ["America/New_York", "Europe/Paris", "Asia/Tokyo", "UTC"])
+def test_a_panel_whose_dates_have_a_time_zone(zone):
+    prices, filings, truth = company(1.253, 1.0)
+    panel = prices.join(filings)
+    local = panel.set_index(panel.index.set_levels(panel.index.levels[0].tz_localize(zone), level=0))
+    local["shares_outstanding_period_end"] = local["shares_outstanding_period_end"].dt.tz_localize(zone)
+    assert np.allclose(market_cap(local), truth, rtol=1e-12)
+    assert (add_share_factor(local)["share_factor"] == 1.0).all()
+    split = company(4.0, 4.0, "AAPL")[0]
+    local = split.set_index(split.index.set_levels(split.index.levels[0].tz_localize(zone), level=0))
+    assert np.allclose(add_share_factor(local.drop(columns="split_factor"))["share_factor"], split["split_factor"])
 
 
 def test_what_the_caller_says_is_kept_and_bad_rows_are_dropped():
@@ -166,8 +224,11 @@ def test_a_reverse_split_that_could_hide_a_spin_off_is_reported_once():
     with warnings.catch_warnings(record=True) as seen:
         warnings.simplefilter("always")
         build_equity_panel(prices, fundamentals=filings, on_bias="ignore")
-    seen = [w for w in seen if "hide a spin-off" in str(w.message)]
-    assert len(seen) == 1 and "XYZ 2024-03-26 (0.9)" in str(seen[0].message)
+    seen = [w for w in seen if "of an unusual size" in str(w.message)]
+    assert len(seen) == 1 and "XYZ 2024-03-26 (0.9)" in str(seen[0].message) and "'share_ratio' column" in str(seen[0].message)
+    # a table has no such column: the advice is another
+    with pytest.warns(UserWarning, match="KNOWN_SHARE_RATIOS"):
+        spin_off_table(pd.DataFrame({"XYZ": [0.9]}, index=DAYS[:1]), DAYS[:2], warn=True)
     with warnings.catch_warnings():
         warnings.simplefilter("error")
         share_split_events([(DAYS[3], "GE", 1.253), (DAYS[3], "AAPL", 4.0), (DAYS[3], "UNA.AS", 0.8889)], warn=True)
@@ -224,6 +285,18 @@ def test_share_factor_from_other_descriptions_of_the_same_events():
     cut, event = prices.iloc[:EVENT], [(DAYS[EVENT], "GE", 1.253)]
     for factor in (1.253, 1.0):
         assert np.allclose(add_share_factor(cut.assign(split_factor=factor), event)["share_factor"], 1.0)
+    # with a later split too: the factor holds the events up to the day its prices were downloaded
+    later = event + [(DAYS[EVENT + 20], "GE", 2.0)]
+    for factor, shares in ((1.0, 1.0), (1.253, 1.0), (1.2532, 1.0), (2.506, 2.0)):
+        assert np.allclose(add_share_factor(cut.assign(split_factor=factor), later)["share_factor"], shares, rtol=2e-4)
+
+
+def test_a_split_known_from_the_split_factor_alone_counts_for_the_market_value():
+    for ratio, shares_ratio in ((4.0, 4.0), (1.253, 1.0)):
+        prices, filings, truth = company(ratio, shares_ratio, "ABC")
+        bare = prices.drop(columns="splits")
+        assert np.allclose(build_equity_panel(bare, fundamentals=filings, on_bias="ignore")["mkt_cap"], truth, rtol=1e-12)
+        assert np.allclose(market_cap(bare.join(filings)), truth, rtol=1e-12)
 
 
 def test_the_value_that_was_spun_off_leaves_the_parent_on_the_day():
@@ -254,6 +327,23 @@ def test_weighted_share_counts_follow_the_same_rule():
     assert np.allclose(build_equity_panel(prices, fundamentals=weighted, on_bias="ignore")["mkt_cap"], truth, rtol=1e-12)
     filings["shares_outstanding"] = np.nan
     assert np.allclose(build_equity_panel(prices, fundamentals=filings.join(weighted), on_bias="ignore")["mkt_cap"], truth, rtol=1e-12)
+
+
+@pytest.mark.parametrize("ratio, shares_ratio", [(1.1, 1.1), (0.9535, 0.5)])
+def test_average_share_counts_settle_an_event_where_no_other_count_is_filed(ratio, shares_ratio):
+    prices, filings, truth = company(ratio, shares_ratio, "ABC")
+    weighted = filings.rename(columns=lambda c: c.replace("shares_outstanding", "weighted_shares"))
+    empty = filings.assign(shares_outstanding=np.nan, shares_outstanding_period_end=pd.NaT)
+    after = np.arange(len(DAYS)) >= EVENT
+    for given in (weighted, empty.join(weighted)):
+        panel = build_equity_panel(prices, fundamentals=given, on_bias="ignore")
+        assert np.allclose(panel["mkt_cap"], truth, rtol=1e-12)
+        assert np.allclose(panel["share_factor"], np.where(after, 1.0, shares_ratio), rtol=1e-12)
+    assert np.allclose(market_cap(prices.join(empty).join(weighted)), truth, rtol=1e-12)
+    # one ticker, one kind of count: the averages are left alone where the company files the number itself
+    counts = filed_share_counts(prices.join(filings).join(weighted.assign(weighted_shares=5.0)))
+    assert (counts["shares"] > 5.0).all() and not counts["restated"].any()
+    assert filed_share_counts(prices.join(weighted))["restated"].all()
 
 
 def test_filed_counts_are_read_with_their_own_dates():
@@ -289,12 +379,22 @@ def without_its_share_factor(panel: pd.DataFrame, ticker: str) -> pd.DataFrame:
     return panel.assign(share_factor=panel["share_factor"].where(panel.index.get_level_values(1) != ticker))
 
 
-@pytest.mark.parametrize("columns", ["all", "no share_factor", "no share_factor for one stock", "no split_factor", "periods"])
+def from_two_versions(panel: pd.DataFrame, new: slice) -> pd.DataFrame:
+    """Rows of the current version put next to rows of an older one, and a few days without a row."""
+    days = panel.index.get_level_values(0).unique()
+    out = panel.assign(share_factor=panel["share_factor"].where(panel.index.get_level_values(0).isin(days[new])))
+    return out.drop(index=[(day, "S2") for day in days[[200, 201, 258]]])
+
+
+@pytest.mark.parametrize("columns", ["all", "no share_factor", "no share_factor for one stock", "no share_factor on old rows",
+                                     "no share_factor on new rows", "no split_factor", "periods"])
 def test_a_spin_off_is_no_buyback(columns):
     panel = {
         "all": lambda p: p,
         "no share_factor": lambda p: p.drop(columns="share_factor"),             # then the ratio alone tells it
         "no share_factor for one stock": lambda p: without_its_share_factor(without_its_share_factor(p, "S1"), "S2"),
+        "no share_factor on old rows": lambda p: from_two_versions(p, slice(200, None)),
+        "no share_factor on new rows": lambda p: from_two_versions(p, slice(0, 250)),
         "no split_factor": lambda p: p.drop(columns="split_factor"),
         "periods": lambda p: p.drop(columns="share_factor").set_index(p.index.set_levels(p.index.levels[0].to_period("D"), level=0)),
     }[columns](issuance_panel())
@@ -371,7 +471,8 @@ class _Yahoo:
 
 @pytest.mark.parametrize("restated", [False, True])
 @pytest.mark.parametrize("ticker, day, ratio, shares_ratio", [
-    ("GE", "2024-04-02", 1.253, 1.0), ("NVDA", "2024-06-10", 10.0, 10.0), ("HON", "2026-06-29", 0.9535, 0.5)])
+    ("GE", "2024-04-02", 1.253, 1.0), ("NVDA", "2024-06-10", 10.0, 10.0), ("HON", "2026-06-29", 0.9535, 0.5),
+    ("ABC", "2024-06-10", 3.5, 3.5), ("ABC", "2024-06-10", 0.9535, 0.5)])
 def test_market_value_from_yahoo_statements(ticker, day, ratio, shares_ratio, restated):
     """Yahoo's statements can carry share counts as reported or already restated for a split, never for a spin-off."""
     day = pd.Timestamp(day)
@@ -383,7 +484,10 @@ def test_market_value_from_yahoo_statements(ticker, day, ratio, shares_ratio, re
     splits = pd.DataFrame({ticker: np.where(dates == day, ratio, 0.0)}, index=dates)
     as_reported = np.where(quarters < day, 1e6, 1e6 * shares_ratio)
     counts = pd.Series(1e6 * shares_ratio if restated else as_reported, index=quarters)
+    if restated and ticker == "ABC":
+        pytest.skip("restated counts show nothing: a ratio like that needs an entry in KNOWN_SHARE_RATIOS")
     out = fetch_yahoo_pit_fundamentals([ticker], dates, market="us", close_prices=close, splits=splits, yf_module=_Yahoo(counts))
+    assert out.attrs["split_events"] == [(day, ticker, ratio, shares_ratio)]
     cap = out.xs(ticker, level=1)["mkt_cap"]
     truth = pd.Series(traded * np.where(before, 1e6, 1e6 * shares_ratio), index=dates)
     assert cap.notna().sum() > 300

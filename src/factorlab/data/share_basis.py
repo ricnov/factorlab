@@ -27,12 +27,17 @@ to adjust shares outstanding):
 5. the share counts filed before and after the event, where they fit one reading and no other (what other splits
    between the two counts did is taken out first);
 6. otherwise a ratio above one is a spin-off (a spin-off can only lower the price), and a ratio below one is
-   taken as it is. The second is a guess: a reverse split on the day of a spin-off is listed as ONE ratio
-   (Honeywell, 29 June 2026: 0.9535 for a 1-for-2 reverse split and the spin-off of Honeywell Aerospace).
+   taken as it is. Both are guesses. A split that few companies choose (6 for 5, 7 for 2) and a small stock
+   dividend look like a spin-off. A reverse split on the day of a spin-off is listed as ONE ratio (Honeywell,
+   29 June 2026: 0.9535 for a 1-for-2 reverse split and the spin-off of Honeywell Aerospace), which can lie above
+   one when the spin-off is the larger part. And a reverse split can make good a stock dividend that is not
+   listed (SL Green, January 2021 and 2022).
 
 Step 5 reads a filing that comes after the event. It decides between a few terms that were announced before
 the event took place and changes nothing else, but a panel that ends before that filing can read the event
-differently from one that ends after it.
+differently from one that ends after it. The shares of a stock dividend are issued weeks after the day it is
+listed on, so a count dated in between shows no change and speaks for a spin-off (Iron Mountain, September 2014,
+is in the table for this reason).
 """
 from __future__ import annotations
 
@@ -49,6 +54,8 @@ __all__ = [
     "share_ratio",
     "share_split_events",
     "filed_share_counts",
+    "listed_split_events",
+    "split_table_events",
     "split_product_after",
     "spin_off_product_after",
     "add_share_factor",
@@ -59,7 +66,9 @@ __all__ = [
 
 #: ``(ticker, date) -> (listed ratio, what one share became)`` for listed ratios that hold more than one event or have
 #: no simple form. From the companies' announcements, and in line with the share counts of their next filings. An
-#: entry applies to its listed ratio alone: a source that lists the parts of the event one by one needs none.
+#: entry applies to its listed ratio alone: a source that lists the parts of the event one by one needs none. The
+#: last group are special dividends paid in shares: listed as a ratio above one, or not listed and made good by a
+#: reverse split of the same size, which alone is in the list and left the number of shares where it was.
 KNOWN_SHARE_RATIOS: Dict[Tuple[str, str], Tuple[float, float]] = {
     ("LDOS", "2013-09-30"): (0.405, 1.0 / 4.0),      # 1-for-4 reverse split, spin-off of the new SAIC
     ("WTW", "2016-01-05"): (0.3775, 0.3775),         # Willis consolidated 2.6490 to 1 in the merger with Towers Watson
@@ -67,6 +76,10 @@ KNOWN_SHARE_RATIOS: Dict[Tuple[str, str], Tuple[float, float]] = {
     ("HLT", "2017-01-04"): (0.4873, 1.0 / 3.0),      # 1-for-3 reverse split, spin-offs of Park and Hilton Grand Vacations
     ("DD", "2019-06-03"): (0.4725, 1.0 / 3.0),       # 1-for-3 reverse split, spin-off of Corteva
     ("HON", "2026-06-29"): (0.9535, 1.0 / 2.0),      # 1-for-2 reverse split, spin-off of Honeywell Aerospace
+    ("IRM", "2014-09-26"): (1.082, 1.082),           # special dividend, four fifths of it in 15.75 million new shares
+    ("AIV", "2020-12-01"): (0.807, 1.0),             # special dividend paid in shares, 1-for-1.23821 reverse split
+    ("SLG", "2021-01-21"): (0.971, 1.0),             # special dividend paid in shares, 1-for-1.02918 reverse split
+    ("SLG", "2022-01-24"): (0.970, 1.0),             # special dividend paid in shares, 1-for-1.03060 reverse split
 }
 
 #: Suffixes of symbols whose spin-offs are listed as splits: Yahoo's Canadian exchanges, and the letters of US share
@@ -138,16 +151,13 @@ def _from_counts(ratio: float, before: float, after: float) -> Optional[float]:
     """
     The share ratio that two share counts on either side of an event show, or None when they do not decide.
 
-    The readings are: no change, the listed ratio, and a whole split next to a spin-off (1 for ``n`` or ``n``
-    for 1, with the rest of the ratio above one). The nearest is taken if the counts are within 5% of it and
+    The readings are: no change, the listed ratio, and a whole split next to a spin-off (``n`` for 1 or 1 for
+    ``n``, with the rest of the ratio at or above one). The nearest is taken if the counts are within 5% of it and
     at most a quarter of the way to the next one.
     """
     if not (np.isfinite(before) and np.isfinite(after) and before > 0.0 and after > 0.0):
         return None
-    if ratio > 1.0:
-        whole = [float(n) for n in range(2, min(int(ratio), 60) + 1)]
-    else:
-        whole = [1.0 / n for n in range(2, 61) if ratio * n >= 1.0]
+    whole = [float(n) for n in range(2, min(int(ratio), 60) + 1)] + [1.0 / n for n in range(2, 61) if ratio * n >= 1.0]
     readings = np.array([1.0, ratio, *whole])
     distance = np.abs(np.log(after / before) - np.log(readings))
     best = int(np.argmin(distance))
@@ -158,14 +168,48 @@ def _from_counts(ratio: float, before: float, after: float) -> Optional[float]:
 
 
 # ------------------------------------------------------------------------------------------- a list of events
-def _calendar_days(dates: pd.Series) -> pd.Series:
-    """Dates of any kind as ``datetime64[ns]`` without a time zone (the local calendar day is kept)."""
+def _one_day(date: Any) -> Any:
+    """One date of any kind as a Timestamp without a time zone (``NaT`` when it cannot be read)."""
+    stamp = pd.to_datetime(date.to_timestamp() if isinstance(date, pd.Period) else date, errors="coerce")
+    if stamp is pd.NaT or stamp is None or stamp.tzinfo is None:
+        return pd.NaT if stamp is None else stamp
+    utc = str(stamp.tzinfo).upper() == "UTC"
+    return stamp.tz_localize(None) + (pd.Timedelta(hours=12) if utc and stamp != stamp.normalize() else pd.Timedelta(0))
+
+
+def calendar_days(dates: Any) -> pd.Series:
+    """
+    Dates of any kind (strings, stamps, periods, more than one time zone) as days: midnight, ``datetime64[ns]``, no zone.
+
+    A stamp with a time zone keeps its local day. One in UTC with a time of day is read as the midnight of an
+    exchange that was converted to UTC, as pandas does when it joins the split lists of two exchanges (New York
+    04:00, Paris 22:00 of the day before), and goes to the nearest midnight.
+    """
+    dates = dates if isinstance(dates, pd.Series) else pd.Series(dates)
     if not len(dates):
         return pd.Series(dtype="datetime64[ns]")
+    if isinstance(dates.dtype, pd.PeriodDtype):
+        dates = dates.dt.to_timestamp()
+    elif not pd.api.types.is_datetime64_any_dtype(dates):
+        try:
+            days = pd.to_datetime(dates, errors="coerce") if pd.api.types.infer_dtype(dates, skipna=True) in ("string", "date", "empty") else None
+        except ValueError:                       # text with more than one offset
+            days = None
+        if days is None or (days.isna() & dates.notna()).any():          # one by one: more than one kind, zone or format
+            days = pd.Series(pd.DatetimeIndex([_one_day(date) for date in dates]), index=dates.index)
+        dates = days
     days = pd.to_datetime(dates, errors="coerce")
-    if getattr(days.dt, "tz", None) is not None:
+    zone = getattr(days.dt, "tz", None)
+    if zone is not None:
         days = days.dt.tz_localize(None)
-    return days.dt.as_unit("ns")
+        if str(zone).upper() == "UTC":
+            days = days.where(days == days.dt.normalize(), days + pd.Timedelta(hours=12))
+    return days.dt.normalize().dt.as_unit("ns")
+
+
+def event_days(index: Any) -> pd.DatetimeIndex:
+    """The dates of a split table as days without a time zone (see :func:`calendar_days`)."""
+    return pd.DatetimeIndex(calendar_days(pd.Series(index)))
 
 
 def _event_frame(split_events: Any) -> pd.DataFrame:
@@ -183,7 +227,11 @@ def _event_frame(split_events: Any) -> pd.DataFrame:
         frame = pd.DataFrame([row[:4] for row in rows], columns=_EVENT_COLUMNS[: max((min(len(r), 4) for r in rows), default=4)])
         frame = frame.reindex(columns=_EVENT_COLUMNS)
     frame = frame.reset_index(drop=True)
-    frame["date"] = _calendar_days(frame["date"])
+    days = calendar_days(frame["date"])
+    unread = frame["date"].notna() & days.isna().to_numpy() if len(frame) else pd.Series(dtype=bool)
+    if unread.any():
+        raise ValueError(f"split_events has {int(unread.sum())} date(s) that cannot be read, such as {frame['date'][unread].iloc[0]!r}.")
+    frame["date"] = days
     frame["ticker"] = frame["ticker"].astype(str)
     for column in ("ratio", "share_ratio"):
         frame[column] = pd.to_numeric(frame[column], errors="coerce").astype(float)
@@ -193,8 +241,9 @@ def _event_frame(split_events: Any) -> pd.DataFrame:
 
 def _counts_of(counts: pd.DataFrame, tickers: pd.Series):
     """``(ticker, its share counts by date)`` for the tickers asked about."""
-    filed = pd.DataFrame({"ticker": counts["ticker"].astype(str).to_numpy(), "date": _calendar_days(counts["date"]).to_numpy(),
-                          "shares": pd.to_numeric(counts["shares"], errors="coerce").to_numpy(dtype=float)})
+    filed = pd.DataFrame({"ticker": counts["ticker"].astype(str).to_numpy(), "date": calendar_days(counts["date"]).to_numpy(),
+                          "shares": pd.to_numeric(counts["shares"], errors="coerce").to_numpy(dtype=float),
+                          "restated": counts["restated"].astype(bool).to_numpy() if "restated" in counts.columns else False})
     filed = filed[filed["ticker"].isin(set(tickers)) & filed["date"].notna() & (filed["shares"] > 0.0)]
     return filed.groupby("ticker")
 
@@ -210,7 +259,15 @@ def _shown_by_counts(events: pd.DataFrame, row: int, filed: pd.DataFrame) -> Opt
     others = events[(events["ticker"] == ticker) & (events["date"] > before["date"]) & (events["date"] <= after["date"])].drop(index=row)
     if (others["source"] == "assumed").any():
         return None
-    return _from_counts(ratio, float(before["shares"]) * float(others["share_ratio"].prod()), float(after["shares"]))
+    between = float(others["share_ratio"].prod())
+    if before["restated"] and between != 1.0:
+        return None
+    shown = _from_counts(ratio, float(before["shares"]) * between, float(after["shares"]))
+    if shown == 1.0:
+        # a count that may have been restated for the event itself can show a change, and never that there was none
+        return None if before["restated"] else shown
+    # with a second event of an unsettled kind between the two counts, a change can belong to either
+    return None if (others["source"] == "spin-off").any() else shown
 
 
 def share_split_events(split_events: Any, counts: Optional[pd.DataFrame] = None, warn: bool = False) -> pd.DataFrame:
@@ -223,7 +280,9 @@ def share_split_events(split_events: Any, counts: Optional[pd.DataFrame] = None,
         ``date``, ``ticker``, ``ratio`` and optionally ``share_ratio``. A ``share_ratio`` that is given is kept.
     counts : pd.DataFrame, optional
         Share counts as filed, one row per count, with the columns ``ticker``, ``date`` (the date of the
-        count, not of the filing) and ``shares``. Read only for an entry whose ratio does not settle it.
+        count, not of the filing) and ``shares``. Read only for an entry whose ratio does not settle it. A true
+        ``restated`` (optional column) marks a count that the source may have restated for later splits: a
+        change after it is evidence, no change is none.
     warn : bool
         Warn about ratios below one that nothing settles.
 
@@ -255,38 +314,83 @@ def share_split_events(split_events: Any, counts: Optional[pd.DataFrame] = None,
         for row, value in shown.items():
             if value is not None:
                 events.loc[row, ["share_ratio", "source"]] = [value, "counts"]
-    guessed = [f"{row.ticker} {row.date:%Y-%m-%d} ({row.ratio:.4g})" for row in events.loc[asked].itertuples()
-               if row.source == "assumed"]
-    if warn and guessed:
-        warnings.warn(
-            f"{len(guessed)} reverse split(s) could hide a spin-off on the same day: {', '.join(guessed[:10])}"
-            f"{', ...' if len(guessed) > 10 else ''}. The share count is taken to change by the whole ratio, which "
-            "overstates the market value until the next filing if it did not. A 'share_ratio' column in "
-            "split_events settles it.",
-            UserWarning, stacklevel=3,
+    if warn:
+        _warn_about_guesses(
+            events.loc[asked],          # not again for events that were settled before
+            "The market value is too high until the next filing if a spin-off is hidden in the ratio, and too low if "
+            "the reverse split made good a stock dividend. A 'share_ratio' column in split_events settles it.",
         )
     return events
 
 
-def filed_share_counts(panel: pd.DataFrame, shares_col: str = "shares_outstanding") -> Optional[pd.DataFrame]:
-    """The share counts of a ``(date, ticker)`` panel with the date each refers to (``<shares_col>_period_end``)."""
-    asof_col = f"{shares_col}_period_end"
-    if shares_col not in panel.columns or asof_col not in panel.columns:
-        return None
-    counts = pd.DataFrame({
-        "ticker": panel.index.get_level_values(1).astype(str),
-        "date": pd.to_datetime(panel[asof_col], errors="coerce").to_numpy(),
-        "shares": pd.to_numeric(panel[shares_col], errors="coerce").to_numpy(dtype=float),
-    })
-    # the first value known for a date: a later filing can restate an old count for a split
-    return counts[counts["date"].notna() & (counts["shares"] > 0.0)].drop_duplicates(["ticker", "date"], keep="first")
+def _warn_about_guesses(events: pd.DataFrame, consequence: str) -> None:
+    """One warning for the reverse splits whose whole ratio is taken for the share ratio, and what that can do."""
+    guessed = [f"{row.ticker} {row.date:%Y-%m-%d} ({row.ratio:.4g})" for row in events[events["source"] == "assumed"].itertuples()]
+    if guessed:
+        warnings.warn(
+            f"{len(guessed)} reverse split(s) of an unusual size: {', '.join(guessed[:10])}"
+            f"{', ...' if len(guessed) > 10 else ''}. The share count is taken to change by the whole ratio. {consequence}",
+            UserWarning, stacklevel=4,
+        )
+
+
+#: Share counts that companies restate for a split between the end of the period and the filing: averages over a period.
+_AVERAGE_COUNTS = frozenset({"weighted_shares"})
+
+
+def filed_share_counts(panel: pd.DataFrame, shares_col: str = "shares_outstanding",
+                       fallback_shares_col: Optional[str] = "weighted_shares") -> Optional[pd.DataFrame]:
+    """
+    The share counts of a ``(date, ticker)`` panel, for :func:`share_split_events`.
+
+    Each has the date it refers to (``<shares_col>_period_end``). ``fallback_shares_col`` is read for the
+    tickers without any count in ``shares_col``; the two are never mixed for one ticker. An average over a period
+    is marked as ``restated``, because the accounts restate it for a split that comes before their publication.
+    """
+    tickers = panel.index.get_level_values(1).astype(str)
+
+    def of(column: Optional[str]) -> Optional[pd.DataFrame]:
+        if not column or column not in panel.columns or f"{column}_period_end" not in panel.columns:
+            return None
+        counts = pd.DataFrame({
+            "ticker": tickers,
+            "date": calendar_days(panel[f"{column}_period_end"]).to_numpy(),
+            "shares": pd.to_numeric(panel[column], errors="coerce").to_numpy(dtype=float),
+            "restated": column in _AVERAGE_COUNTS,
+        })
+        # the first value known for a date: a later filing can restate an old count for a split
+        return counts[counts["date"].notna() & (counts["shares"] > 0.0)].drop_duplicates(["ticker", "date"], keep="first")
+
+    filed, stand_in = of(shares_col), of(fallback_shares_col)
+    if filed is None or stand_in is None:
+        return stand_in if filed is None else filed
+    return pd.concat([filed, stand_in[~stand_in["ticker"].isin(set(filed["ticker"]))]], ignore_index=True)
+
+
+def listed_split_events(panel: pd.DataFrame, splits_col: str = "splits") -> pd.DataFrame:
+    """
+    The split list of a ``(date, ticker)`` price panel as a ``date, ticker, ratio`` frame: its ``splits_col``
+    column, and without one the steps of its ``split_factor``.
+    """
+    if splits_col in panel.columns:
+        listed = pd.to_numeric(panel[splits_col], errors="coerce")
+    elif "split_factor" in panel.columns:
+        factor = panel["split_factor"].astype(float).sort_index()
+        listed = (factor.groupby(level=1).shift(1) / factor).where(lambda step: (step - 1.0).abs() > 1e-6)
+    else:
+        listed = pd.Series(dtype=float)
+    listed = listed[listed > 0.0]
+    if not len(listed):
+        return pd.DataFrame({"date": pd.Series(dtype="datetime64[ns]"), "ticker": pd.Series(dtype=object), "ratio": pd.Series(dtype=float)})
+    return pd.DataFrame({"date": calendar_days(pd.Series(listed.index.get_level_values(0))).to_numpy(),
+                         "ticker": listed.index.get_level_values(1).astype(str), "ratio": listed.to_numpy(dtype=float)})
 
 
 # ------------------------------------------------------------------------------------------------ products
 def split_product_after(split_events: Any, tickers: Iterable[Any], dates: Any, column: str = "ratio") -> np.ndarray:
     """For each ``(ticker, date)``: the product of that ticker's ``column`` over the events after the date (NaN without a date)."""
     tickers = np.asarray(tickers)
-    stamps = np.asarray(dates).astype("datetime64[ns]")
+    stamps = calendar_days(dates).to_numpy()
     out = np.ones(len(tickers), dtype=float)
     events = _event_frame(split_events)
     if events.empty:
@@ -329,74 +433,92 @@ def add_share_factor(panel: pd.DataFrame, split_events: Any = None, splits_col: 
     ``split_factor`` holds it. Like ``split_factor`` it is right when the panel runs up to the download date.
     """
     out = panel.copy()
-    if split_events is None:
-        if splits_col in panel.columns:
-            listed = pd.to_numeric(panel[splits_col], errors="coerce")
-        elif "split_factor" in panel.columns:
-            factor = panel["split_factor"].astype(float).sort_index()
-            listed = (factor.groupby(level=1).shift(1) / factor).where(lambda step: (step - 1.0).abs() > 1e-6)
-        else:
-            listed = pd.Series(dtype=float)
-        listed = listed[listed > 0.0]
-        split_events = pd.DataFrame({
-            "date": listed.index.get_level_values(0) if len(listed) else pd.Series(dtype="datetime64[ns]"),
-            "ticker": listed.index.get_level_values(1) if len(listed) else pd.Series(dtype=object),
-            "ratio": listed.to_numpy(dtype=float),
-        })
-    events = share_split_events(split_events)
+    events = share_split_events(listed_split_events(panel, splits_col) if split_events is None else split_events)
     tickers = panel.index.get_level_values(1).astype(str).to_numpy()
-    dates = pd.DatetimeIndex(panel.index.get_level_values(0)).to_numpy()
-    if "split_factor" in panel.columns:
-        out["share_factor"] = panel["split_factor"].astype(float) / spin_off_product_after(events, tickers, dates)
-        last = pd.Series(dates).groupby(tickers).transform("max").to_numpy()
-        later = spin_off_product_after(events, tickers, last)
-        if (later != 1.0).any():
-            # a spin-off after the panel's last row: take back what the panel's own factor does not hold
-            at_last = pd.Series(np.where(dates == last, panel["split_factor"].astype(float), np.nan)).groupby(tickers).transform("max")
-            held = np.isclose(at_last, split_product_after(events, tickers, last), rtol=1e-6)
-            out["share_factor"] = out["share_factor"] * np.where(held, 1.0, later)
-    else:
+    dates = calendar_days(panel.index.get_level_values(0)).to_numpy()
+    if "split_factor" not in panel.columns:
         out["share_factor"] = split_product_after(events, tickers, dates, column="share_ratio")
+        return out
+    factor = panel["split_factor"].astype(float)
+    out["share_factor"] = factor / spin_off_product_after(events, tickers, dates)
+    last = pd.Series(dates).groupby(tickers).transform("max").to_numpy()
+    if (spin_off_product_after(events, tickers, last) != 1.0).any():
+        # events after the panel's last row: take back the spin-offs that the panel's own factor does not hold
+        at_last = pd.Series(factor.to_numpy()[dates == last], index=tickers[dates == last]).groupby(level=0).last()
+        end = pd.Series(last, index=tickers).groupby(level=0).last()
+        not_held = {ticker: _spin_offs_not_held(group[group["date"] > end[ticker]], float(at_last[ticker]))
+                    for ticker, group in events.groupby("ticker") if ticker in end.index}
+        out["share_factor"] = out["share_factor"] * pd.Series(tickers).map(not_held).fillna(1.0).to_numpy()
     return out
 
 
+def _spin_offs_not_held(later: pd.DataFrame, at_last: float) -> float:
+    """
+    The product of ``ratio / share_ratio`` over the events after a stock's last row that its ``split_factor`` there
+    does not hold. A factor holds the events up to its download: the first ones whose product it equals.
+    """
+    later = later.sort_values("date", kind="mergesort")
+    reached = np.append(1.0, np.cumprod(later["ratio"].to_numpy(dtype=float)))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        distance = np.abs(np.log(reached / at_last))
+    held = int(np.nanargmin(distance)) if np.isfinite(distance).any() else 0
+    held = held if np.isfinite(distance[held]) and distance[held] <= 1e-3 else 0
+    return float((later["ratio"] / later["share_ratio"]).iloc[held:].prod())
+
+
 # ------------------------------------------------------------------------------------ dates x tickers tables
-def _table_events(splits: pd.DataFrame, warn: bool = False) -> pd.DataFrame:
-    index = pd.DatetimeIndex(splits.index)
-    index = index.tz_localize(None) if index.tz is not None else index
-    rows = [
-        (index[i], str(ticker), float(value))
-        for ticker, column in ((c, pd.to_numeric(splits[c], errors="coerce").to_numpy(dtype=float)) for c in splits.columns)
-        for i, value in zip(np.flatnonzero(column > 0.0), column[column > 0.0])
-    ]
-    return share_split_events(pd.DataFrame(rows, columns=["date", "ticker", "ratio"]), warn=warn)
+def split_table_events(splits: pd.DataFrame, counts: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """:func:`share_split_events` for a ``dates x tickers`` table of split ratios, with the ``row`` and ``column`` of each event."""
+    index = event_days(splits.index)
+    values = splits.apply(pd.to_numeric, errors="coerce").to_numpy(dtype=float)
+    columns, rows = np.nonzero((values > 0.0).T)
+    dated = index[rows].notna()
+    rows, columns = rows[dated], columns[dated]
+    events = share_split_events(pd.DataFrame({
+        "date": index[rows], "ticker": splits.columns.to_numpy()[columns], "ratio": values[rows, columns],
+    }), counts=counts)
+    return events.assign(row=rows, column=columns)
 
 
-def share_split_table(splits: pd.DataFrame) -> pd.DataFrame:
+def share_split_table(splits: pd.DataFrame, counts: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """
     A ``dates x tickers`` table of split ratios (Yahoo's ``Stock Splits``) with each ratio replaced by what one
-    share became. The entry of a spin-off becomes 1. By the rule alone: no filed share counts are read.
+    share became. The entry of a spin-off becomes 1. ``counts`` as in :func:`share_split_events`; without them
+    the rule alone decides.
     """
-    out = splits.astype(float).copy()
-    values = out.to_numpy(copy=True)
-    index = pd.DatetimeIndex(splits.index)
-    for i, j in zip(*np.nonzero(values > 0.0)):
-        values[i, j] = share_ratio(values[i, j], splits.columns[j], index[i])
+    values = splits.astype(float).to_numpy(copy=True)
+    events = split_table_events(splits, counts)
+    values[events["row"], events["column"]] = events["share_ratio"]
     return pd.DataFrame(values, index=splits.index, columns=splits.columns)
 
 
-def spin_off_table(splits: pd.DataFrame, dates: Sequence[Any], warn: bool = False) -> pd.DataFrame:
+def spin_off_table(splits: pd.DataFrame, dates: Sequence[Any], warn: bool = False,
+                   counts: Optional[pd.DataFrame] = None) -> pd.DataFrame:
     """
     :func:`spin_off_product_after` for a ``dates x tickers`` table of split ratios, on the given dates: multiply
-    Yahoo's ``Close`` by it before multiplying by a share count. ``warn`` as in :func:`share_split_events`.
+    Yahoo's ``Close`` by it before multiplying by a share count. ``counts`` as in :func:`share_split_events`;
+    ``warn`` about reverse splits that nothing settles.
     """
-    events = _table_events(splits, warn=warn)
+    events = split_table_events(splits, counts)
+    if warn:
+        _warn_about_guesses(
+            events,
+            "If a spin-off is hidden in the ratio, or the reverse split made good a stock dividend, market values around "
+            "that date are wrong. An entry in factorlab.data.share_basis.KNOWN_SHARE_RATIOS settles it.",
+        )
     days = pd.DatetimeIndex(dates)
-    plain = days.tz_localize(None) if days.tz is not None else days
+    plain = calendar_days(days).to_numpy()
     return pd.DataFrame(
-        {ticker: spin_off_product_after(events, np.full(len(days), str(ticker)), plain.to_numpy()) for ticker in splits.columns},
+        {ticker: spin_off_product_after(events, np.full(len(days), str(ticker)), plain) for ticker in splits.columns},
         index=days, columns=splits.columns, dtype=float,
     )
+
+
+def _carried(values: np.ndarray) -> np.ndarray:
+    """Each column's last finite value carried forward."""
+    rows = np.arange(values.shape[0])[:, None]
+    last = np.maximum.accumulate(np.where(np.isfinite(values), rows, -1), axis=0)
+    return np.where(last >= 0, np.take_along_axis(values, np.clip(last, 0, None), axis=0), np.nan)
 
 
 def spin_offs_so_far(split_factor: np.ndarray, tickers: Sequence[Any], dates: Sequence[Any],
@@ -404,22 +526,27 @@ def spin_offs_so_far(split_factor: np.ndarray, tickers: Sequence[Any], dates: Se
     """
     The product of ``ratio / share_ratio`` over the events up to each row, from the factor columns of a panel.
 
-    ``split_factor`` is a ``dates x tickers`` array without gaps after a stock's first row. The product times
+    ``split_factor`` is a ``dates x tickers`` array, NaN where a stock has no row. The product times
     ``split_factor`` is ``share_factor`` up to a constant per stock, and a row of it does not depend on later
-    rows. By the rule alone: no filed share counts are read. ``share_factor``, an array of the same shape, says
-    it for the stocks that have one; the rule is then left for the others (a panel joined with one of an older
-    version, which has no such column).
+    rows. ``share_factor``, an array of the same shape, says for each step what the shares did. Where it is
+    missing next to a ``split_factor``, on either side of a step, the rule decides without filed share counts:
+    a panel joined with stocks or rows of an older version, which has no such column.
     """
-    factor = np.asarray(split_factor, dtype=float)
-    step = np.ones(factor.shape)
+    listed = np.asarray(split_factor, dtype=float)
+    listed = np.where(listed > 0.0, listed, np.nan)
+    factor = _carried(listed)
+    step, shares = np.ones(factor.shape), np.full(factor.shape, np.nan)
     with np.errstate(invalid="ignore", divide="ignore"):
         step[1:] = factor[:-1] / factor[1:]
-    step = np.where(np.isfinite(step) & (np.abs(step - 1.0) > 1e-6), step, 1.0)
-    said = np.zeros(factor.shape[1], dtype=bool) if share_factor is None else np.isfinite(share_factor).any(axis=0)
-    for row, col in zip(*np.nonzero((step != 1.0) & ~said)):
+        if share_factor is not None:
+            said = np.asarray(share_factor, dtype=float)
+            said = np.where(said > 0.0, said, np.where(np.isfinite(listed), -1.0, np.nan))   # -1: a row that lacks it
+            said = _carried(said)
+            said = np.where(said > 0.0, said, np.nan)
+            shares[1:] = said[:-1] / said[1:]
+    known = np.isfinite(shares) & np.isfinite(step)
+    step = np.where(np.isfinite(step), step, 1.0)
+    for row, col in zip(*np.nonzero(~known & (np.abs(step - 1.0) > 1e-6))):
         step[row, col] /= share_ratio(step[row, col], tickers[col], dates[row])
-    out = np.cumprod(np.where(np.abs(step - 1.0) > 1e-6, step, 1.0), axis=0)
-    if said.any():
-        with np.errstate(invalid="ignore", divide="ignore"):
-            out[:, said] = np.asarray(share_factor, dtype=float)[:, said] / factor[:, said]
-    return out
+    step = np.where(known, step / np.where(known, shares, 1.0), step)
+    return np.cumprod(np.where(np.abs(step - 1.0) > 1e-6, step, 1.0), axis=0)

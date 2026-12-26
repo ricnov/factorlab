@@ -72,9 +72,13 @@ Each event therefore has two numbers (CRSP keeps the same two apart):
 1. A `share_ratio` you give in `split_events` is kept.
 2. Outside North America the ratio is a share ratio. Yahoo lists no spin-offs there, so an odd ratio is a bonus issue or a stock dividend (Air Liquide, 11 for 10).
 3. A ratio that a split has (2, 10, 1/8, 3/2, 4/5) is a split.
-4. A few events with two parts are listed by hand in `KNOWN_SHARE_RATIOS`. Honeywell did a 1-for-2 reverse split and a spin-off on 29 June 2026, and Yahoo shows one number, 0.9535.
-5. The share counts filed before and after the event decide, if they clearly fit one reading. The terms were public on the day; the later count only tells which of them Yahoo's number stands for.
-6. Otherwise a ratio above one is a spin-off. A ratio below one is taken as it is, with a warning, because a spin-off on the same day would be hidden in it. Pass a `share_ratio` to settle it.
+4. A few events with two parts are listed by hand in `KNOWN_SHARE_RATIOS`. Honeywell did a 1-for-2 reverse split and a spin-off on 29 June 2026, and Yahoo shows one number, 0.9535. SL Green paid a dividend in shares in January 2021 and made it good with a reverse split; Yahoo shows the reverse split alone.
+5. The share counts filed before and after the event decide, if they clearly fit one reading. The terms were public on the day; the later count only tells which of them Yahoo's number stands for. An average count (`weighted_shares`) is read where a company files no other. It may be restated already, so only a change in it counts.
+6. Otherwise a ratio above one is a spin-off. A ratio below one is taken as it is, with a warning, because a spin-off or a stock dividend on the same day would be hidden in it. Pass a `share_ratio` to settle it.
+
+Rule 6 is a guess, and until a later share count settles it the guess can be wrong. A US split that few companies choose (6 for 5, 7 for 2) and a small stock dividend look like a spin-off: the capitalization is then too low by that ratio until the next filing. A ratio above one can also hide a reverse split, if the spin-off was the larger part. The shares of a stock dividend are issued weeks after the day it is listed on, and a count dated in between speaks for a spin-off (Iron Mountain in 2014, now in the table).
+
+`fetch_yahoo_pit_fundamentals` applies the same rules with the share counts of Yahoo's statements, which are sometimes restated for later splits and sometimes not. Where they are, they settle nothing, and the capitalization before a split of an unusual ratio is too high by that ratio.
 
 Three things this cannot repair:
 

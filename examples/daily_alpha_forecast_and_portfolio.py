@@ -1314,6 +1314,7 @@ def ingest_market_and_pit_panel(
         "fundamentals": fundamentals_source,
         "source": f"simulated(seed={source.seed},rich={source.rich_statements})" if simulated else "yahoo_v2",
         "price_source": price_mode,
+        "share_basis": 1,      # raise it when a stored panel would hold other share counts or market values
     }
     if price_mode == "delisting_aware":
         cache_key["delisting_providers"] = {
@@ -1597,7 +1598,7 @@ def ingest_market_and_pit_panel(
                 # what each listed ratio did to the share count, with the counts filed around it
                 share_events = share_split_events(
                     pd.DataFrame(split_ev_rows, columns=["date", "ticker", "ratio"]),
-                    counts=filed_share_counts(cap_in, sh_col),
+                    counts=filed_share_counts(cap_in, sh_col, fb_col),
                     warn=True,
                 )
                 panel["mkt_cap"] = market_cap(
@@ -1656,6 +1657,8 @@ def ingest_market_and_pit_panel(
             )
         join_cols = [c for c in yahoo_fund.columns if c not in panel.columns]
         panel = panel.join(yahoo_fund[join_cols], how="left")
+        # the same reading of the split list as in the market values, which the share counts of the statements helped to settle
+        panel["share_factor"] = add_share_factor(panel[["split_factor"]], yahoo_fund.attrs.get("split_events"))["share_factor"]
 
     # Optional Finnhub PIT consensus EPS surprises, analyst recommendations & Form 4 insider MSPR (US only)
     finnhub_info: Dict[str, Any] = {

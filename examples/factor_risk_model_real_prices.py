@@ -776,16 +776,17 @@ def clean_share_counts(shares: pd.DataFrame) -> Tuple[pd.DataFrame, int, int]:
     Undo unit errors in share counts and drop values far from a stock's usual level.
 
     `shares` is dates x tickers on one split basis, so a company's count moves slowly. A value within a
-    factor 3 of the ticker's median times a power of 1000 was filed in thousands or millions and is
-    rescaled; what is still more than a factor 6 from the median is dropped. Returns the cleaned frame
-    and the number of values rescaled and dropped.
+    factor 3 of the ticker's median times 1000 or a million (or one over them) was filed in thousands or
+    millions and is rescaled; what is still more than a factor 6 from the median is dropped, such as the one
+    share of a company that exists for a merger. Returns the cleaned frame and the number of values rescaled
+    and dropped.
     """
     with np.errstate(divide="ignore", invalid="ignore"):
         logs = np.log(shares.where(shares > 0.0))
     typical = logs.median(axis=0)
     off = logs - typical
     power = (off / np.log(1000.0)).round()
-    unit = (power != 0) & ((off - power * np.log(1000.0)).abs() < np.log(3.0))
+    unit = (power != 0) & (power.abs() <= 2) & ((off - power * np.log(1000.0)).abs() < np.log(3.0))
     logs = logs.where(~unit, logs - power * np.log(1000.0))
     far = (logs - typical).abs() > np.log(6.0)
     return np.exp(logs.where(~far)), int(unit.sum().sum()), int(far.sum().sum())
@@ -971,7 +972,9 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     fields = list(dict.fromkeys([*FUNDAMENTALS, *(fundamentals or [])]))
     if store.exists() and not refresh:
         with open(store, "rb") as handle:
-            return pickle.load(handle)
+            stored = pickle.load(handle)
+        if "share_factor" in stored[0].columns:      # else from a version that took spin-offs for share splits
+            return stored
     started = time.time()
 
     # ---- members and prices

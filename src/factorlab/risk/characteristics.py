@@ -867,9 +867,8 @@ def style_characteristics(
                 share_price = positive(raw_price_col)
                 if has(split_factor_col):
                     factor = positive(split_factor_col)
-                    held = pd.DataFrame(factor).ffill().to_numpy()
-                    said = pd.DataFrame(positive(share_factor_col)).ffill().to_numpy() if has(share_factor_col) else None
-                    share_price = share_price / (factor * spin_offs_so_far(held, grid.assets, dates, share_factor=said))
+                    said = positive(share_factor_col) if has(share_factor_col) else None
+                    share_price = share_price / (factor * spin_offs_so_far(factor, grid.assets, dates, share_factor=said))
                 elif has(share_factor_col):
                     share_price = share_price / positive(share_factor_col)
                 shares = cap / share_price

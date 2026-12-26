@@ -810,6 +810,32 @@ def test_share_counts_filed_in_thousands_are_rescaled_and_wild_values_dropped(ex
     assert clean["B"].iloc[:9].tolist() == pytest.approx([5.0e7] * 9) and np.isnan(clean["B"].iloc[9])
     assert np.isnan(clean["C"].iloc[1]) and np.isnan(clean["C"].iloc[3])     # zero and negative counts
 
+    # TechnipFMC's first report names one share, not a thousand million: no unit is off by a factor of a billion
+    merger = pd.DataFrame({"FTI": [4.4e8, 1.0, 4.6e8, 4.6e8, 4.5e8]}, index=days[:5])
+    clean, rescaled, dropped = example.clean_share_counts(merger)
+    assert (rescaled, dropped) == (0, 1) and np.isnan(clean["FTI"].iloc[1])
+
+
+def test_a_panel_stored_before_share_factor_is_built_again(example, monkeypatch, tmp_path):
+    monkeypatch.setenv("FACTORLAB_CACHE_DIR", str(tmp_path))
+    store = tmp_path / "examples" / "sp500_risk_panel_2020-01-01_2024-12-31.pkl"
+    store.parent.mkdir()
+    index = pd.MultiIndex.from_product([pd.bdate_range("2024-01-01", periods=2), ["GE"]], names=["date", "ticker"])
+    old = pd.DataFrame({"close": 100.0, "mkt_cap": 1.253e11}, index=index)
+
+    class Asked(Exception):
+        pass
+
+    def download(*args, **kwargs):
+        raise Asked
+
+    monkeypatch.setattr("factorlab.data.sources.fetch_sp500_universe", download)
+    pd.to_pickle((old, {}), store)
+    with pytest.raises(Asked):
+        example.build_panel("2020-01-01", "2024-12-31")
+    pd.to_pickle((old.assign(share_factor=1.0), {}), store)
+    assert "share_factor" in example.build_panel("2020-01-01", "2024-12-31")[0].columns
+
 
 def test_reported_share_counts_move_to_todays_split_basis(example):
     days = pd.bdate_range("2020-01-01", periods=6)

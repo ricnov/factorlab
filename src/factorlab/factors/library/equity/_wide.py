@@ -273,14 +273,14 @@ class PanelView:
         the product of the spin-off ratios among the split factors up to each date, up to a constant per stock.
 
         A price source lists a spin-off as if it were a split, though no share count changes (see
-        :mod:`factorlab.data.share_basis`). Read from the panel's ``share_factor`` for the stocks that have one,
-        else from the ratios of ``split_factor`` alone. Ones without spin-offs.
+        :mod:`factorlab.data.share_basis`). Read from the panel's ``share_factor`` where a stock has one, else
+        from the ratios of ``split_factor`` alone. Ones without spin-offs.
         """
         def build() -> np.ndarray:
             if not self.has("split_factor"):
                 return np.ones(self.shape)
-            said = self._carried_factor("share_factor") if self.has("share_factor") else None
-            return spin_offs_so_far(self.split_basis, self.assets, self.dates, share_factor=said)
+            said = self.wide("share_factor") if self.has("share_factor") else None
+            return spin_offs_so_far(self.wide("split_factor"), self.assets, self.dates, share_factor=said)
         return self._memo("__spin_offs", build)
 
     @property

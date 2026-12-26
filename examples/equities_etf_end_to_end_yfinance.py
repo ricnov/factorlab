@@ -929,7 +929,7 @@ def fetch_yfinance_equities_and_macro_factors(
     if use_edgar:
         pit_map = _edgar_pit_fundamentals(tuple(held), trading_dates, close_all, split_all, edgar or EdgarClient())
     else:
-        share_splits = share_split_table(listed)
+        share_splits = share_split_table(listed)       # by the ratio alone: a 6-for-5 split passes for a spin-off
         # The currency of the accounts is asked of Yahoo for tickers not explicitly pinned in reporting_currency
         ask_currency = {sym: bool(mkt.fx_tickers) and not simulated and sym not in mkt.reporting_currency for sym in held}
 

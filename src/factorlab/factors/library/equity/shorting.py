@@ -30,8 +30,8 @@ the panel's ``share_factor``, or its ``split_factor`` without the spin-offs (the
 after a date: shares as traded on a date times the factor of that date are shares of today). For short interest the factor is read on the SETTLEMENT date,
 not on the row's date, because a split between the two changes the share count the position is written in.
 Only ratios of factors of one stock enter, so a value on day ``t`` depends on the splits up to ``t`` alone and
-a split that happens later leaves it unchanged. A panel without a ``split_factor`` column is taken to have no
-splits.
+a split that happens later leaves it unchanged. A panel with neither column is taken to have no splits, and one
+with ``share_factor`` alone to have no spin-off ratio in its volume, because nothing in it would show one.
 
 Spin-offs: Yahoo lists the price adjustment for a spin-off as if it were a split (General Electric, 2 April
 2024: 1.253) and puts it into ``split_factor`` and into the volume, although nobody's number of shares changed.
@@ -44,7 +44,8 @@ with the split flag in FINRA's reports on 137 of 140 events.
 What remains: the ratio alone cannot tell a rare share split (6 for 5, 7 for 2, a stock dividend of 5%) from a
 spin-off, and it is taken for one, which misstates short interest by that ratio until the next report and the average
 volume until its window has passed. A reverse split and a spin-off on one day come as one ratio; the cases known
-in the S&P 500 are listed in ``KNOWN_SHARE_RATIOS``, a new one is used as it is.
+in the S&P 500 are listed in ``KNOWN_SHARE_RATIOS``, a new one is used as it is. ``build_equity_panel`` settles
+both with the share counts filed around the date, so its ``share_factor`` is better than the rule.
 
 Each function takes a :class:`~factorlab.factors.library.equity._wide.PanelView` and returns the raw
 characteristic as a ``dates x assets`` array (row ``t`` uses rows ``<= t`` only); the direction of the premium
