@@ -1337,7 +1337,7 @@ report = optimizer.attribution()
 report.summary, report.shadow_prices, report.transfer_coefficient
 ```
 
-On the point-in-time S&P 500 from 2016 to December 2026: the part of eleven signals outside the factors realises 1.12 to 1.66 times its predicted volatility under the model with 49 industries and 18 styles, against 1.02 for random signals. In twelve kinds of portfolio the realised active volatility is 1.06 to 1.84 times the forecast with the model alone and 1.00 to 1.28 with the correction, and closer to 1 in all twelve; the returns do not differ. With ten names the certified portfolio has 10% less active variance than keeping the ten largest weights and solving again (p 0.04); from twenty names up that shortcut is as good. An index portfolio of 20 to 50 names tracks with a third less variance than one of the largest companies.
+On the point-in-time S&P 500 from 2016 to December 2026: the part of nine signals and two combinations of them outside the factors realises 1.12 to 1.66 times its predicted volatility under the model with 49 industries and 18 styles, against 1.02 for random signals. In twelve kinds of portfolio the realised active volatility is 1.06 to 1.84 times the forecast with the model alone and 1.00 to 1.28 with the correction, and closer to 1 in all twelve; the returns do not differ. With ten names the certified portfolio has 10% less active variance than keeping the ten largest weights and solving again (p 0.04); from twenty names up that shortcut is as good. An index portfolio of 20 to 50 names tracks with a third less variance than one of the largest companies.
 
 ---
 

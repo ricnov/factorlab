@@ -610,7 +610,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             load_t, spec_s = (load * root_scale).T, spec_sd * root_scale
             # The factor exposures are variables of their own, so the dense exposure matrix enters once, in one equality,
             # and not in every term that uses the risk. With 500 stocks, 43 factors, a risk penalty and a tracking-error
-            # limit that is 17 times faster.
+            # limit that is about 11 times faster.
             expo_w = cp.Variable(load_t.shape[0])
             linked = [expo_w == load_t @ w]
 
