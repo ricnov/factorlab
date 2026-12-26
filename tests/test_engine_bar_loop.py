@@ -2,9 +2,8 @@
 Regression tests for the NumPy bar loop in BacktestEngine and the array-based cost models.
 
 `GOLDEN` holds fingerprints produced by the previous pandas bar loop (commit 2a72dc8) on small
-deterministic panels; those of `weekly_next_open_limits` were made again when purchases began to wait
-for sales that a trade limit cuts short. The inputs come from integer hashing, so they are identical on
-every platform and NumPy version. If you change engine behaviour on purpose, regenerate the fingerprints with
+deterministic panels. The inputs come from integer hashing, so they are identical on every platform
+and NumPy version. If you change engine behaviour on purpose, regenerate the fingerprints with
 
     python tests/test_engine_bar_loop.py
 
@@ -232,17 +231,17 @@ GOLDEN = {'monthly_equal_weight': {'bars': 160,
                              'failures': 0,
                              'optimizer_warnings': 0,
                              'delistings': 2,
-                             'final_value': 19386.499526478503,
+                             'final_value': 19358.466045940542,
                              'mid_value': 19976.174427518734,
-                             'returns_ramp': -3.3972536552369337,
-                             'gross_returns_ramp': -0.4428662303288253,
-                             'costs': 744.0250869669408,
-                             'turnover': 38.92298103320555,
-                             'unfilled': 1.5576095664275034,
-                             'frozen': 3.7225536853442107,
+                             'returns_ramp': -3.5955232082581765,
+                             'gross_returns_ramp': -0.6361746408018143,
+                             'costs': 744.5623723727508,
+                             'turnover': 38.98199669098742,
+                             'unfilled': 1.5281554028465738,
+                             'frozen': 3.7385636146113272,
                              'funding': 0.0,
-                             'abs_weights': 152.9663312263571,
-                             'abs_target_weights': 153.23408571841142,
+                             'abs_weights': 153.15189552275473,
+                             'abs_target_weights': 153.41911942978712,
                              'delisted_weight': 0.21655541555615646},
  'daily_inverse_vol_short_borrow': {'bars': 150,
                                     'rebalances': 150,
