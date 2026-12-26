@@ -61,7 +61,9 @@ from factorlab.data.sources.finra import (
     _interest_table,
     _volume_panel,
     _wanted,
+    finra_settlement_dates,
     finra_short_panel,
+    short_interest_available_date,
     ticker_to_finra_symbol,
 )
 from factorlab.data.universe.point_in_time import _ts
@@ -83,6 +85,7 @@ _GROUP = "otcMarket"
 _PAGE = 5000                     # records per answer, FINRA's maximum
 _SYMBOLS_PER_REQUEST = 500       # a symbol has at most five facility rows a day, so the answer fits one page
 _TOKEN_MARGIN = 60.0             # seconds before its expiry at which a token is renewed
+_FIRST_REPORT = pd.Timestamp("2017-12-29")       # first settlement date the API holds
 
 
 class _Dataset(NamedTuple):
@@ -146,14 +149,29 @@ def _short_interest_table(rows: Sequence[Sequence[Any]], columns: Sequence[str])
     return _interest_table(fields, len(rows))
 
 
+_TABLES: Dict[str, Callable[[Sequence[Sequence[Any]], Sequence[str]], pd.DataFrame]] = {
+    "short_volume": _short_volume_table, "short_interest": _short_interest_table}
+
+
+class _Answer(NamedTuple):
+    """What the API said about one date, and when."""
+
+    asked: Optional[Set[str]]          # the symbols asked for; None: all
+    rows: List[List[Any]]
+    taken: pd.Timestamp                # the day the (oldest part of the) answer was given
+    seconds: float                     # the same as clock time
+
+
 class FinraApiClient:
     """
     Reader of FINRA's query API for the daily short-sale volume and the short interest of chosen symbols.
 
     The answer for each date is kept gzip-compressed under ``<cache_dir>/finra/api`` together with the list of
     symbols it was asked for. Asking again costs no request; asking for more symbols requests the new ones only.
-    A date that is not final yet (three days for the volume, 45 for the short interest, as for the files) is
-    asked again after ``recent_max_age_hours``. Dates that the API no longer serves are read from the store.
+    An answer taken before its date was final (three days for the volume, 45 for the short interest, as for the
+    files) is asked again after ``recent_max_age_hours``, however old it is by then. Dates that the API no longer
+    serves are read from the store, and so is everything else when the API cannot be reached: a refresh that
+    fails, or that returns nothing for a date with stored rows, never takes away what is there.
 
     Parameters
     ----------
@@ -180,10 +198,11 @@ class FinraApiClient:
     n_requests : int
         Requests for data or lists of dates made so far (token requests excluded).
     stale_ : list of (str, pd.Timestamp)
-        Dates whose refresh failed: the stored copy was used.
+        Dates whose last refresh failed: the stored copy was used.
     """
 
     _FINAL_AFTER_DAYS = FinraClient._FINAL_AFTER_DAYS
+    _LATE_DAYS = 4                     # a date that is not there this many days after it was due is missing, not just late
 
     def __init__(
         self,
@@ -222,6 +241,7 @@ class FinraApiClient:
         self.n_requests = 0
         self.stale_: List[Tuple[str, pd.Timestamp]] = []
         self._partly: List[pd.Timestamp] = []         # dates of the current call that the store has for other symbols only
+        self._old: List[pd.Timestamp] = []            # dates of the current call whose refresh failed
 
     def __repr__(self) -> str:
         return f"FinraApiClient(credential={'set' if self.has_credential else 'missing'}, cache_dir={self.cache_dir})"
@@ -368,8 +388,11 @@ class FinraApiClient:
             raise ValueError(f"Not a date: {date!r}.")
         return None if self.cache_dir is None else self.cache_dir / dataset.name / f"{stamp:%Y%m%d}.json.gz"
 
-    def _stored(self, kind: str, stamp: pd.Timestamp) -> Optional[Tuple[Optional[Set[str]], List[List[Any]], bool]]:
-        """``(symbols asked, rows, fresh)`` of the stored answer; the symbols are ``None`` when every one was asked."""
+    def _settled(self, kind: str, stamp: pd.Timestamp, taken: pd.Timestamp, seconds: float) -> bool:
+        """Whether an answer about ``stamp`` taken on the day ``taken``, at the clock time ``seconds``, need not be asked again."""
+        return (taken - stamp).days >= self._FINAL_AFTER_DAYS[kind] or 0.0 <= time.time() - seconds <= self.recent_max_age
+
+    def _stored(self, kind: str, stamp: pd.Timestamp) -> Optional[_Answer]:
         path = self.cache_path(kind, stamp)
         if path is None or not path.is_file():
             return None
@@ -379,20 +402,27 @@ class FinraApiClient:
                 raise ValueError("other columns")
             asked = None if kept["asked"] is None else set(kept["asked"])
             rows = list(kept["rows"])
+            _TABLES[kind](rows, _dataset(kind).fields)
+            seconds = float(kept.get("time", path.stat().st_mtime))
+            taken = _ts(kept["taken"]) if "taken" in kept else pd.Timestamp(seconds, unit="s", tz="America/New_York").tz_localize(None).normalize()
         except Exception:                        # damaged, or written by another version: ask again
             return None
-        final = (self.today() - stamp).days >= self._FINAL_AFTER_DAYS[kind]
-        return asked, rows, final or (time.time() - path.stat().st_mtime) <= self.recent_max_age
+        return _Answer(asked, rows, taken, seconds)
 
-    def _store(self, kind: str, stamp: pd.Timestamp, asked: Optional[Set[str]], rows: List[List[Any]]) -> None:
+    def _store(self, kind: str, stamp: pd.Timestamp, answer: _Answer) -> None:
         path = self.cache_path(kind, stamp)
         if path is None:
             return
+        self._write(path, gzip.compress(json.dumps({
+            "dataset": _dataset(kind).name, "date": f"{stamp:%Y-%m-%d}", "columns": list(_dataset(kind).fields),
+            "asked": None if answer.asked is None else sorted(answer.asked), "taken": f"{answer.taken:%Y-%m-%d}",
+            "time": answer.seconds, "rows": answer.rows}).encode("utf-8")))
+
+    @staticmethod
+    def _write(path: Path, content: bytes) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
-        content = {"dataset": _dataset(kind).name, "date": f"{stamp:%Y-%m-%d}", "columns": list(_dataset(kind).fields),
-                   "asked": None if asked is None else sorted(asked), "rows": rows}
         tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
-        tmp.write_bytes(gzip.compress(json.dumps(content).encode("utf-8")))
+        tmp.write_bytes(content)
         os.replace(tmp, path)  # atomic, so a crash never leaves half a file
 
     def _stored_dates(self, kind: str) -> pd.DatetimeIndex:
@@ -409,54 +439,94 @@ class FinraApiClient:
         """
         dataset = _dataset(kind)
         at = dataset.fields.index(dataset.symbol)
-        kept = self._stored(kind, stamp)
         wanted = None if codes is None else set(codes)
-        asked, rows, fresh = kept if kept is not None else (set(), [], True)
-        if served:
-            lacking = None if wanted is None and asked is not None else set() if asked is None else set(wanted or ()) - asked
-            if not fresh:                                      # not final yet: everything known so far is asked again
-                lacking = None if asked is None or wanted is None else asked | wanted
-            if lacking is None or lacking:
-                try:
-                    if lacking is None:
-                        new = self._download(kind, stamp, None)
-                    else:
-                        ordered = sorted(lacking)
-                        new = [row for i in range(0, len(ordered), _SYMBOLS_PER_REQUEST)
-                               for row in self._download(kind, stamp, ordered[i:i + _SYMBOLS_PER_REQUEST])]
-                except DataSourceError:
-                    enough = kept is not None and (asked is None or (wanted is not None and wanted <= asked))
-                    if fresh or not enough:
-                        raise
-                    if (kind, stamp) not in self.stale_:
-                        self.stale_.append((kind, stamp))
-                else:
-                    asked = None if lacking is None else (asked or set()) | lacking
-                    rows = new if lacking is None or not fresh else rows + new
-                    self._store(kind, stamp, asked, rows)
-        elif kept is None:
+        if wanted is not None and not wanted:
+            return []
+        kept = self._stored(kind, stamp)
+        if served and not self._covers(kept, wanted, kind, stamp):
+            settled = kept is None or self._settled(kind, stamp, kept.taken, kept.seconds)
+            known: Optional[Set[str]] = set() if kept is None else kept.asked
+            if known is None or wanted is None:
+                lacking = None
+            else:                                              # not final yet: everything known so far is asked again
+                lacking = wanted - known if settled else wanted | known
+            try:
+                new = self._ask(kind, stamp, lacking)
+                if kept is not None and not settled and kept.rows and not new.rows:
+                    raise DataSourceError(f"FINRA's API returned nothing for {dataset.name} of {stamp.date()}, where it had rows before.")
+            except DataSourceError:
+                if kept is None or settled or not (known is None or (wanted is not None and wanted <= known)):
+                    raise
+                self._old.append(stamp)
+                if (kind, stamp) not in self.stale_:
+                    self.stale_.append((kind, stamp))
+            else:
+                self.stale_ = [entry for entry in self.stale_ if entry != (kind, stamp)]
+                # Another process may have added symbols meanwhile. What this answer does not cover stays, with its age.
+                other = self._stored(kind, stamp)
+                if other is not None:
+                    new = self._joined(other, new, at)
+                self._store(kind, stamp, new)
+                kept = new
+        if kept is None:
             return None
-        elif asked is not None and (wanted is None or not wanted <= asked):
+        if kept.asked is not None and (wanted is None or not wanted <= kept.asked):
             self._partly.append(stamp)
-        if wanted is None:
-            return rows
-        return [row for row in rows if row[at] in wanted]
+        return kept.rows if wanted is None else [row for row in kept.rows if row[at] in wanted]
+
+    def _covers(self, kept: Optional[_Answer], wanted: Optional[Set[str]], kind: str, stamp: pd.Timestamp) -> bool:
+        return (kept is not None and (kept.asked is None or (wanted is not None and wanted <= kept.asked))
+                and self._settled(kind, stamp, kept.taken, kept.seconds))
+
+    @staticmethod
+    def _joined(old: _Answer, new: _Answer, at: int) -> _Answer:
+        """The new answer and, for symbols it was not asked for, the old one. The age is that of the older part."""
+        if new.asked is None or (old.asked is not None and old.asked <= new.asked):
+            return new
+        rows = [row for row in old.rows if row[at] not in new.asked] + new.rows
+        return _Answer(None if old.asked is None else old.asked | new.asked, rows, min(old.taken, new.taken), min(old.seconds, new.seconds))
+
+    def _ask(self, kind: str, stamp: pd.Timestamp, codes: Optional[Set[str]]) -> _Answer:
+        """A checked answer of the API for one date."""
+        taken, seconds = self.today(), time.time()
+        if codes is None:
+            rows = self._download(kind, stamp, None)
+        else:
+            ordered = sorted(codes)
+            rows = [row for i in range(0, len(ordered), _SYMBOLS_PER_REQUEST)
+                    for row in self._download(kind, stamp, ordered[i:i + _SYMBOLS_PER_REQUEST])]
+        _TABLES[kind](rows, _dataset(kind).fields)             # raises when the rows cannot be used: they are not stored then
+        return _Answer(codes, rows, taken, seconds)
 
     # ------------------------------------------------------------------ tables
     def _tables(self, kind: str, first: pd.Timestamp, last: pd.Timestamp, codes: Optional[Sequence[str]],
-                progress: Optional[Callable[[int, int], None]]) -> Tuple[List[pd.DataFrame], pd.DatetimeIndex, pd.DatetimeIndex]:
-        """Parsed tables of the dates in a window, those dates, and every date the API holds."""
-        held = self.available_dates(kind)
-        dates = held.union(self._stored_dates(kind))
+                progress: Optional[Callable[[int, int], None]]) -> Tuple[List[pd.DataFrame], pd.DatetimeIndex, pd.DatetimeIndex, pd.DatetimeIndex]:
+        """
+        Parsed tables of the dates in a window, those dates, the ones among them with an answer for the symbols (also an
+        empty one), and every date the API holds.
+        """
+        stored = self._stored_dates(kind)
+        try:
+            held = self.available_dates(kind)
+            served = set() if self.offline else set(held)
+        except DataSourceError as exc:
+            inside = stored[(stored >= first) & (stored <= last)]
+            if self.offline or len(inside) == 0:
+                raise
+            warnings.warn(f"FINRA's list of dates could not be had: {exc} The {len(inside)} date(s) of the {kind} data in the store are "
+                          "used; with offline=True the client does not ask.", RuntimeWarning, stacklevel=3)
+            held, served = stored, set()
+        dates = held.union(stored)
         dates = dates[(dates >= first) & (dates <= last)]
-        served = set() if self.offline else set(held)
-        self._partly = []
-        make = _short_volume_table if kind == "short_volume" else _short_interest_table
+        self._partly, self._old = [], []
         pieces: List[pd.DataFrame] = []
+        answered: List[pd.Timestamp] = []
         for done, stamp in enumerate(dates, start=1):
             rows = self._rows(kind, stamp, codes, stamp in served)
+            if rows is not None and (rows or stamp not in self._partly):
+                answered.append(stamp)
             if rows:
-                pieces.append(make(rows, _dataset(kind).fields))
+                pieces.append(_TABLES[kind](rows, _dataset(kind).fields))
             if progress is not None:
                 progress(done, len(dates))
         if self._partly:
@@ -464,10 +534,10 @@ class FinraApiClient:
                 f"{len(self._partly)} date(s) of the {kind} data from {self._partly[0].date()} on can only be read from the store "
                 f"({'the client is offline' if self.offline else 'the API no longer holds them'}), where they were downloaded for "
                 "other symbols: some symbols asked now are missing on them.", RuntimeWarning, stacklevel=3)
-        if any(k == kind for k, _ in self.stale_):
-            warnings.warn(f"FINRA's API did not answer the refresh of {sum(k == kind for k, _ in self.stale_)} recent date(s) of "
-                          f"the {kind} data; the stored copies are used (`stale_` lists them).", RuntimeWarning, stacklevel=3)
-        return pieces, dates, held
+        if self._old:
+            warnings.warn(f"FINRA's API did not answer the refresh of {len(self._old)} date(s) of the {kind} data that were not final "
+                          "when they were stored; the stored copies are used (`stale_` lists them).", RuntimeWarning, stacklevel=3)
+        return pieces, dates, pd.DatetimeIndex(answered).as_unit("ns"), held
 
     @staticmethod
     def _window(start: Any, end: Any) -> Tuple[pd.Timestamp, pd.Timestamp]:
@@ -513,22 +583,23 @@ class FinraApiClient:
         Warns
         -----
         RuntimeWarning
-            When the window starts before the first day the API or the store has.
+            When business days of the window have no data: before the first day the API or the store has, after
+            the last one, or in between.
         """
         first, last = self._window(start, end)
         wanted, codes = _wanted(symbols, symbol_history, "daily")
-        pieces, dates, held = self._tables("short_volume", first, last, codes, progress)
-        asked_end = min(last, held[-1])
+        pieces, _, dates, held = self._tables("short_volume", first, last, codes, progress)
+        # The newest day may not be posted yet; anything older than the API's last date that is missing is a gap.
+        asked_end = min(last, max(held[-1], self.today() - pd.Timedelta(days=self._LATE_DAYS)))
         business = pd.DatetimeIndex([])
         if first <= asked_end:
             business = pd.DatetimeIndex([day for day in pd.bdate_range(first, asked_end) if FinraClient._is_session(day)]).as_unit("ns")
         missing = business.difference(dates)
         if len(missing):
-            have = f"the first one it has in this window is {dates[0].date()}" if len(dates) else "it has none in this window"
-            warnings.warn(
-                f"FINRA's API holds daily short volume for one rolling year only (now from {held[0].date()}): {len(missing)} "
-                f"business day(s) between {first.date()} and {asked_end.date()} are missing, and {have}.",
-                RuntimeWarning, stacklevel=2)
+            why = ("The client is offline and its store does not have them" if self.offline else
+                   f"FINRA's API holds daily short volume for one rolling year only (now {held[0].date()} to {held[-1].date()})")
+            warnings.warn(f"{len(missing)} business day(s) between {missing[0].date()} and {missing[-1].date()} have no short volume. {why}.",
+                          RuntimeWarning, stacklevel=2)
         out = _volume_panel(pieces, wanted, symbol_history)
         out.attrs["missing_days"] = list(missing)
         return out
@@ -564,48 +635,82 @@ class FinraApiClient:
             ``short_interest``, ``previous_short_interest``, ``average_daily_volume``, ``days_to_cover``,
             ``split_flag``, ``revision_flag`` and ``market``. The index date is the settlement date, NOT the date
             the value became known: see :func:`~factorlab.data.sources.finra.short_interest_available_date`.
-            ``attrs["missing_dates"]`` is always empty here, since the dates come from the API's own list.
+            ``attrs["missing_dates"]`` lists the published settlement dates of the window without data.
+
+        Warns
+        -----
+        RuntimeWarning
+            When published reports of the window are missing.
         """
         first, last = self._window(start, end)
         wanted, codes = _wanted(symbols, symbol_history, "short_interest")
-        pieces, _, _ = self._tables("short_interest", first, last, codes, progress)
+        pieces, _, dates, held = self._tables("short_interest", first, last, codes, progress)
         out = _interest_panel(pieces, wanted, symbol_history)
-        out.attrs["missing_dates"] = []
+        out.attrs["missing_dates"] = missing = self._missing_reports(first, last, dates)
+        if missing:
+            why = "the client is offline and its store does not have them" if self.offline else \
+                f"FINRA's API holds {held[0].date()} to {held[-1].date()}"
+            warnings.warn(f"{len(missing)} short interest report(s) between {missing[0].date()} and {missing[-1].date()} are missing: {why}.",
+                          RuntimeWarning, stacklevel=2)
         return out
+
+    def _missing_reports(self, first: pd.Timestamp, last: pd.Timestamp, dates: pd.DatetimeIndex) -> List[pd.Timestamp]:
+        """Settlement dates of the calendar that were due a few days ago (FINRA's list starts at the end of 2017) and have no answer."""
+        due = finra_settlement_dates(max(first, _FIRST_REPORT), last)
+        return [day for day in due if day not in dates
+                and short_interest_available_date(day) + pd.Timedelta(days=self._LATE_DAYS) <= self.today()]
 
     def _interest_rows(self, first: pd.Timestamp, last: pd.Timestamp, codes: Sequence[str]) -> Tuple[pd.DataFrame, pd.DatetimeIndex]:
         """For :func:`trace_finra_symbols`: the parsed rows of some symbols, and the settlement dates of the window."""
-        pieces, dates, _ = self._tables("short_interest", first, last, codes, None)
+        pieces, dates, _, _ = self._tables("short_interest", first, last, codes, None)
         rows = pd.concat(pieces, ignore_index=True) if pieces else _short_interest_table([], _DATASETS["short_interest"].fields)
         return rows, dates
 
     def _interest_holders(self, asked: Sequence[Tuple[pd.Timestamp, float]]) -> List[List[str]]:
         """For :func:`trace_finra_symbols`: the symbols whose position in the report of a date is exactly this number."""
         dataset = _DATASETS["short_interest"]
-        at = dataset.fields.index(dataset.symbol)
+        symbol, current = dataset.fields.index(dataset.symbol), dataset.fields.index("currentShortPositionQuantity")
         path = None if self.cache_dir is None else self.cache_dir / dataset.name / "positions.json"
-        known: Dict[str, List[str]] = {}
-        if path is not None and path.is_file():
-            try:
-                known = dict(json.loads(path.read_text(encoding="utf-8")))
-            except ValueError:
-                known = {}
-        out, new = [], False
+        known = self._known_positions(path)
+        out: List[List[str]] = []
+        added: Dict[str, Dict[str, Any]] = {}
+        unknown: List[pd.Timestamp] = []
         for day, position in asked:
             key = f"{day:%Y-%m-%d} {int(position)}"
-            if key not in known:
-                if self.offline:
-                    out.append([])
-                    continue
+            kept = known.get(key)
+            if kept is not None and (self.offline or self._settled("short_interest", day, _ts(kept["taken"]), float(kept["time"]))):
+                out.append(list(kept["symbols"]))
+                continue
+            if not self.offline:
                 same = {"compareType": "EQUAL", "fieldName": "currentShortPositionQuantity", "fieldValue": int(position)}
-                known[key], new = [str(row[at]) for row in self._download("short_interest", day, None, extra=[same])], True
-            out.append(known[key])
-        if new and path is not None:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_name(path.name + f".{os.getpid()}.{threading.get_ident()}.tmp")
-            tmp.write_text(json.dumps(known, indent=0, sort_keys=True), encoding="utf-8")
-            os.replace(tmp, path)
+                found = [str(row[symbol]) for row in self._download("short_interest", day, None, extra=[same])]
+                added[key] = {"symbols": found, "taken": f"{self.today():%Y-%m-%d}", "time": time.time()}
+                out.append(found)
+                continue
+            stored = self._stored("short_interest", day)       # the store may hold the answer without having been asked for it
+            found = [] if stored is None else [str(row[symbol]) for row in stored.rows if row[current] == position]
+            if not found and (stored is None or stored.asked is not None):
+                unknown.append(day)
+            out.append(found)
+        if added and path is not None:
+            self._write(path, json.dumps({**self._known_positions(path), **added}, indent=0, sort_keys=True).encode("utf-8"))
+        if unknown:
+            warnings.warn(f"The client is offline and its store cannot say who held {len(unknown)} short position(s) of {min(unknown).date()} to "
+                          f"{max(unknown).date()}: a company that changed its symbol then has no data before the change.", RuntimeWarning, stacklevel=3)
         return out
+
+    @staticmethod
+    def _known_positions(path: Optional[Path]) -> Dict[str, Dict[str, Any]]:
+        """Answers of :meth:`_interest_holders` kept on disk, with the day and the time each was taken."""
+        if path is None or not path.is_file():
+            return {}
+        try:
+            seconds = path.stat().st_mtime
+            taken = f"{pd.Timestamp(seconds, unit='s', tz='America/New_York'):%Y-%m-%d}"
+            return {str(key): entry if isinstance(entry, dict) else {"symbols": list(entry), "taken": taken, "time": seconds}
+                    for key, entry in json.loads(path.read_text(encoding="utf-8")).items()}
+        except (ValueError, TypeError, AttributeError):
+            return {}
 
     def short_panel(self, index: Any, **kwargs: Any) -> pd.DataFrame:
         """:func:`~factorlab.data.sources.finra.finra_short_panel` with this client."""

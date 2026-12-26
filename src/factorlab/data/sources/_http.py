@@ -13,6 +13,7 @@ from __future__ import annotations
 import functools
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import ssl
@@ -21,6 +22,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Deque, Dict, Mapping, Optional, Tuple, Union
@@ -130,8 +132,24 @@ def _native_truststore_context() -> Optional[ssl.SSLContext]:
     return None
 
 
+class _CarefulRedirects(urllib.request.HTTPRedirectHandler):
+    """Follows a redirect of a GET, over https only, and takes no key or token along to another host."""
+
+    _HARMLESS = frozenset({"user-agent", "accept", "accept-encoding", "accept-language"})
+
+    def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
+        target = urllib.parse.urlsplit(newurl)
+        if target.scheme.lower() != "https":
+            raise urllib.error.HTTPError(req.full_url, code, "redirect to an address without https refused", headers, fp)
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and target.netloc.lower() != urllib.parse.urlsplit(req.full_url).netloc.lower():
+            new.headers = {name: value for name, value in new.headers.items() if name.lower() in self._HARMLESS}
+        return new
+
+
 def _read_urlopen(request: urllib.request.Request, timeout: float, context: ssl.SSLContext) -> bytes:
-    with urllib.request.urlopen(request, timeout=timeout, context=context) as response:  # noqa: S310 (https only)
+    opener = urllib.request.build_opener(_CarefulRedirects(), urllib.request.HTTPSHandler(context=context))
+    with opener.open(request, timeout=timeout) as response:
         payload = response.read()
         if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
             payload = gzip.decompress(payload)
@@ -319,7 +337,8 @@ class HttpClient:
                 if exc.code not in self._RETRY_STATUS:
                     raise _with_status(DataSourceError(f"{url} answered HTTP {exc.code}."), exc.code) from exc
                 last_error = exc
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            except (urllib.error.URLError, OSError, http.client.HTTPException, EOFError, zlib.error) as exc:
+                # The last three: a body that was cut on its way.
                 if _is_ssl_cert_error(exc):
                     raise DataSourceError(
                         f"TLS certificate verification failed for {url}: {exc!r}. "
