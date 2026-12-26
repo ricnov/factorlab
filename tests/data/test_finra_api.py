@@ -13,6 +13,7 @@ import http.client
 import io
 import json
 import os
+import ssl
 import time
 import traceback
 import urllib.error
@@ -678,7 +679,8 @@ def test_the_last_date_decides_whose_letters_they_are():
         assert len(trace("BB", REPORTS[1])) == 0
     # the company goes on under other letters after its delisting: the second date is the last one on which it had these
     assert spans_of(trace("AA", [between(3, 3), between(2, 3)]), "AA") == [("AA", 0, 2, "window")]
-    assert spans_of(trace("AA", [between(3, 3), None]), "AA") == [("AA", 6, 7, "listing")]
+    with pytest.warns(RuntimeWarning, match="not around their last date"):       # an empty place in a list is not "no limit"
+        assert spans_of(trace("AA", [between(3, 3), None]), "AA") == []
     days = pd.bdate_range(REPORTS[2], between(3, 3)).as_unit("ns")
     rows = pd.MultiIndex.from_product([days, ["AA"]], names=["date", "ticker"])
     with pytest.warns(RuntimeWarning):
@@ -742,6 +744,35 @@ def test_a_known_change_where_finra_has_no_row_under_the_ticker_or_none_under_th
         trace("CRH", ("OLD", None))
 
 
+def test_a_new_company_under_old_letters_does_not_get_the_old_position_from_a_revision_flag():
+    # March 2019: the new Fox Corporation took over FOXA, with a previous position of zero and the revision flag set
+    api = small_world({"old": company(["FOXA"] * 4 + [None] * 4, {"FOXA": "Twenty-First Century Fox"}, 6_000_000),
+                       "new": company([None] * 4 + ["FOXA"] * 4, {"FOXA": "Fox Corporation"}, 9_000_000)})
+    for row in api.interest[REPORTS[4]]:
+        row["revisionFlag"] = "R"
+    client = api.client()
+    assert spans_of(trace_finra_symbols(client, ["FOXA"], REPORTS[0], REPORTS[-1]), "FOXA") == [("FOXA", 4, 7, "listing")]
+    for row in api.interest[REPORTS[4]]:                                 # the correction of a number is still followed
+        row["previousShortPositionQuantity"] = 6_000_123
+    assert spans_of(trace_finra_symbols(api.client(), ["FOXA"], REPORTS[0], REPORTS[-1]), "FOXA") == [("FOXA", 0, 7, "window")]
+
+
+def test_a_known_change_is_used_across_a_long_gap_and_from_a_last_date_before_it():
+    # Chesapeake: delisted, and listed again more than three reports later
+    api = small_world({"chk": company(["CHK"] * 2 + [None] * 4 + ["CHK"] * 2, {"CHK": "Chesapeake"}, 6_000_000)})
+    known = {"CHK": [("CHK", between(1, 2))]}
+    assert spans_of(trace_finra_symbols(api.client(), ["CHK"], REPORTS[0], REPORTS[-1]), "CHK") == [("CHK", 6, 7, "listing")]
+    table = trace_finra_symbols(api.client(), ["CHK"], REPORTS[0], REPORTS[-1], former_symbols=known)
+    assert spans_of(table, "CHK") == [("CHK", 0, 1, "window"), ("CHK", 6, 7, "given")]
+    # a last date before a known change starts with the symbol of that time, however many changes came after it
+    client = reused_letters().client()
+    known = {"DOC": [("PEAK", between(3, 1)), ("HCP", between(1, 1))]}
+    for last, expected in ((REPORTS[7], [("HCP", 0, 1, "window"), ("PEAK", 2, 3, "given"), ("DOC", 4, 7, "given")]),
+                           (REPORTS[3], [("HCP", 0, 1, "window"), ("PEAK", 2, 3, "given")]), (REPORTS[1], [("HCP", 0, 1, "window")])):
+        table = trace_finra_symbols(client, ["DOC"], REPORTS[0], REPORTS[-1], last_dates={"DOC": last}, former_symbols=known)
+        assert spans_of(table, "DOC") == expected and table["days_to"].max() == pd.Timestamp(last)
+
+
 def test_the_volume_tells_whether_a_symbol_is_the_company_of_the_panel():
     api = reused_letters()
     for day, rows in api.interest.items():
@@ -758,6 +789,14 @@ def test_the_volume_tells_whether_a_symbol_is_the_company_of_the_panel():
         assert checked["fits"].tolist() == fits and checked["compared"].sum() == 8
     assert checked["volume_ratio"].tolist() == pytest.approx([0.4, 1.0]) and checked["agree"].tolist() == [0.0, 1.0]
     assert check_finra_symbols(history, table, volume.loc[days[-3:]])["compared"].tolist() == [0, 0]      # three days of a half month
+    one_off = table.copy()                                               # one odd report is no proof, two are
+    one_off.iloc[4, one_off.columns.get_loc("average_daily_volume")] = 9000.0
+    first_two = [one_off[one_off.index.get_level_values(0) <= pd.Timestamp(REPORTS[k])] for k in (4, 5)]
+    assert [check_finra_symbols(history, part, volume)["fits"].tolist() for part in first_two] == [[False, True]] * 2
+    one_off.iloc[5, one_off.columns.get_loc("average_daily_volume")] = 9000.0
+    assert check_finra_symbols(history, one_off, volume)["fits"].tolist() == [False, False]
+    absent = history.assign(ticker="LATE")                                # its first report comes after the table ends
+    assert check_finra_symbols(absent, table, volume)["compared"].tolist() == [0, 0]
     none = trace_finra_symbols(client, ["NOPE"], REPORTS[0], REPORTS[-1])
     assert check_finra_symbols(none, table, volume)["fits"].tolist() == [True]
     with pytest.raises(ValueError, match="tolerance"):
@@ -851,3 +890,34 @@ def test_a_redirect_of_a_get_takes_no_token_to_another_host_and_stays_on_https()
     assert dict(other.header_items()) == {"User-agent": "u"}
     with pytest.raises(urllib.error.HTTPError, match="https"):
         follow(request, None, 302, "Found", {}, "http://api.example.org/b")
+
+
+def test_the_last_fallback_of_a_download_has_the_same_rule_for_redirects(monkeypatch):
+    requests = pytest.importorskip("requests")
+    from factorlab.data.sources import _http
+
+    seen: List[Tuple[str, Dict[str, str]]] = []
+    targets = {"https://api.example.org/a": "/b", "https://api.example.org/b": "https://files.example.com/c",
+               "https://api.example.org/plain": "http://api.example.org/b", "https://api.example.org/loop": "https://api.example.org/loop"}
+
+    def get(url, headers, timeout, verify, allow_redirects):
+        assert verify is True and allow_redirects is False
+        seen.append((url, dict(headers)))
+        answer = requests.Response()
+        answer.status_code, answer._content = (302, b"") if url in targets else (200, b"body")
+        if url in targets:
+            answer.headers["Location"] = targets[url]
+        return answer
+
+    def broken(*args, **kwargs):
+        raise urllib.error.URLError(ssl.SSLCertVerificationError("unknown issuer"))
+
+    monkeypatch.setattr(requests, "get", get)
+    monkeypatch.setattr(_http, "_read_urlopen", broken)
+    key = {"X-Token": "secret", "User-Agent": "u"}
+    assert _http._urllib_transport("https://api.example.org/a", key, 5.0) == b"body"
+    assert seen == [("https://api.example.org/a", key), ("https://api.example.org/b", key), ("https://files.example.com/c", {"User-Agent": "u"})]
+    with pytest.raises(urllib.error.HTTPError, match="without https"):
+        _http._urllib_transport("https://api.example.org/plain", key, 5.0)
+    with pytest.raises(urllib.error.HTTPError, match="too many redirects"):
+        _http._urllib_transport("https://api.example.org/loop", key, 5.0)

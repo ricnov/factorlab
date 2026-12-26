@@ -35,7 +35,7 @@ def test_the_offline_study_runs_and_finds_nothing_in_noise(example, tmp_path):
         out = example.main(["--offline", "--n-boot", "1000", "--save", str(tmp_path / "study.pkl")])
     assert list(out["interest"].index) == example.INTEREST_FACTORS and (out["interest"]["family_verdict"] == "not shown").all()
     assert set(out["volume"]) == set(example.VOLUME_FACTORS)
-    assert "Main test" in printed.getvalue() and "described, not judged" in printed.getvalue()
+    assert all(text in printed.getvalue() for text in ("Main test", "described, not judged", "dealt out at random, 50 draws"))
     with open(tmp_path / "study.pkl", "rb") as handle:
         assert set(pickle.load(handle)) == set(out)
 
@@ -85,6 +85,41 @@ def test_a_departed_company_starts_from_its_last_day_in_the_index(example):
     assert last == {"AAA": days[5], "BBB": days[3], "CCC": None}
 
 
+def test_the_half_month_before_a_stock_joins_the_index_counts_for_the_check(example):
+    days = pd.bdate_range("2024-01-01", periods=40)
+    index = pd.MultiIndex.from_product([days, ["AAA", "NEW"]], names=["date", "ticker"])
+    member = pd.Series(1.0, index=index)
+    member.loc[(slice(days[0], days[19]), "NEW")] = 0.0
+    member.loc[(slice(days[30], None), "NEW")] = 0.0                      # and leaves it again
+    near = example.around_membership(member.to_frame("in_universe")).unstack()
+    assert near["AAA"].all() and near.index[near["NEW"]].tolist() == list(days[8:30])
+    short = pd.Series(np.where(index.get_level_values(1) == "NEW", np.nan, 1.0), index=index)
+    missing = example.without_short_interest(pd.DataFrame({"in_universe": member, "short_interest": short}), days[25])
+    assert missing.to_dict() == {"NEW": 5}
+
+
+def test_random_short_interest_shows_what_the_volume_alone_earns(example):
+    panel = simulate_equity_panel(n_dates=500, n_assets=60, seed=8)
+    start = panel.index.get_level_values(0).unique()[80]
+    ahead = panel["ret"].groupby(level=1).transform(lambda x: x.rolling(21).sum().shift(-22))
+    rng = np.random.default_rng(2)
+    slow = pd.Series(np.exp(rng.normal(size=60)), index=panel.index.get_level_values(1).unique())     # one over turnover: noise here
+    noise = pd.Series(np.exp(rng.normal(size=len(panel))), index=panel.index)
+    knows = np.exp(-20.0 * ahead).fillna(1.0)                              # heavily shorted before bad returns
+    turnover = pd.Series(slow.reindex(panel.index.get_level_values(1)).to_numpy(), index=panel.index)
+    results = {name: example.days_to_cover_placebo(pd.DataFrame({"short_interest_ratio": x, "days_to_cover": x * turnover}), panel, start, n_draws=40)
+               for name, x in (("knows", knows), ("noise", noise))}
+    for name, share in (("knows", 0.0), ("noise", 0.5)):
+        draws = results[name]["random short interest"]
+        assert len(draws) == 40 and np.mean(draws >= results[name]["days_to_cover"]) == pytest.approx(share, abs=0.45 if share else 0.0)
+    assert results["knows"]["one over turnover"] == pytest.approx(results["noise"]["one over turnover"])
+    # the return is that of the portfolio the library trades
+    from factorlab.factors.analysis.net_of_cost import net_factor_returns
+    values = -(noise * turnover).where(panel["in_universe"].astype(bool))
+    own = net_factor_returns(values, panel["ret"], quantiles=5, cost_bps=0.0, holding_period=21, weighting="equal", lag=1, ann_factor=252)["gross_series"]
+    assert results["noise"]["days_to_cover"] == pytest.approx(float(own[own.index >= start].mean() * 252), abs=0.004)
+
+
 def test_a_symbol_with_another_companys_volume_is_left_out(example, monkeypatch):
     days = pd.bdate_range("2017-10-02", "2018-04-30")
     index = pd.MultiIndex.from_product([days, ["GOOD", "WRONG"]], names=["date", "ticker"])
@@ -108,7 +143,8 @@ def test_a_symbol_with_another_companys_volume_is_left_out(example, monkeypatch)
         return pd.DataFrame({"ticker": list(tickers), "symbol": list(tickers), "first_settlement": reports[0], "last_settlement": reports[-1], "begins": "window"})
 
     monkeypatch.setattr(example, "trace_finra_symbols", trace)
-    joined, info = example.add_short_selling(panel, Client())
+    joined, info = example.add_short_selling(panel.sort_index(level=1), Client())         # in any order of its rows
+    joined = joined.sort_index()
     assert info["symbol_history"].set_index("ticker")["fits"].to_dict() == {"GOOD": True, "WRONG": False} and seen["volume for"] == ["GOOD"]
     assert seen["last dates"]["GOOD"] == [days[-1], days[-1]]
     late = joined.loc["2018-02-01":, "short_interest"].unstack()

@@ -1194,9 +1194,9 @@ def _same_name(a: str, b: str) -> bool:
 
 
 def _dates_to_try(given: Any) -> List[pd.Timestamp]:
-    """The last dates of a ticker, best first; ``[NaT]`` when there is no limit."""
+    """The last dates of a ticker, best first; ``[NaT]`` when there is no limit. An empty place in a list is no date."""
     many = given if isinstance(given, (list, tuple, pd.Index, np.ndarray)) else [given]
-    return list(dict.fromkeys(_ts(day) for day in many)) or [pd.NaT]
+    return [day for day in dict.fromkeys(_ts(day) for day in many) if day is not pd.NaT] or [pd.NaT]
 
 
 def trace_finra_symbols(
@@ -1225,7 +1225,8 @@ def trace_finra_symbols(
        is the security before it was renamed, and the trace continues with that symbol (if several match, the name
        has to decide);
     3. otherwise, if the earlier report has the symbol with the same name, or the later row is flagged as a
-       revision: same security, corrected number;
+       revision of a position above zero: same security, corrected number (a previous position of zero under a new
+       name is a new company under old letters: Fox Corporation in March 2019);
     4. otherwise, if the symbol was in one of the reports just before (up to three may be missing) under the same
        name: same security, missing reports;
     5. otherwise the trace ends: the security is new, or its earlier symbol cannot be found. Earlier rows under the
@@ -1252,10 +1253,13 @@ def trace_finra_symbols(
         company. Let ``end`` be about a month after the latest of these dates. A list of dates is tried in its
         order: prices that go on over the counter after a delisting (``FRC``, traded as ``FRCB`` since May 2023) end
         on a day on which FINRA no longer knows the letters, and the last day in an index is the next best answer.
+        Empty places in a list are skipped.
     former_symbols : mapping, optional
         Changes you know, ``{ticker: [(former symbol, last date of its use), ...]}``, the symbol in the spelling of
         the short interest data. At that date the trace moves to the former symbol, whatever the reports say, and
-        goes on from there (``{"DOC": [("PEAK", "2024-03-01")]}``; Healthpeak's earlier ``HCP`` is then found).
+        goes on from there (``{"DOC": [("PEAK", "2024-03-01")]}``; Healthpeak's earlier ``HCP`` is then found). It also
+        does so when the reports of the newer symbol begin later than that (``CHK`` was not listed for seven months of
+        2020 and 2021), and a ``last_dates`` before the change starts with the symbol of that time.
 
     Returns
     -------
@@ -1328,19 +1332,27 @@ def trace_finra_symbols(
         reports = book[code]
         if not reports and ticker not in moves:
             continue
-        begin = -1
+        begin, newest = -1, False                                        # newest: a date on which the ticker itself was in use
         for limit in _dates_to_try((last_dates or {}).get(ticker)):
             if limit is pd.NaT:
-                begin = max(reports, default=-1)
+                begin, newest = max(reports, default=-1), True
                 break
+            then = [(day, former) for day, former in moves.get(ticker, []) if limit <= day]
+            if then:                                                     # the company had a former symbol on that day
+                begin = last_report(then[-1][1], limit)
+                if begin >= 0:
+                    (ends[ticker], code), limits[ticker] = then[-1], limit
+                    break
+                continue
+            newest = True
             known = int(np.searchsorted(dates.to_numpy(), limit.to_datetime64(), side="right")) - 1
             begin = next((k for k in (known, known + 1, known + 2) if k in reports), -1) if known >= 0 else -1
             if begin >= 0:
                 limits[ticker] = limit
                 break
-        if begin < 0 and ticker in moves:
-            day, code = moves[ticker][0]
-            begin, ends[ticker] = last_report(code, day), day
+        if begin < 0 and ticker in moves and newest:                     # FINRA has no report of the newest symbol
+            ends[ticker], code = moves[ticker][0]
+            begin = last_report(code, ends[ticker])
         if begin < 0:                                                    # another owner of the letters, before or after
             unclear.append(ticker)
         else:
@@ -1351,11 +1363,13 @@ def trace_finra_symbols(
         waiting: List[Tuple[str, str, int, int]] = []
         while walks:
             ticker, code, stop, k = walks.pop()
-            rows, begins = book[code], "window"
+            rows, begins, at_its_start = book[code], "window", False
             while k > 0:
                 move = next(((day, former) for day, former in moves.get(ticker, []) if day < dates[k]), None)
                 near = max(k - 1 - _MISSED_REPORTS, 0)                   # the change lies between this report and the one before
-                if move is not None and move[0] >= dates[near] and not any(dates[j] > move[0] for j in range(near, k) if j in rows):
+                due = move is not None and move[0] >= dates[near] and not any(dates[j] > move[0] for j in range(near, k) if j in rows)
+                if due or (move is not None and at_its_start):
+                    at_its_start = False
                     before_move = last_report(move[1], move[0])
                     if before_move < 0:
                         begins = "unlinked"
@@ -1385,12 +1399,15 @@ def trace_finra_symbols(
                             break
                         rows = book[code]
                         continue
-                if earlier is not None and (revised or _same_name(earlier[3], name)):
+                if earlier is not None and ((revised and carried) or _same_name(earlier[3], name)):
                     k -= 1
                     continue
                 gap = next((j for j in range(k - 2, max(k - 2 - _MISSED_REPORTS, -1), -1) if j in rows), None)
                 if earlier is None and gap is not None and _same_name(rows[gap][3], name):
                     k = gap
+                    continue
+                if move is not None:                                     # nothing before it in the reports, but you know better
+                    at_its_start = True
                     continue
                 begins = "unlinked" if carried else "listing"
                 break
@@ -1468,11 +1485,13 @@ def check_finra_symbols(history: pd.DataFrame, short_interest: pd.DataFrame, vol
     volume : pd.Series
         ``(date, ticker)`` consolidated volume AS TRADED: ``panel["volume"] / panel["split_factor"]`` for a panel
         whose volume is restated for splits. Rows left out or missing are not compared, nor is a report with less
-        than four fifths of its days: give the rows you will use (the days in the index), since over-the-counter
-        prices after a delisting often carry another volume.
+        than four fifths of its days. Give the rows you will use (the days in the index), since over-the-counter
+        prices after a delisting often carry another volume, and the half month before them: the days before a stock
+        joins an index are its busiest, and without them its first report looks like another company's.
     tolerance : float
         A report agrees when its ratio is between ``1 / (1 + tolerance)`` and ``1 + tolerance``. A span fits when at
-        least four fifths of its reports agree (a symbol that changed hands inside a span spoils a part of it). The
+        least four fifths of its reports agree (a symbol that changed hands inside a span spoils a part of it), or when
+        one report alone does not (the first one after a merger often covers other days than the panel). The
         default leaves room for a price source that restates volume for a spin-off without listing it (Howmet
         before April 2020: 0.77 in every report); other companies are usually far outside.
 
@@ -1480,8 +1499,8 @@ def check_finra_symbols(history: pd.DataFrame, short_interest: pd.DataFrame, vol
     -------
     pd.DataFrame
         ``history`` with ``compared`` (reports with both numbers), ``volume_ratio`` (their median ratio), ``agree``
-        (the share of them that agree) and ``fits`` (``True`` also where nothing could be compared). ``history[checked["fits"]]`` leaves out what is
-        wrong: a missing value does less harm than another company's.
+        (the share of them that agree) and ``fits`` (``True`` also where nothing could be compared).
+        ``history[checked["fits"]]`` leaves out what is wrong: a missing value does less harm than another company's.
     """
     if not tolerance > 0.0:
         raise ValueError(f"tolerance must be > 0, got {tolerance!r}.")
@@ -1507,13 +1526,13 @@ def check_finra_symbols(history: pd.DataFrame, short_interest: pd.DataFrame, vol
     usable = {ticker: values.dropna().sort_index() for ticker, values in usable}
     compared, median, agree = [], [], []
     for ticker, first, last in zip(out["ticker"], out["first_settlement"], out["last_settlement"]):
-        values = usable.get(str(ticker), pd.Series(dtype="float64"))
+        values = usable.get(str(ticker), pd.Series(dtype="float64", index=pd.DatetimeIndex([])))
         values = values[(values.index >= first) & (values.index <= last)] if first is not pd.NaT else values.iloc[:0]
         compared.append(len(values))
         median.append(float(values.median()) if len(values) else np.nan)
         agree.append(float(values.between(1.0 / (1.0 + tolerance), 1.0 + tolerance).mean()) if len(values) else np.nan)
     out["compared"], out["volume_ratio"], out["agree"] = compared, median, agree
-    out["fits"] = ~(out["agree"] < 0.8)
+    out["fits"] = ~((out["agree"] < 0.8) & (out["compared"] * (1.0 - out["agree"]) > 1.5))
     return out
 
 

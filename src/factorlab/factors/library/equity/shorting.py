@@ -40,8 +40,11 @@ exactly these ratios (1.196 to 6.665). A ratio above one that no share split has
 small numbers such as 3 for 2 and 5 for 4) is therefore taken as a spin-off and left out of the share basis,
 and the panel's volume is freed of it. On the S&P 500 panel of 2018 to 2026 the rule agrees with the split
 flag in FINRA's reports on 137 of 140 events.
-What remains: a reverse split and a spin-off on one day come as one ratio below one, which is used as it is,
-and a panel's ``mkt_cap`` can carry the same mistake from a spin-off until the next filing with a share count.
+What remains: the ratio alone cannot tell a rare share split (6 for 5, 7 for 2, a stock dividend of 5%) from a
+spin-off, and it is taken for one, which misstates short interest by that ratio until the next report and the average
+volume until its window has passed; the S&P 500 panel since 2013 has no such split. A split and a spin-off on one day
+come as one ratio, which is used as it is or taken out as a whole. And a panel's ``mkt_cap`` can carry the same
+mistake from a spin-off until a later filing with a share count.
 
 Each function takes a :class:`~factorlab.factors.library.equity._wide.PanelView` and returns the raw
 characteristic as a ``dates x assets`` array (row ``t`` uses rows ``<= t`` only); the direction of the premium

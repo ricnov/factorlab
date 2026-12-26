@@ -16,7 +16,9 @@ The rules, written on 26 December 2026 BEFORE any of the data was downloaded
 (After the download and before the first result, reviews of the code and of the data led to corrections, none of them
 to the rules: how companies are followed through symbol changes, with a check against the panel's own volume;
 spin-offs that the price data lists as share splits; the rank correlation measured with the same one-day delay as the
-portfolios; and the size of effect this test can find.)
+portfolios; and the size of effect this test can find. A review after the first result corrected two companies for a
+few weeks, Fox in 2019 and Chesapeake in 2018, which moved no figure by more than 0.1 points, and added the comparison
+of days to cover with random short interest. It is reported as what it is: a question asked after the result.)
 
 * Direction and holding period are the catalogue's: heavy shorting is followed by LOW returns (sign -1); 21 bars for
   the three short interest factors, 5 bars for the two volume factors.
@@ -78,8 +80,9 @@ TEST_START = "2018-02-01"             # first day a return of the main test coun
 PANEL_START = "2017-01-03"            # the tests read rows from here on; the styles are computed on all rows first
 BORROW_BPS = 30.0
 #: Symbol changes that FINRA's reports do not show, or show wrongly: ticker of the panel -> former symbols and the last
-#: day of each. Mergers after which FINRA started the position at zero, letters that passed to another company (DOC), and
-#: Twenty-First Century Fox, whose last symbol lived for two days. The volume check below confirms every one.
+#: day of each. Mergers after which FINRA started the position at zero, letters that passed to another company (DOC), a
+#: company that was not listed for seven months (CHK), and Twenty-First Century Fox, whose last symbol lived for two days.
+#: The volume check below confirms every one.
 FORMER_SYMBOLS = {
     "BBWI": [("LB", "2021-08-02")], "CHK": [("CHK", "2020-06-29")], "CRH": [("CRH", "2023-09-22")], "DD": [("DWDP", "2019-05-31")],
     "DOC": [("PEAK", "2024-03-01")], "LIN": [("PX", "2018-10-30")],
@@ -142,8 +145,8 @@ def add_short_selling(panel: pd.DataFrame, client: Any, since: str = "2018-01-01
                                           last_dates={ticker: [day, member_days[ticker]] for ticker, day in last_rows.items()},
                                           former_symbols=FORMER_SYMBOLS)
             interest = client.short_interest_panel(first, last, symbol_history=history)
-            traded = (panel["volume"] / panel.get("split_factor", 1.0)).where(panel["in_universe"].astype(bool))
-            history = check_finra_symbols(history, interest, traded[days.min() - pd.Timedelta(days=75):])
+            traded = (panel["volume"] / panel.get("split_factor", 1.0)).where(around_membership(panel))
+            history = check_finra_symbols(history, interest, traded[traded.index.get_level_values(0) >= first])
             right = history[history["fits"]]
             options.update(short_interest=client.short_interest_panel(first, last, symbol_history=right),
                            short_volume=client.short_volume_panel(days.min(), last, symbol_history=right))
@@ -163,6 +166,25 @@ def last_member_days(panel: pd.DataFrame) -> Dict[str, Any]:
     days = pd.Series(panel.index.get_level_values(0), index=panel.index.get_level_values(1).astype(str))
     last = days[member].groupby(level=0).max()
     return {ticker: last.get(ticker) for ticker in days.index.unique()}
+
+
+def around_membership(panel: pd.DataFrame, before: int = 12) -> pd.Series:
+    """
+    Whether a stock is in the index on a row's day or joins it within the next `before` days of the panel.
+
+    FINRA's average volume covers half a month. The days before a stock joins an index are its busiest, so without
+    them the first report of a new member looks like another company's.
+    """
+    member = panel["in_universe"].astype(bool).unstack(fill_value=False).sort_index()
+    near = member[::-1].astype("float64").rolling(before + 1, min_periods=1).max()[::-1] > 0.0
+    return near.stack().reindex(panel.index)
+
+
+def without_short_interest(panel: pd.DataFrame, start: Any) -> pd.Series:
+    """Members without short interest from `start` on: the number of their days in the index without a value, largest first."""
+    rows = panel[panel["in_universe"].astype(bool) & (panel.index.get_level_values(0) >= pd.Timestamp(start))]
+    missing = rows["short_interest"].isna().groupby(level=1).sum()
+    return missing[missing > 0].sort_values(ascending=False)
 
 
 def coverage(panel: pd.DataFrame) -> pd.DataFrame:
@@ -226,6 +248,46 @@ def main_test(factors: pd.DataFrame, panel: pd.DataFrame, costs: pd.Series, name
     return table, result
 
 
+def days_to_cover_placebo(factors: pd.DataFrame, panel: pd.DataFrame, start: Any, n_draws: int = 200, seed: int = 0) -> Dict[str, Any]:
+    """
+    Does the short interest in days to cover add anything to the trading volume in it?
+
+    Days to cover is short interest per share outstanding divided by the turnover of the shares. In each draw the first
+    part is dealt out again: every day's values go to the members in a random order that a stock keeps for the whole
+    sample, and the turnover stays with its stock. Returned are yearly long-short returns before costs (long the lowest
+    fifth of the members, short the highest, holding 21 days, one day of delay) of the factor, of one over turnover
+    alone, and of each draw. Asked after the result of the main test was known.
+    """
+    from_day = pd.Timestamp(start) - pd.Timedelta(days=60)
+    rows = panel[panel.index.get_level_values(0) >= from_day]
+    member = rows["in_universe"].astype(bool)
+    ret = rows["ret"].unstack().sort_index()
+    cover, interest = (factors[name].reindex(rows.index).where(member).unstack().reindex_like(ret).to_numpy()
+                       for name in ("days_to_cover", "short_interest_ratio"))
+    known = np.isfinite(cover) & np.isfinite(interest) & (cover > 0.0) & (interest > 0.0)
+    cover, interest = np.where(known, cover, np.nan), np.where(known, interest, np.nan)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        slowness = cover / interest                                      # one over turnover: shares outstanding per share traded
+    moves, counted = np.nan_to_num(ret.to_numpy()), np.asarray(ret.index >= pd.Timestamp(start))
+
+    def yearly(values: np.ndarray) -> float:
+        order = pd.DataFrame(values).rank(axis=1, pct=True).to_numpy()
+        low, high = order <= 0.2, order > 0.8
+        with np.errstate(divide="ignore", invalid="ignore"):
+            weights = np.nan_to_num(low / low.sum(axis=1, keepdims=True)) - np.nan_to_num(high / high.sum(axis=1, keepdims=True))
+        held = pd.DataFrame(weights).rolling(21, min_periods=1).mean().shift(1).to_numpy()
+        return float(np.nansum(held * moves, axis=1)[counted].mean() * ANN)
+
+    rng = np.random.default_rng(seed)
+    ranked = np.sort(interest, axis=1)                                   # missing values go last
+    draws = []
+    for _ in range(n_draws):
+        key = np.where(known, rng.permutation(known.shape[1])[None, :], np.inf)
+        place = np.argsort(np.argsort(key, axis=1), axis=1)
+        draws.append(yearly(np.where(known, np.take_along_axis(ranked, place, axis=1), np.nan) * slowness))
+    return {"days_to_cover": yearly(cover), "one over turnover": yearly(slowness), "random short interest": np.array(draws)}
+
+
 def detectable(n_factors: int, power: float = 0.8) -> float:
     """Standard errors that a true Sharpe ratio must measure to pass a one-sided test among `n_factors` with this power."""
     from scipy.stats import norm
@@ -261,7 +323,7 @@ def without_short_selling(factor: pd.Series, panel: pd.DataFrame, costs: pd.Seri
 
 
 def run_study(panel: pd.DataFrame, client: Any, start: Any = TEST_START, periods: Optional[Mapping[str, Tuple[Any, Any]]] = None,
-              n_boot: int = N_BOOT, variants: bool = True) -> Dict[str, Any]:
+              n_boot: int = N_BOOT, variants: bool = True, n_placebo: int = 200) -> Dict[str, Any]:
     """Load FINRA's columns, compute the factors and run every test of the rules above."""
     zoo = zoo_example()
     started = time.time()
@@ -298,7 +360,11 @@ def run_study(panel: pd.DataFrame, client: Any, start: Any = TEST_START, periods
     out["long_only"] = pd.DataFrame({
         name: without_short_selling(factors[name][keep], joined[keep], costs[keep], EQUITY_FACTORS[name].sign,
                                     EQUITY_FACTORS[name].holding_bars, start) for name in INTEREST_FACTORS}).T
+    out["missing"] = without_short_interest(joined, start)
     say(f"   main test and what comes with it ({time.time() - started:.0f}s)")
+    started = time.time()
+    out["placebo"] = days_to_cover_placebo(factors, joined, start, n_draws=n_placebo)
+    say(f"   {n_placebo} draws of random short interest ({time.time() - started:.0f}s)")
     if variants:
         started = time.time()
         rows = {"as in the main test": out["interest"]}
@@ -334,6 +400,10 @@ def print_report(out: Mapping[str, Any]) -> None:
         say(f"   {(history['begins'] == 'renamed').sum()} symbol changes found in FINRA's reports, {(history['begins'] == 'given').sum()} given by hand. "
             f"FINRA's average volume against the panel's: {len(compared)} symbols")
         say(f"   compared while in the index, median ratio {compared['volume_ratio'].median():.2f}, {(~history['fits']).sum()} left out as another company's")
+    missing = out["missing"]
+    if len(missing):
+        say(f"   Members without short interest on some of their days: {len(missing)}, {missing.sum():,} rows in all. The most: "
+            + ", ".join(f"{ticker} {days}" for ticker, days in missing.head(6).items()))
 
     say(f"\nMain test, {settings['start']:%d %b %Y} to {settings['end']:%d %b %Y} ({settings['years']:.1f} years): long the least shorted fifth, "
         "short the most shorted")
@@ -357,6 +427,13 @@ def print_report(out: Mapping[str, Any]) -> None:
     for name, row in out["long_only"].iterrows():
         say(f"   {name:<24} least shorted fifth, after costs {row['least shorted'] * 100:+.1f}% (t {row['least shorted, t']:+.1f});  "
             f"all but the most shorted fifth, before costs {row['without the most shorted'] * 100:+.1f}% (t {row['without the most shorted, t']:+.1f})")
+
+    placebo = out["placebo"]
+    draws = placebo["random short interest"]
+    say("\nDoes short interest add to volume? Days to cover, long-short before costs, on the members with a share count (asked after the result)")
+    say(f"   as it is {placebo['days_to_cover'] * 100:+.1f}% a year;  volume alone (one over turnover) {placebo['one over turnover'] * 100:+.1f}%")
+    say(f"   with short interest dealt out at random, {len(draws)} draws: {draws.mean() * 100:+.1f}% on average, 90% of them between "
+        f"{np.quantile(draws, 0.05) * 100:+.1f}% and {np.quantile(draws, 0.95) * 100:+.1f}%; {(draws >= placebo['days_to_cover']).mean():.0%} are at least as good as the real data")
 
     if "variants" in out:
         say("\nThe same test with one choice changed (net return a year, Sharpe ratio)")
@@ -387,7 +464,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         panel = simulate_equity_panel(n_dates=900, n_assets=80, seed=3)
         days = panel.index.get_level_values(0).unique()
         out = run_study(panel, None, start=days[300], periods={"first half": (days[300], days[600]), "second half": (days[601], None)},
-                        n_boot=args.n_boot, variants=False)
+                        n_boot=args.n_boot, variants=False, n_placebo=50)
     else:
         from factorlab.data.sources import FinraApiClient
 

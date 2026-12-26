@@ -132,18 +132,28 @@ def _native_truststore_context() -> Optional[ssl.SSLContext]:
     return None
 
 
+_HARMLESS_HEADERS = frozenset({"user-agent", "accept", "accept-encoding", "accept-language"})
+
+
+def _headers_after_redirect(url: str, target: str, headers: Mapping[str, str]) -> Optional[Dict[str, str]]:
+    """What a GET takes along to the address it is redirected to: no key or token to another host, ``None`` without https."""
+    old, new = urllib.parse.urlsplit(url), urllib.parse.urlsplit(target)
+    if new.scheme.lower() != "https":
+        return None
+    same_host = new.netloc.lower() == old.netloc.lower()
+    return {name: value for name, value in headers.items() if same_host or name.lower() in _HARMLESS_HEADERS}
+
+
 class _CarefulRedirects(urllib.request.HTTPRedirectHandler):
     """Follows a redirect of a GET, over https only, and takes no key or token along to another host."""
 
-    _HARMLESS = frozenset({"user-agent", "accept", "accept-encoding", "accept-language"})
-
     def redirect_request(self, req: Any, fp: Any, code: int, msg: str, headers: Any, newurl: str) -> Any:
-        target = urllib.parse.urlsplit(newurl)
-        if target.scheme.lower() != "https":
+        allowed = _headers_after_redirect(req.full_url, newurl, {})
+        if allowed is None:
             raise urllib.error.HTTPError(req.full_url, code, "redirect to an address without https refused", headers, fp)
         new = super().redirect_request(req, fp, code, msg, headers, newurl)
-        if new is not None and target.netloc.lower() != urllib.parse.urlsplit(req.full_url).netloc.lower():
-            new.headers = {name: value for name, value in new.headers.items() if name.lower() in self._HARMLESS}
+        if new is not None:
+            new.headers = _headers_after_redirect(req.full_url, newurl, new.headers)
         return new
 
 
@@ -154,6 +164,25 @@ def _read_urlopen(request: urllib.request.Request, timeout: float, context: ssl.
         if (response.headers.get("Content-Encoding") or "").lower() == "gzip":
             payload = gzip.decompress(payload)
     return payload
+
+
+def _requests_transport(url: str, headers: Mapping[str, str], timeout: float) -> bytes:
+    """The same GET through ``requests``, with the same rule for redirects."""
+    import requests
+
+    sent: Dict[str, str] = dict(headers)
+    for _ in range(10):
+        answer = requests.get(url, headers=sent, timeout=timeout, verify=True, allow_redirects=False)
+        if answer.status_code >= 400:
+            raise urllib.error.HTTPError(url, answer.status_code, answer.reason, answer.headers, None)
+        if not answer.is_redirect:
+            return answer.content
+        target = urllib.parse.urljoin(url, answer.headers["location"])
+        allowed = _headers_after_redirect(url, target, sent)
+        if allowed is None:
+            raise urllib.error.HTTPError(url, answer.status_code, "redirect to an address without https refused", answer.headers, None)
+        url, sent = target, allowed
+    raise urllib.error.HTTPError(url, answer.status_code, "too many redirects", answer.headers, None)
 
 
 def _urllib_transport(url: str, headers: Mapping[str, str], timeout: float) -> bytes:
@@ -172,12 +201,7 @@ def _urllib_transport(url: str, headers: Mapping[str, str], timeout: float) -> b
                     raise
         # Final strictly verified fallback via requests (honors certifi & system/proxy settings, verify=True)
         try:
-            import requests
-
-            resp = requests.get(url, headers=dict(headers), timeout=timeout, verify=True)
-            if resp.status_code >= 400:
-                raise urllib.error.HTTPError(url, resp.status_code, resp.reason, resp.headers, None)
-            return resp.content
+            return _requests_transport(url, headers, timeout)
         except urllib.error.HTTPError:
             raise
         except Exception:
