@@ -13,10 +13,14 @@ puts it on the panel as it was known on each day, and tests the factors after tr
 
 The rules, written on 26 December 2026 BEFORE any of the data was downloaded
 ----------------------------------------------------------------------------
+(After the download and before the first result, a review of the code led to four corrections, none of them to the
+rules: how companies are followed through symbol changes, spin-offs that the price data lists as share splits, the
+rank correlation measured with the same one-day delay as the portfolios, and the size of effect this test can find.)
+
 * Direction and holding period are the catalogue's: heavy shorting is followed by LOW returns (sign -1); 21 bars for
   the three short interest factors, 5 bars for the two volume factors.
-* MAIN TEST: the three short interest factors, from 1 February 2018 (the first day on which all three exist: the
-  oldest report is that of 29 December 2017) to the last day of the panel. Long the least shorted fifth of the index
+* MAIN TEST: the three short interest factors, from 1 February 2018 (the first month in which all three exist
+  throughout: the oldest report is that of 29 December 2017) to the last day of the panel. Long the least shorted fifth of the index
   members, short the most shorted fifth, equally weighted, traded one day after the value was known. Costs are those of
   `equity_factor_zoo_real_prices.py`; the short side pays 30 basis points a year.
 * A factor HOLDS when its net return is positive, its Romano-Wolf p-value among the three is at most 5%, and what it
@@ -57,7 +61,8 @@ import pandas as pd
 from factorlab.data.sources.finra import FINRA_SHORT_PANEL_COLUMNS, finra_short_panel
 from factorlab.factors.analysis.net_of_cost import net_factor_returns
 from factorlab.factors.library.equity import EQUITY_FACTORS, compute_equity_factors, simulate_equity_panel
-from factorlab.research.factor_zoo import FactorZooResult, evaluate_factor_zoo, spanning_alpha
+from factorlab.research.factor_zoo import FactorZooResult, evaluate_factor_zoo, forward_returns, spanning_alpha
+from factorlab.research.signal_monitor import cross_sectional_ic
 from factorlab.research.sota import romano_wolf_stepdown
 
 INTEREST_FACTORS = ["short_interest_ratio", "days_to_cover", "short_interest_change"]
@@ -109,13 +114,26 @@ def add_short_selling(panel: pd.DataFrame, client: Any, since: str = "2018-01-01
     if client is None:
         return panel, {"symbol_history": pd.DataFrame()}
     rows = panel.index[panel.index.get_level_values(0) >= pd.Timestamp(since)]
-    options = {"follow_symbols": True, **options}
+    options = {"follow_symbols": last_member_days(panel), **options}
     with warnings.catch_warnings():
-        warnings.filterwarnings("ignore", message=".*one rolling year only.*")      # said in the report instead
+        warnings.filterwarnings("ignore", message=".*have no short volume.*")       # said in the report instead
         short = finra_short_panel(rows, client=client, **options)
     history = pd.DataFrame(short.attrs.get("symbol_history", {}))
     out = panel.drop(columns=[c for c in FINRA_SHORT_PANEL_COLUMNS if c in panel.columns]).join(short)
     return out, {"symbol_history": history, **short.attrs["finra"]}
+
+
+def last_member_days(panel: pd.DataFrame) -> Dict[str, Any]:
+    """
+    Last day of each ticker in the index (`None`: never a member).
+
+    The panel follows some companies over the counter after their delisting (First Republic, FRC until May 2023, then
+    FRCB). FINRA does not know the old letters on the last day of those rows, and this day is where to start instead.
+    """
+    member = panel["in_universe"].astype(bool).to_numpy()
+    days = pd.Series(panel.index.get_level_values(0), index=panel.index.get_level_values(1).astype(str))
+    last = days[member].groupby(level=0).max()
+    return {ticker: last.get(ticker) for ticker in days.index.unique()}
 
 
 def coverage(panel: pd.DataFrame) -> pd.DataFrame:
@@ -136,6 +154,19 @@ def market_return(panel: pd.DataFrame) -> pd.Series:
     return (cap * panel["ret"]).groupby(level=0).sum() / cap.where(panel["ret"].notna()).groupby(level=0).sum()
 
 
+def delayed_ic(factors: pd.DataFrame, returns: pd.Series, universe: pd.Series, start: Any) -> pd.DataFrame:
+    """Mean daily rank correlation of the day before's value, signed, with the return over the holding period, and its t-statistic."""
+    rows = {}
+    for name in factors.columns:
+        spec = EQUITY_FACTORS[name]
+        signal = (factors[name] * spec.sign).where(universe).groupby(level=1).shift(1)
+        daily = cross_sectional_ic(signal.to_frame(name), forward_returns(returns, spec.holding_bars).reindex(factors.index))[name].dropna()
+        daily = daily[daily.index >= pd.Timestamp(start)]
+        fit = spanning_alpha(daily, pd.DataFrame(index=daily.index), lags=spec.holding_bars - 1) if len(daily) > 60 else {"alpha_t": np.nan}
+        rows[name] = {"ic": float(daily.mean()), "ic_t": float(fit["alpha_t"])}
+    return pd.DataFrame(rows).T
+
+
 def main_test(factors: pd.DataFrame, panel: pd.DataFrame, costs: pd.Series, names: Sequence[str], start: Any,
               periods: Mapping[str, Tuple[Any, Any]], n_boot: int = N_BOOT) -> Tuple[pd.DataFrame, FactorZooResult]:
     """
@@ -143,7 +174,9 @@ def main_test(factors: pd.DataFrame, panel: pd.DataFrame, costs: pd.Series, name
 
     Returns the table of the family with the columns of `evaluate_factor_zoo`, `p_family` (Romano-Wolf among
     `names` only), `borrow_breakeven` (the yearly fee on the short side, in basis points, that takes the net return
-    to zero), `se_sharpe` and the verdict of the rules above. The styles are in the call as controls.
+    to zero), `se_sharpe` and the verdict of the rules above. The styles are in the call as controls. The rank
+    correlation `ic` is that of the value of the day BEFORE with the returns that follow, the delay with which the
+    portfolios trade.
     """
     universe = panel["in_universe"].astype(bool)
     controls = [s for s in STYLES if s in factors.columns]
@@ -152,6 +185,8 @@ def main_test(factors: pd.DataFrame, panel: pd.DataFrame, costs: pd.Series, name
         periods=periods, controls=controls, market=market_return(panel), n_boot=n_boot,
         trial_params={"study": "short_selling_factors"})
     table = result.table.loc[list(names)].copy()
+    delayed = delayed_ic(factors[list(names)], panel["ret"], universe, start)
+    table[["ic", "ic_t"]] = delayed.loc[list(names), ["ic", "ic_t"]]
     net = result.net_returns[list(names)]
     family = romano_wolf_stepdown(net, n_boot=n_boot, ann_factor=ANN)
     table["p_family"] = family["p_val_romano_wolf"].reindex(names)
@@ -160,6 +195,13 @@ def main_test(factors: pd.DataFrame, panel: pd.DataFrame, costs: pd.Series, name
     held = (table["ann_net"] > 0) & (table["p_family"] <= FAMILY_LEVEL) & (table["alpha_t"] >= ALPHA_T)
     table["family_verdict"] = np.where(held, "holds", "not shown")
     return table, result
+
+
+def detectable(n_factors: int, power: float = 0.8) -> float:
+    """Standard errors that a true Sharpe ratio must measure to pass a one-sided test among `n_factors` with this power."""
+    from scipy.stats import norm
+
+    return float(norm.ppf((1.0 - FAMILY_LEVEL) ** (1.0 / n_factors)) + norm.ppf(power))
 
 
 def without_short_selling(factor: pd.Series, panel: pd.DataFrame, costs: pd.Series, sign: int, holding: int, start: Any) -> Dict[str, float]:
@@ -243,6 +285,14 @@ def run_study(panel: pd.DataFrame, client: Any, start: Any = TEST_START, periods
 # ====================================================================================================================
 # 3. The report
 # ====================================================================================================================
+def market_periods() -> Dict[str, Tuple[Any, Any]]:
+    """The market periods of the other examples, the first one cut to where this test starts."""
+    periods = dict(zoo_example().risk_example().PERIODS)
+    first = next(iter(periods))
+    end = pd.Timestamp(periods.pop(first)[1])
+    return {f"{pd.Timestamp(TEST_START):%b %Y}-{end:%b %Y}": (TEST_START, str(end.date())), **periods}
+
+
 def print_report(out: Mapping[str, Any]) -> None:
     table, settings = out["interest"], out["settings"]
     say("\nShare of index members with FINRA data")
@@ -263,8 +313,8 @@ def print_report(out: Mapping[str, Any]) -> None:
         say(f"   {name:<24}{row['ann_gross'] * 100:>6.1f}%{row['ann_net'] * 100:>6.1f}%{row['net_sharpe']:>8.2f}{row['net_t']:>6.1f}{row['alpha_t']:>9.1f}"
             f"{row['ic']:>8.3f}{row['ic_t']:>6.1f}{row['ann_turnover']:>9.1f}x{row['p_family']:>10.2f}{row['borrow_breakeven']:>9.0f} bp  {row['family_verdict']}")
     se = float(table["se_sharpe"].iloc[0])
-    say(f"   One standard error of a yearly Sharpe ratio over this window is {se:.2f}. To be found with 80% certainty at the 5% level,")
-    say(f"   a factor needs a true Sharpe ratio of about {2.5 * se:.2f}: a smaller effect can exist and not show here.")
+    say(f"   One standard error of a yearly Sharpe ratio over this window is {se:.2f}. To be found with 80% certainty among {len(table)} factors at the")
+    say(f"   5% level, a factor needs a true Sharpe ratio of about {detectable(len(table)) * se:.2f}: a smaller effect can exist and not show here.")
 
     by_period = out["by_period"]
     periods = [c for c in by_period.columns if c != "all" and by_period[c].notna().any()]
@@ -277,7 +327,7 @@ def print_report(out: Mapping[str, Any]) -> None:
     say("\nFor an investor who only buys: yearly return above the equally weighted members")
     for name, row in out["long_only"].iterrows():
         say(f"   {name:<24} least shorted fifth, after costs {row['least shorted'] * 100:+.1f}% (t {row['least shorted, t']:+.1f});  "
-            f"all but the most shorted fifth {row['without the most shorted'] * 100:+.1f}% (t {row['without the most shorted, t']:+.1f})")
+            f"all but the most shorted fifth, before costs {row['without the most shorted'] * 100:+.1f}% (t {row['without the most shorted, t']:+.1f})")
 
     if "variants" in out:
         say("\nThe same test with one choice changed (net return a year, Sharpe ratio)")
@@ -317,7 +367,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         say("The S&P 500 panel")
         panel = read_panel(args.panel) if args.panel else zoo_example().build_research_panel()[0]
         say(f"   {len(panel):,} rows, {panel.index.get_level_values(1).nunique()} tickers")
-        out = run_study(panel, client, periods=zoo_example().risk_example().PERIODS, n_boot=args.n_boot, variants=not args.no_variants)
+        out = run_study(panel, client, periods=market_periods(), n_boot=args.n_boot, variants=not args.no_variants)
     print_report(out)
     if args.save:
         with open(args.save, "wb") as handle:

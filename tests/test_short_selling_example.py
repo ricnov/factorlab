@@ -64,6 +64,36 @@ def test_a_planted_effect_holds_and_its_mirror_image_does_not(example):
     assert row["borrow_breakeven"] == pytest.approx(30.0 + left * 1e4, rel=0.01)
 
 
+def test_the_rank_correlation_has_the_delay_of_the_portfolios(example):
+    panel = simulate_equity_panel(n_dates=300, n_assets=60, seed=6)
+    ret, member = panel["ret"], pd.Series(True, index=panel.index)
+    tomorrow = ret.groupby(level=1).shift(-1)                              # knows the next day, which nobody can trade on
+    later = ret.groupby(level=1).transform(lambda x: x.rolling(5).sum().shift(-6))     # the five days after it
+    factors = pd.DataFrame({"short_volume_ratio": -tomorrow, "abnormal_short_volume": -later})
+    table = example.delayed_ic(factors, ret, member, panel.index.get_level_values(0)[0])
+    assert abs(table.loc["short_volume_ratio", "ic"]) < 0.03 and table.loc["abnormal_short_volume", "ic"] > 0.95
+    assert table.loc["abnormal_short_volume", "ic_t"] > 50
+
+
+def test_a_departed_company_starts_from_its_last_day_in_the_index(example):
+    days = pd.bdate_range("2024-01-01", periods=6)
+    index = pd.MultiIndex.from_product([days, ["AAA", "BBB", "CCC"]], names=["date", "ticker"])
+    member = pd.Series(1.0, index=index)
+    member[(days[4], "BBB")] = member[(days[5], "BBB")] = 0.0
+    member.loc[(slice(None), "CCC")] = 0.0
+    last = example.last_member_days(member.to_frame("in_universe"))
+    assert last == {"AAA": days[5], "BBB": days[3], "CCC": None}
+
+
+def test_the_size_of_effect_and_the_periods_that_the_report_names(example):
+    from scipy.stats import norm
+    needed = example.detectable(3)                                         # three independent tests, one of them real
+    assert norm.cdf(norm.ppf(0.95 ** (1 / 3))) ** 3 == pytest.approx(0.95) and norm.sf(norm.ppf(0.95 ** (1 / 3)) - needed) == pytest.approx(0.8)
+    periods = example.market_periods()
+    assert list(periods)[0] == "Feb 2018-Feb 2020" and periods["Feb 2018-Feb 2020"] == ("2018-02-01", "2020-02-19")
+    assert "Covid crash" in periods
+
+
 def test_buying_only_is_measured_against_the_equally_weighted_members(example):
     days = pd.bdate_range("2024-01-01", periods=120)
     names = [f"A{i}" for i in range(10)]

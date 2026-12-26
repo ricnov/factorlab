@@ -657,7 +657,7 @@ def test_the_last_date_decides_whose_letters_they_are():
     names = {"AA": "Old Owner Inc", "BB": "Second Name Inc"}
     api = small_world({
         "first": company(["AA"] * 3 + [None] * 5, names, 3_000_000),
-        "second": company([None] * 5 + ["AA"] * 3, {"AA": "Young Owner Inc"}, 9_000_000),
+        "second": company([None] * 6 + ["AA"] * 2, {"AA": "Young Owner Inc"}, 9_000_000),
         "moved": company(["BA"] * 4 + ["BB"] * 4, {"BA": "First Name Inc", "BB": "Second Name Inc"}, 5_000_000)})
     api.add_volume(between(3, 1), {"AA": (5.0, 9.0), "BA": (6.0, 9.0)})
     api.add_volume(REPORTS[6], {"AA": (7.0, 9.0), "BB": (8.0, 9.0)})
@@ -670,11 +670,22 @@ def test_the_last_date_decides_whose_letters_they_are():
     assert spans_of(departed, "AA") == [("AA", 0, 2, "window")]
     assert volumes(client, departed, "AA").tolist() == []                    # what traded later is another company's
     for unlimited in (None, pd.NaT, REPORTS[-1]):
-        assert spans_of(trace("AA", unlimited), "AA") == [("AA", 5, 7, "listing")]
+        assert spans_of(trace("AA", unlimited), "AA") == [("AA", 6, 7, "listing")]
     # the change came after the last report before the ticker's last date: the next report tells who it was
     assert spans_of(trace("BB", between(3, 2)), "BB") == [("BA", 0, 3, "window"), ("BB", 4, 4, "renamed")]
     with pytest.warns(RuntimeWarning, match="1 ticker.*not around their last date.*: BB"):
         assert len(trace("BB", REPORTS[1])) == 0
+    # the company goes on under other letters after its delisting: the second date is the last one on which it had these
+    assert spans_of(trace("AA", [between(3, 3), between(2, 3)]), "AA") == [("AA", 0, 2, "window")]
+    assert spans_of(trace("AA", [between(3, 3), None]), "AA") == [("AA", 6, 7, "listing")]
+    days = pd.bdate_range(REPORTS[2], between(3, 3)).as_unit("ns")
+    rows = pd.MultiIndex.from_product([days, ["AA"]], names=["date", "ticker"])
+    with pytest.warns(RuntimeWarning):
+        assert finra_short_panel(rows, client=client, follow_symbols=True)["short_interest"].isna().all()
+        panel = finra_short_panel(rows, client=client, follow_symbols={"AA": between(2, 3), "BB": None})
+    assert panel["short_interest"].max() == 3_002_000
+    with pytest.raises(TypeError, match="follow_symbols"):
+        finra_short_panel(rows, client=client, follow_symbols=["AA"])
 
 
 def test_a_new_listing_keeps_its_days_before_the_first_report_and_reused_letters_do_not():

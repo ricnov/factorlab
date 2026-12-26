@@ -33,6 +33,16 @@ Only ratios of factors of one stock enter, so a value on day ``t`` depends on th
 a split that happens later leaves it unchanged. A panel without a ``split_factor`` column is taken to have no
 splits.
 
+Spin-offs: Yahoo lists the price adjustment for a spin-off as if it were a split (General Electric, 2 April
+2024: 1.253) and puts it into ``split_factor`` and into the volume, although nobody's number of shares changed.
+Against the average daily volume in FINRA's reports, the panel's volume before six such dates is too large by
+exactly these ratios (1.196 to 6.665). A ratio above one that no share split has (n for 1, or a fraction of
+small numbers such as 3 for 2 and 5 for 4) is therefore taken as a spin-off and left out of the share basis,
+and the panel's volume is freed of it. On the S&P 500 panel of 2018 to 2026 the rule agrees with the split
+flag in FINRA's reports on 137 of 140 events.
+What remains: a reverse split and a spin-off on one day come as one ratio below one, which is used as it is,
+and a panel's ``mkt_cap`` can carry the same mistake from a spin-off until the next filing with a share count.
+
 Each function takes a :class:`~factorlab.factors.library.equity._wide.PanelView` and returns the raw
 characteristic as a ``dates x assets`` array (row ``t`` uses rows ``<= t`` only); the direction of the premium
 is in the catalogue. A missing input gives NaN, never zero.
@@ -90,17 +100,53 @@ def _carried(a: np.ndarray) -> np.ndarray:
 
 def _split_basis(v: PanelView) -> np.ndarray:
     """
-    Factor that turns shares as traded on a date into shares of the panel's common basis.
+    Factor that turns shares as traded on a date into shares of one common basis.
 
-    The panel's ``split_factor``, carried over the dates on which a stock has no row; ones when the panel
-    has no such column (no splits).
+    The panel's ``split_factor`` without its spin-offs, carried over the dates on which a stock has no row; ones
+    when the panel has no such column (no splits). Only the ratio of two dates of one stock has a meaning: a
+    spin-off is taken out from its day on, so that a value does not depend on what comes later.
     """
+    return v._memo("__short_split_basis", lambda: _panel_factor(v) * _spin_offs(v))
+
+
+def _panel_factor(v: PanelView) -> np.ndarray:
+    """The panel's ``split_factor``, carried forward; ones without the column."""
     def build() -> np.ndarray:
         if not v.has("split_factor"):
             return np.ones(v.shape)
         factor = v.wide("split_factor")
         return _carried(np.where(factor > 0.0, factor, np.nan))
-    return v._memo("__short_split_basis", build)
+    return v._memo("__short_panel_factor", build)
+
+
+def _spin_offs(v: PanelView) -> np.ndarray:
+    """Product of the ratios up to each date that are spin-offs and not splits (ones before the first)."""
+    def build() -> np.ndarray:
+        factor = _panel_factor(v)
+        step = np.ones(v.shape)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            step[1:] = factor[:-1] / factor[1:]
+        step = np.where(np.isfinite(step), step, 1.0)
+        for row, col in zip(*np.nonzero(np.abs(step - 1.0) > 1e-6)):
+            if _is_share_split(step[row, col]):
+                step[row, col] = 1.0
+        return np.cumprod(np.where(np.abs(step - 1.0) > 1e-6, step, 1.0), axis=0)
+    return v._memo("__short_spin_offs", build)
+
+
+def _is_share_split(ratio: float) -> bool:
+    """
+    Whether a ratio of the panel's split column changes the number of shares, or only the price (a spin-off).
+
+    Splits are ``n`` for 1 (within 0.15%: Alphabet's 2 for 1 of 2014 is listed as 1.998), or below 3 a fraction
+    with a denominator of at most 4 (within 0.02%). A spin-off can only lower the price, so every ratio below one
+    holds a reverse split.
+    """
+    if ratio < 1.0:
+        return True
+    if round(ratio) >= 2 and abs(ratio / round(ratio) - 1.0) <= 1.5e-3:
+        return True
+    return ratio < 3.0 and any(round(ratio * m) > m and abs(ratio * m / round(ratio * m) - 1.0) <= 2e-4 for m in (2, 3, 4))
 
 
 def _day_numbers(v: PanelView) -> np.ndarray:
@@ -139,13 +185,13 @@ def _shares_common(v: PanelView) -> np.ndarray:
     """
     Shares outstanding in shares of the common basis: capitalization over the traded price, times the split
     factor of the day. Without ``close_unadj`` the price column is used as it stands (a split-adjusted price
-    gives the common basis directly). All NaN when the panel has no capitalization.
+    gives the common basis directly, once spin-offs are taken out). All NaN when the panel has no capitalization.
     """
     if not v.has(v.cap_col):
         return np.full(v.shape, np.nan)
     if v.has("close_unadj"):
         return ratio(v.cap, v.wide("close_unadj")) * _split_basis(v)
-    return ratio(v.cap, v.price)
+    return ratio(v.cap, v.price) * _spin_offs(v)
 
 
 def _flows(v: PanelView):
@@ -250,9 +296,9 @@ def days_to_cover(
     The shares held short in the latest FINRA report known on the day, over the mean of the panel's
     ``volume`` in the last ``window`` sessions (at least ``min_periods`` of them, default two thirds). The
     volume is the consolidated volume of the panel, not FINRA's off-exchange total. With
-    ``adjusted_volume=True`` (default) the panel's volume is taken to be restated for later splits, as Yahoo
-    and the shared research panel provide it, and the short interest is restated the same way with the
-    ``split_factor`` of its settlement date. With ``adjusted_volume=False`` the volume is taken as traded
+    ``adjusted_volume=True`` (default) the panel's volume is taken to be restated with its ``split_factor``, as
+    Yahoo and the shared research panel provide it, and the short interest is restated the same way with the
+    factor of its settlement date (spin-offs are taken out of both). With ``adjusted_volume=False`` the volume is taken as traded
     and each day is restated with its own factor.
 
     Differences from the paper: it divides the short interest ratio by the average daily turnover of the
@@ -266,8 +312,7 @@ def days_to_cover(
         raise TypeError(f"adjusted_volume must be True or False, got {adjusted_volume!r}.")
     volume = v.optional("volume")
     volume = np.where(volume >= 0.0, volume, np.nan)
-    if not adjusted_volume:
-        volume = volume * _split_basis(v)
+    volume = volume * (_spin_offs(v) if adjusted_volume else _split_basis(v))
     return ratio(_short_interest_common(v), rolling_mean(volume, window, need))
 
 

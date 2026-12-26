@@ -1190,6 +1190,12 @@ def _same_name(a: str, b: str) -> bool:
     return bool(words(a)) and words(a) == words(b)
 
 
+def _dates_to_try(given: Any) -> List[pd.Timestamp]:
+    """The last dates of a ticker, best first; ``[NaT]`` when there is no limit."""
+    many = given if isinstance(given, (list, tuple, pd.Index, np.ndarray)) else [given]
+    return list(dict.fromkeys(_ts(day) for day in many)) or [pd.NaT]
+
+
 def trace_finra_symbols(
     client: Any,
     tickers: Iterable[str],
@@ -1236,7 +1242,9 @@ def trace_finra_symbols(
         ``{ticker: last date}`` on which the ticker names the company you mean (``None`` or ``NaT``: no limit).
         The trace starts at the last report on or before it, or at one of the two after it when only those list the
         ticker (a change since the last report), so that a later owner of the letters is not taken for a departed
-        company. Let ``end`` be about a month after the latest of these dates.
+        company. Let ``end`` be about a month after the latest of these dates. A list of dates is tried in its
+        order: prices that go on over the counter after a delisting (``FRC``, traded as ``FRCB`` since May 2023) end
+        on a day on which FINRA no longer knows the letters, and the last day in an index is the next best answer.
 
     Returns
     -------
@@ -1269,8 +1277,7 @@ def trace_finra_symbols(
         tickers = [tickers]
     tickers = list(dict.fromkeys(str(ticker) for ticker in tickers))
     wanted = _symbol_map(tickers, "short_interest") if tickers else {}
-    limits = {str(ticker): _ts(day) for ticker, day in (last_dates or {}).items()}
-    limits = {ticker: day for ticker, day in limits.items() if day is not pd.NaT}
+    limits: Dict[str, pd.Timestamp] = {}                                 # the last date the trace of a ticker started from
     book: Dict[str, Dict[int, Tuple[float, float, bool, str]]] = {}       # symbol -> report -> position, previous, revised, name
     dates = pd.DatetimeIndex([])                                         # the reports, in the order that `book` counts them
 
@@ -1298,14 +1305,20 @@ def trace_finra_symbols(
         reports = book[code]
         if not reports:
             continue
-        begin = max(reports)
-        if ticker in limits:
-            known = int(np.searchsorted(dates.to_numpy(), limits[ticker].to_datetime64(), side="right")) - 1
-            begin = next((k for k in (known, known + 1, known + 2) if k in reports), -1)
-            if known < 0 or begin < 0:                                   # another owner of the letters, before or after
-                unclear.append(ticker)
-                continue
-        walks.append((ticker, code, begin, begin))
+        begin = -1
+        for limit in _dates_to_try((last_dates or {}).get(ticker)):
+            if limit is pd.NaT:
+                begin = max(reports)
+                break
+            known = int(np.searchsorted(dates.to_numpy(), limit.to_datetime64(), side="right")) - 1
+            begin = next((k for k in (known, known + 1, known + 2) if k in reports), -1) if known >= 0 else -1
+            if begin >= 0:
+                limits[ticker] = limit
+                break
+        if begin < 0:                                                    # another owner of the letters, before or after
+            unclear.append(ticker)
+        else:
+            walks.append((ticker, code, begin, begin))
 
     holders: Dict[Tuple[int, float], List[Tuple[str, str]]] = {}        # report, previous position -> who may be meant
     while walks:
@@ -1368,8 +1381,9 @@ def trace_finra_symbols(
     day = pd.Timedelta(days=1)
     rows_out: List[Tuple[Any, ...]] = []
     for ticker in tickers:
-        until = limits.get(ticker, _FAR_FUTURE)
         parts = spans[ticker][::-1]
+        first_try = _dates_to_try((last_dates or {}).get(ticker))[0]
+        until = limits.get(ticker, _FAR_FUTURE if parts or first_try is pd.NaT else first_try)
         if not parts:
             if ticker not in unclear:
                 rows_out.append((ticker, ticker_to_finra_symbol(ticker, "short_interest"), pd.NaT, pd.NaT, "no report", _FAR_PAST, until, False))
@@ -1487,7 +1501,7 @@ def finra_short_panel(
     max_stale_days: int = 45,
     short_volume_lag: int = 0,
     holidays: Optional[Iterable[Any]] = None,
-    follow_symbols: bool = False,
+    follow_symbols: Union[bool, Mapping[str, Any]] = False,
 ) -> pd.DataFrame:
     """
     FINRA's short selling columns on the rows of an equity panel, each value on the first row it was known.
@@ -1522,10 +1536,13 @@ def finra_short_panel(
         row of ``d`` is traded at the close of ``d``.
     holidays : iterable of dates, optional
         Exchange holidays to use instead of :func:`us_exchange_holidays` in the business-day count.
-    follow_symbols : bool
+    follow_symbols : bool or mapping
         Read each ticker under the symbol it had at the time, as :func:`trace_finra_symbols` finds it, going
         back from the ticker's last row in ``index``. For a panel that names a company's whole history with one
-        ticker. It applies to what this function downloads; ``attrs["symbol_history"]`` holds the table.
+        ticker. A mapping ``{ticker: date}`` does the same and gives a second date to start from where FINRA does
+        not list the ticker around its last row: a panel can hold over-the-counter prices of a delisted company
+        whose symbol has changed by then, and the date is, say, its last day in the index (``None`` or ``NaT``:
+        no second date). It applies to what this function downloads; ``attrs["symbol_history"]`` holds the table.
 
     Returns
     -------
@@ -1548,6 +1565,9 @@ def finra_short_panel(
 
         All NaN (NaT) where nothing is known. No value is filled backwards.
     """
+    if not isinstance(follow_symbols, (bool, np.bool_, Mapping)):
+        raise TypeError(f"follow_symbols must be True, False or a mapping of tickers to dates, got {type(follow_symbols).__name__}.")
+    follow = bool(follow_symbols) or isinstance(follow_symbols, Mapping)
     target = _panel_index(index)
     given = index.index if isinstance(index, (pd.DataFrame, pd.Series)) else index
     for name, value in (("max_stale_days", max_stale_days), ("short_volume_lag", short_volume_lag)):
@@ -1567,10 +1587,12 @@ def finra_short_panel(
     first_report = sessions[0] - pd.Timedelta(days=max_stale_days + 30)
     if short_volume is None or short_interest is None:
         client = client or _default_client()
-        if follow_symbols:
+        if follow:
             last_rows = pd.Series(row_dates, index=row_tickers).groupby(level=0).max()
+            second = {str(ticker): _ts(day) for ticker, day in follow_symbols.items()} if isinstance(follow_symbols, Mapping) else {}
+            starts = {ticker: [day] + ([second[ticker]] if second.get(ticker, pd.NaT) is not pd.NaT else []) for ticker, day in last_rows.items()}
             # A month of later reports, where they exist: they tell who a ticker was, no value of theirs is used.
-            history = trace_finra_symbols(client, tickers, first_report, sessions[-1] + pd.Timedelta(days=40), last_dates=last_rows.to_dict())
+            history = trace_finra_symbols(client, tickers, first_report, sessions[-1] + pd.Timedelta(days=40), last_dates=starts)
     asked_for = {"symbols": tickers} if history is None else {"symbol_history": history}
     if short_volume is None:
         short_volume = client.short_volume_panel(sessions[0], sessions[-1], **asked_for)
