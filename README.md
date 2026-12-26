@@ -1167,7 +1167,7 @@ Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything he
 | `TiingoClient` | Tiingo (free key, `TIINGO_API_KEY`) | Daily prices back to the 1960s **including delisted stocks**, with dividends and splits. Cannot serve a company whose ticker was later reused. 50 requests an hour; one request per ticker, cached. |
 | `MassiveClient` | Massive, formerly Polygon.io (free key, `MASSIVE_API_KEY`) | Daily prices of every US stock, delisted included, for the last two years; the list of delisted tickers; the whole market for one day in one request. 5 requests a minute. |
 | `fetch_delisting_aware_prices` / `delisting_aware_price_loader` | Yahoo, Tiingo, Massive | Yahoo first, then Tiingo and Massive for the stocks Yahoo no longer has. Drops prices of a later company that took over a ticker, by the dates and by the company name, and records the source of every ticker. |
-| `factorlab.data.share_basis` | Library | Tells spin-offs from share splits in a split list. Yahoo puts both in one column (General Electric, 2 April 2024: 1.253), and a spin-off changes no share count. Used for `mkt_cap`, for the column `share_factor` and by the factors on share issuance; rules and limits in `docs/free_data_layer.md`. |
+| `factorlab.data.share_basis` | Library | Tells spin-offs from share splits in a split list. Yahoo puts both in one column (General Electric, 2 April 2024: 1.253), and a spin-off changes no share count. Also reads which splits a filed share count includes already: accounts filed after a split state new shares. Used for `mkt_cap`, for the column `share_factor` and by the factors on share issuance; rules and limits in `docs/free_data_layer.md`. |
 | `load_us_equity_panel` / `build_equity_panel` | all of the above | One panel: prices, point-in-time fundamentals, `mkt_cap` that is right through splits and spin-offs, `sic`, `industry`, `in_universe`, `rf`, with the survivorship audit attached. |
 
 **Survivorship bias is handled explicitly, never silently:**
@@ -1576,10 +1576,10 @@ Bias statistic by period, about 490 stocks per date (run of 18 December 2026, wi
 |  | `market_vol=None` | 1.06 | 1.08 | 1.39 | 0.96 | 1.04 | 1.06 | 1.01 | 1.05 |
 |  | Ledoit-Wolf, 504 days | 1.06 | 1.03 | 2.30 | 0.89 | 0.99 | 1.00 | 1.15 | 1.12 |
 |  | QIS shrinkage, 504 days | 1.06 | 1.03 | 2.34 | 0.90 | 0.99 | 1.00 | 1.15 | 1.12 |
-| Minimum variance | `regime_half_life=42` | 1.01 | 0.95 | 2.01 | 1.06 | 1.10 | 0.97 | 1.21 | 0.90 |
-|  | `regime_half_life=21` (default) | 1.01 | 0.95 | 1.87 | 1.06 | 1.09 | 0.97 | 1.17 | 0.90 |
-|  | `regime_half_life=10` | 1.00 | 0.95 | 1.74 | 1.06 | 1.10 | 0.96 | 1.14 | 0.89 |
-|  | `market_vol=None` | 0.97 | 0.95 | 2.26 | 0.88 | 1.05 | 0.90 | 1.44 | 0.79 |
+| Minimum variance | `regime_half_life=42` | 1.01 | 0.95 | 2.01 | 1.05 | 1.10 | 0.97 | 1.21 | 0.90 |
+|  | `regime_half_life=21` (default) | 1.01 | 0.95 | 1.87 | 1.06 | 1.10 | 0.97 | 1.17 | 0.90 |
+|  | `regime_half_life=10` | 1.00 | 0.95 | 1.74 | 1.06 | 1.10 | 0.97 | 1.14 | 0.89 |
+|  | `market_vol=None` | 0.97 | 0.95 | 2.25 | 0.88 | 1.05 | 0.91 | 1.44 | 0.79 |
 |  | Ledoit-Wolf, 504 days | 2.78 | 2.65 | 8.46 | 1.91 | 2.92 | 2.79 | 3.70 | 2.07 |
 |  | QIS shrinkage, 504 days | 2.05 | 1.68 | 6.93 | 1.59 | 2.01 | 1.62 | 3.30 | 2.38 |
 
@@ -1587,9 +1587,9 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 
 | Realised tracking error (limit 3%) | All | 2016-Feb 2020 | Covid crash | May 2020-2021 | 2022 | 2023-Mar 2025 | Tariff shock | Jun 2025 on |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `regime_half_life=42` | 2.99% | 2.83% | 4.17% | 3.17% | 2.87% | 3.07% | 3.24% | 2.87% |
-| `regime_half_life=21` (default) | 3.00% | 2.82% | 3.85% | 3.30% | 2.87% | 3.07% | 3.25% | 2.88% |
-| `regime_half_life=10` | 3.00% | 2.83% | 3.31% | 3.32% | 2.91% | 3.09% | 3.37% | 2.90% |
+| `regime_half_life=42` | 2.99% | 2.82% | 4.17% | 3.17% | 2.87% | 3.07% | 3.24% | 2.87% |
+| `regime_half_life=21` (default) | 3.00% | 2.82% | 3.85% | 3.30% | 2.87% | 3.07% | 3.24% | 2.88% |
+| `regime_half_life=10` | 3.00% | 2.82% | 3.30% | 3.32% | 2.90% | 3.09% | 3.36% | 2.90% |
 
 - **Calm markets.** The factor model is calibrated on every test; its minimum-variance portfolio comes out at 0.95 in the calm years. The rolling covariances under-predict the risk of the portfolio optimized on them by a factor 1.6 to 2.9 in every calm period: 490 stocks and 504 days leave too few observations per parameter (the sample covariance is not shown; its figure is above 40 in every period). The factor model's minimum-variance portfolio realises a volatility of 12.0% a year; Ledoit-Wolf predicts 4.9% for its own and realises 12.9%. The root mean of the factor model's predicted variances is 11.2%, below the realised figure although the bias statistic is 1.01: the Covid crash carries a quarter of the squared returns of eleven years and half that share of the predicted variance, and the forecast no longer stays too high in the twenty months after it, which is what evened the pooled figure out with `market_vol=None` (12.7% predicted, 12.2% realised).
 - **Crashes.** No forecast is calibrated through one. In the Covid crash the default model under-predicted the risk of the index 1.4 times, the model with its own market variance twice and the rolling windows 3.6 times; in the twenty months after it the index's realised risk was 5% above the default's forecast, 29% below that of the model with its own market variance and about 40% below the rolling windows'. A pooled figure near 1 can be the average of such errors (0.96 for the model with its own market variance), which is why the scorecard is read by period.
@@ -1598,7 +1598,7 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 - **What the adjustment cannot do.** It is one multiple for all factors, and the level of market volatility does not move with the level of the others. With the market factor's variance estimated like every other factor's and half-lives of 10 to 42 days, long-short portfolios, where the market cancels, came out at 1.21 to 1.55 in the crash and the index, which is almost only the market factor, at 1.75 to 2.23, and it stayed over-predicted afterwards whatever the half-life (run of 13 December 2026). That is why the market factor has a forecast of its own, which no `regime_half_life` moves; the two are compared at the end of this section.
 - **Eigenfactor adjustment.** With three to fourteen years of history it moves only the minimum-variance rows. Measured on the model with its own market variance (runs of 13 and 14 December 2026), the figure at the default half-life is 1.01 without it and 0.97 with it over the whole test, 1.00 and 0.95 in the calm years, 2.30 and 2.22 in the Covid crash. The realised tracking error of the backtest is equal or up to 0.08 percentage points lower in every period and at every half-life. It earns its place while a model is young (section 5.7): in the first year of forecasts the same portfolio is under-predicted by about a fifth without it.
 - **Survivorship.** Since 2016, 99.0% of the member-days of the index have a price (96.2% in 2016, 99.4% and more from 2020). 24 of the 221 companies that left the index have none at any free source: 20 takeovers or mergers and 4 dropped after their value collapsed (DO, ESV, FTR, MNK); 35 more lack part of their member days. The run prints these figures each time.
-- **Market values corrected on 26 December 2026.** The panel had counted the spin-offs that Yahoo lists among the splits as share splits (`docs/free_data_layer.md`), so the capitalization of a member was wrong 87 times since 2013, for 47 trading days at the median, 63 of them within the test. The first four sections of the example were repeated with those values corrected and nothing else changed, and the tables above and in the next two blocks are from that run. No bias statistic moves by more than 0.01, and the realised volatility of the minimum-variance portfolio stays at 12.0%. The realised tracking error rises by 0.1 to 0.2 points in the 50 days of the Covid crash, where the portfolios hold slightly different weights, and moves by at most 0.02 points in every other period. The blocks on the parameter values of USE4, on short histories and on new factors, and the one-month figures, are from the runs before the correction.
+- **Market values corrected on 26 December 2026.** The panel had counted the spin-offs that Yahoo lists among the splits as share splits (`docs/free_data_layer.md`), so the capitalization of a member was wrong 87 times since 2013, for 47 trading days at the median, 63 of them within the test. It had also multiplied share counts filed after a split by that split a second time, which made BEN, UAA, HRL, TJX, MKC and SHW two or three times too large until their next report, for 643 member days in all. The first four sections of the example were repeated with both corrected and nothing else changed, and the tables above and in the next two blocks are from that run. No bias statistic of a test portfolio moves by more than 0.01, and the realised volatility of the minimum-variance portfolio stays at 12.0%. The realised tracking error rises by 0.1 to 0.2 points in the 50 days of the Covid crash, where the portfolios hold slightly different weights, and moves by at most 0.02 points in every other period. The blocks on the parameter values of USE4, on short histories and on new factors, and the one-month figures, are from the runs before the correction.
 
 **The tests of the USE4 notes on the same panel** (section 4 of the example, same run). One-day forecasts of the default model on the same 2,752 dates, bias statistics on rolling windows of 252 forecasts. A perfect forecast would show a mean absolute deviation from 1 (MRAD) of 0.036 if returns were normal and of 0.05 to 0.06 with the kurtosis of daily returns (`calibrated_bias(252, kurtosis=5)` to `9`):
 
@@ -1606,7 +1606,7 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
 | Cap-weighted index | 1.03 | 0.079 | 0.74 to 1.19 | 1.09 | 0.347 | 0.46 to 1.80 |
 | Random long-short | 1.06 | 0.080 | 0.92 to 1.17 | 1.06 | 0.122 | 0.75 to 1.39 |
-| Eigenfactors, lowest third | 1.09 | 0.093 | 0.99 to 1.20 |  |  |  |
+| Eigenfactors, lowest third | 1.09 | 0.093 | 1.00 to 1.20 |  |  |  |
 | Optimized on random alphas | 1.02 | 0.065 | 0.89 to 1.15 | 2.16 | 1.118 | 1.29 to 2.61 |
 | Minimum variance | 1.01 | 0.077 | 0.79 to 1.30 | 2.78 | 1.715 | 1.48 to 4.48 |
 
@@ -1619,7 +1619,7 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 
 | Specific risk, decile of predicted specific volatility | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | All |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Bias | 0.99 | 1.06 | 1.06 | 1.08 | 1.05 | 1.07 | 1.06 | 1.07 | 1.07 | 1.11 | 1.06 |
+| Bias | 0.99 | 1.06 | 1.06 | 1.08 | 1.04 | 1.07 | 1.06 | 1.07 | 1.07 | 1.11 | 1.06 |
 | Robust bias (median absolute standardized return) | 0.77 | 0.79 | 0.79 | 0.78 | 0.77 | 0.77 | 0.76 | 0.76 | 0.77 | 0.80 | 0.78 |
 
 | Betas to the cap-weighted universe, 43 windows of 63 days | Slope | Slope, weighted by market variance | Rank correlation | Error | Error, weighted | Spread of predicted betas |
@@ -1641,12 +1641,12 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Cap-weighted index, bias | model's own | 0.96 | 0.95 | 2.04 | 0.71 | 1.14 | 0.89 | 1.68 | 0.83 |
 |  | GARCH (default) | 1.03 | 0.98 | 1.42 | 1.05 | 1.16 | 0.99 | 1.34 | 1.00 |
-| Cap-weighted index, QLIKE | model's own | 1.81 | 1.91 | 3.75 | 1.72 | 1.36 | 1.59 | 3.61 | 1.79 |
-|  | GARCH (default) | 1.63 | 1.75 | 1.56 | 1.44 | 1.43 | 1.57 | 2.66 | 1.59 |
-| Minimum variance, bias | model's own | 0.97 | 0.95 | 2.26 | 0.88 | 1.05 | 0.90 | 1.44 | 0.79 |
-|  | GARCH (default) | 1.01 | 0.95 | 1.87 | 1.06 | 1.09 | 0.97 | 1.17 | 0.90 |
-| Minimum variance, QLIKE | model's own | 1.54 | 1.49 | 4.34 | 1.67 | 1.39 | 1.33 | 2.18 | 1.47 |
-|  | GARCH (default) | 1.43 | 1.41 | 2.78 | 1.55 | 1.49 | 1.30 | 1.35 | 1.37 |
+| Cap-weighted index, QLIKE | model's own | 1.80 | 1.90 | 3.75 | 1.72 | 1.36 | 1.59 | 3.61 | 1.79 |
+|  | GARCH (default) | 1.62 | 1.74 | 1.56 | 1.44 | 1.43 | 1.57 | 2.66 | 1.59 |
+| Minimum variance, bias | model's own | 0.97 | 0.95 | 2.25 | 0.88 | 1.05 | 0.91 | 1.44 | 0.79 |
+|  | GARCH (default) | 1.01 | 0.95 | 1.87 | 1.06 | 1.10 | 0.97 | 1.17 | 0.90 |
+| Minimum variance, QLIKE | model's own | 1.54 | 1.51 | 4.32 | 1.66 | 1.39 | 1.34 | 2.18 | 1.48 |
+|  | GARCH (default) | 1.44 | 1.42 | 2.77 | 1.56 | 1.51 | 1.30 | 1.35 | 1.37 |
 | Random long-short, bias | model's own | 1.06 | 1.08 | 1.39 | 0.96 | 1.04 | 1.06 | 1.01 | 1.05 |
 |  | GARCH (default) | 1.06 | 1.08 | 1.33 | 0.97 | 1.03 | 1.06 | 0.98 | 1.06 |
 
@@ -1654,10 +1654,10 @@ Backtest, weekly rebalancing, 571 rebalances, no limit relaxed:
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Market factor, on its pure factor portfolio | 0.96 | 0.143 | 0.61 to 1.26 |  | 1.03 | 0.079 | 0.74 to 1.19 |  |
 | Cap-weighted index | 0.96 | 0.144 | 0.61 to 1.27 | 20 of 44 | 1.03 | 0.079 | 0.74 to 1.19 | 36 of 44 |
-| Minimum variance | 0.97 | 0.119 | 0.70 to 1.32 | 25 of 44 | 1.01 | 0.077 | 0.79 to 1.30 | 36 of 44 |
+| Minimum variance | 0.97 | 0.120 | 0.70 to 1.32 | 25 of 44 | 1.01 | 0.077 | 0.79 to 1.30 | 36 of 44 |
 | Random long-short | 1.06 | 0.081 | 0.91 to 1.18 | 42 of 44 | 1.06 | 0.080 | 0.92 to 1.17 | 42 of 44 |
 | Optimized on random alphas | 1.02 | 0.065 | 0.89 to 1.15 | 42 of 44 | 1.02 | 0.065 | 0.89 to 1.15 | 42 of 44 |
-| Eigenfactors, lowest third | 1.09 | 0.093 | 1.00 to 1.20 |  | 1.09 | 0.093 | 0.99 to 1.20 |  |
+| Eigenfactors, lowest third | 1.09 | 0.093 | 1.00 to 1.20 |  | 1.09 | 0.093 | 1.00 to 1.20 |  |
 
 - **The index passes the test of the yearly windows about as well as the hedged portfolios do.** Its MRAD falls from 0.144 to 0.079, next to 0.065 to 0.093 for the portfolios without market exposure and 0.05 to 0.06 for a perfect forecast of fat-tailed returns, and 36 of the 44 calendar quarters lie between 0.8 and 1.2 instead of 20. The two errors that the one multiplier could not avoid both shrink: the Covid crash from 2.04 to 1.42 and the twenty months after it from 0.71 to 1.05. The QLIKE is lower in six of the seven periods and by 0.18 overall, with a Diebold-Mariano t-statistic of -4.3 on the daily losses (Newey-West, 10 lags; -3.8 with 40). The exception is 2022, a year of slow decline in which both forecasts are about 15% too low and the faster one is the noisier (1.43 against 1.36, t +1.7).
 - **Where the gain comes from.** The model's own market variance has a half-life of 84 days and a multiplier that it shares with twenty other factors, so it stays high for months after a shock: its median forecast of index volatility is 15.5% a year, the GARCH forecast's 12.6%, and the GARCH forecast is the lower one on 69% of the days. The estimated persistence rises with the history, from 0.75 in 2014 to 0.93 in 2019, and is 0.96 to 0.97 since 2021 (a half-life of about 20 days); the weight of the latest squared return is 0.14 to 0.23, and the long-run volatility 11% to 13% a year before the Covid crash and 17% after it. On the market factor alone a plain exponentially weighted variance with the best half-life, 10 days, has a QLIKE of 1.67 against 1.61 for GARCH and 1.79 for the model's own (t -2.7 for GARCH against the exponentially weighted variance).
@@ -1784,7 +1784,7 @@ Run of 23 December 2026 on the whole 132-factor catalogue with the 8 combination
 | positive, not significant | 43 |
 | net return at or below zero | 95 |
 
-The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 24 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.8% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.8% a year (ranks 103 and 107 of 140), below the ridge regression they extend (-1.7%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.23 on 132. These figures are those of the repeat of 26 December, made after the market values had been corrected for spin-offs (section 7.5). The two repeats of 25 December, after `trend_factor` was redefined and eight statement factors of change over a year were corrected, had 44 positive and 94 failing candidates; no factor holds in any of the four runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
+The median candidate has a Sharpe ratio of -0.01 before costs and -0.10 after. Of the 73 factors added after the first run, 24 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.7% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.7% a year (ranks 103 and 107 of 140), below the ridge regression they extend (-1.7%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.18 on 132. These figures are those of the last repeat of 26 December, made after the market values had been corrected for spin-offs and for share counts filed after a split (section 7.5). The two repeats of 25 December, after `trend_factor` was redefined and eight statement factors of change over a year were corrected, had 44 positive and 94 failing candidates; no factor holds in any of the five runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
 
 The five short selling factors need FINRA's data and have a test of their own, `examples/short_selling_factors_real_prices.py` (run of 26 December 2026, February 2018 to December 2026). None holds: `days_to_cover` earns 4.6% a year net (Sharpe ratio 0.46, p = 0.18 among the three short interest factors tried), and the trading volume in it earns as much without the short selling data; the other two lose money, and the daily volume factors have one year of history, too short to judge. Guide: `docs/short_selling_factors.md`.
 
