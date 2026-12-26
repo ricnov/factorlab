@@ -29,6 +29,7 @@
 | SEC Insider Transactions Data Sets (no key) | `SecInsiderClient`, `insider_panel` | Trades of officers, directors and large holders (Forms 3, 4 and 5) from 2006 | Covers delisted companies |
 | SEC Form 13F Data Sets (no key) | `Sec13FClient`, `fund_books`, `fund_ownership_panel` | Quarterly holdings of every large investment manager from mid-2013 | Covers delisted companies |
 | SEC fails-to-deliver files (no key) | `SecFailsClient`, `match_cusips` | Which CUSIP belongs to which stock, found by comparing prices | Covers delisted companies |
+| SEC fails-to-deliver files (no key) | `company_prices`, `companies_of_cusips`, `issuer_symbols` | Closing prices of all US companies since 2004, on most days | Keeps every company that disappeared |
 | Price waterfall | `fetch_delisting_aware_prices` | Yahoo first, Tiingo then Massive for what Yahoo lacks | Measured by the audit |
 
 ## Point-in-time fundamentals
@@ -357,3 +358,32 @@ panel = panel.join(fund_ownership_panel(panel.index, fund_ownership_table(books)
 - **A company that changed its SEC number.** After a merger or a new holding company, the earlier trades are filed under the former number. `insider_panel(former_ciks=...)` joins them; the list for the S&P 500 is in `examples/ownership_factors_real_prices.py`.
 
 What the factors built on it are worth: `docs/ownership_factors.md`.
+
+## Prices of all US companies, dead ones included (SEC)
+
+A test outside the S&P 500 needs prices of small companies that went bankrupt or were taken over years ago. Yahoo has dropped them, Tiingo's free plan allows 500 tickers a month and Massive's two years. The SEC's fails-to-deliver files are free, go back to 2004 and give the closing price of every security with an open fail on that day, whatever became of it later.
+
+```python
+from factorlab.data.sources import (
+    MassiveClient, SecFailsClient, SecInsiderClient, companies_of_cusips, company_prices,
+)
+
+fails = SecFailsClient().fails("2013-01-01")                           # date, cusip, symbol, name, price
+issuers = SecInsiderClient().issuers("2013-01-01")                      # who used which ticker when, from the insiders' forms
+companies = companies_of_cusips(fails, issuers)                        # cusip -> SEC number of the company, by ticker and name
+massive = MassiveClient()                                              # splits and dividends of dead tickers too, on the free plan
+tickers = fails.loc[fails["cusip"].isin(companies["cusip"]), "symbol"].unique()
+prices = company_prices(fails, companies, sessions, massive.splits(tickers), massive.dividends(tickers))
+```
+
+`prices` has one series per company: `close_unadj`, `close`, `adj_close`, `split_factor`, and the `cusip` and `symbol` of the day. From 2013 to 2026 it holds 8,752 companies; the fundamentals of the same companies come from `EdgarClient` by the same SEC number.
+
+- **How good the prices are.** On S&P 500 members they equal the known close to 0.1% on 99.9% of the days. For 4,268 companies that still trade, 99% of the quarters agree with Yahoo within 2%.
+- **Not every day.** A price exists only on days with a fail. A company of more than 300 million dollars has one on 42% of the days (the median company on 40%, one in ten on fewer than 14%), which is enough for monthly tests, not for daily ones. There is no volume.
+- **The date is the settlement date.** Its price is the close of the session before. `company_prices` moves it there.
+- **After a split the old price stays for up to three sessions**, until the trades from before the split have settled. The step is looked for in the prices; a split without a step is left out, and `.attrs["prices"]` counts them.
+- **Shares with a class letter.** The SEC's files write `BRK.B` as `BRKB`. `company_prices` compares letters only, but a data source has to be asked for `BRK.B`.
+- **One share class for the whole life of a company.** Without this rule 78 of 8,752 series jumped between classes. Give the dollars that Form 13F managers hold of each CUSIP as `size=` to keep the class that investors use.
+- **Spin-offs and payouts look like crashes.** No free list has them. In a monthly test on 2015 to 2026 every fall of more than 50% was looked up: 48 were spin-offs or liquidation payouts (Newcastle Investment -82% in November 2014, Home Loan Servicing Solutions -96% in April 2015, Equity Commonwealth -93% in December 2024).
+- **The end of a company.** The series ends with the last price. After a takeover that is close to what was paid. After a bankruptcy the last price is often still too high (SVB Financial: 106 dollars), so set a delisting return for those.
+- **Several share classes on the cover page.** The SEC's company facts leave out numbers that are stated per class, so Visa or Constellation Brands have no number of shares there and no market value (2% to 5% of companies with a price and enough holders).

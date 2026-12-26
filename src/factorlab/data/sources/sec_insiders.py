@@ -254,6 +254,21 @@ class SecInsiderClient:
             raise DataSourceError(f"The SEC has no insider file between {first} and {last}.")
         return join_insider_quarters(self.quarter(p, wanted) for p in periods)
 
+    def issuers(self, start: Any, end: Any = None) -> pd.DataFrame:
+        """
+        Which company used which ticker, from the forms filed from the quarter of ``start`` to that of ``end``
+        (:func:`~factorlab.data.sources.sec_prices.issuer_symbols`, one table per quarter, one below the other).
+        """
+        from factorlab.data.sources.sec_prices import issuer_symbols
+
+        links = self._addresses()
+        first = pd.Period(pd.Timestamp(start), freq="Q")
+        last = pd.Period(pd.Timestamp(end), freq="Q") if end is not None else max(links)
+        periods = [p for p in sorted(links) if first <= p <= last]
+        if not periods:
+            raise DataSourceError(f"The SEC has no insider file between {first} and {last}.")
+        return pd.concat([issuer_symbols(self.http.get(links[p])) for p in periods], ignore_index=True)
+
 
 # ------------------------------------------------------------------------------------------------- who trades by habit
 def _checked(trades: pd.DataFrame, columns: Sequence[str]) -> pd.DataFrame:

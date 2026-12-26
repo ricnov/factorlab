@@ -3,7 +3,8 @@ Closing prices of all US stocks, dead companies included, from free files of the
 
 Free price services keep the companies that still trade. A test on them alone is a test on survivors. The SEC's
 fails-to-deliver files are the free way out: for every settlement date they give the CLOSING PRICE of each security with an
-open fail, and a security that later goes bankrupt or is taken over stays in the old files. A mid-sized stock has a price on most days.
+open fail, and a security that later goes bankrupt or is taken over stays in the old files. A company of more than 300 million dollars
+has a price on about two days in five: enough for monthly tests.
 
 Three steps turn them into a panel:
 
@@ -103,7 +104,7 @@ def companies_of_cusips(fails: pd.DataFrame, issuers: pd.DataFrame, quarters: in
     fails : pd.DataFrame
         ``date``, ``cusip``, ``symbol``, ``name`` (:meth:`~factorlab.data.sources.sec_fails.SecFailsClient.fails`).
     issuers : pd.DataFrame
-        Tables of :func:`issuer_symbols`, one below the other.
+        ``SecInsiderClient.issuers(start)``, or tables of :func:`issuer_symbols` one below the other.
     quarters : int
         A form counts for the fails of its quarter and of this many quarters before and after.
     min_agreement : float

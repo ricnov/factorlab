@@ -182,6 +182,7 @@ from factorlab.data.sources.sec_insiders import (
     join_insider_quarters,
     parse_insider_quarter,
 )
+from factorlab.data.sources.sec_prices import companies_of_cusips, company_prices, issuer_symbols
 
 __all__ = [
     "SyntheticMarket",
@@ -312,4 +313,8 @@ __all__ = [
     "parse_13f_set",
     "parse_fails_file",
     "parse_insider_quarter",
+    # SEC: prices of all US companies, dead ones included
+    "companies_of_cusips",
+    "company_prices",
+    "issuer_symbols",
 ]

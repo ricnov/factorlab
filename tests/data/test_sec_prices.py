@@ -8,6 +8,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from factorlab.data.sources import SecInsiderClient, sec_insiders
+from factorlab.data.sources._http import DataSourceError, HttpClient
 from factorlab.data.sources.sec_prices import _names_agree, companies_of_cusips, company_prices, issuer_symbols
 
 SESSIONS = pd.bdate_range("2020-01-01", periods=300)
@@ -130,6 +132,18 @@ def test_companies_are_found_by_ticker_and_name():
 ])
 def test_names(one, other, same):
     assert _names_agree(one, other) is same
+
+
+def test_the_client_joins_the_quarters_it_is_asked_for():
+    base = "https://www.sec.gov/files/"
+    pages = {sec_insiders.INSIDER_DATA_PAGE: "".join(f'<a href="{base}{q}_form345.zip">x</a>' for q in ("2019q4", "2020q1", "2020q2")).encode(),
+             f"{base}2020q1_form345.zip": _insider_zip([("15-JAN-2020", 111, "ACME INC", "ACM")]),
+             f"{base}2020q2_form345.zip": _insider_zip([("15-APR-2020", 111, "ACME INC", "NEW")])}
+    client = SecInsiderClient(http=HttpClient(user_agent="test", cache_dir=False, transport=lambda url, headers, timeout: pages[url]))
+    table = client.issuers("2020-01-01")
+    assert table["symbol"].tolist() == ["ACM", "NEW"] and set(table["cik"]) == {"0000000111"}
+    with pytest.raises(DataSourceError, match="2021Q1"):
+        client.issuers("2021-01-01")
 
 
 def test_wrong_input():
