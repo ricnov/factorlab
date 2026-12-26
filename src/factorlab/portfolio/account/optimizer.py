@@ -27,6 +27,13 @@ the bank's rate, so the orders depend on each other: a sale of one dollar share 
 search is repeated with several prices for a dollar, from "every purchase needs an exchange" to "every sale does", and
 the portfolio with the best true cost is taken. Selling later is counted without an exchange, because the dollars stay.
 
+**Top picks.** With ``relative=False`` the reference portfolio leaves the problem: the risk term is half the whole
+variance of the account times ``risk_aversion``, so nothing is gained by looking like an index. At a risk aversion of
+one the account maximises its expected growth, because half the variance is what fluctuations take from compounding.
+The column ``tactical`` says which assets are picks: they count for ``max_stocks``, each has a largest weight, and
+each will be sold again, so its selling cost is charged from the start. ``exposures`` with ``limits`` caps the weight
+of a group, for example a sector, also through funds.
+
 The search starts from several portfolios (today's, all cash, the funds alone) and takes the best single order or
 the best exchange of one holding for another until none improves the account, then tries again without each of its
 holdings. It is a local search: tests compare it with the full enumeration of small problems.
@@ -57,6 +64,7 @@ ASSET_DEFAULTS: Mapping[str, Any] = {
     "purchase_tax": 0.0,
     "can_buy": True,
     "avg_cost": np.nan,
+    "tactical": None,          # not given: every single share, and no fund
 }
 
 
@@ -179,7 +187,7 @@ def _asset_table(assets: pd.DataFrame) -> pd.DataFrame:
     out = assets.copy()
     for name, value in ASSET_DEFAULTS.items():
         if name not in out.columns:
-            out[name] = value
+            out[name] = value if name != "tactical" else ~out["is_fund"].astype(bool)
     return out
 
 
@@ -206,10 +214,14 @@ class _Problem:
         pockets: Optional[Mapping[str, float]] = None,
         exchange_price: float = 1.0,
         hurdle: float = 1.0,
+        relative: bool = True,
+        max_fund_weight: float = 1.0,
+        groups: Optional[Tuple[np.ndarray, np.ndarray]] = None,
     ) -> None:
         self.names = [str(t) for t in tab.index]
         self.p = tab["price"].to_numpy(dtype=float)
         self.is_fund = tab["is_fund"].to_numpy(dtype=bool)
+        self.pick = tab["tactical"].to_numpy(dtype=bool)
         self.C = float(capital)
         self.cash0 = float(cash)
         self.reserve = float(reserve)
@@ -225,6 +237,8 @@ class _Problem:
         self.S = risk.covariance.loc[idx, idx].to_numpy(dtype=float)
         self.g = risk.benchmark_cov.loc[idx].to_numpy(dtype=float)
         self.bvar = float(risk.benchmark_var)
+        if not relative:
+            self.g, self.bvar = np.zeros(len(idx)), 0.0
         k = len(idx)
         self.buy = np.zeros((4, k))  # rate, minimum, maximum in the account's currency, proportional part
         self.sell = np.zeros((4, k))
@@ -262,12 +276,15 @@ class _Problem:
         self.buy_rest = self.spread + tab["purchase_tax"].to_numpy(dtype=float)
         self.can_buy = tab["can_buy"].to_numpy(dtype=bool)
         w0 = n0 * self.p / self.C
-        cap = np.where(self.is_fund, 1.0, float(max_stock_weight))
+        cap = np.where(self.is_fund, np.where(self.pick, float(max_fund_weight), 1.0), float(max_stock_weight))
         cap_shares = np.floor(np.maximum(cap, 0.0) * self.C / self.p + 1e-9)
         cap_shares = np.where(self.can_buy, cap_shares, 0.0)
         self.cap = np.maximum(cap_shares, n0)
         self.w0 = w0
-        self.max_stocks = np.inf if max_stocks is None else max(int(max_stocks), int(((n0 > 0) & ~self.is_fund).sum()))
+        self.max_stocks = np.inf if max_stocks is None else max(int(max_stocks), int(((n0 > 0) & self.pick).sum()))
+        # Weight of each group, also through funds; a group above its limit today may stay there but not grow
+        self.G = np.zeros((0, k)) if groups is None else groups[0]
+        self.limit = np.zeros(0) if groups is None else np.maximum(groups[1], self.G @ w0)
         avg = tab["avg_cost"].to_numpy(dtype=float)
         gain = np.where(np.isfinite(avg) & (avg > 0.0), np.maximum(self.p - avg, 0.0), 0.0)
         self.gain_tax = float(gains_rate) * gain  # tax due per share sold, in money
@@ -286,7 +303,7 @@ class _Problem:
         sell = np.where(d < 0.0, self._fee(self.sell, i, np.where(d < 0.0, v, 0.0)), 0.0)
         tax = np.where(d < 0.0, -d * self.gain_tax[i], 0.0)
         now = buy + sell + tax
-        later = np.where(self.is_fund[i], 0.0, self._fee(self.exit, i, n * self.p[i]))
+        later = np.where(self.pick[i], self._fee(self.exit, i, n * self.p[i]), 0.0)
         return self.hurdle * (buy + sell) + self.deferral * tax + later, now
 
     def cash(self, n: np.ndarray) -> float:
@@ -336,8 +353,18 @@ class _Problem:
         floor = min(self.reserve, self.cash0)
         return bool(
             (n >= 0.0).all() and (n <= self.cap + 1e-9).all() and self.cash(n) >= floor - tol
-            and int(((n > 0) & ~self.is_fund).sum()) <= self.max_stocks
+            and int(((n > 0) & self.pick).sum()) <= self.max_stocks
+            and bool((self.G @ (n * self.p / self.C) <= self.limit + 1e-9).all())
         )
+
+    def _room(self, i: np.ndarray, load: np.ndarray) -> np.ndarray:
+        """Weight that can be added to each asset ``i`` before a group reaches its limit; ``load`` is groups x len(i)."""
+        if not len(self.limit):
+            return np.full(len(i), np.inf)
+        g = self.G[:, i]
+        with np.errstate(divide="ignore", invalid="ignore"):
+            room = np.where(g > 0.0, np.maximum(self.limit[:, None] - load, 0.0) / g, np.inf)
+        return room.min(axis=0)
 
     # -- the search
     def _gain(self, i: np.ndarray, ni: np.ndarray, n: np.ndarray, base: np.ndarray, r: np.ndarray) -> np.ndarray:
@@ -358,14 +385,16 @@ class _Problem:
             base_u, base_c = self.cost(every, n)
             cash = float(self.cash0 - ((n - self.n0) * self.p).sum() - base_c.sum())
             free = cash - floor_cash
-            count = int(((n > 0) & ~self.is_fund).sum())
+            count = int(((n > 0) & self.pick).sum())
+            load = self.G @ w
+            top = n + np.floor(np.minimum(self._room(every, load[:, None]) * self.C / self.p, 1e12) + 1e-9)
             best = (1e-10, None)
 
             # One order against cash
             slope = self.m - self.lam * r
             targets = []
             for table, sign in ((self.buy_u, 1.0), (self.sell_u, -1.0)):
-                prop = sign * (table[3] + table[0]) + np.where(self.is_fund, 0.0, self.exit[3] + self.exit[0])
+                prop = sign * (table[3] + table[0]) + np.where(self.pick, self.exit[3] + self.exit[0], 0.0)
                 x = (slope - prop) / np.maximum(self.lam * diag, 1e-12)
                 t = n + x * self.C / self.p
                 targets += [np.floor(t), np.ceil(t)]
@@ -373,11 +402,11 @@ class _Problem:
             targets += [np.zeros(k), self.n0.copy(), n + np.floor(np.maximum(spend, 0.0)), n + 1.0, n - 1.0]
             for t in targets:
                 t = np.clip(t, 0.0, np.maximum(cap, np.minimum(n, cap)))
-                t = np.where(t > n, np.minimum(t, n + np.floor(np.maximum(spend, 0.0))), t)
+                t = np.where(t > n, np.minimum(np.minimum(t, n + np.floor(np.maximum(spend, 0.0))), top), t)
                 gain = self._gain(every, t, n, base_u, r)
                 _, c = self.cost(every, t)
                 left = cash - (t - n) * self.p - (c - base_c)
-                new = ~self.is_fund & (n <= 0) & (t > 0)
+                new = self.pick & (n <= 0) & (t > 0)
                 ok = (t != n) & ((left >= floor_cash - 1e-9) | (t < n)) & ~(new & (count + 1 > self.max_stocks))
                 gain = np.where(ok, gain, -np.inf)
                 i = int(np.argmax(gain))
@@ -385,7 +414,7 @@ class _Problem:
                     best = (float(gain[i]), [(i, float(t[i]))])
 
             # Exchange part or all of one holding for another asset
-            move = self._best_exchange(n, w, r, slope, diag, cap, base_u, base_c, free, count, best[0])
+            move = self._best_exchange(n, w, r, slope, diag, cap, base_u, base_c, free, count, best[0], load)
             if move is not None:
                 best = move
             if best[1] is None:
@@ -396,7 +425,7 @@ class _Problem:
 
     def _best_exchange(
         self, n: np.ndarray, w: np.ndarray, r: np.ndarray, slope: np.ndarray, diag: np.ndarray, cap: np.ndarray,
-        base_u: np.ndarray, base_c: np.ndarray, free: float, count: int, floor: float, keep: int = 160,
+        base_u: np.ndarray, base_c: np.ndarray, free: float, count: int, floor: float, load: np.ndarray, keep: int = 160,
     ) -> Optional[Tuple[float, List[Tuple[int, float]]]]:
         """
         Best sale of (part of) one holding ``j`` that pays for more of another asset ``i``.
@@ -408,15 +437,21 @@ class _Problem:
         room = np.maximum(np.maximum(cap, n) - n, 0.0) * self.p / self.C
         if not len(held) or not (room > 0.0).any():
             return None
-        later = np.where(self.is_fund, 0.0, self.exit[3] + self.exit[0])
+        later = np.where(self.pick, self.exit[3] + self.exit[0], 0.0)
         buy, sell = self.buy_u, self.sell_u
         prop_i = np.where(n < self.n0, -(sell[3] + sell[0]), buy[3] + buy[0]) + later
         prop_j = np.where(n > self.n0, -(buy[3] + buy[0]), sell[3] + sell[0])[held] - later[held]
         diff = (slope - prop_i)[None, :] - (slope[held] + prop_j)[:, None]
         curv = np.maximum(self.lam * (diag[None, :] + diag[held][:, None] - 2.0 * self.S[held]), 1e-12)
         limit = np.minimum(w[held][:, None], room[None, :])
+        if len(self.limit):
+            # What is left in the groups of ``i`` once ``j`` is sold completely
+            g = self.G[:, None, :]
+            freed = self.limit[:, None] - load[:, None] + self.G[:, held] * w[held][None, :]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                limit = np.minimum(limit, np.where(g > 0.0, np.maximum(freed, 0.0)[:, :, None] / g, np.inf).min(axis=0))
         x = np.clip(diff / curv, 0.0, limit)
-        fixed = np.where(n == self.n0, buy[1], 0.0) + np.where((n <= 0) & ~self.is_fund, self.sell[1], 0.0)
+        fixed = np.where(n == self.n0, buy[1], 0.0) + np.where((n <= 0) & self.pick, self.sell[1], 0.0)
         saved = buy[1] + 2.0 * sell[1]
         # A minimum commission covers part of the proportional one, so the bound leaves that part out
         slack = buy[0] * w * self.C + sell[0] * w * self.C
@@ -444,6 +479,9 @@ class _Problem:
         got = free + (n[j] - nj) * self.p[j] - (cc - base_c[j])
         opening = np.where(n[i] == self.n0[i], self.buy[1][i], 0.0)
         room_shares = np.maximum(np.maximum(cap, n) - n, 0.0)[i]
+        if len(self.limit):
+            after = load[:, None] + self.G[:, j] * ((nj - n[j]) * self.p[j] / self.C)[None, :]
+            room_shares = np.minimum(room_shares, np.floor(np.minimum(self._room(i, after) * self.C / self.p[i], 1e12) + 1e-9))
         full = np.floor(np.maximum(got - opening, 0.0) / (1.0 + self.buy[3][i] + self.buy[0][i]) / self.p[i] + 1e-9)
         ups = np.concatenate([np.minimum(np.minimum(want, full + 1.0), room_shares), np.minimum(full + 1.0, room_shares)])
         i, j, nj, cu, got = np.tile(i, 2), np.tile(j, 2), np.tile(nj, 2), np.tile(cu, 2), np.tile(got, 2)
@@ -461,8 +499,8 @@ class _Problem:
             - (iu - base_u[i] + cu - base_u[j]) / self.C
         )
         left = got - (ni - n[i]) * self.p[i] - (ci - base_c[i])
-        new = (~self.is_fund[i] & (n[i] <= 0) & (ni > 0)).astype(int)
-        gone = ((nj <= 0) & ~self.is_fund[j]).astype(int)
+        new = (self.pick[i] & (n[i] <= 0) & (ni > 0)).astype(int)
+        gone = ((nj <= 0) & self.pick[j]).astype(int)
         ok = (ni > n[i]) & (nj < n[j]) & (left >= -1e-9) & (count + new - gone <= self.max_stocks)
         gain = np.where(ok, gain, -np.inf)
         k = int(np.argmax(gain))
@@ -491,6 +529,10 @@ def optimize_account(
     polish: bool = True,
     pockets: Optional[Mapping[str, float]] = None,
     hurdle: float = 1.0,
+    relative: bool = True,
+    max_fund_weight: float = 1.0,
+    exposures: Optional[pd.DataFrame] = None,
+    limits: Optional[Mapping[str, float]] = None,
 ) -> AccountPlan:
     """
     Whole-share orders that serve the account best over the next ``holding_days`` trading days.
@@ -502,7 +544,8 @@ def optimize_account(
         ``is_fund``, ``currency`` of the quotation, ``alpha`` (expected return above the reference over the whole
         holding period), ``drag`` (what the asset costs a year in dividend tax, against a fund), ``half_spread``,
         ``purchase_tax``, ``can_buy`` (False for a share that may only be sold), ``avg_cost`` (average purchase cost
-        in the account's currency, for the tax on gains).
+        in the account's currency, for the tax on gains), ``tactical`` (True for an asset that is a pick and will be
+        sold again; default: every share and no fund).
     risk : AccountRisk
         From :func:`~factorlab.portfolio.account.risk.build_account_risk`; must know every asset of the table.
     fees : BrokerFees
@@ -525,9 +568,9 @@ def optimize_account(
         Largest weight of one share after a purchase, as a part of the invested capital. A larger position already
         held may stay.
     max_stocks : int, optional
-        Largest number of single shares.
+        Largest number of picks (``tactical`` assets).
     min_stock_share : float
-        Force at least this part of the capital into single shares. The orders are then the least costly way of
+        Force at least this part of the capital into picks. The orders are then the least costly way of
         getting there; ``summary["forced_bonus"]`` is the extra return a year that would justify it.
     gains_rate, deferral_years
         Tax on realised gains. It lowers the cash in full; the utility counts only what paying it ``deferral_years``
@@ -540,6 +583,15 @@ def optimize_account(
         over the holding period. An account that is looked at every day can also wait: the forecasts change, and an
         order placed at the first small gain is often followed by the next one before it has earned its fees. A
         value above 1 asks for the gain that makes acting now better than waiting.
+    relative : bool
+        True charges the squared tracking error against the reference portfolio, False the whole variance of the
+        account: the choice for top picks, which should not drift towards an index.
+    max_fund_weight : float
+        Largest weight of one fund that is a pick.
+    exposures, limits
+        Table asset x group with the part of an asset that belongs to a group (1 for a share in its sector, the
+        sector weights for a fund), and the largest weight of each group in the capital. A group that is above its
+        limit today may stay there but not grow.
     """
     tab = _asset_table(assets)
     tab.index = tab.index.astype(str)
@@ -560,13 +612,21 @@ def optimize_account(
     tab = tab.drop(index=list(dict.fromkeys(bad + absent)))
     tab["alpha"] = pd.to_numeric(tab["alpha"], errors="coerce").fillna(0.0)
     tab["drag"] = pd.to_numeric(tab["drag"], errors="coerce").fillna(0.0)
+    groups = None
+    if limits:
+        if exposures is None or [g for g in limits if g not in exposures.columns]:
+            raise KeyError("limits needs a column of exposures for each of its groups.")
+        table = exposures.reindex(index=tab.index, columns=list(limits)).fillna(0.0).to_numpy(dtype=float)
+        if (table < 0.0).any() or not all(math.isfinite(float(v)) and float(v) >= 0.0 for v in limits.values()):
+            raise ValueError("exposures and limits must be finite and >= 0.")
+        groups = (table.T, np.array([float(v) for v in limits.values()]))
     if tab.empty:
         raise ValueError("The asset table has no asset with a price and a risk estimate.")
     if not math.isfinite(float(cash)) or float(cash) < 0.0:
         raise ValueError(f"cash must be finite and >= 0, got {cash!r}.")
     for name, value, low in (
         ("holding_days", holding_days, 1.0), ("risk_aversion", risk_aversion, 1e-6), ("cash_reserve", cash_reserve, 0.0),
-        ("max_stock_weight", max_stock_weight, 0.0), ("equity_premium", equity_premium, 0.0), ("hurdle", hurdle, 1.0),
+        ("max_stock_weight", max_stock_weight, 0.0), ("max_fund_weight", max_fund_weight, 0.0), ("equity_premium", equity_premium, 0.0), ("hurdle", hurdle, 1.0),
     ):
         if not math.isfinite(float(value)) or float(value) < low:
             raise ValueError(f"{name} must be finite and >= {low}, got {value!r}.")
@@ -598,13 +658,14 @@ def optimize_account(
         years=years, risk_aversion=float(risk_aversion), cash_shortfall=float(equity_premium) * years,
         max_stock_weight=float(max_stock_weight), max_stocks=max_stocks, gains_rate=float(gains_rate),
         deferral=1.0 - (1.0 + growth) ** (-float(deferral_years)), pockets=pockets, hurdle=float(hurdle),
+        relative=bool(relative), max_fund_weight=float(max_fund_weight), groups=groups,
     )
     prices_of_exchange = (1.0, 0.5, 0.0, -1.0) if fees.multicurrency else (1.0,)
 
     def solve(bonus: float, starts: Sequence[np.ndarray] = ()) -> Tuple[_Problem, np.ndarray]:
         t = tab.copy()
         if bonus:
-            t.loc[~t["is_fund"].astype(bool), "alpha"] += bonus * years
+            t.loc[t["tactical"].astype(bool), "alpha"] += bonus * years
         found: List[Tuple[float, _Problem, np.ndarray]] = []
         for price_of_exchange in prices_of_exchange:
             prob = _Problem(t, **common, exchange_price=price_of_exchange)
@@ -623,7 +684,7 @@ def optimize_account(
     prob, n = solve(0.0)
     bonus = 0.0
     if float(min_stock_share) > 0.0:
-        stock = ~prob.is_fund
+        stock = prob.pick
 
         def share(x: np.ndarray) -> float:
             return float((x * p)[stock].sum() / capital)
@@ -645,7 +706,7 @@ def optimize_account(
                     else:
                         low = mid
                 n, bonus = best_n, high
-    return _plan(tab, prob, n, fees, spot, risk, total, bonus, years, float(risk_aversion), float(equity_premium))
+    return _plan(tab, prob, n, fees, spot, risk, total, bonus, years, float(risk_aversion), float(equity_premium), bool(relative), groups, list(limits or ()))
 
 
 def _share_exchange_cost(orders: pd.DataFrame, currency: pd.Series, home: str, exchanged: Mapping[str, float], paid: float) -> pd.DataFrame:
@@ -672,11 +733,10 @@ def _share_exchange_cost(orders: pd.DataFrame, currency: pd.Series, home: str, e
 def _starts(prob: _Problem, extra: Sequence[np.ndarray]) -> List[np.ndarray]:
     k = len(prob.n0)
     zero = np.zeros(k)
-    keep_funds = np.where(prob.is_fund, prob.n0, 0.0)
-    keep_stocks = np.where(prob.is_fund, 0.0, prob.n0)
+    keep_funds = np.where(prob.pick, 0.0, prob.n0)
+    keep_stocks = np.where(prob.pick, prob.n0, 0.0)
     out = [prob.n0.copy(), zero, *[np.asarray(e, dtype=float).copy() for e in extra]]
-    funds_only = prob.improve(zero, frozen=~prob.is_fund)
-    out.append(funds_only)
+    out.append(prob.improve(zero, frozen=prob.pick))
     if keep_funds.any() and keep_stocks.any():
         out += [keep_funds, keep_stocks]
     seen, unique = set(), []
@@ -717,6 +777,7 @@ def _polish(prob: _Problem, n: np.ndarray, rounds: int = 2) -> np.ndarray:
 def _plan(
     tab: pd.DataFrame, prob: _Problem, n: np.ndarray, fees: BrokerFees, spot: Optional[Mapping[str, float]],
     risk: AccountRisk, total: float, bonus: float, years: float, risk_aversion: float, equity_premium: float,
+    relative: bool = True, groups: Optional[Tuple[np.ndarray, np.ndarray]] = None, group_names: Sequence[str] = (),
 ) -> AccountPlan:
     shares = pd.Series(n, index=tab.index)
     before = pd.Series(prob.n0, index=tab.index)
@@ -738,10 +799,10 @@ def _plan(
     p = prob.p
     keep = (n > 0) | (prob.n0 > 0)
     i = np.arange(len(n))
-    sell_later = np.where(prob.is_fund, 0.0, prob._fee(prob.exit, i, n * p))
+    sell_later = np.where(prob.pick, prob._fee(prob.exit, i, n * p), 0.0)
     pos = pd.DataFrame(
         {
-            "is_fund": prob.is_fund, "currency": tab["currency"].astype(str).to_numpy(), "price": p,
+            "is_fund": prob.is_fund, "tactical": prob.pick, "currency": tab["currency"].astype(str).to_numpy(), "price": p,
             "shares_before": prob.n0, "shares": n, "value": n * p, "weight": n * p / total,
             "weight_before": prob.n0 * p / total,
             "alpha": tab["alpha"].to_numpy(dtype=float), "drag": tab["drag"].to_numpy(dtype=float) * years,
@@ -762,19 +823,25 @@ def _plan(
     # The numbers of the plan use the true forecasts, without the bonus of a forced share of single stocks
     parts = {
         "alpha": alpha_ret, "dividend_tax": -drag_ret, "idle_cash": -idle * equity_premium * years,
-        "risk": -0.5 * risk_aversion * years * te ** 2, "costs_now": -float(orders["total"].sum()) / prob.C,
+        "risk": -0.5 * risk_aversion * years * (te if relative else risk.volatility(w)) ** 2, "costs_now": -float(orders["total"].sum()) / prob.C,
         "costs_later": -float(sell_later.sum()) / prob.C,
     }
     summary = {
         "account_value": total, "capital": prob.C, "cash_before": prob.cash0, "cash_after": cash_after,
         "holding_days": years * ANN_DAYS, "hurdle": prob.hurdle, "n_orders": int(len(orders)),
         "n_stocks": int(((n > 0) & ~prob.is_fund).sum()), "n_funds": int(((n > 0) & prob.is_fund).sum()),
+        "n_picks": int(((n > 0) & prob.pick).sum()), "pick_share": float((n * p)[prob.pick].sum() / prob.C),
         "stock_share": float((n * p)[~prob.is_fund].sum() / prob.C), "fund_share": float((n * p)[prob.is_fund].sum() / prob.C),
         "te_before": risk.tracking_error(w0), "te_after": te,
         "vol_before": risk.volatility(w0), "vol_after": risk.volatility(w), "vol_reference": math.sqrt(max(risk.benchmark_var, 0.0)),
         "costs": float(orders["total"].sum()), "gains_tax": float(orders["gains_tax"].sum()) if len(orders) else 0.0,
         "turnover": float(orders["value"].sum()) / prob.C, "forced_bonus": float(bonus),
         "utility": {**parts, "total": float(sum(parts.values()))}, "currency": fees.currency, "plan": fees.key,
-        "exchanged": {c: float(v) for c, v in exchanged.items()},
+        "exchanged": {c: float(v) for c, v in exchanged.items()}, "relative": relative, "risk_aversion": risk_aversion,
+        "equity_premium": equity_premium,
+        "groups": {},
     }
+    if groups is not None:
+        weights = groups[0] @ (n * p / prob.C)
+        summary["groups"] = {g: {"weight": float(x), "limit": float(l)} for g, x, l in zip(group_names, weights, groups[1])}
     return AccountPlan(shares=shares[shares > 0], orders=orders, positions=pos, cash=cash_after, summary=summary)

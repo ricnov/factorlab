@@ -204,6 +204,7 @@ from factorlab.data.sources import (
     yfinance_to_panel,
 )
 from factorlab.data.share_basis import add_share_factor, filed_share_counts, share_split_events
+from factorlab.data.share_checks import plausible_counts, repair_market_caps, shares_per_receipt
 from factorlab.data.sources._prices import keep_needed_security, need_windows
 from factorlab.data.sources.delisted import _wrong_company_at_yahoo
 from factorlab.data.universe import PointInTimeUniverse, audit_survivorship
@@ -659,7 +660,8 @@ def _fill_missing_caps(panel: pd.DataFrame, closes: pd.DataFrame) -> List[str]:
     Companies with several share classes (Berkshire Hathaway, Visa) report no single share count, so their
     capitalization cannot be computed and the index weights would treat some of the largest companies as average ones.
     The float is a little less than the whole company and is what an index counts. Returns the tickers whose latest
-    capitalization comes from it.
+    capitalization comes from it. A float that fits neither the one of the year before nor its price (Ares Management
+    filed 0.3 billion dollars after 25.5) is replaced by that earlier one, moved with the price.
     """
     need = {"public_float", "public_float_period_end", "mkt_cap", "raw_close"}
     if not need.issubset(panel.columns):
@@ -673,8 +675,9 @@ def _fill_missing_caps(panel: pd.DataFrame, closes: pd.DataFrame) -> List[str]:
         rows = panel.index[gap & (panel.index.get_level_values(1) == ticker)]
         ends = pd.DatetimeIndex(pd.to_datetime(panel.loc[rows, "public_float_period_end"]))
         pos = np.clip(px.index.searchsorted(ends, side="right") - 1, 0, len(px) - 1)
-        values = panel.loc[rows, "public_float"].to_numpy(dtype=float) * panel.loc[rows, "raw_close"].to_numpy(dtype=float) / px.to_numpy(dtype=float)[pos]
-        panel.loc[rows, "mkt_cap"] = values
+        shares = pd.Series(panel.loc[rows, "public_float"].to_numpy(dtype=float) / px.to_numpy(dtype=float)[pos], index=rows.get_level_values(0))
+        shares, _ = plausible_counts(shares, patience=600)
+        panel.loc[rows, "mkt_cap"] = shares.to_numpy(dtype=float) * panel.loc[rows, "raw_close"].to_numpy(dtype=float)
         if rows[-1][0] == panel.index.get_level_values(0).max():
             filled.append(str(ticker))
     return sorted(filled)
@@ -1507,7 +1510,7 @@ def ingest_market_and_pit_panel(
         "fundamentals": fundamentals_source,
         "source": f"simulated(seed={source.seed},rich={source.rich_statements})" if simulated else "yahoo_v3",
         "price_source": price_mode,
-        "share_basis": 1,      # raise it when a stored panel would hold other share counts or market values
+        "share_basis": 2,      # raise it when a stored panel would hold other share counts or market values
     }
     if price_mode == "delisting_aware":
         cache_key["delisting_providers"] = {
@@ -1756,6 +1759,7 @@ def ingest_market_and_pit_panel(
     # Point-in-time fundamentals: SEC EDGAR (with filing red flags) or enriched multi-statement Yahoo
     accounts_converted: Dict[str, str] = {}
     caps_from_float: List[str] = []
+    caps_repaired: List[str] = []
     joined_accounts: List[str] = []
     sic_series: Optional[pd.Series] = None
     if use_edgar:
@@ -1785,6 +1789,10 @@ def ingest_market_and_pit_panel(
                 if p_src in fund.columns:
                     fund[p_dst] = pd.to_datetime(fund[p_src], errors="coerce")
             panel = panel.join(fund, how="left")
+            receipts = shares_per_receipt(panel.index)          # filings count ordinary shares, New York quotes receipts
+            for c in ("shares_outstanding", "weighted_shares"):
+                if c in panel.columns:
+                    panel[c] = panel[c] / receipts
             if "shares_outstanding" in panel.columns or "weighted_shares" in panel.columns:
                 cap_in = panel.assign(close=panel["raw_close"])
                 sh_col = "shares_outstanding" if "shares_outstanding" in cap_in.columns else "weighted_shares"
@@ -1810,6 +1818,22 @@ def ingest_market_and_pit_panel(
                     split_events=share_events,
                 )
                 panel["share_factor"] = add_share_factor(panel[["split_factor"]], share_events)["share_factor"]
+                other_cap = (
+                    market_cap(cap_in, price_col="close", shares_col=fb_col, fallback_shares_col=None, split_events=share_events)
+                    if fb_col and fb_col in cap_in.columns
+                    else None
+                )
+                filed_cap = panel["mkt_cap"]
+                panel["mkt_cap"], repaired = repair_market_caps(
+                    panel,
+                    panel["raw_close"] * panel["split_factor"] / panel["share_factor"],
+                    other_cap=other_cap,
+                    split_events=pd.DataFrame(split_ev_rows, columns=["date", "ticker", "ratio"]),
+                )
+                wrong = filed_cap.notna() & (panel["mkt_cap"] != filed_cap)
+                if sh_col in panel.columns:
+                    panel.loc[wrong, sh_col] = panel.loc[wrong, sh_col] * (panel["mkt_cap"] / filed_cap)[wrong]
+                caps_repaired = sorted(repaired.loc[repaired["last"] == trading_dates[-1], "ticker"].astype(str))
                 caps_from_float = _fill_missing_caps(panel, full_close)
             panel = panel.drop(columns=[c for c in panel.columns if c.endswith("_period_end")])
         try:
@@ -2031,6 +2055,7 @@ def ingest_market_and_pit_panel(
         "members_without_cap": no_cap,
         "members_without_accounts": no_accounts,
         "caps_from_public_float": caps_from_float,
+        "caps_from_earlier_count": caps_repaired,
         "accounts_joined_with_predecessor": joined_accounts,
         "carried_bars": {t: d.strftime("%Y-%m-%d") for t, d in carried_bars.items()},
     }
@@ -5231,8 +5256,9 @@ def build_holdings_and_order_blotter(
                 shrink = max(0.0, 1.0 - (excess + 1e-4) / buy_cash)
                 raw_target_shares = sh_curr + (raw_target_shares - sh_curr).where(d_buy <= 0.0, _round_lots(d_buy * shrink, "trunc"))
         # Step A: Never allow whole-share rounding + transaction/FTT costs to exceed cash capital
-        for _ in range(max(len(tickers) * 4, 50)):
-            if _total_cash_used(raw_target_shares) <= float(capital) + 1e-6:
+        for _ in range(max(len(tickers) * 40, 500)):
+            over = _total_cash_used(raw_target_shares) - float(capital)
+            if over <= 1e-6:
                 break
             step = 10.0 ** (-lot_decimals) if fractional else 1.0
             trim_cands = [
@@ -5254,11 +5280,12 @@ def build_holdings_and_order_blotter(
                 ),
             )
             if fractional:
-                over = _total_cash_used(raw_target_shares) - float(capital)
                 cut = max(step, np.ceil(over / float(prices.loc[best_trim]) / step) * step)
                 raw_target_shares.loc[best_trim] = max(float(raw_target_shares.loc[best_trim]) - cut, 0.0)
             else:
-                raw_target_shares.loc[best_trim] -= 1.0
+                # Half of what is needed from this stock, so that the trimming spreads and still ends for cheap shares
+                cut = min(np.floor(0.5 * over / float(prices.loc[best_trim])), np.floor(0.5 * float(raw_target_shares.loc[best_trim])))
+                raw_target_shares.loc[best_trim] -= max(cut, 1.0)
 
         _deploy_idle_cash(raw_target_shares, set())
 
@@ -5278,7 +5305,7 @@ def build_holdings_and_order_blotter(
     # trim unfrozen buys (dropping any buy whose remaining notional falls below min_trade_val) so cash_after >= 0.
     if is_cash_long_book and _total_cash_used(target_shares) > float(capital) + 1e-6:
         step = 10.0 ** (-lot_decimals) if fractional else 1.0
-        for _ in range(max(len(tickers) * 4, 50)):
+        for _ in range(max(len(tickers) * 40, 500)):
             over = _total_cash_used(target_shares) - float(capital)
             if over <= 1e-6:
                 break
@@ -5303,7 +5330,8 @@ def build_holdings_and_order_blotter(
                     cut = max(step, np.ceil(over / (px_b * (1.0 + float(buy_unit_rate.loc[best_b]))) / step) * step)
                     cand_sh = max(float(sh_curr.loc[best_b]), float(target_shares.loc[best_b]) - cut)
                 else:
-                    cand_sh = max(float(sh_curr.loc[best_b]), float(target_shares.loc[best_b]) - 1.0)
+                    cut = max(np.floor(0.5 * over / px_b), 1.0)
+                    cand_sh = max(float(sh_curr.loc[best_b]), float(target_shares.loc[best_b]) - cut)
                 if 0.0 < abs(cand_sh - float(sh_curr.loc[best_b])) * px_b < min_trade_val - 1e-9:
                     cand_sh = float(sh_curr.loc[best_b])
                 target_shares.loc[best_b] = cand_sh
@@ -5590,6 +5618,9 @@ def describe_data_gaps(notes: Mapping[str, Any]) -> List[str]:
     n, txt = names("members_without_cap")
     if n:
         out.append(f"No market value is known for {n} stock(s), which get an average index weight: {txt}.")
+    n, txt = names("caps_from_earlier_count")
+    if n:
+        out.append(f"The newest filing of {n} stock(s) gives no share count or one that cannot be right; an earlier count is used: {txt}.")
     n, txt = names("members_without_accounts")
     if n:
         out.append(f"No earnings are known for {n} stock(s), whose score rests on prices alone: {txt}.")
@@ -8020,7 +8051,10 @@ def describe_executed_portfolio(
     annual = float(ANN_FACTOR)
     bench_var = float(bench @ cov @ bench)
     # The forecasts are relative to the index, so idle cash falls short of it by the equity premium
-    idle = 0.0 if neutral else max(1.0 - float(w.sum()), 0.0)
+    # A holding kept without a price or forecast today is not in the ranking, but it is no cash either
+    kept = blotter["executed_weight_pct"].astype(float) / 100.0
+    unranked = float(kept[[str(t) not in set(names) and str(t).upper() != "CASH" for t in kept.index]].fillna(0.0).sum())
+    idle = 0.0 if neutral else max(1.0 - float(w.sum()) - unranked, 0.0)
     e21 = float(active @ forecast_table["exp_active_21d_pct"].astype(float).fillna(0.0).to_numpy())
     ann = float(active @ forecast_table["exp_active_ann_pct"].astype(float).fillna(0.0).to_numpy())
     return {
@@ -8029,7 +8063,8 @@ def describe_executed_portfolio(
         "exp_portfolio_active_21d_pct": e21,
         "exp_portfolio_active_ann_pct": ann,
         "portfolio_market_beta": float(x @ cov @ bench) / bench_var if bench_var > 1e-16 else 0.0,
-        "invested_share": float(w.sum()),
+        "invested_share": float(w.sum()) + unranked,
+        "unranked_share": unranked,
         "idle_cash_share": idle,
         "n_names": int((w.abs() > 1e-9).sum()),
         "n_names_target": int((portfolio_bundle["target_weights"].abs() > 1e-4).sum()),

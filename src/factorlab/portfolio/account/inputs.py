@@ -16,7 +16,7 @@ from factorlab.portfolio.account.funds import CORE_FUNDS, UCITS_FUNDS, IndexFund
 from factorlab.portfolio.account.risk import AccountRisk, Sleeve, build_account_risk
 from factorlab.portfolio.account.taxes import ITALIAN_RATE, PurchaseTaxes, dividend_drag
 
-__all__ = ["MarketData", "AccountData", "AccountInputs", "SAME_ISSUER", "account_inputs", "dividends_per_share", "blend_alpha"]
+__all__ = ["MarketData", "AccountData", "AccountInputs", "SAME_ISSUER", "account_inputs", "market_forecast", "dividends_per_share", "blend_alpha"]
 
 #: Share classes and second listings of one company: the first is not bought when the second is in the table.
 SAME_ISSUER: Mapping[str, str] = {
@@ -58,6 +58,11 @@ class MarketData:
         Labels of the shares.
     nasdaq100 : callable, optional
         Date -> tickers in the Nasdaq-100.
+    sector_view : callable, optional
+        Date -> expected return of each sector (index: the labels of ``sectors``) above the market over the holding
+        period, from the sectors themselves. Used for top picks.
+    detail : callable, optional
+        Date -> table with what speaks for each share, for the report (:func:`~factorlab.portfolio.account.picks.pick_table`).
     """
 
     key: str
@@ -73,6 +78,8 @@ class MarketData:
     sectors: Mapping[str, str] = field(default_factory=dict)
     countries: Mapping[str, str] = field(default_factory=dict)
     nasdaq100: Optional[Callable[[pd.Timestamp], Iterable[str]]] = None
+    sector_view: Optional[Callable[[pd.Timestamp], pd.Series]] = None
+    detail: Optional[Callable[[pd.Timestamp], pd.DataFrame]] = None
 
     def __post_init__(self) -> None:
         self.dividends = dividends_per_share(self.close, self.ret)
@@ -90,6 +97,8 @@ class AccountData:
 
     ``fund_close`` and ``fund_ret`` are in the account's currency. ``fx`` has one column per foreign currency with
     its units per unit of the account's currency (1.07 dollars per euro). ``mix`` is the reference: market -> weight.
+    ``market_view`` (date -> market -> expected return over the holding period above the other markets) is used for
+    top picks, where the markets compete.
     """
 
     markets: Sequence[MarketData]
@@ -102,6 +111,7 @@ class AccountData:
     taxes: PurchaseTaxes = field(default_factory=PurchaseTaxes)
     currency: str = "EUR"
     fund_half_spread: float = 0.0004
+    market_view: Optional[Callable[[pd.Timestamp], Mapping[str, float]]] = None
 
     def __post_init__(self) -> None:
         total = float(sum(float(self.mix.get(m.key, 0.0)) for m in self.markets))
@@ -123,13 +133,18 @@ class AccountData:
 
 @dataclass
 class AccountInputs:
-    """Asset table, risk and exchange rates for :func:`~factorlab.portfolio.account.optimizer.optimize_account`."""
+    """
+    Asset table, risk and exchange rates for :func:`~factorlab.portfolio.account.optimizer.optimize_account`.
+
+    ``sectors`` is the part of each asset in each sector (1 for a share in its own, the weights inside a fund).
+    """
 
     date: pd.Timestamp
     assets: pd.DataFrame
     risk: AccountRisk
     spot: Dict[str, float]
     info: Dict[str, Any] = field(default_factory=dict)
+    sectors: pd.DataFrame = field(default_factory=pd.DataFrame)
 
 
 def dividends_per_share(close: pd.DataFrame, ret: pd.DataFrame, min_yield: float = 0.0003) -> pd.DataFrame:
@@ -180,6 +195,57 @@ def _last(frame: pd.DataFrame, date: pd.Timestamp, limit: int) -> Tuple[pd.Serie
     return values, stamps
 
 
+def _split_forecast(
+    alpha: pd.Series, bench: pd.Series, labels: Mapping[str, str], view: Optional[pd.Series]
+) -> Tuple[pd.Series, pd.Series, pd.Series]:
+    """
+    A share's forecast in two steps: its sector against the market, and the share against its sector.
+
+    The first step is ``view``, the forecast made for the sectors themselves; without one it is what the forecasts of
+    the shares in a sector add up to. The index has a forecast of zero in both. Returns ``(total, sector, share)``.
+    """
+    group = pd.Series([str(labels.get(t, "") or "") for t in alpha.index], index=alpha.index)
+    w = bench.where(bench > 0.0)
+    total = w.groupby(group).transform("sum")
+    mean = (w * alpha).groupby(group).transform("sum") / total.where(total > 0.0)
+    mean = mean.fillna(0.0)
+    own = alpha - mean
+    top = mean if view is None else group.map(view.astype(float).to_dict()).astype(float).fillna(0.0)
+    top = top - float((bench * top).sum())
+    return top + own, top, own
+
+
+def market_forecast(
+    m: MarketData, day: pd.Timestamp, style: str = "core", tilt: float = 0.0, names: Optional[Sequence[str]] = None, max_stale: int = 5
+) -> pd.DataFrame:
+    """
+    Forecasts of the shares of one market on ``day``: ``alpha`` above the index and its parts.
+
+    Columns: ``member``, ``bench`` (weight in the index), ``alpha`` and its parts ``market`` (``tilt``), ``sector`` and
+    ``share``. The index itself has a forecast of ``tilt``. ``names`` limits the table; without it every share with a
+    price and a size is in it.
+    """
+    px, _ = _last(m.close, day, max_stale)
+    size, _ = _last(m.size, day, max_stale)
+    member = m.member.loc[:day].iloc[-1].reindex(px.index).fillna(False).astype(bool)
+    if names is None:
+        names = [str(t) for t in px.index if np.isfinite(px[t]) and px[t] > 0.0 and np.isfinite(size.get(t, np.nan))]
+    in_index = [t for t in names if bool(member[t])]
+    if len(in_index) < 2:
+        raise ValueError(f"Fewer than two shares of {m.key} have a price, a size and a risk estimate on {day.date()}.")
+    bench = size.reindex(in_index).astype(float)
+    bench = (bench / float(bench.sum())).reindex(names).fillna(0.0)
+    alpha = m.alpha(day).reindex(names).astype(float).fillna(0.0)
+    alpha = alpha - float((bench * alpha).sum())          # the index fund has no expected excess return
+    sector, share = pd.Series(0.0, index=names), alpha
+    if style == "picks":
+        view = m.sector_view(day) if m.sector_view is not None else None
+        alpha, sector, share = _split_forecast(alpha, bench, m.sectors, view)
+    return pd.DataFrame(
+        {"member": member.reindex(names), "bench": bench, "alpha": alpha + float(tilt), "market": float(tilt), "sector": sector, "share": share}
+    )
+
+
 def account_inputs(
     data: AccountData,
     date: Any,
@@ -191,6 +257,7 @@ def account_inputs(
     basis_window: int = 252,
     max_basis: float = 0.06,
     macro_window: int = 756,
+    style: str = "core",
 ) -> AccountInputs:
     """
     Asset table and account risk on ``date``.
@@ -209,7 +276,14 @@ def account_inputs(
     max_basis : float
         A fund whose return strays more than this (annual volatility) from the shares it is looked through to is not
         bought: its risk and forecast are not known well enough.
+    style : str
+        ``core``: index funds are the base of the account and every share has to beat them. ``picks``: single shares
+        and funds on a part of a market compete for a few places, no broad index fund is bought, and the views on
+        sectors and markets (``sector_view``, ``market_view``) enter the forecasts.
     """
+    if style not in ("core", "picks"):
+        raise ValueError(f"style must be 'core' or 'picks', got {style!r}.")
+    picks = style == "picks"
     day = pd.Timestamp(date).normalize()
     held = {str(t) for t in keep}
     spot = {self_ccy: float(v) for self_ccy, v in _last(data.fx, day, max_stale)[0].items() if np.isfinite(v)}
@@ -219,7 +293,10 @@ def account_inputs(
     sleeves: List[Sleeve] = []
     macro: Dict[str, pd.Series] = {}
     listed: set = set()
-    info: Dict[str, Any] = {"fund_basis": {}, "no_risk": [], "stale": {}, "index_yield": {}}
+    info: Dict[str, Any] = {"fund_basis": {}, "no_risk": [], "stale": {}, "index_yield": {}, "sector_view": {}, "market_view": {}, "style": style}
+    parts: Dict[str, Dict[str, float]] = {}
+    markets_view = {k: float(v) for k, v in dict(data.market_view(day) if picks and data.market_view is not None else {}).items()}
+    info["market_view"] = markets_view
     years = float(holding_days) / 252.0
 
     for m in data.markets:
@@ -239,14 +316,13 @@ def account_inputs(
         missing = [t for t in held if t in px.index and t not in names]
         info["no_risk"] += missing
         cov = cov.loc[names, names]
-        in_index = [t for t in names if bool(member[t])]
-        if len(in_index) < 2:
-            raise ValueError(f"Fewer than two shares of {m.key} have a price, a size and a risk estimate on {day.date()}.")
-        bench = size.reindex(in_index).astype(float)
-        bench = (bench / float(bench.sum())).reindex(names).fillna(0.0)
-
-        alpha = m.alpha(day).reindex(names).astype(float).fillna(0.0) if stocks or funds == "all" else pd.Series(0.0, index=names)
-        alpha = alpha - float((bench * alpha).sum())      # the index fund has no expected excess return
+        tilt = markets_view.get(m.key, 0.0)
+        told = market_forecast(m, day, style, 0.0, names, max_stale)
+        bench, alpha, by_sector, by_share = told["bench"], told["alpha"], told["sector"], told["share"]
+        if not stocks and funds != "all":
+            alpha, by_sector, by_share = 0.0 * alpha, 0.0 * alpha, 0.0 * alpha
+        if picks and m.sector_view is not None:
+            info["sector_view"][m.key] = {str(k): float(v) for k, v in m.sector_view(day).items()}
         tail = m.close.loc[:day].index[-252:]
         yields = (m.dividends.reindex(tail)[names].sum() / px.reindex(names)).clip(lower=0.0, upper=0.15).fillna(0.0)
         index_yield = float((bench * yields).sum())
@@ -290,15 +366,21 @@ def account_inputs(
             y = float((inside * yields.reindex(inside.index)).sum())
             basis = info["fund_basis"].get(ticker, np.nan)
             usable = ticker == core or (np.isfinite(basis) and basis <= float(max_basis) and not fund.core)
+            broad = fund.rule == "all"
+            top = 0.0 if broad else float((inside * by_sector.reindex(inside.index)).sum())
+            own = 0.0 if broad else float((inside * by_share.reindex(inside.index)).sum())
+            weights = inside.groupby([str(m.sectors.get(t, "") or "other") for t in inside.index]).sum()
+            parts[ticker] = {str(k): float(v) for k, v in weights.items()}
             rows.append(
                 {
                     "ticker": ticker, "name": fund.name, "market": m.key, "is_fund": True, "currency": home,
                     "price": float(fund_px[ticker]), "price_date": fund_day[ticker],
-                    "alpha": 0.0 if fund.rule == "all" else float((inside * alpha.reindex(inside.index)).sum()),
+                    "alpha": tilt + (0.0 if broad else float((inside * alpha.reindex(inside.index)).sum())),
+                    "alpha_market": tilt, "alpha_sector": top, "alpha_share": own, "tactical": picks and not broad,
                     "drag": y * fund.dividend_leak + fund.expense - core_cost
                     + (ITALIAN_RATE * y * (1.0 - fund.dividend_leak) if fund.distributing else 0.0),
-                    "half_spread": float(data.fund_half_spread), "purchase_tax": 0.0, "can_buy": usable,
-                    "dividend_yield": y, "sector": "", "country": "", "index_weight": np.nan, "rule": fund.rule,
+                    "half_spread": float(data.fund_half_spread), "purchase_tax": 0.0, "can_buy": usable and not (picks and broad),
+                    "dividend_yield": y, "sector": fund.rule.partition(":")[2] if fund.rule.startswith("sector:") else "", "country": "", "index_weight": np.nan, "rule": fund.rule,
                 }
             )
         if stocks or held:
@@ -314,7 +396,8 @@ def account_inputs(
                 rows.append(
                     {
                         "ticker": t, "name": m.names.get(t, t), "market": m.key, "is_fund": False, "currency": ccy,
-                        "price": float(px[t]) * fx, "price_date": px_day[t], "alpha": float(alpha[t]),
+                        "price": float(px[t]) * fx, "price_date": px_day[t], "alpha": tilt + float(alpha[t]),
+                        "alpha_market": tilt, "alpha_sector": float(by_sector[t]), "alpha_share": float(by_share[t]), "tactical": True,
                         "drag": dividend_drag(
                             float(yields[t]), country, index_yield, core_fund.dividend_leak, core_fund.expense
                         ),
@@ -324,6 +407,7 @@ def account_inputs(
                         "index_weight": float(bench[t]), "rule": "",
                     }
                 )
+                parts[t] = {str(m.sectors.get(t, "") or "other"): 1.0}
         listed.update(px.index)
         sleeves.append(
             Sleeve(m.key, ccy, float(data.mix.get(m.key, 0.0)), cov, bench, sleeve_funds, bases)
@@ -339,4 +423,5 @@ def account_inputs(
     late = assets["price_date"].map(lambda d: int(np.busday_count(pd.Timestamp(d).date(), day.date())) if pd.notna(d) else 99)
     info["stale"] = {str(t): int(v) for t, v in late[late > 0].items()}
     info["years"] = years
-    return AccountInputs(date=day, assets=assets, risk=risk, spot=spot, info=info)
+    sectors = pd.DataFrame(parts).T.reindex(assets.index).fillna(0.0)
+    return AccountInputs(date=day, assets=assets, risk=risk, spot=spot, info=info, sectors=sectors)

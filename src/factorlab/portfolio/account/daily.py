@@ -14,8 +14,9 @@ import pandas as pd
 from factorlab.portfolio.account.broker import BrokerFees
 from factorlab.portfolio.account.holdings import Holdings, split_suspects
 from factorlab.portfolio.account.inputs import AccountData, AccountInputs, account_inputs
-from factorlab.portfolio.account.optimizer import AccountPlan, optimize_account
-from factorlab.portfolio.account.report import MARKET_NAMES, idea_table, order_sheet
+from factorlab.portfolio.account.optimizer import AccountPlan
+from factorlab.portfolio.account.picks import decide, index_rules, pick_table
+from factorlab.portfolio.account.report import MARKET_NAMES, order_sheet
 from factorlab.portfolio.account.sessions import complete_through, last_completed_session, sessions_between
 from factorlab.portfolio.account.simulation import AccountBook, AccountPrices
 
@@ -135,25 +136,28 @@ def _alternatives(
         }
 
     rules = {k: v for k, v in rules.items() if k != "polish"}
+    picks = rules.get("style") == "picks"
     out: Dict[str, Dict[str, Any]] = {"The orders above": row(base)}
     funds = table.copy()
     funds.loc[~funds["is_fund"].astype(bool), "can_buy"] = False
-    funds.loc[funds["rule"].astype(str) != "all", "can_buy"] = False
-    free = {k: v for k, v in rules.items() if k != "min_stock_share"}
-    held_funds = {t: n for t, n in known.items() if bool(table.at[t, "is_fund"])}
-    if len(held_funds) == len(known):
-        out["Index funds only"] = row(optimize_account(funds, inputs.risk, fees, cash, known, spot=inputs.spot, polish=False, pockets=pockets, **free))
-    for share in shares:
-        if share > float(base.summary["stock_share"]) + 0.02:
-            out[f"At least {share * 100:.0f}% in single shares"] = row(
-                optimize_account(table, inputs.risk, fees, cash, known, spot=inputs.spot, polish=False, pockets=pockets, **{**free, "min_stock_share": share})
-            )
+    core = [t for t in funds.index if bool(funds.at[t, "is_fund"]) and str(funds.at[t, "rule"]) == "all"]
+    funds.loc[core, "can_buy"] = True
+    funds["tactical"] = ~funds["is_fund"].astype(bool)
+    funds.loc[~funds["is_fund"].astype(bool), "can_buy"] = False
+    funds.loc[~funds.index.isin(core), "can_buy"] = False
+    # The same money in index funds: what is held in shares is sold, so that both rows describe one account
+    fresh = {t: n for t, n in known.items() if t in core}
+    value = cash + sum(float(table.at[t, "price"]) * n for t, n in known.items() if t not in fresh)
+    out["Index funds only"] = row(decide(funds, inputs, fees, value, fresh, polish=False, pockets=pockets, holding_days=rules["holding_days"], **index_rules(rules)))
+    if not picks:
+        free = {k: v for k, v in rules.items() if k != "min_stock_share"}
+        for share in shares:
+            if share > float(base.summary["stock_share"]) + 0.02:
+                out[f"At least {share * 100:.0f}% in single shares"] = row(
+                    decide(table, inputs, fees, cash, known, polish=False, pockets=pockets, **{**free, "min_stock_share": share})
+                )
     for name, price_list in other_fees.items():
-        out[name] = row(
-            optimize_account(
-                table, inputs.risk, price_list, cash, known, spot=inputs.spot, polish=False, pockets=pockets if price_list.multicurrency else None, **rules
-            )
-        )
+        out[name] = row(decide(table, inputs, price_list, cash, known, polish=False, pockets=pockets if price_list.multicurrency else None, **rules))
     return pd.DataFrame(out).T
 
 
@@ -184,12 +188,13 @@ def plan_day(
     file shows the new number of shares, or until ``shares_checked`` names the ticker: after a spin-off the number is
     right although old prices have changed. ``other_prices`` values holdings
     outside the researched shares (in the account's currency); they are reported and left alone. ``rules`` go to
-    :func:`~factorlab.portfolio.account.optimizer.optimize_account`.
+    :func:`~factorlab.portfolio.account.picks.decide`; its ``style`` also decides which funds can be bought.
     """
     blocking, warnings, good = check_data(data, now=now, simulated=simulated)
     day = pd.Timestamp(date).normalize() if date is not None else max(pd.Timestamp(m.close.dropna(how="all").index[-1]) for m in data.markets)
     home = data.currency.upper()
-    inputs = account_inputs(data, day, holding_days=holding_days, stocks=True, funds=funds, keep=list(holdings.shares.index))
+    style = str(rules.get("style", "core"))
+    inputs = account_inputs(data, day, holding_days=holding_days, stocks=True, funds=funds, keep=list(holdings.shares.index), style=style)
     table = inputs.assets.copy()
     pockets: Dict[str, float] = {}                      # foreign cash, in the account's currency
     if holdings.empty and not holdings.cash:
@@ -265,15 +270,16 @@ def plan_day(
             else:
                 warnings.append(f"{t} had a share split ({ratio:.4g} new shares for each old one) since {since}: check that the file's {count:g} shares count it.")
 
-    plan = optimize_account(table, inputs.risk, fees, cash, known, spot=inputs.spot, holding_days=holding_days, pockets=pockets, **rules)
-    sheet = order_sheet(plan, inputs, limit_buffer=limit_buffer)
+    plan = decide(table, inputs, fees, cash, known, holding_days, pockets=pockets, **rules)
+    total = float(plan.summary["account_value"])
+    usual = 0.8 * float(rules.get("max_stock_weight", 0.1)) if style == "picks" else 0.05
+    size = float(ticket) if ticket is not None else max(min(usual * total, 5000.0), 500.0)
+    ideas = pick_table(inputs, fees, size, plan)
+    sheet = order_sheet(plan, inputs, limit_buffer=limit_buffer, ranking=list(ideas.index))
     for t in sheet.index:
         stale = inputs.info["stale"].get(t, 0)
         if stale > 3:
             blocking.append(f"the price of {t} is {stale} days old.")
-    total = float(plan.summary["account_value"])
-    size = float(ticket) if ticket is not None else max(min(0.05 * total, 5000.0), 500.0)
-    ideas = idea_table(inputs, fees, size, plan)
     alternatives = _alternatives(
         table, inputs, fees, cash, known, plan, {**rules, "holding_days": holding_days}, alternative_shares, dict(alternative_fees or {}), pockets
     )
@@ -394,7 +400,7 @@ class PaperAccount:
                     }
                 )
         self.account.plan(data, fees, end, holding_days, True, funds, **rules)
-        self.reference.plan(data, fees, end, holding_days, False, "core", **{k: v for k, v in rules.items() if k != "min_stock_share"})
+        self.reference.plan(data, fees, end, holding_days, False, "core", **index_rules(rules))
         held = {*self.account.shares, *self.reference.shares, *(o["ticker"] for o in self.account.pending)}
         prices_now, dates_now = _last_closes(data, sorted(held), end)
         # a holding that is missing from today's download keeps the price it was last seen at

@@ -170,7 +170,7 @@ def test_plan_day_end_to_end(world):
     assert out.blocking == []
     text = " ".join(out.warnings)
     assert "FOO.MI" in text and "USD" in text and "No average cost for VUAA.MI" in text
-    assert "Standard fees" in out.alternatives.index and "Index funds only" not in out.alternatives.index
+    assert {"Standard fees", "Index funds only"} <= set(out.alternatives.index)
     spent = float((out.sheet["value"] * np.where(out.sheet["side"] == "BUY", 1, -1)).sum() + out.sheet["total"].sum() + out.sheet["gains_tax"].sum())
     assert out.plan.cash == pytest.approx(out.plan.summary["cash_before"] - spent, abs=0.01)
     as_of = {m.key: str(m.close.index[-1].date()) for m in world.markets}

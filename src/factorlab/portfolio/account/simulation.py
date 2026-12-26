@@ -19,7 +19,8 @@ import pandas as pd
 
 from factorlab.portfolio.account.broker import BrokerFees
 from factorlab.portfolio.account.inputs import AccountData, account_inputs, dividends_per_share
-from factorlab.portfolio.account.optimizer import AccountPlan, conversions, optimize_account
+from factorlab.portfolio.account.optimizer import AccountPlan, conversions
+from factorlab.portfolio.account.picks import decide
 from factorlab.portfolio.account.taxes import ITALIAN_RATE, STAMP_DUTY, GainsTax, dividend_tax
 
 __all__ = ["AccountBook", "AccountPrices", "AccountSimulation", "simulate_account", "compare_accounts"]
@@ -275,14 +276,13 @@ class AccountBook:
 
     def plan(self, data: AccountData, fees: BrokerFees, day: Any, holding_days: float, stocks: bool, funds: str, **rules: Any) -> Tuple[AccountPlan, Any]:
         """The orders of the live rules for this account on the evening of ``day``; they wait for the next trading day."""
-        inp = account_inputs(data, day, holding_days=holding_days, stocks=stocks, funds=funds, keep=list(self.shares))
+        inp = account_inputs(data, day, holding_days=holding_days, stocks=stocks, funds=funds, keep=list(self.shares), style=str(rules.get("style", "core")))
         known = {t: n for t, n in self.shares.items() if t in inp.assets.index and t in inp.risk.covariance.index}
         table = inp.assets.copy()
         table["avg_cost"] = [self.costs.average_cost(t) or np.nan for t in table.index]
         pockets = {c: amount / inp.spot[c] for c, amount in self.pockets.items() if amount > 0.0}
-        plan = optimize_account(
-            table, inp.risk, fees, max(self.cash, 0.0) + sum(pockets.values()), known, spot=inp.spot, holding_days=holding_days,
-            gains_rate=self.costs.rate, pockets=pockets, **rules,
+        plan = decide(
+            table, inp, fees, max(self.cash, 0.0) + sum(pockets.values()), known, holding_days, gains_rate=self.costs.rate, pockets=pockets, **rules
         )
         self.queue(table, plan.shares, day)
         return plan, inp
@@ -341,8 +341,7 @@ def simulate_account(
     Run the account from ``start`` to ``end`` with ``capital`` in cash on the first day.
 
     ``step`` is the number of trading days between two rebalances. ``rules`` go to
-    :func:`~factorlab.portfolio.account.optimizer.optimize_account` (``risk_aversion``, ``max_stock_weight`` and so
-    on). ``stocks=False`` and ``funds="core"`` give the account that only holds the core funds.
+    :func:`~factorlab.portfolio.account.picks.decide` (``style``, ``risk_aversion``, ``max_stock_weight`` and so on). ``stocks=False`` and ``funds="core"`` give the account that only holds the core funds.
     """
     days = data.calendar()
     days = days[(days >= pd.Timestamp(start)) & (days <= (pd.Timestamp(end) if end is not None else days[-1]))]
