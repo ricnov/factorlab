@@ -556,6 +556,7 @@ def fundamentals_as_of(
     dates: Iterable[Any],
     max_staleness_days: Optional[int] = 456,
     period_end_for: Sequence[str] = (),
+    filed_for: Sequence[str] = (),
 ) -> pd.DataFrame:
     """
     Read a knowledge timeline at given dates: the last value available on or before each.
@@ -572,6 +573,12 @@ def fundamentals_as_of(
         last numbers forever. ``None`` disables the cap.
     period_end_for : sequence of str
         Fields for which a ``<field>_period_end`` column is added.
+    filed_for : sequence of str
+        Fields for which a ``<field>_filed`` column is added: the filing date
+        of the report the value comes from. A share count needs it, because
+        accounts filed after a split state their counts on the new basis even
+        for a period that ended before it (see
+        :func:`factorlab.data.sources.equity.market_cap`).
 
     Returns
     -------
@@ -603,13 +610,11 @@ def fundamentals_as_of(
             age = index.to_numpy() - anchor[column].to_numpy().astype("datetime64[ns]")
             values[column] = values[column].where(~(age > limit))
     out = values.reindex(columns=fields)
-    if period_end_for:
-        ends = _as_of("period_end")
-        for name in period_end_for:
-            if name in ends.columns:
-                out[f"{name}_period_end"] = ends[name].where(out[name].notna())
-            else:
-                out[f"{name}_period_end"] = pd.NaT
+    for what, wanted in (("period_end", period_end_for), ("filed", filed_for)):
+        if len(wanted):
+            stamps = _as_of(what)
+            for name in wanted:
+                out[f"{name}_{what}"] = stamps[name].where(out[name].notna()) if name in stamps.columns else pd.NaT
     out.columns.name = None
     return out
 
@@ -1043,6 +1048,7 @@ class EdgarClient:
         period_end_for: Sequence[str] = (),
         progress: bool = False,
         universe: Optional[PointInTimeUniverse] = None,
+        filed_for: Sequence[str] = (),
     ) -> pd.DataFrame:
         """
         Point-in-time fundamentals as a ``(date, ticker)`` panel.
@@ -1098,7 +1104,9 @@ class EdgarClient:
             if events.empty:
                 no_xbrl.append(str(label))
                 continue
-            table = fundamentals_as_of(events, index, max_staleness_days=max_staleness_days, period_end_for=period_end_for)
+            table = fundamentals_as_of(
+                events, index, max_staleness_days=max_staleness_days, period_end_for=period_end_for, filed_for=filed_for
+            )
             table = table.reindex(columns=[*names, *[c for c in table.columns if c not in names]])
             table = table.dropna(how="all", subset=names)
             if table.empty:

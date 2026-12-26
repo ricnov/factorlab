@@ -11,6 +11,7 @@ daily_signal_report.md
 anytime_valid_evidence.md
 equity_factor_zoo.md
 selection_shrinkage_adaptive_risk.md
+portfolio_alignment_few_names.md
 short_selling_factors.md
 hedged_learning.md
 top_picks.md

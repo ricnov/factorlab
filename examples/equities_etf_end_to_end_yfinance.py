@@ -496,12 +496,13 @@ def _edgar_pit_fundamentals(
     (plus one business day) and a restatement only takes effect when it is filed.
 
     Market capitalisation is the traded price times the share count of the latest filing, with the
-    share count restated only for splits that happened after its own date. `spin_offs` is the product of
+    share count restated only for the splits that the filing does not include yet. `spin_offs` is the product of
     the later ratios in Yahoo's split column that are spin-offs and change no share count.
     """
     fields = ["shares_outstanding", "weighted_shares", "book_equity", "total_assets", "net_income", "revenue"]
     fund = edgar.fundamentals(
-        list(equities), trading_dates, fields=fields, period_end_for=("shares_outstanding", "weighted_shares")
+        list(equities), trading_dates, fields=fields, period_end_for=("shares_outstanding", "weighted_shares"),
+        filed_for=("shares_outstanding", "weighted_shares"),
     )
     out: Dict[str, Dict[str, pd.Series]] = {}
     if fund.empty:
@@ -572,10 +573,11 @@ def _retry_failed_downloads(
     return _without_prices()
 
 
-#: Raised whenever Stage 1 adds a column, so that a panel cached without it is downloaded again.
+#: Raised whenever Stage 1 adds a column or corrects one, so that a panel cached without that is downloaded again.
 #: 2: cash dividends and total assets, which the factor risk model's styles are built from.
 #: 3: the traded price and the split factors with and without spin-offs, for the share count behind net issuance.
-PANEL_COLUMNS_VERSION = 3
+#: 4: no new column; share counts filed after a split are no longer multiplied by it again in `mkt_cap`.
+PANEL_COLUMNS_VERSION = 4
 
 
 def _cache_is_current(meta_path: Path, request: Dict[str, Any], today: pd.Timestamp) -> bool:
