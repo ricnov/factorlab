@@ -304,13 +304,6 @@ def test_a_spin_off_listed_as_a_split_changes_no_share_count(ratio):
     assert same(compute(bare, "short_interest_ratio"), compute(market.panel, "short_interest_ratio"), rtol=1e-7)
 
 
-def test_which_ratios_are_share_splits():
-    splits = [2.0, 3.0, 4.0, 10.0, 50.0, 1.998, 2.002, 1.5, 1.25, 2.5, 4 / 3, 0.5, 0.125, 1 / 3, 0.02, 0.4725]
-    spin_offs = [1.004, 1.04, 1.196, 1.2465, 1.253, 1.281, 1.324, 1.327, 1.3348, 1.489, 1.589, 1.806, 1.973, 2.39, 3.502, 6.665]
-    assert all(shorting._is_share_split(ratio) for ratio in splits)
-    assert not any(shorting._is_share_split(ratio) for ratio in spin_offs)
-
-
 @pytest.mark.parametrize("row", [153, 11, 3, 161])
 def test_a_split_on_a_settlement_row_or_on_the_row_that_first_shows_a_report_is_handled(row):
     """Row 153 and row 3 are settlement dates; rows 11 and 161 are the first rows on which a report is on the panel."""

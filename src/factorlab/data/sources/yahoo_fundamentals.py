@@ -35,6 +35,10 @@ and :func:`~factorlab.risk.characteristics.style_characteristics`:
 * **Split-basis share alignment**: share counts are put on the same split basis
   as Yahoo's restated ``Close``, whether Yahoo served the statement share count
   as-reported or already restated.
+* **Spin-offs**: Yahoo divides ``Close`` before a spin-off as if it were a
+  split, but no share count changes. The capitalization multiplies the count by
+  the price without that division (see :mod:`factorlab.data.share_basis`);
+  otherwise every value before the spin-off would be too low by its ratio.
 """
 from __future__ import annotations
 
@@ -46,6 +50,7 @@ import numpy as np
 import pandas as pd
 
 from factorlab.data.markets import EquityMarket, get_market
+from factorlab.data.share_basis import event_days, share_split_table, spin_off_table, split_table_events
 from factorlab.data.sources.synthetic import SyntheticYahoo
 
 __all__ = [
@@ -613,6 +618,27 @@ def _fetch_single_yahoo_ticker(
     return out
 
 
+def _statement_share_counts(
+    raw_map: Mapping[str, Mapping[str, Any]], annual_lag: int, interim_lag: int, as_of_ts: pd.Timestamp
+) -> pd.DataFrame:
+    """
+    The balance-sheet share counts public by ``as_of_ts``, for :func:`~factorlab.data.share_basis.share_split_events`.
+
+    Yahoo restates old counts for later splits in some statements and not in others, so they are marked as
+    ``restated``: a jump at an event shows a split, a level count shows nothing. The current count of the quote
+    stands in for the first count after an event that is younger than the last statement.
+    """
+    rows: List[Tuple[str, pd.Timestamp, float]] = []
+    for symbol, raw in raw_map.items():
+        for table, lag in (("bs_q", interim_lag), ("bs_a", annual_lag)):
+            series = _read_statement_row(raw[table], YAHOO_BALANCE_CONCEPTS["shares_outstanding"])
+            rows += [(symbol, day, float(value)) for day, value in series.items() if day + pd.Timedelta(days=lag) <= as_of_ts]
+        if raw.get("current_shares") is not None:
+            rows.append((symbol, as_of_ts, float(raw["current_shares"])))
+    counts = pd.DataFrame(rows, columns=["ticker", "date", "shares"]).drop_duplicates(["ticker", "date"])
+    return counts.assign(restated=True)
+
+
 def fetch_yahoo_pit_fundamentals(
     tickers: Sequence[str],
     trading_dates: pd.DatetimeIndex,
@@ -646,7 +672,10 @@ def fetch_yahoo_pit_fundamentals(
         closing prices. When given, computes ``mkt_cap``.
     splits : pd.DataFrame, optional
         Wide ``dates x tickers`` split ratio table used to align statement share
-        counts with ``close_prices``.
+        counts with ``close_prices``. Spin-offs that Yahoo lists in it are told
+        from the splits; ``attrs["split_events"]`` of the result lists
+        ``(date, ticker, ratio, share_ratio)``, the last being what one share
+        became.
     fx_prices : pd.DataFrame, optional
         Wide ``dates x fx_tickers`` exchange rates quoting units of reporting
         currency per one unit of ``market.currency`` (e.g. ``EURUSD=X``).
@@ -700,6 +729,9 @@ def fetch_yahoo_pit_fundamentals(
     simulated = isinstance(yf_source, SyntheticYahoo)
     ann_lag = int(mkt.annual_filing_lag_days if annual_filing_lag_days is None else annual_filing_lag_days)
     int_lag = int(mkt.interim_filing_lag_days if interim_filing_lag_days is None else interim_filing_lag_days)
+
+    if splits is not None:
+        splits = splits.set_axis(event_days(splits.index), axis=0)
 
     # Check financialCurrency dynamically for live tickers not explicitly listed in mkt.reporting_currency.
     ask_ccy = {
@@ -767,6 +799,17 @@ def fetch_yahoo_pit_fundamentals(
                     raw_map[sym]["current_shares"] = retried["current_shares"]
                 if not raw_map[sym]["earnings_announcement"].notna().any() and retried["earnings_announcement"].notna().any():
                     raw_map[sym]["earnings_announcement"] = retried["earnings_announcement"]
+
+    # Spin-offs are listed among the splits: they move the price basis (``price_only``) and no share count (``splits``).
+    price_only: Optional[pd.DataFrame] = None
+    settled: List[Tuple[Any, ...]] = []
+    if splits is not None:
+        counts = _statement_share_counts(raw_map, ann_lag, int_lag, as_of_ts)
+        splits = splits[splits.index <= as_of_ts]
+        events = split_table_events(splits, counts=counts)
+        settled = list(events[["date", "ticker", "ratio", "share_ratio"]].itertuples(index=False, name=None))
+        price_only = spin_off_table(splits, dates, warn=True, counts=counts)
+        splits = share_split_table(splits, counts=counts)
 
     fx_clean: Dict[str, pd.Series] = {}
     if fx_prices is not None and not fx_prices.empty:
@@ -949,6 +992,8 @@ def fetch_yahoo_pit_fundamentals(
                 px = pd.to_numeric(close_prices[sym], errors="coerce")
                 px.index = pd.to_datetime(px.index).tz_localize(None)
                 px = px[~px.index.duplicated(keep="last")].reindex(dates)
+                if price_only is not None and sym in price_only.columns:
+                    px = px * price_only[sym].to_numpy(dtype=float)
                 cap = (px * shares_eff).where((px > 0.0) & (shares_eff > 0.0))
                 sym_cols["mkt_cap"] = cap.to_numpy(dtype=float)
             else:
@@ -978,6 +1023,7 @@ def fetch_yahoo_pit_fundamentals(
     out.attrs["accounts_converted"] = converted
     out.attrs["accounts_unconverted"] = not_converted
     out.attrs["no_share_count"] = no_share_count
+    out.attrs["split_events"] = settled
     out.attrs["fx_mode"] = fx_mode
     out.attrs["annual_filing_lag_days"] = ann_lag
     out.attrs["interim_filing_lag_days"] = int_lag
