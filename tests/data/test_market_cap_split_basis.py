@@ -1,13 +1,16 @@
 """Market value through a share split: which basis a reported share count is on depends on when it was reported."""
 from __future__ import annotations
 
+import json
+
 import numpy as np
 import pandas as pd
 import pytest
 
 from factorlab.data.share_basis import reported_split_product, share_split_events
 from factorlab.data.sources import EdgarClient, build_equity_panel, load_us_equity_panel, market_cap
-from factorlab.data.sources.edgar import _FACT_COLUMNS, fundamentals_as_of
+from factorlab.data.sources.edgar import fundamentals_as_of
+from tests.data.free_data_fixtures import ACME_CIK, edgar_routes, make_http
 
 DATES = pd.bdate_range("2022-03-01", "2022-12-30")
 SPLIT = pd.Timestamp("2022-07-18")          # 20 for 1, a Monday
@@ -178,26 +181,20 @@ def test_the_assembled_panel_uses_the_filing_date_and_drops_it():
     assert (panel["revenue_filed"] == 3.0).all()                               # not used, so left to the caller
 
 
-class Filings(EdgarClient):
-    """A client that serves one company's facts: ``(tag, start, end, filed, value)``."""
-
-    def __init__(self, facts):
-        self.facts = facts
-
-    def resolve_ciks(self, ids, universe=None):
-        return pd.Series({i: i for i in ids})
-
-    def company_facts(self, cik, tags=None):
-        rows = [{"key": f"us-gaap:{tag}", "unit": "shares", "start": pd.Timestamp(start) if start else pd.NaT, "end": pd.Timestamp(end),
-                 "filed": pd.Timestamp(filed), "val": float(value), "form": "10-Q", "frame": None, "accn": str(i)}
-                for i, (tag, start, end, filed, value) in enumerate(self.facts)]
-        return pd.DataFrame(rows).reindex(columns=list(_FACT_COLUMNS))
+def client_serving(tag, facts):
+    """An EDGAR client for one company with one tag. ``facts``: (start of the period or None, its end, filing date, value)."""
+    served = [{**({"start": start} if start else {}), "end": end, "val": value, "accn": f"{ACME_CIK}-22-{i:06d}", "fy": 2022,
+               "fp": "Q2", "form": "10-Q", "filed": filed} for i, (start, end, filed, value) in enumerate(facts)]
+    company = {"cik": int(ACME_CIK), "entityName": "ACME CORP", "facts": {"us-gaap": {tag: {"units": {"shares": served}}}}}
+    routes = edgar_routes()
+    routes[f"https://data.sec.gov/api/xbrl/companyfacts/CIK{ACME_CIK}.json"] = json.dumps(company).encode()
+    return EdgarClient(http=make_http(routes))
 
 
 @pytest.mark.parametrize("tag, starts", [("CommonStockSharesOutstanding", (None, None)),
                                          ("WeightedAverageNumberOfSharesOutstandingBasic", ("2022-04-01", "2022-07-01"))])
 def test_a_loaded_panel_that_starts_after_the_report_reads_it_by_its_filing_date(tag, starts):
-    edgar = Filings([(tag, starts[0], "2022-06-30", "2022-07-26", SHARES), (tag, starts[1], "2022-09-30", "2022-10-25", SHARES)])
+    edgar = client_serving(tag, [(starts[0], "2022-06-30", "2022-07-26", SHARES), (starts[1], "2022-09-30", "2022-10-25", SHARES)])
 
     def loader(ids, start, end):
         index = pd.MultiIndex.from_product([pd.bdate_range(start, end), ids], names=["date", "ticker"])
