@@ -121,7 +121,7 @@ panel as it was assembled on 13 December 2026: every departed ticker has been th
 Tiingo; none was left unfetched. Sections 1 to 4 were repeated on 26 December 2026 after the market values had been
 corrected for spin-offs that Yahoo lists as splits and for share counts filed after a split; sections 5 to 7 are from
 the runs before. No bias statistic moved by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the
-50 days of the Covid crash.
+50 days of the Covid crash. Section 7 repeated with one placebo draw moves no tilt bias by more than 0.01.
 
     1. Survivorship since 04 January 2016
        724 companies were in the index, 221 have left it. 24 of those have no price at all and 35 lack some of their member
