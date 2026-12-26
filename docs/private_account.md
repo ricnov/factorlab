@@ -139,7 +139,8 @@ ETFs and shares on Xetra, 0.3% to 0.5% in Milan, 0.9% for US shares (two thirds 
 and back), 0.8% to 1.0% in Amsterdam, Brussels, Helsinki and Madrid, and 1.2% in Paris, tax included. That, and not a view on the
 markets, is why German shares and ETFs do well in the ranking and French ones rarely reach the list.
 
-**The list** has ten names (`--top`), at most three of one sector, seven of one market and three ETFs. A share listed for
+**The list** has ten names (`--top`), at most three of one sector, seven of one market and three ETFs (an account below
+about €2,000 may take one or two more, when whole shares would leave too much of it in cash). A share listed for
 less than half a year is not bought: neither its forecast nor its risk is known yet. Shares that swing
 more than twice as much as the middle share of their market stay out: a forecast grows with volatility, so without
 this limit the list would fill with the wildest shares whatever the signals say.
@@ -152,6 +153,10 @@ the index and sometimes sells a good pick for that reason alone. ETFs are looked
 is checked against full enumeration in small cases. What is held stays until a better pick **earns
 the cost of the switch three times** (`--hurdle 3`). That gives about four orders a year, not a new list every month: a
 place on yesterday's list is no reason to buy, and falling off it is no reason to sell.
+
+**An index fund you already hold** is sold to make room for the picks, and the bank then takes 26% of its gain. The page
+warns when that is more than 1% of the account. A gain that stays in the fund is taxed later or never, so with a large
+one put only new money into picks, or keep part of the fund with a lower `--stock-share`.
 
 ### `--style core`
 

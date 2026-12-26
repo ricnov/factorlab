@@ -9892,7 +9892,8 @@ def _private_account_day(
             print()
         print(
             f"  Account {s['account_value']:,.2f} EUR | funds {s['fund_share']:.0%}, shares {s['stock_share']:.0%} | cost of the orders "
-            f"{s['costs']:,.2f} EUR | tracking error {s['te_after']:.1%} | volatility {s['vol_after']:.1%}"
+            f"{s['costs']:,.2f} EUR | " + (f"tax on gains {s['gains_tax']:,.2f} EUR | " if s["gains_tax"] > 0 else "")
+            + f"tracking error {s['te_after']:.1%} | volatility {s['vol_after']:.1%}"
         )
         if day.sheet.empty:
             print("  No orders today.")

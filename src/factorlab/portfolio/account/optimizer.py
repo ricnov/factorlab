@@ -683,7 +683,8 @@ def optimize_account(
 
     prob, n = solve(0.0)
     bonus, met = 0.0, True
-    wanted = float(min_stock_share)
+    # The tax on the gains of the funds that make room leaves the account: it cannot be asked for as picks
+    wanted = float(min_stock_share) * max(1.0 - float((n0 * prob.gain_tax)[~prob.pick].sum()) / prob.C, 0.0)
     if wanted > 0.0 and prob.pick_share(n) < wanted and not (prob.pick_share(n) >= wanted - 0.02 and prob.pick_share(n0) >= wanted - 0.02):
         low, high, best_n = 0.0, 0.02, n
         while high <= 5.0:

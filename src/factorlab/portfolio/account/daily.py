@@ -324,6 +324,16 @@ def plan_day(
             "The account may be too small for the prices of the shares, or the limits for one share or for their number too low."
         )
     total = float(plan.summary["account_value"])
+    due = float(plan.summary["gains_tax"])
+    if due > 0.01 * total:
+        funds = [t for t in plan.orders.index[plan.orders["side"].eq("SELL")] if bool(table.at[t, "is_fund"]) and not bool(table.at[t, "tactical"])]
+        warnings.append(
+            f"The sales realise gains: about {due:,.0f} {fees.currency} of tax ({due / total * 100:.0f}% of the account) is due with them, on top of the costs of the orders."
+            + (
+                " The tax waits as long as an index fund is kept: a lower --stock-share (0.5 moves half of the account into picks) or only new money for picks avoids most of it."
+                if style == "picks" and funds else ""
+            )
+        )
     own = pick_table(inputs, fees, float(ticket), plan) if ticket is not None else None
     if style == "picks":                                # the page shows the ranking that chose the picks
         ideas = pick_table(inputs, fees, float(plan.summary["place_size"]), plan)

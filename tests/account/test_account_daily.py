@@ -257,3 +257,19 @@ def test_a_paper_account_goes_on_under_the_same_settings_only(tmp_path):
         PaperAccount.load(path, None, {**settings, "max_stocks": 8})
     with pytest.raises(ValueError, match="capital"):
         PaperAccount.load(path, 10_000.0, settings)
+
+
+def test_a_large_tax_on_gains_is_a_warning(world):
+    day = world.calendar()[-1]
+    rules = {"style": "picks", "max_stocks": 8, "max_stock_weight": 0.14, "min_stock_share": 0.9, "risk_aversion": 0.1, "hurdle": 3.0, "cash_buffer": 0.01, **QUICK}
+    price = float(world.fund_close["VUAA.MI"].dropna().iloc[-1])
+
+    def told(cost, **changes):
+        held = Holdings(pd.Series({"VUAA.MI": float(int(20_000 / price))}), pd.Series({"VUAA.MI": cost * price}), {"EUR": 500.0})
+        plan = plan_day(world, FEES, held, now=evening(day), **{**rules, **changes})
+        return plan.plan.summary["gains_tax"] / plan.plan.summary["account_value"], [w for w in plan.warnings if "realise gains" in w]
+
+    tax, words = told(0.5)
+    assert tax > 0.05 and len(words) == 1 and "--stock-share" in words[0] and f"({tax * 100:.0f}% of the account)" in words[0]
+    assert told(0.5, min_stock_share=0.3)[0] < tax
+    assert not told(0.99)[1]

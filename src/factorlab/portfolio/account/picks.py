@@ -15,7 +15,7 @@ on long histories neither countries nor regions could be told apart in advance.
 from __future__ import annotations
 
 import math
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -78,43 +78,66 @@ def decide(
     for part, group in ((max_sector_weight, sectors), (max_market_weight, markets), (max_fund_share, kinds.astype(float).rename(FUND_GROUP).to_frame())):
         if part is not None and len(group.columns) > (1 if group is markets else 0):
             exposures.append(group)
-            limits.update({c: max(float(part), _places(part, places) * most) for c in group.columns})
+            # A place of whole shares may be a little larger than its part; a larger weight for one pick is no larger limit for a group
+            limits.update({c: max(float(part), _places(part, places) * min(most, 1.1 / places)) for c in group.columns})
     extra = {"exposures": pd.concat(exposures, axis=1), "limits": limits} if exposures else {}
-    for of in (places, 2 * places, 4 * places):          # expensive shares leave money over: look further down the list
-        listed = top_list(
-            fits, of, _places(max_sector_weight, of), _places(max_market_weight, of) if len(markets.columns) > 1 else None, _places(max_fund_share, of)
-        )
+
+    def most_of(of: int) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+        return _places(max_sector_weight, of), _places(max_market_weight, of) if len(markets.columns) > 1 else None, _places(max_fund_share, of)
+
+    # Expensive shares leave money over: look further down the list. Only a very small account that still cannot be
+    # filled may take a name or two more of a group; the limits by weight hold for it as well
+    limits_of, plan = most_of(places), None
+    for of, group in ((places, places), (2 * places, places), (4 * places, places), (2 * places, 2 * places), (4 * places, 4 * places)):
+        listed = top_list(fits, of, *most_of(group))
         today = table.copy()
         today["can_buy"] = today["can_buy"].astype(bool) & today.index.isin(listed)
-        plan = optimize_account(today, inputs.risk, fees, cash, known, **extra, **common)
-        if plan.summary["min_share_met"]:
+        trial = optimize_account(today, inputs.risk, fees, cash, known, **extra, **common)
+        if plan is None or trial.summary["min_share_met"] or (group == places and trial.summary["pick_share"] > plan.summary["pick_share"] + 1e-9):
+            plan = trial
+        if trial.summary["min_share_met"]:
             break
-    left_out: Dict[str, str] = {}
-    limits_of = (_places(max_sector_weight, places), _places(max_market_weight, places) if len(markets.columns) > 1 else None, _places(max_fund_share, places))
     # What is bought today is on the list, wherever the search had to go for it; the best of the others fill it up
     bought = [str(t) for t in ranking.index if float(plan.shares.get(t, 0.0)) > known.get(str(t), 0.0) + 1e-9]
     rest = top_list(pd.concat([fits[fits.index.isin(bought)], fits[~fits.index.isin(bought)]]), places, *limits_of)
     chosen = {*bought, *[t for t in rest if t not in bought][: max(places - len(bought), 0)]}
     listed = [str(t) for t in ranking.index if str(t) in chosen]
-    top_list(ranking, places, *limits_of, left_out=left_out)
     last = max((ranking.index.get_loc(t) for t in listed), default=-1)
-    dear = set(ranking.index) - set(fits.index)
-    for t in ranking.index[: last + 1]:
-        if t in listed:
-            left_out.pop(t, None)
-        elif t in dear:
-            left_out[t] = "one share costs more than a place"
+    count: Dict[str, int] = {}
+    for t in listed:
+        for g in _groups_of(ranking.loc[t], *limits_of):
+            count[g] = count.get(g, 0) + 1
+    left_out: Dict[str, str] = {}
+    for t in ranking.index[: max(last, 0)]:
+        full = [g for g, limit in _groups_of(ranking.loc[t], *limits_of).items() if limit is not None and count.get(g, 0) >= limit]
+        if t in chosen:
+            continue
+        if t not in fits.index:
+            left_out[str(t)] = "one share costs more than a place"
         elif not bool(ranking.at[t, "can_buy"]):
-            left_out[t] = _not_for_sale(str(t), bool(table.at[t, "is_fund"]), inputs)
-        elif t not in left_out:
-            left_out[t] = "whole shares of the others fill the account better"
-    plan.summary.update(style=style, place_size=size, listed=listed, left_out={t: v for t, v in left_out.items() if ranking.index.get_loc(t) < last})
+            left_out[str(t)] = _not_for_sale(str(t), bool(table.at[t, "is_fund"]), inputs)
+        else:
+            left_out[str(t)] = _why_full(full[-1], count) if full else "whole shares of the others fill the account better"
+    plan.summary.update(style=style, place_size=size, listed=listed, left_out=left_out)
     return plan
 
 
 def _places(part: Optional[float], of: int) -> Optional[int]:
     """How many of ``of`` places a group may take when its part is limited: rounded down, but one place at least unless the part is zero."""
     return None if part is None else max(int(math.floor(float(part) * of + 1e-9)), 1 if float(part) > 0.0 else 0)
+
+
+def _groups_of(r: Mapping[str, Any], max_per_sector: Optional[int], max_per_market: Optional[int], max_funds: Optional[int]) -> Dict[str, Optional[int]]:
+    """The groups that a candidate of the ranking counts in, with the largest number of each."""
+    out = {MARKET_GROUP + str(r["market"]): max_per_market, str(r["sector"]): max_per_sector if str(r["sector"]) else None}
+    if r["kind"] == "ETF":
+        out[FUND_GROUP] = max_funds
+    return out
+
+
+def _why_full(group: str, count: Mapping[str, int]) -> str:
+    what = ("ETFs", "ETF") if group == FUND_GROUP else ("of its market",) * 2 if group.startswith(MARKET_GROUP) else ("of its sector",) * 2
+    return f"{count[group]} {what[0]} are on the list already" if count.get(group) else f"the limits allow no {'share ' if group != FUND_GROUP else ''}{what[1]}"
 
 
 def _not_for_sale(ticker: str, fund: bool, inputs: AccountInputs) -> str:
@@ -132,7 +155,7 @@ def index_rules(rules: Mapping[str, Any]) -> Dict[str, Any]:
     """The rules of the account that only holds index funds, for comparison with one that follows ``rules``."""
     out = {k: v for k, v in rules.items() if k in ("cash_buffer", "cash_reserve", "hurdle", "gains_rate", "deferral_years", "equity_premium")}
     if rules.get("style", "core") == "core" and "risk_aversion" in rules:
-        out["risk_aversion"] = rules["risk_aversion"]
+        out["risk_aversion"] = max(float(rules["risk_aversion"]), 1.0)     # with less, the cheapest fund alone would be "the index"
     return {**out, "style": "core"}
 
 
@@ -227,15 +250,13 @@ def top_list(
     for t, r in ranking.iterrows():
         if len(out) >= int(n):
             break
-        groups = {MARKET_GROUP + str(r["market"]): max_per_market, str(r["sector"]): max_per_sector if str(r["sector"]) else None}
-        groups[FUND_GROUP if r["kind"] == "ETF" else ""] = max_funds if r["kind"] == "ETF" else None
+        groups = _groups_of(r, max_per_sector, max_per_market, max_funds)
         if not bool(r["can_buy"]):
             continue
         full = [g for g, limit in groups.items() if limit is not None and count.get(g, 0) >= int(limit)]
         if full:
             if left_out is not None:
-                what = "ETFs" if full[-1] == FUND_GROUP else ("of its market" if full[-1].startswith(MARKET_GROUP) else "of its sector")
-                left_out[str(t)] = f"{count[full[-1]]} {what} are on the list already"
+                left_out[str(t)] = _why_full(full[-1], count)
             continue
         out.append(str(t))
         for g in groups:
@@ -368,6 +389,8 @@ def picks_record(
         table["sector"], table["market"] = [sector[t] for t in a.index], [market[t] for t in a.index]
         table = table.sort_values("net", ascending=False, kind="stable")
         best, more = pick(table, top), pick(table, longer)
+        if not best:
+            continue                                    # the limits allow no share at all
         begin = int(days.get_loc(d)) + 2                # bought at the close of the next day: earns from the day after
         end = min(begin + hold, n)
         path = {}

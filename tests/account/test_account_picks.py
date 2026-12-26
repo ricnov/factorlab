@@ -26,7 +26,7 @@ from factorlab.portfolio.account import (
     top_list,
 )
 from factorlab.portfolio.account.inputs import dividend_costs
-from factorlab.portfolio.account.picks import _plain_score, chance_ahead
+from factorlab.portfolio.account.picks import _plain_score, chance_ahead, index_rules
 from factorlab.portfolio.account.report import _record_text
 
 FEES = fineco_fees("band4")
@@ -207,6 +207,10 @@ def test_the_list_respects_its_limits_and_says_who_was_left_out():
     assert "sector" in why["C"] and "ETFs" in why["F"] and "D" not in why
     assert top_list(ranking, 3) == ["A", "B", "C"]
     assert top_list(ranking, 8, max_per_market=2) == ["A", "B", "F", "G"]
+    # a limit of zero keeps the first of a group out, before any of it could be counted
+    why = {}
+    assert top_list(ranking, 3, max_funds=0, left_out=why) == ["A", "C", "G"]
+    assert why == {"B": "the limits allow no ETF", "E": "the limits allow no ETF", "F": "the limits allow no ETF"}
 
 
 def test_a_new_account_buys_only_from_the_list_and_keeps_every_limit(inputs):
@@ -232,6 +236,61 @@ def test_the_limits_are_never_wider_than_what_was_asked_for(inputs):
     assert not held["is_fund"].any() and tight.summary["groups"]
     for name, g in tight.summary["groups"].items():
         assert g["weight"] <= g["limit"] + 1e-9 and (g["limit"] <= 0.25 + 1e-9 or name.startswith("market")), name
+    # one pick may be larger, and its sector, market and the ETFs still hold no more than before
+    usual, large = (orders_for(inputs, max_stock_weight=w).summary["groups"] for w in (0.11, 0.2))
+    assert {k: v["limit"] for k, v in large.items()} == pytest.approx({k: v["limit"] for k, v in usual.items()})
+
+
+def test_no_etf_at_all_even_when_one_leads_the_ranking(inputs):
+    table = inputs.assets.copy()
+    best = pick_table(inputs, FEES, 2500.0)
+    fund = best.index[(best["kind"] == "ETF") & best["can_buy"]][0]
+    table.loc[fund, "alpha"] = 0.2
+    led = AccountInputs(**{**vars(inputs), "assets": table})
+    assert fund in decide(table, led, FEES, 25_000.0, {}, 126.0, **RULES).summary["listed"]
+    none = decide(table, led, FEES, 25_000.0, {}, 126.0, **{**RULES, "max_fund_share": 0.0}).summary
+    assert none["left_out"][fund] == "the limits allow no ETF" and none["min_share_met"] and len(none["listed"]) == 10
+    assert not table.loc[none["listed"], "is_fund"].any()
+
+
+@pytest.mark.parametrize("cash", [2_500.0, 4_500.0, 25_000.0])
+def test_the_reason_for_leaving_a_share_out_counts_the_list_that_is_shown(inputs, cash):
+    s = orders_for(inputs, cash=cash, max_sector_weight=0.2, max_market_weight=0.4).summary
+    a = inputs.assets.loc[s["listed"]]
+    counts = {
+        "of its sector": lambda t: int((a["sector"] == inputs.assets.at[t, "sector"]).sum()),
+        "of its market": lambda t: int((a["market"] == inputs.assets.at[t, "market"]).sum()), "ETFs": lambda t: int(a["is_fund"].sum()),
+    }
+    told = 0
+    for t, why in s["left_out"].items():
+        for what, count in counts.items():
+            if why.endswith(f"{what} are on the list already"):
+                told += 1
+                assert int(why.split()[0]) == count(t), (t, why)
+    assert told
+
+
+def test_the_tax_on_a_fund_that_makes_room_is_not_asked_for_as_picks(inputs):
+    """Moving an index fund with a large gain into picks: the tax leaves the account, and only names of the list are bought."""
+    a = inputs.assets
+    fund = a.index[a["is_fund"] & ~a["tactical"] & (a["market"] == "us")][0]
+    price, table = float(a.at[fund, "price"]), a.copy()
+    held = float(np.floor(24_700.0 / price))
+    table.loc[fund, "avg_cost"] = 0.4 * price                                         # the tax is about 15% of the account
+    plan = decide(table, AccountInputs(**{**vars(inputs), "assets": table}), FEES, 300.0, {fund: held}, 126.0, **RULES)
+    tax = 0.26 * 0.6 * held * price / plan.summary["capital"]
+    assert 0.12 < tax < 0.16 and plan.summary["min_share_met"]
+    assert plan.summary["pick_share"] >= 0.9 * (1.0 - tax) - 1e-9 and plan.summary["pick_share"] < 0.9
+    ranking = pick_table(inputs, FEES, 2500.0)
+    rules = {k: v for k, v in RULES.items() if k.startswith("max_")}
+    first = top_list(ranking, 20, 3, 7, 3)
+    assert rules and {t for t in plan.shares.index if t != fund} <= set(first)
+
+
+def test_the_index_account_for_comparison_stays_the_index():
+    core = {"style": "core", "risk_aversion": 0.0, "hurdle": 3.0}
+    assert index_rules(core)["risk_aversion"] == 1.0 and index_rules({**core, "risk_aversion": 5.0})["risk_aversion"] == 5.0
+    assert "risk_aversion" not in index_rules(RULES)
 
 
 def test_a_pick_stays_until_a_better_one_pays_for_the_switch(inputs):
@@ -355,6 +414,7 @@ def test_past_lists_earn_a_planted_skill_and_chance_earns_nothing(world):
     assert s["net"] > max(s["plain"].values()) - 0.02
     with pytest.raises(ValueError, match="plain"):
         picks_record(skilled, FEES, plain=("size",))
+    assert not picks_record(world, FEES, step=84, max_sector_weight=0.0)["lists"]        # limits that allow no share leave no record
 
 
 def test_a_holiday_of_one_market_does_not_give_its_places_to_the_other(world):
