@@ -481,9 +481,10 @@ class RiskMetrics:
             # With many assets for the length of the window the sample covariance is shrunk towards its diagonal,
             # or its inverse blows up. The weight depends on the assets per day of history alone: zero up to one
             # asset for three days, then in a straight line to one half at as many assets as days. The reading
-            # then has no step, in the number of assets or of days: one asset without a return on a holiday
-            # moves it by a hair, where a weight that began at 1/6 took a third off a reading on 126 days when
-            # the 42nd asset came in.
+            # then has no step, in the number of assets or of days: one stock without a return on a holiday
+            # moves it by a few percent, where a weight that began at 1/6 took a third off a reading on 126 days
+            # when the 42nd asset came in. Assets that are nearly copies of each other (95% of their variance in
+            # common and more) are more sensitive just above one asset for three days: the line is steep for them.
             alpha_reg = min(0.50, max(0.0, 0.75 * (n_active / float(len(hist)) - 1.0 / 3.0)))
             cov_reg = (1.0 - alpha_reg) * cov_h + alpha_reg * diag_h if alpha_reg > 0.0 else cov_h
             turb_t = float(diff @ np.linalg.pinv(cov_reg) @ diff) / float(n_active)
