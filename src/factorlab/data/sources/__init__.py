@@ -20,6 +20,9 @@ Source                      What it provides
 ``FinraClient``             FINRA daily short-sale volume (off-exchange trades,
                             from August 2018) and twice-monthly short interest,
                             point in time (no key; read FINRA's terms of use)
+``FinraApiClient``          The same two datasets from FINRA's official API, for
+                            chosen symbols (free credential; short interest from
+                            December 2017, daily volume for one rolling year)
 ``FredClient``              Treasury yields and other FRED series, by the
                             key-free download or the API (free key); the macro
                             series of the risk model's sensitivities
@@ -85,7 +88,16 @@ from factorlab.data.sources.finra import (
     parse_finra_short_volume,
     short_interest_available_date,
     ticker_to_finra_symbol,
+    check_finra_symbols,
+    trace_finra_symbols,
     us_exchange_holidays,
+)
+from factorlab.data.sources.finra_api import (
+    FINRA_API_CLIENT_ID_ENV,
+    FINRA_API_CLIENT_SECRET_ENV,
+    FINRA_API_URL,
+    FINRA_TOKEN_URL,
+    FinraApiClient,
 )
 from factorlab.data.sources.fred import US_MACRO_SERIES, FredClient, yield_to_period_return
 from factorlab.data.sources.french import KenFrenchLibrary, parse_french_csv
@@ -175,7 +187,14 @@ __all__ = [
     "parse_finra_short_volume",
     "short_interest_available_date",
     "ticker_to_finra_symbol",
+    "trace_finra_symbols",
+    "check_finra_symbols",
     "us_exchange_holidays",
+    "FINRA_API_CLIENT_ID_ENV",
+    "FINRA_API_CLIENT_SECRET_ENV",
+    "FINRA_API_URL",
+    "FINRA_TOKEN_URL",
+    "FinraApiClient",
     "MASSIVE_API_KEY_ENV",
     "MassiveClient",
     "fetch_massive_prices",

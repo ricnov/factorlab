@@ -1044,7 +1044,7 @@ Located in `factorlab.data.sources` and `factorlab.data.universe`. Everything he
 | `EdgarClient.filer_universe` | SEC EDGAR `full-index` | Point-in-time universe of every company filing 10-K/10-Q reports, **including those that later failed, were acquired or deregistered**. |
 | `fetch_sp500_universe` | Wikipedia | S&P 500 membership through time, removed companies put back. |
 | `KenFrenchLibrary` | Ken French data library | Fama-French 3/5 factors, momentum, reversal, industry portfolios and industry definitions. CRSP-based, so free of survivorship bias: the natural benchmark. |
-| `FinraClient`, `finra_short_panel` | FINRA (no key; read its terms of use) | Daily short-sale volume of off-exchange trades (from August 2018) and twice-monthly short interest (from December 2017), put on a panel as they were known: the daily file on its own date, short interest from the 8th business day after settlement. Feeds the five `shorting` factors of the catalogue (section 5.16). |
+| `FinraClient`, `FinraApiClient`, `finra_short_panel` | FINRA (website files without a key, or the official query API with a free credential; read the terms of use) | Daily short-sale volume of off-exchange trades (from August 2018) and twice-monthly short interest (from December 2017), put on a panel as they were known: the daily file on its own date, short interest from the 8th business day after settlement. The API holds short interest from December 2017 and the last 12 months of daily volume. `trace_finra_symbols` follows a company through its ticker changes. Feeds the five `shorting` factors of the catalogue (section 5.16). |
 | `FredClient` | FRED (CSV endpoint without a key, or the API with a free `FRED_API_KEY`, which is the host that answers from a cloud machine) | Treasury yields and a per-period risk-free rate; `macro_levels()` reads the ten-year yield, the oil price and the broad dollar index (`US_MACRO_SERIES`) for the macro sensitivities of section 5.7. The key is sent as a query parameter only and is kept out of cache file names and error messages. |
 | `EcbClient` | ECB Data Portal (no key) | The euro short-term rate as the euro risk-free rate, published-next-morning lag applied, EONIA minus 8.5 basis points before October 2019, negative values kept; any other series of the portal; `macro_levels()` reads the ten-year AAA euro-area yield and the dollars a euro buys (`EURO_MACRO_SERIES`). |
 | `EquityMarket`, `US_LARGE_CAP`, `US_SECTOR_LEADERS_50`, `EUROZONE_LARGE_CAP` (`factorlab.data`) | Library | What a pipeline needs to know about one market (`"us"`, `"us_50"`, `"eurozone"`): stocks with sector and country, benchmark fund, style funds, risk-free source, reporting lags, currencies, trading-calendar rule, purchase taxes. |
@@ -1176,7 +1176,7 @@ Guide: `docs/selection_shrinkage_adaptive_risk.md`, with formulas, what each add
 | `factorlab.risk.dynamic` | `IteratedEWMA`, `CombinedIEWMA` (several half-lives weighted every day by recent likelihood), `FactorCovarianceOverlay` (the same forecast for the factor covariance of a fitted `FactorRiskModel`), `log_likelihood_regret`. | **Johansson, Ogut, Pelger, Schmelzer & Boyd (2023, *FnT Econometrics*)** |
 | `factorlab.portfolio.optimization.epo` | `EnhancedPortfolioOptimizer` (`"epo"`), `epo_weights`, `select_epo_shrinkage`. | **Pedersen, Babu & Levine (2021, *FAJ*)** |
 | `factorlab.research.portfolio_shrinkage` | `upsa_weights` (mixture of ridge portfolios by leave-one-out utility), `avg_upsa_mixture`, `three_fund_rule`, `walk_forward_portfolios` (six rules on one causal schedule). | **Kelly, Malamud, Pourmohammadi & Trojani (2026, *RFS*)**; **Ruelloux, Bongiorno & Challet (2025)**; **Lassance, Vanderveken & Vrins (2024, *JBES*)** |
-| `factorlab.data.sources.finra`, `factorlab.factors.library.equity.shorting` | FINRA short-sale volume and short interest, point in time, and five factors on them. Not yet run on real data. | **Diether, Lee & Werner (2009, *RFS*)**; **Asquith, Pathak & Ritter (2005, *JFE*)**; **Hong, Li, Ni, Scheinkman & Yan (2015)** |
+| `factorlab.data.sources.finra`, `factorlab.factors.library.equity.shorting` | FINRA short-sale volume and short interest, point in time, and five factors on them. On the S&P 500 since 2018 none holds after costs (`docs/short_selling_factors.md`). | **Diether, Lee & Werner (2009, *RFS*)**; **Asquith, Pathak & Ritter (2005, *JFE*)**; **Hong, Li, Ni, Scheinkman & Yan (2015)** |
 
 ```python
 from factorlab.research import sharpe_inference, rademacher_antiserum, empirical_bayes_sharpe, walk_forward_portfolios
@@ -1670,6 +1670,8 @@ Run of 23 December 2026 on the whole 132-factor catalogue with the 8 combination
 
 The median candidate has a Sharpe ratio of -0.02 before costs and -0.10 after. Of the 73 factors added after the first run, 25 have a positive net return and one of them is significant alone. The average rank of the 88 published factors earns 0.8% a year net (Sharpe ratio 0.06); `combo_cost_aware_sdf` and `combo_nonlinear_rff_sdf` lose 3.4% and 3.8% a year (ranks 103 and 107 of 140), below the ridge regression they extend (-1.8%); boosted trees go from a Sharpe ratio of 0.26 on 59 factors to 0.19 on 132. These figures are those of the last repeat of 25 December, made after `trend_factor` was redefined and eight statement factors of change over a year were corrected; the verdict counts are the same in all three runs. The tables are in `docs/equity_factor_zoo.md`, section 4.
 
+The five short selling factors need FINRA's data and have a test of their own, `examples/short_selling_factors_real_prices.py` (run of 26 December 2026, February 2018 to December 2026). None holds: `days_to_cover` earns 4.6% a year net (Sharpe ratio 0.46, p = 0.18 among the three short interest factors tried), and the trading volume in it earns as much without the short selling data; the other two lose money, and the daily volume factors have one year of history, too short to judge. Guide: `docs/short_selling_factors.md`.
+
 ### 7.7 Finer Industries & Country Factors on Simulated Markets
 
 `examples/factor_risk_model_industries_countries.py` asks what a missing factor and what a thin factor cost, on two simulated markets where the factors behind the returns are known. The first has 400 stocks in 6 sectors split into 30 finer industries of 3 to 101 stocks, each with a factor of its own on top of its sector's; the second has 300 stocks in 6 industries and 5 countries of 26 to 132 stocks.
@@ -1734,6 +1736,7 @@ factorlab/
 │   ├── factor_risk_model_real_prices.py      # The same scorecard and backtest on the point-in-time S&P 500 (or --offline)
 │   ├── factor_risk_model_industries_countries.py # Finer industries, folded thin industries and country factors against a known truth
 │   ├── equity_factor_zoo_real_prices.py      # 132 equity factors and eight combinations net of costs, judged together (or --offline)
+│   ├── short_selling_factors_real_prices.py  # The five short selling factors on FINRA's data, net of costs, rules fixed first (or --offline)
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
 │   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
@@ -1778,7 +1781,8 @@ factorlab/
 │   ├── test_risk_dynamic_covariance.py       # Iterated EWMA against explicit sums, combination weights against CVXPY, missing values, the factor covariance overlay, no later data
 │   ├── test_epo_optimizer.py                 # EPO closed forms, equality with mean-variance at zero shrinkage, causal choice of the shrinkage, engine run
 │   ├── test_portfolio_shrinkage.py           # Leave-one-out ridge returns against refits, UPSA first-order conditions, three-fund utility against theory, walk-forward causality
-│   ├── test_short_selling_factors.py         # The five short selling factors against independent computations, splits, no value before dissemination
+│   ├── test_short_selling_factors.py         # The five short selling factors against independent computations, splits, spin-offs, no value before dissemination
+│   ├── test_short_selling_example.py         # The real-data test of the short selling factors on invented data with and without an effect
 │   ├── test_factor_risk_model.py             # Factor risk model against a simulated truth, scorecard, causality
 │   ├── test_constrained_mvo.py               # Tracking-error, factor, group and turnover constraints, relaxation, engine run
 │   ├── test_factor_risk_groups.py            # Country factors, folded thin industries, factors that leave and come back

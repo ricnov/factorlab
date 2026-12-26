@@ -43,7 +43,8 @@ The library's convention is that a value dated ``t`` is known at the close of ``
   schedule for November 2026 to December 2027. The default lag is **8** business days, one more than
   FINRA's rule, because the release is after the close. A lag below 7 is refused. The rule was checked
   against FINRA's schedule for 2026 and 2027; one older case agrees (Nasdaq released the short interest of
-  31 December 2020 on 12 January 2021). The schedules of 2018 to 2025 were not read.
+  31 December 2020 on 12 January 2021). The settlement dates of 2018 to 2026 are those that FINRA's API lists
+  (all 216); the publication dates of 2018 to 2025 were not read.
 * The bulk file itself may arrive later than the dissemination date. Of 22 files of 2023 to 2026 whose
   ``Last-Modified`` stamp on FINRA's server was read on 23 December 2026, 19 are stamped 6:00 a.m. Eastern
   on the first Monday after the dissemination date (8 to 12 business days after settlement) and the other
@@ -79,14 +80,14 @@ repeats the earlier position unadjusted. Anything that compares FINRA's numbers 
 or share count must first put the two on one basis; the factors in
 :mod:`factorlab.factors.library.equity.shorting` do.
 
-Ticker changes: both files name a security by the symbol it traded under on the file's own date, and this
-module matches by that symbol alone. A panel that labels the whole history of a company with its latest
-ticker gets no FINRA data before a ticker change, and where the ticker belonged to another security at the
-time it gets that security's numbers. On a panel of S&P 500 members labelled with the tickers of 2026, 31 of
-the 497 members of 1 August 2018 had no row in the file of that day (Meta Platforms traded as ``FB``), and for
-two more the file's total was below 1% of the panel's volume where the tenth percentile was 17%, which is what
-a ticker that named another security looks like. Give such a panel the tickers of the day, or blank the rows
-before a ticker change, before using the columns.
+Ticker changes: both files name a security by the symbol it traded under on the file's own date. A panel that
+labels the whole history of a company with its latest ticker finds no FINRA data under it before a ticker
+change, and where the letters belonged to another security at the time it finds that security's numbers. On a
+panel of S&P 500 members labelled with the tickers of 2026, 31 of the 497 members of 1 August 2018 had no row
+in the file of that day (Meta Platforms traded as ``FB``), and for two more the file's total was below 1% of
+the panel's volume where the tenth percentile was 17%, which is what a ticker that named another security
+looks like. :func:`trace_finra_symbols` finds the symbol of each time from the short interest reports, and
+``finra_short_panel(..., follow_symbols=True)`` uses it. Without it the match is by the letters alone.
 
 Terms of use
 ------------
@@ -97,7 +98,8 @@ personal or professional purposes. Among the things they forbid are copying or
 redistributing the content, developing a database from it, bulk copying and the use of robots, repetitive
 requests for data, and use in conjunction with machine learning or predictive analytics. Read them before
 using this client: whether a given use is compatible with them is for its user to decide, and nothing here
-is advice on that. FINRA also has an API platform with terms of its own. Never commit downloaded files to a
+is advice on that. For a history use FINRA's query API, which has terms of its own:
+:class:`~factorlab.data.sources.finra_api.FinraApiClient` takes the place of the client here. Never commit downloaded files to a
 repository and never redistribute them.
 
 References
@@ -126,7 +128,7 @@ import time
 import warnings
 import zlib
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -150,6 +152,8 @@ __all__ = [
     "us_exchange_holidays",
     "ticker_to_finra_symbol",
     "finra_symbol_to_ticker",
+    "trace_finra_symbols",
+    "check_finra_symbols",
 ]
 
 FINRA_CDN_URL = "https://cdn.finra.org/equity"
@@ -594,16 +598,16 @@ def parse_finra_short_interest(text: str) -> pd.DataFrame:
     """
     lines = _clean_lines(text, "FINRA short interest")
     header, rows = _short_interest_rows(lines)
-    position = {name: i for i, name in enumerate(header)}
+    return _interest_table({name: [row[i].strip() for row in rows] for i, name in enumerate(header)}, len(rows))
 
+
+def _interest_table(fields: Mapping[str, List[str]], n_rows: int) -> pd.DataFrame:
+    """The table of :func:`parse_finra_short_interest` from FINRA's fields as text (the file's or the API's)."""
     def text_of(name: str) -> List[str]:
-        if name not in position:
-            return [""] * len(rows)
-        at = position[name]
-        return [row[at].strip() for row in rows]
+        return fields[name] if name in fields else [""] * n_rows
 
     def number_of(name: str) -> np.ndarray:
-        return _to_number(text_of(name)) if name in position else np.full(len(rows), np.nan)
+        return _to_number(fields[name]) if name in fields else np.full(n_rows, np.nan)
 
     settlement = pd.to_datetime(pd.Series(text_of("settlementDate"), dtype=object), errors="coerce")
     volume = number_of("averageDailyVolumeQuantity")
@@ -611,7 +615,7 @@ def parse_finra_short_interest(text: str) -> pd.DataFrame:
     with np.errstate(invalid="ignore"):
         cover = np.where((volume == 0.0) | (cover >= _DAYS_TO_COVER_NO_VOLUME), np.nan, cover)
     out = pd.DataFrame({
-        "settlement_date": settlement.to_numpy().astype("datetime64[ns]") if len(rows) else np.array([], dtype="datetime64[ns]"),
+        "settlement_date": settlement.to_numpy().astype("datetime64[ns]") if n_rows else np.array([], dtype="datetime64[ns]"),
         "symbol": pd.Series(text_of("symbolCode"), dtype=object),
         "issue_name": pd.Series(text_of("issueName"), dtype=object),
         "market": pd.Series(text_of("marketClassCode"), dtype=object),
@@ -635,6 +639,7 @@ def _empty_volume_panel() -> pd.DataFrame:
     return pd.DataFrame({name: np.array([], dtype="float64") for name in names}, index=index)
 
 
+_NO_REPORT = "symbolCode|currentShortPositionQuantity|settlementDate\n"          # a report without a row
 _INTEREST_PANEL_COLUMNS = ["short_interest", "previous_short_interest", "average_daily_volume", "days_to_cover",
                            "split_flag", "revision_flag", "market"]
 
@@ -646,6 +651,59 @@ def _empty_interest_panel() -> pd.DataFrame:
     frame["revision_flag"] = np.array([], dtype=bool)
     frame["market"] = np.array([], dtype=object)
     return frame
+
+
+def _wanted(symbols: Optional[Iterable[str]], history: Optional[pd.DataFrame], file: str) -> Tuple[Optional[Dict[str, str]], Optional[List[str]]]:
+    """FINRA symbol -> ticker for the symbols asked, and the list of FINRA symbols to read (``None``: all)."""
+    if history is None:
+        wanted = _symbol_map(symbols, file)
+        return wanted, None if wanted is None else list(wanted)
+    if not isinstance(history, pd.DataFrame) or not set(_SPAN_COLUMNS) <= set(history.columns):
+        raise TypeError("symbol_history must be the table that trace_finra_symbols returns.")
+    if symbols is not None:
+        raise ValueError("Give symbols or symbol_history, not both: the history names its own tickers.")
+    if file == "short_interest":
+        return None, sorted(set(history["symbol"]))
+    return None, sorted({code for symbol, ticker in zip(history["symbol"], history["ticker"]) for code in _daily_codes(symbol, str(ticker))})
+
+
+def _volume_panel(pieces: List[pd.DataFrame], wanted: Optional[Mapping[str, str]],
+                  history: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """Parsed days as the ``(date, ticker)`` table of ``short_volume_panel``; ``wanted`` maps symbols to tickers."""
+    if not pieces:
+        return _empty_volume_panel()
+    table = pd.concat(pieces, ignore_index=True)
+    if history is not None:
+        table = _by_history(table, history, "date", "daily")
+        tickers = table["ticker"]
+    elif wanted is not None:
+        tickers = table["symbol"].map(wanted)
+    else:
+        tickers = table["symbol"].map({symbol: finra_symbol_to_ticker(symbol) for symbol in table["symbol"].unique()})
+    out = pd.DataFrame(
+        {"short_volume": table["short_volume"].to_numpy(), "short_exempt_volume": table["short_exempt_volume"].to_numpy(),
+         "short_total_volume": table["total_volume"].to_numpy()},
+        index=pd.MultiIndex.from_arrays([pd.DatetimeIndex(table["date"]), tickers.to_numpy(dtype=object)],
+                                        names=["date", "ticker"]),
+    )
+    return out[~out.index.duplicated(keep="last")].sort_index()
+
+
+def _interest_panel(pieces: List[pd.DataFrame], wanted: Optional[Mapping[str, str]],
+                    history: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """Parsed reports as the ``(settlement_date, ticker)`` table of ``short_interest_panel``."""
+    if not pieces:
+        return _empty_interest_panel()
+    table = pd.concat(pieces, ignore_index=True)
+    if history is not None:
+        table = _by_history(table, history, "settlement_date", "short_interest")
+        tickers = table["ticker"]
+    else:
+        tickers = table["symbol"].map(wanted) if wanted is not None else table["symbol"]
+    out = table[_INTEREST_PANEL_COLUMNS].copy()
+    out.index = pd.MultiIndex.from_arrays([pd.DatetimeIndex(table["settlement_date"]), tickers.to_numpy(dtype=object)],
+                                          names=["settlement_date", "ticker"])
+    return out[~out.index.duplicated(keep="last")].sort_index()
 
 
 class FinraClient:
@@ -932,6 +990,7 @@ class FinraClient:
         end: Any,
         symbols: Optional[Iterable[str]] = None,
         progress: Optional[Callable[[int, int], None]] = None,
+        symbol_history: Optional[pd.DataFrame] = None,
     ) -> pd.DataFrame:
         """
         Daily short-sale volume of many days as a ``(date, ticker)`` table.
@@ -945,6 +1004,9 @@ class FinraClient:
             result names them as given. ``None`` keeps every symbol of the files (about 12,000 a day).
         progress : callable, optional
             ``progress(done, total)`` after each day. Nothing is printed otherwise.
+        symbol_history : pd.DataFrame, optional
+            The table of :func:`trace_finra_symbols`: each ticker is read under the symbol it had on the day.
+            It replaces ``symbols``.
 
         Returns
         -------
@@ -969,8 +1031,7 @@ class FinraClient:
             raise ValueError("start and end must be dates.")
         if last < first:
             raise ValueError(f"end ({last.date()}) is before start ({first.date()}).")
-        wanted = _symbol_map(symbols, "daily")
-        codes = list(wanted) if wanted is not None else None
+        wanted, codes = _wanted(symbols, symbol_history, "daily")
         today = self.today()
         first, last = max(first, FINRA_SHORT_VOLUME_START), min(last, today)
         days = pd.DatetimeIndex([])
@@ -996,22 +1057,7 @@ class FinraClient:
             warnings.warn(f"FINRA has no short volume file for {len(old_gaps)} business day(s): {shown}"
                           f"{' ...' if len(old_gaps) > 5 else ''}. Those days are missing from the result.",
                           RuntimeWarning, stacklevel=2)
-        if not pieces:
-            out = _empty_volume_panel()
-        else:
-            table = pd.concat(pieces, ignore_index=True)
-            if wanted is not None:
-                tickers = table["symbol"].map(wanted)
-            else:
-                spelled = {symbol: finra_symbol_to_ticker(symbol) for symbol in table["symbol"].unique()}
-                tickers = table["symbol"].map(spelled)
-            out = pd.DataFrame(
-                {"short_volume": table["short_volume"].to_numpy(), "short_exempt_volume": table["short_exempt_volume"].to_numpy(),
-                 "short_total_volume": table["total_volume"].to_numpy()},
-                index=pd.MultiIndex.from_arrays([pd.DatetimeIndex(table["date"]), tickers.to_numpy(dtype=object)],
-                                                names=["date", "ticker"]),
-            )
-            out = out[~out.index.duplicated(keep="last")].sort_index()
+        out = _volume_panel(pieces, wanted, symbol_history)
         out.attrs["missing_days"] = missing
         return out
 
@@ -1034,7 +1080,7 @@ class FinraClient:
         if FINRA_SHORT_INTEREST_START <= stamp and self._published(stamp):
             table = self._table("short_interest", stamp)
         if table is None:
-            table = parse_finra_short_interest("symbolCode|currentShortPositionQuantity|settlementDate\n")
+            table = parse_finra_short_interest(_NO_REPORT)
         return table
 
     def _published(self, stamp: pd.Timestamp) -> bool:
@@ -1046,6 +1092,7 @@ class FinraClient:
         end: Any,
         symbols: Optional[Iterable[str]] = None,
         progress: Optional[Callable[[int, int], None]] = None,
+        symbol_history: Optional[pd.DataFrame] = None,
     ) -> pd.DataFrame:
         """
         Short interest of every settlement date in a window as a ``(settlement_date, ticker)`` table.
@@ -1061,6 +1108,9 @@ class FinraClient:
             share-class separator.
         progress : callable, optional
             ``progress(done, total)`` after each file.
+        symbol_history : pd.DataFrame, optional
+            The table of :func:`trace_finra_symbols`: each ticker is read under the symbol it had at the time.
+            It replaces ``symbols``.
 
         Returns
         -------
@@ -1077,9 +1127,8 @@ class FinraClient:
             raise ValueError("start and end must be dates.")
         if last < first:
             raise ValueError(f"end ({last.date()}) is before start ({first.date()}).")
-        wanted = _symbol_map(symbols, "short_interest")
-        codes = list(wanted) if wanted is not None else None
-        dates = [day for day in finra_settlement_dates(max(first, FINRA_SHORT_INTEREST_START), last) if self._published(day)]
+        wanted, codes = _wanted(symbols, symbol_history, "short_interest")
+        dates = self._report_dates(first, last)
         pieces: List[pd.DataFrame] = []
         missing: List[pd.Timestamp] = []
         for done, day in enumerate(dates, start=1):
@@ -1099,21 +1148,430 @@ class FinraClient:
             warnings.warn(f"FINRA has no short interest file for {len(late)} settlement date(s): {shown}"
                           f"{' ...' if len(late) > 5 else ''}. Those reports are missing from the result.",
                           RuntimeWarning, stacklevel=2)
-        if not pieces:
-            out = _empty_interest_panel()
-        else:
-            table = pd.concat(pieces, ignore_index=True)
-            tickers = table["symbol"].map(wanted) if wanted is not None else table["symbol"]
-            out = table[_INTEREST_PANEL_COLUMNS].copy()
-            out.index = pd.MultiIndex.from_arrays([pd.DatetimeIndex(table["settlement_date"]), tickers.to_numpy(dtype=object)],
-                                                  names=["settlement_date", "ticker"])
-            out = out[~out.index.duplicated(keep="last")].sort_index()
+        out = _interest_panel(pieces, wanted, symbol_history)
         out.attrs["missing_dates"] = missing
+        return out
+
+    def _report_dates(self, first: pd.Timestamp, last: pd.Timestamp) -> List[pd.Timestamp]:
+        """The published settlement dates of a window."""
+        if last < max(first, FINRA_SHORT_INTEREST_START):
+            return []
+        return [day for day in finra_settlement_dates(max(first, FINRA_SHORT_INTEREST_START), last) if self._published(day)]
+
+    def _interest_rows(self, first: pd.Timestamp, last: pd.Timestamp, codes: Sequence[str]) -> Tuple[pd.DataFrame, pd.DatetimeIndex]:
+        """For :func:`trace_finra_symbols`: the parsed rows of some symbols, and the settlement dates that have a file."""
+        found = [(day, self._table("short_interest", day)) for day in self._report_dates(first, last)]
+        tables = [table[table["symbol"].isin(codes)] for _, table in found if table is not None]
+        rows = pd.concat(tables, ignore_index=True) if tables else parse_finra_short_interest(_NO_REPORT)
+        return rows, pd.DatetimeIndex([day for day, table in found if table is not None])
+
+    def _interest_holders(self, asked: Sequence[Tuple[pd.Timestamp, float]]) -> List[List[str]]:
+        """For :func:`trace_finra_symbols`: the symbols whose position in the report of a date is exactly this number."""
+        out = []
+        for day, position in asked:
+            table = self._table("short_interest", day)
+            out.append([] if table is None else table.loc[table["short_interest"] == position, "symbol"].tolist())
         return out
 
     def short_panel(self, index: Any, **kwargs: Any) -> pd.DataFrame:
         """:func:`finra_short_panel` with this client: the point-in-time columns on the rows of an equity panel."""
         return finra_short_panel(index, client=self, **kwargs)
+
+
+# ------------------------------------------------------------------------------------------- symbol history
+#: Columns of :func:`trace_finra_symbols`.
+_SPAN_COLUMNS = ["ticker", "symbol", "first_settlement", "last_settlement", "begins", "days_from", "days_to", "takes_over"]
+_MISSED_REPORTS = 3        # reports in a row a security may be absent from and still be taken for the same one
+_FAR_PAST, _FAR_FUTURE = pd.Timestamp("1900-01-01"), pd.Timestamp("2200-01-01")
+
+
+def _same_name(a: str, b: str) -> bool:
+    """Whether two issue names start with the same two words ("Apple Inc. Common Stock", "APPLE INC")."""
+    def words(name: str) -> List[str]:
+        cleaned = "".join(ch if ch.isalnum() else " " for ch in str(name).upper()).split()
+        return [word for word in cleaned if word != "THE"][:2]
+    return bool(words(a)) and words(a) == words(b)
+
+
+def _dates_to_try(given: Any) -> List[pd.Timestamp]:
+    """The last dates of a ticker, best first; ``[NaT]`` when there is no limit. An empty place in a list is no date."""
+    many = given if isinstance(given, (list, tuple, pd.Index, np.ndarray)) else [given]
+    return [day for day in dict.fromkeys(_ts(day) for day in many) if day is not pd.NaT] or [pd.NaT]
+
+
+def trace_finra_symbols(
+    client: Any,
+    tickers: Iterable[str],
+    start: Any,
+    end: Any,
+    last_dates: Optional[Mapping[str, Any]] = None,
+    former_symbols: Optional[Mapping[str, Iterable[Tuple[str, Any]]]] = None,
+) -> pd.DataFrame:
+    """
+    Which symbol FINRA used for each security at each time, found from the short interest reports themselves.
+
+    A panel names the whole history of a company with one ticker, usually the latest (``META``). FINRA names a
+    security by the symbol of the day (``FB`` until June 2022), and the same letters may have belonged to another
+    security before (``META`` was an exchange-traded fund; ``IR`` was Trane until March 2020 and the former Gardner
+    Denver since). Matching by the ticker alone therefore loses the years before a change or, worse, fills them with
+    somebody else's numbers.
+
+    The reports hold the answer. Each row carries the position of the security in the PREVIOUS report, and FINRA
+    carries that number over a symbol change. Going back from the last report of a ticker, one report at a time:
+
+    1. the earlier report shows exactly the previous position for the same symbol, or shows the symbol with the
+       same name (its first two words) and the later row is flagged as a revision of that number: same security;
+    2. otherwise, if exactly one other symbol showed that position and does not go on under its own letters, that
+       is the security before it was renamed, and the trace continues with that symbol (if several match, the name
+       has to decide);
+    3. otherwise, if the earlier report has the symbol with the same name, or the later row is flagged as a
+       revision of a position above zero: same security, corrected number (a previous position of zero under a new
+       name is a new company under old letters: Fox Corporation in March 2019);
+    4. otherwise, if the symbol was in one of the reports just before (up to three may be missing) under the same
+       name: same security, missing reports;
+    5. otherwise the trace ends: the security is new, or its earlier symbol cannot be found. Earlier rows under the
+       same letters are another security and are not used.
+
+    Positions of listed companies have six to eight digits, so an exact match by accident is very unlikely. A
+    company that replaced another in a merger is followed only where FINRA itself carried the position over, and
+    where FINRA carried on the position of the letters although they changed hands (``DOC`` passed from Physicians
+    Realty to Healthpeak in March 2024) the trace follows the wrong company. Compare the result with the volume of
+    your panel (:func:`check_finra_symbols`) and name what is wrong or missing in ``former_symbols``.
+    Later reports serve to decide WHO a row belongs to, never to change a value.
+
+    Parameters
+    ----------
+    client : FinraClient or FinraApiClient
+    tickers : iterable of str
+        Tickers in the library's spelling.
+    start, end : date-like
+        First and last settlement date to cover.
+    last_dates : mapping, optional
+        ``{ticker: last date}`` on which the ticker names the company you mean (``None`` or ``NaT``: no limit).
+        The trace starts at the last report on or before it, or at one of the two after it when only those list the
+        ticker (a change since the last report), so that a later owner of the letters is not taken for a departed
+        company. Let ``end`` be about a month after the latest of these dates. A list of dates is tried in its
+        order: prices that go on over the counter after a delisting (``FRC``, traded as ``FRCB`` since May 2023) end
+        on a day on which FINRA no longer knows the letters, and the last day in an index is the next best answer.
+        Empty places in a list are skipped.
+    former_symbols : mapping, optional
+        Changes you know, ``{ticker: [(former symbol, last date of its use), ...]}``, the symbol in the spelling of
+        the short interest data. At that date the trace moves to the former symbol, whatever the reports say, and
+        goes on from there (``{"DOC": [("PEAK", "2024-03-01")]}``; Healthpeak's earlier ``HCP`` is then found). It also
+        does so when the reports of the newer symbol begin later than that (``CHK`` was not listed for seven months of
+        2020 and 2021), and a ``last_dates`` before the change starts with the symbol of that time.
+
+    Returns
+    -------
+    pd.DataFrame
+        One row per ticker and symbol, oldest first:
+
+        ``ticker``, ``symbol``
+            The symbol is spelled as the short interest data writes it.
+        ``first_settlement``, ``last_settlement``
+            Reports that belong to the security under that symbol (``NaT`` when there is none yet).
+        ``begins``
+            ``"window"`` (at the first report of the window), ``"renamed"`` (it continues the row above),
+            ``"given"`` (the same, on the word of ``former_symbols``), ``"listing"`` (no earlier position: a new
+            security), ``"unlinked"`` (there was an earlier position and no symbol matches it) or ``"no report"``
+            (the letters are in no report of the window).
+        ``days_from``, ``days_to``, ``takes_over``
+            Trading days on which the symbol may stand for the security in the daily data. The day of a change is
+            known to half a month only, so the days between two reports are offered to both symbols;
+            ``takes_over`` says that the newer one wins where both traded (its letters were free before).
+
+    Warns
+    -----
+    RuntimeWarning
+        Naming the tickers that FINRA lists in the window but not around their last date: nothing says that those
+        rows are the same security, so they are left out.
+    """
+    first, last = _ts(start), _ts(end)
+    if first is pd.NaT or last is pd.NaT:
+        raise ValueError("start and end must be dates.")
+    if isinstance(tickers, str):
+        tickers = [tickers]
+    tickers = list(dict.fromkeys(str(ticker) for ticker in tickers))
+    wanted = _symbol_map(tickers, "short_interest") if tickers else {}
+    limits: Dict[str, pd.Timestamp] = {}                                 # the last date the trace of a ticker started from
+    moves: Dict[str, List[Tuple[pd.Timestamp, str]]] = {}
+    for ticker, changes in (former_symbols or {}).items():
+        moves[str(ticker)] = sorted(((_ts(day), str(symbol)) for symbol, day in changes), reverse=True)
+        if any(day is pd.NaT for day, _ in moves[str(ticker)]):
+            raise ValueError(f"former_symbols of {ticker!r}: every former symbol needs the last date of its use.")
+    book: Dict[str, Dict[int, Tuple[float, float, bool, str]]] = {}       # symbol -> report -> position, previous, revised, name
+    dates = pd.DatetimeIndex([])                                         # the reports, in the order that `book` counts them
+
+    def load(codes: Iterable[str]) -> None:
+        nonlocal dates
+        new = sorted(set(codes) - set(book))
+        if not new:
+            return
+        table, found = client._interest_rows(first, last, new)
+        if len(dates) == 0:
+            dates = found
+        for code in new:
+            book[code] = {}
+        report = dates.get_indexer(pd.DatetimeIndex(table["settlement_date"]))
+        for k, code, now, before, revised, name in zip(report, table["symbol"], table["short_interest"],
+                                                       table["previous_short_interest"], table["revision_flag"], table["issue_name"]):
+            if k >= 0:
+                book[code][int(k)] = (float(now), float(before), bool(revised), str(name))
+
+    def last_report(symbol: str, day: pd.Timestamp) -> int:
+        """The last report up to a day that lists a symbol, or -1 when the last few do not."""
+        k = int(np.searchsorted(dates.to_numpy(), day.to_datetime64(), side="right")) - 1
+        return next((j for j in range(k, max(k - 1 - _MISSED_REPORTS, -1), -1) if j in book[symbol]), -1)
+
+    load([*(wanted or {}), *(symbol for ticker in tickers for _, symbol in moves.get(ticker, []))])
+    ends: Dict[str, pd.Timestamp] = {}                                   # a former symbol is the last one FINRA has: until when
+    spans: Dict[str, List[Tuple[str, int, int, str]]] = {ticker: [] for ticker in tickers}    # newest first
+    walks: List[Tuple[str, str, int, int]] = []                          # ticker, symbol, last report of its span, report reached
+    unclear: List[str] = []
+    for code, ticker in (wanted or {}).items():
+        reports = book[code]
+        if not reports and ticker not in moves:
+            continue
+        begin, newest = -1, False                                        # newest: a date on which the ticker itself was in use
+        for limit in _dates_to_try((last_dates or {}).get(ticker)):
+            if limit is pd.NaT:
+                begin, newest = max(reports, default=-1), True
+                break
+            then = [(day, former) for day, former in moves.get(ticker, []) if limit <= day]
+            if then:                                                     # the company had a former symbol on that day
+                begin = last_report(then[-1][1], limit)
+                if begin >= 0:
+                    (ends[ticker], code), limits[ticker] = then[-1], limit
+                    break
+                continue
+            newest = True
+            known = int(np.searchsorted(dates.to_numpy(), limit.to_datetime64(), side="right")) - 1
+            begin = next((k for k in (known, known + 1, known + 2) if k in reports), -1) if known >= 0 else -1
+            if begin >= 0:
+                limits[ticker] = limit
+                break
+        if begin < 0 and ticker in moves and newest:                     # FINRA has no report of the newest symbol
+            ends[ticker], code = moves[ticker][0]
+            begin = last_report(code, ends[ticker])
+        if begin < 0:                                                    # another owner of the letters, before or after
+            unclear.append(ticker)
+        else:
+            walks.append((ticker, code, begin, begin))
+
+    holders: Dict[Tuple[int, float], List[Tuple[str, str]]] = {}        # report, previous position -> who may be meant
+    while walks:
+        waiting: List[Tuple[str, str, int, int]] = []
+        while walks:
+            ticker, code, stop, k = walks.pop()
+            rows, begins, at_its_start = book[code], "window", False
+            while k > 0:
+                move = next(((day, former) for day, former in moves.get(ticker, []) if day < dates[k]), None)
+                near = max(k - 1 - _MISSED_REPORTS, 0)                   # the change lies between this report and the one before
+                due = move is not None and move[0] >= dates[near] and not any(dates[j] > move[0] for j in range(near, k) if j in rows)
+                if due or (move is not None and at_its_start):
+                    at_its_start = False
+                    before_move = last_report(move[1], move[0])
+                    if before_move < 0:
+                        begins = "unlinked"
+                        break
+                    spans[ticker].append((code, k, stop, "given"))
+                    code, stop, k = move[1], before_move, before_move
+                    rows = book[code]
+                    continue
+                _, before, revised, name = rows[k]
+                carried = np.isfinite(before) and before > 0.0
+                earlier = rows.get(k - 1)
+                if earlier is not None and (earlier[0] == before or (revised and _same_name(earlier[3], name))):
+                    k -= 1
+                    continue
+                if carried:
+                    if (k, before) not in holders:
+                        begins = "wait"
+                        break
+                    candidates = [(symbol, former) for symbol, former in holders[(k, before)] if symbol != code]
+                    if len(candidates) > 1:
+                        candidates = [(symbol, former) for symbol, former in candidates if _same_name(former, name)]
+                    if len(candidates) == 1:
+                        spans[ticker].append((code, k, stop, "renamed"))
+                        code, stop, k = candidates[0][0], k - 1, k - 1
+                        if code not in book:                             # read with those of the other companies, below
+                            begins = "wait"
+                            break
+                        rows = book[code]
+                        continue
+                if earlier is not None and ((revised and carried) or _same_name(earlier[3], name)):
+                    k -= 1
+                    continue
+                gap = next((j for j in range(k - 2, max(k - 2 - _MISSED_REPORTS, -1), -1) if j in rows), None)
+                if earlier is None and gap is not None and _same_name(rows[gap][3], name):
+                    k = gap
+                    continue
+                if move is not None:                                     # nothing before it in the reports, but you know better
+                    at_its_start = True
+                    continue
+                begins = "unlinked" if carried else "listing"
+                break
+            if begins == "wait":
+                waiting.append((ticker, code, stop, k))
+            else:
+                spans[ticker].append((code, k, stop, begins))
+        asked = sorted({(k, book[code][k][1]) for _, code, _, k in waiting if code in book})
+        load({code for _, code, _, _ in waiting})
+        for (k, before), found in zip(asked, client._interest_holders([(dates[k - 1], before) for k, before in asked])):
+            holders[(k, before)] = []
+            if found:                                                    # those that do not go on under their own letters
+                pair, _ = client._interest_rows(dates[k - 1], dates[k], sorted(found))
+                goes_on = set(pair.loc[(pair["settlement_date"] == dates[k]) & (pair["previous_short_interest"] == before), "symbol"])
+                held = pair[(pair["settlement_date"] == dates[k - 1]) & (pair["short_interest"] == before)]
+                holders[(k, before)] = [(str(symbol), str(former)) for symbol, former in zip(held["symbol"], held["issue_name"])
+                                        if symbol not in goes_on]
+        walks = waiting
+
+    if unclear:
+        warnings.warn(f"FINRA lists {len(unclear)} ticker(s) in the window but not around their last date, so their rows may be "
+                      f"another security's and are left out: {', '.join(sorted(unclear)[:15])}{' ...' if len(unclear) > 15 else ''}.",
+                      RuntimeWarning, stacklevel=2)
+
+    day = pd.Timedelta(days=1)
+    rows_out: List[Tuple[Any, ...]] = []
+    for ticker in tickers:
+        parts = spans[ticker][::-1]
+        first_try = _dates_to_try((last_dates or {}).get(ticker))[0]
+        until = limits.get(ticker, _FAR_FUTURE if parts or first_try is pd.NaT else first_try)
+        if not parts:
+            if ticker not in unclear:
+                rows_out.append((ticker, ticker_to_finra_symbol(ticker, "short_interest"), pd.NaT, pd.NaT, "no report", _FAR_PAST, until, False))
+            continue
+        lines = []
+        for i, (code, low, high, begins) in enumerate(parts):
+            fresh = low == 0 or low - 1 not in book[code]                # the letters were free at the report before
+            start_day = dates[low]
+            if i == 0 and low == 0:
+                start_day = _FAR_PAST
+            elif fresh:
+                start_day = dates[low - 1] + day
+            lines.append([ticker, code, dates[low], dates[high], begins, start_day, min(until, ends.get(ticker, until)), i > 0 and fresh and begins != "given"])
+            if begins == "given":                                        # the day is known
+                changed = next(moved for moved, _ in moves[ticker] if moved < dates[low])
+                lines[i - 1][6], lines[i][5] = min(changed, until), changed + day
+            elif i > 0:                                                  # until when the older symbol may be read
+                old_code, old_high = parts[i - 1][0], parts[i - 1][2]
+                gone = low not in book[old_code]                         # its letters are not another security's at the next report
+                lines[i - 1][6] = min(dates[low] - day if fresh or gone else dates[old_high], until)
+                if not fresh and gone:                                   # the newer letters were another security's until the change
+                    lines[i][5] = dates[old_high] + day
+        rows_out += [tuple(line) for line in lines]
+    out = pd.DataFrame(rows_out, columns=_SPAN_COLUMNS)
+    for column in ("first_settlement", "last_settlement", "days_from", "days_to"):
+        out[column] = pd.to_datetime(out[column]).astype("datetime64[ns]")
+    out["takes_over"] = out["takes_over"].astype(bool)
+    return out
+
+
+def check_finra_symbols(history: pd.DataFrame, short_interest: pd.DataFrame, volume: pd.Series, tolerance: float = 0.35) -> pd.DataFrame:
+    """
+    Is each traced security the one of the panel? FINRA's average volume against the panel's own.
+
+    Each short interest row carries FINRA's average daily volume since the report before. For the right company it is
+    the mean of the panel's daily volume over the same days; for another company it is not (on the S&P 500 members of
+    2018 to 2026 the median ratio is 1.00 and nine in ten are between 0.89 and 1.00).
+
+    Parameters
+    ----------
+    history : pd.DataFrame
+        The table of :func:`trace_finra_symbols`.
+    short_interest : pd.DataFrame
+        ``client.short_interest_panel(..., symbol_history=history)``.
+    volume : pd.Series
+        ``(date, ticker)`` consolidated volume AS TRADED: ``panel["volume"] / panel["split_factor"]`` for a panel
+        whose volume is restated for splits. Rows left out or missing are not compared, nor is a report with less
+        than four fifths of its days. Give the rows you will use (the days in the index), since over-the-counter
+        prices after a delisting often carry another volume, and the half month before them: the days before a stock
+        joins an index are its busiest, and without them its first report looks like another company's.
+    tolerance : float
+        A report agrees when its ratio is between ``1 / (1 + tolerance)`` and ``1 + tolerance``. A span fits when at
+        least four fifths of its reports agree (a symbol that changed hands inside a span spoils a part of it), or when
+        one report alone does not (the first one after a merger often covers other days than the panel). The
+        default leaves room for a price source that restates volume for a spin-off without listing it (Howmet
+        before April 2020: 0.77 in every report); other companies are usually far outside.
+
+    Returns
+    -------
+    pd.DataFrame
+        ``history`` with ``compared`` (reports with both numbers), ``volume_ratio`` (their median ratio), ``agree``
+        (the share of them that agree) and ``fits`` (``True`` also where nothing could be compared).
+        ``history[checked["fits"]]`` leaves out what is wrong: a missing value does less harm than another company's.
+    """
+    if not tolerance > 0.0:
+        raise ValueError(f"tolerance must be > 0, got {tolerance!r}.")
+    out = history.copy()
+    traded = volume.unstack()
+    traded.index = _ns_index(traded.index)
+    traded = traded.sort_index()
+    total = np.vstack([np.zeros(traded.shape[1]), np.nancumsum(traded.to_numpy(dtype="float64"), axis=0)])
+    count = np.vstack([np.zeros(traded.shape[1]), np.cumsum(np.isfinite(traded.to_numpy(dtype="float64")), axis=0)])
+    settled = pd.DatetimeIndex(short_interest.index.get_level_values(0))
+    names = short_interest.index.get_level_values(1).astype(str)
+    calendar = finra_settlement_dates(settled.min() - pd.Timedelta(days=40), settled.max()) if len(settled) else settled
+    earlier = calendar[np.maximum(np.searchsorted(calendar.to_numpy(), settled.to_numpy(), side="left") - 1, 0)]
+    column = traded.columns.astype(str).get_indexer(names)
+    low = np.searchsorted(traded.index.to_numpy(), earlier.to_numpy(), side="right")
+    high = np.searchsorted(traded.index.to_numpy(), settled.to_numpy(), side="right")
+    with np.errstate(invalid="ignore", divide="ignore"):
+        seen = count[high, column] - count[low, column]
+        ratio = short_interest["average_daily_volume"].to_numpy(dtype="float64") / ((total[high, column] - total[low, column]) / seen)
+        weekdays = np.busday_count(earlier.to_numpy().astype("datetime64[D]"), settled.to_numpy().astype("datetime64[D]"))
+        ratio = np.where(seen >= 0.8 * weekdays, ratio, np.nan)          # a mean over a part of the days proves nothing
+    usable = pd.Series(np.where((column >= 0) & np.isfinite(ratio) & (ratio > 0.0), ratio, np.nan), index=settled).groupby(names)
+    usable = {ticker: values.dropna().sort_index() for ticker, values in usable}
+    compared, median, agree = [], [], []
+    for ticker, first, last in zip(out["ticker"], out["first_settlement"], out["last_settlement"]):
+        values = usable.get(str(ticker), pd.Series(dtype="float64", index=pd.DatetimeIndex([])))
+        values = values[(values.index >= first) & (values.index <= last)] if first is not pd.NaT else values.iloc[:0]
+        compared.append(len(values))
+        median.append(float(values.median()) if len(values) else np.nan)
+        agree.append(float(values.between(1.0 / (1.0 + tolerance), 1.0 + tolerance).mean()) if len(values) else np.nan)
+    out["compared"], out["volume_ratio"], out["agree"] = compared, median, agree
+    out["fits"] = ~((out["agree"] < 0.8) & (out["compared"] * (1.0 - out["agree"]) > 1.5))
+    return out
+
+
+def _by_history(table: pd.DataFrame, history: pd.DataFrame, date_column: str, file: str) -> pd.DataFrame:
+    """Rows of a parsed table under the tickers of ``history`` (added as column ``ticker``), each symbol in its own time."""
+    dates = table[date_column].to_numpy()
+    at = {symbol: np.asarray(rows) for symbol, rows in table.groupby("symbol", sort=False).indices.items()}
+    low, high = ("days_from", "days_to") if file == "daily" else ("first_settlement", "last_settlement")
+    chosen: List[np.ndarray] = []
+    names: List[str] = []
+    for ticker, spans in history.groupby("ticker", sort=False):
+        taken: Dict[Any, int] = {}                                      # date -> row
+        for symbol, since, until, wins in zip(spans["symbol"], spans[low].to_numpy(), spans[high].to_numpy(), spans["takes_over"]):
+            codes = _daily_codes(symbol, str(ticker)) if file == "daily" else [symbol]
+            rows = next((at[code] for code in codes if code in at), None)
+            if rows is None:
+                continue
+            for row in rows[(dates[rows] >= since) & (dates[rows] <= until)]:
+                if wins or dates[row] not in taken:
+                    taken[dates[row]] = int(row)
+        chosen.append(np.fromiter(taken.values(), dtype=np.int64, count=len(taken)))
+        names += [str(ticker)] * len(taken)
+    rows = np.concatenate(chosen) if chosen else np.array([], dtype=np.int64)
+    out = table.iloc[rows].reset_index(drop=True)
+    out["ticker"] = pd.Series(names, dtype=object, index=out.index)
+    return out
+
+
+def _daily_codes(symbol: str, ticker: str) -> List[str]:
+    """
+    Spellings the daily file may use for a short interest symbol, the likeliest first.
+
+    The ticker's own symbol has one (``BRKB`` is ``BRK/B`` because the ticker is ``BRK-B``). An earlier symbol of
+    another company name carries no sign of a share class: ``RDSA`` was ``RDS/A``, so both forms are tried.
+    """
+    if symbol == ticker_to_finra_symbol(ticker, "short_interest"):
+        return [ticker_to_finra_symbol(ticker, "daily")]
+    split = [f"{symbol[:-1]}/{symbol[-1]}"] if len(symbol) > 2 and symbol[-1].isalpha() else []
+    return split + [symbol] if _parse_ticker(ticker)[1] == "class" else [symbol] + split
 
 
 # -------------------------------------------------------------------------------------- point-in-time panel
@@ -1151,6 +1609,13 @@ def _frame_codes(frame: pd.DataFrame, name: str, needed: Sequence[str], file: st
     return _ns_index(frame.index.get_level_values(0)), codes
 
 
+def _default_client() -> Any:
+    from factorlab.data.sources.finra_api import FinraApiClient     # imported here: that module builds on this one
+
+    client = FinraApiClient()
+    return client if client.has_credential else FinraClient()
+
+
 def finra_short_panel(
     index: Any,
     client: Optional[FinraClient] = None,
@@ -1161,6 +1626,8 @@ def finra_short_panel(
     max_stale_days: int = 45,
     short_volume_lag: int = 0,
     holidays: Optional[Iterable[Any]] = None,
+    follow_symbols: Union[bool, Mapping[str, Any]] = False,
+    former_symbols: Optional[Mapping[str, Iterable[Tuple[str, Any]]]] = None,
 ) -> pd.DataFrame:
     """
     FINRA's short selling columns on the rows of an equity panel, each value on the first row it was known.
@@ -1170,10 +1637,12 @@ def finra_short_panel(
     index : pd.MultiIndex, panel, or tuple (dates, tickers)
         The ``(date, ticker)`` rows wanted: an index, a frame or series carrying one, or a pair of dates and
         tickers (every combination). Tickers are in the library's spelling (``BRK-B``) and are matched to
-        the symbol FINRA used on the row's date (see "Ticker changes" in the module docstring).
-    client : FinraClient, optional
-        Used to download what ``short_volume`` and ``short_interest`` do not provide (default: a new
-        ``FinraClient()``).
+        the symbol FINRA used on the row's date (see "Ticker changes" in the module docstring and
+        ``follow_symbols``).
+    client : FinraClient or FinraApiClient, optional
+        Used to download what ``short_volume`` and ``short_interest`` do not provide. Default: FINRA's API
+        (:class:`~factorlab.data.sources.finra_api.FinraApiClient`) when its two environment variables are set,
+        else the files (:class:`FinraClient`). The API holds the daily volume for one rolling year only.
     short_volume, short_interest : pd.DataFrame, optional
         Tables already loaded with :meth:`FinraClient.short_volume_panel` and
         :meth:`FinraClient.short_interest_panel`. The short interest table should start about 45 days
@@ -1193,6 +1662,16 @@ def finra_short_panel(
         row of ``d`` is traded at the close of ``d``.
     holidays : iterable of dates, optional
         Exchange holidays to use instead of :func:`us_exchange_holidays` in the business-day count.
+    follow_symbols : bool or mapping
+        Read each ticker under the symbol it had at the time, as :func:`trace_finra_symbols` finds it, going
+        back from the ticker's last row in ``index``. For a panel that names a company's whole history with one
+        ticker. A mapping ``{ticker: date}`` does the same and gives a second date to start from where FINRA does
+        not list the ticker around its last row: a panel can hold over-the-counter prices of a delisted company
+        whose symbol has changed by then, and the date is, say, its last day in the index (``None`` or ``NaT``:
+        no second date). It applies to what this function downloads; ``attrs["symbol_history"]`` holds the table,
+        which :func:`check_finra_symbols` compares with the panel's volume.
+    former_symbols : mapping, optional
+        With ``follow_symbols``: the symbol changes you know, see :func:`trace_finra_symbols`.
 
     Returns
     -------
@@ -1215,6 +1694,9 @@ def finra_short_panel(
 
         All NaN (NaT) where nothing is known. No value is filled backwards.
     """
+    if not isinstance(follow_symbols, (bool, np.bool_, Mapping)):
+        raise TypeError(f"follow_symbols must be True, False or a mapping of tickers to dates, got {type(follow_symbols).__name__}.")
+    follow = bool(follow_symbols) or isinstance(follow_symbols, Mapping)
     target = _panel_index(index)
     given = index.index if isinstance(index, (pd.DataFrame, pd.Series)) else index
     for name, value in (("max_stale_days", max_stale_days), ("short_volume_lag", short_volume_lag)):
@@ -1230,13 +1712,22 @@ def finra_short_panel(
     row_tickers = target.get_level_values(1)
     sessions = row_dates.unique().sort_values()
     tickers = list(dict.fromkeys(row_tickers))
+    history: Optional[pd.DataFrame] = None
+    first_report = sessions[0] - pd.Timedelta(days=max_stale_days + 30)
     if short_volume is None or short_interest is None:
-        client = client or FinraClient()
+        client = client or _default_client()
+        if follow:
+            last_rows = pd.Series(row_dates, index=row_tickers).groupby(level=0).max()
+            second = {str(ticker): _ts(day) for ticker, day in follow_symbols.items()} if isinstance(follow_symbols, Mapping) else {}
+            starts = {ticker: [day] + ([second[ticker]] if second.get(ticker, pd.NaT) is not pd.NaT else []) for ticker, day in last_rows.items()}
+            # A month of later reports, where they exist: they tell who a ticker was, no value of theirs is used.
+            history = trace_finra_symbols(client, tickers, first_report, sessions[-1] + pd.Timedelta(days=40), last_dates=starts,
+                                          former_symbols=former_symbols)
+    asked_for = {"symbols": tickers} if history is None else {"symbol_history": history}
     if short_volume is None:
-        short_volume = client.short_volume_panel(sessions[0], sessions[-1], symbols=tickers)
+        short_volume = client.short_volume_panel(sessions[0], sessions[-1], **asked_for)
     if short_interest is None:
-        first_report = sessions[0] - pd.Timedelta(days=max_stale_days + 30)
-        short_interest = client.short_interest_panel(first_report, sessions[-1], symbols=tickers)
+        short_interest = client.short_interest_panel(first_report, sessions[-1], **asked_for)
 
     out = pd.DataFrame(index=target)
     position = sessions.get_indexer(row_dates)
@@ -1298,7 +1789,10 @@ def finra_short_panel(
     out.attrs["finra"] = {
         "lag_business_days": int(lag_business_days), "wait_for_file": bool(wait_for_file),
         "max_stale_days": int(max_stale_days), "short_volume_lag": int(short_volume_lag),
+        "follow_symbols": history is not None,
     }
+    if history is not None:
+        out.attrs["symbol_history"] = history.to_dict("list")       # plain lists: attrs with a table break pd.concat
     out = out[list(FINRA_SHORT_PANEL_COLUMNS)]
     if isinstance(given, pd.MultiIndex):
         # Rows are matched by calendar date and ticker text; the caller's own index goes back on, so
