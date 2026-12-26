@@ -309,13 +309,18 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         if self.min_position is not None:
             if not 0.0 < self.min_position <= max([self.max_weight] + [hi for _, hi in self.asset_bounds.values() if np.isfinite(hi)]):
                 raise ValueError("min_position must be > 0 and <= max_weight.")
-            if self.min_weight < 0.0 or self.dollar_neutral:
-                raise ValueError("min_position is for long-only portfolios (min_weight >= 0).")
+            if self.min_weight < 0.0 or self.dollar_neutral or any(np.isfinite(lo) and lo < 0.0 for lo, _ in self.asset_bounds.values()):
+                raise ValueError("min_position is for long-only portfolios (min_weight >= 0 and no negative lower bound in asset_bounds).")
         if self.min_effective_holdings is not None:
             if not (np.isfinite(self.min_effective_holdings) and self.min_effective_holdings >= 1.0):
                 raise ValueError("min_effective_holdings must be >= 1.")
             if self.max_names is not None and self.min_effective_holdings > self.max_names:
-                raise ValueError("min_effective_holdings cannot be above max_names.")
+                raise TooFewNamesError("min_effective_holdings cannot be above max_names.")
+
+    def _effective_holdings(self, weights: np.ndarray) -> float:
+        """Effective number of holdings as ``min_effective_holdings`` measures it: with short positions the invested sum is ``budget``."""
+        invested = float(np.sum(weights)) if self._effective_bounds(len(weights))[0] >= 0.0 else self.budget
+        return max(invested, 0.0) ** 2 / max(float(weights @ weights), 1e-300)
 
     def _asset_bound_vectors(
         self,
@@ -800,10 +805,13 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             duals = (hard[0].dual_value, hard[1].dual_value)
         unit = {"tracking_error": 1.0 / (per_bar * root_scale), "max_volatility": 1.0 / (per_bar * root_scale)}
         relaxed = {name: float(v * unit.get(name, 1.0)) for (name, _, _), v in zip(soft, violation) if v > 0.0}
-        if "min_effective_holdings" in relaxed:                  # in names rather than in units of the 2-norm
-            relaxed["min_effective_holdings"] = self.min_effective_holdings - float(np.abs(value).sum() ** 2 / (value @ value))
-        elif self.min_effective_holdings is not None and self.min_effective_holdings > n:
-            relaxed["min_effective_holdings"] = self.min_effective_holdings - n
+        if self.min_effective_holdings is not None:
+            if not np.any(np.abs(value) > 1e-7):                 # cash is not concentrated in anything
+                relaxed.pop("min_effective_holdings", None)
+            elif "min_effective_holdings" in relaxed:            # in names rather than in units of the 2-norm
+                relaxed["min_effective_holdings"] = self.min_effective_holdings - self._effective_holdings(value)
+            elif self.min_effective_holdings > n:
+                relaxed["min_effective_holdings"] = self.min_effective_holdings - n
         status = "optimal"
         if relaxed:
             status = "relaxed"

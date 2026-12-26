@@ -15,8 +15,10 @@ Cory-Wright (2022) use the same relaxation with a ridge penalty in the role of `
 penalty, because its specific variances are a diagonal term already. A covariance matrix without factors is split into the
 largest multiple of its own diagonal that leaves it positive semidefinite and the rest.
 
-**The portfolio.** The ``k`` largest ``z`` are the names, the original problem is solved on them, and a local search adds,
-drops and swaps names, most promising first, until nothing improves, the bound is reached or the number of solves is used up.
+**The portfolio.** The ``k`` largest ``z`` are the names (or, where their bounds cannot hold the budget, the best names whose
+bounds can), the original problem is solved on them, and a local search adds, drops and swaps names, most promising first,
+until nothing improves, the bound is reached or the number of solves is used up. With a smallest position and no need to be
+fully invested, holding nothing is a candidate too.
 
 The difference between the two is the *gap*: no portfolio with the same limits can be better by more than that. It says that
 the search is good, not that the forecasts are.
@@ -36,6 +38,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
+from scipy.optimize import Bounds, LinearConstraint, milp
 
 try:
     import cvxpy as cp
@@ -151,32 +154,31 @@ class _Search:
         names[order[:size]] = True
         return names & self.usable
 
-    def fit(self, names: np.ndarray, share: np.ndarray, limit: int) -> np.ndarray:
+    def first(self, share: np.ndarray, size: int) -> Optional[np.ndarray]:
         """
-        ``names`` changed until their largest weights can add up to what the budget needs.
-
-        Names with room come in for names with little, those that lose the least of ``share`` first. When no single exchange
-        closes the gap, the one that closes most of it is made, so the search ends at the names with the largest caps.
+        The ``size`` names with the largest ``share`` or, when their bounds cannot hold the budget, the best names whose bounds
+        can: a small integer program with one row per side of the budget. ``None`` when no ``k`` names can.
         """
-        names, cap = names.copy(), np.maximum(self.p.upper, 0.0)
-        while True:
-            short = self.p.total[0] - float(cap[names].sum())
-            free = np.flatnonzero(~names & self.usable)
-            if short <= 1e-12 or not len(free):
-                return names
-            if names.sum() < limit:
-                enough = free[cap[free] >= short]
-                names[enough[np.argmax(share[enough])] if len(enough) else free[np.argmax(cap[free])]] = True
-                continue
-            held = np.flatnonzero(names & ~self.forced)
-            if not len(held):
-                return names
-            room = cap[free][None, :] - cap[held][:, None]
-            if float(room.max()) <= 1e-12:
-                return names
-            worth = np.where(room >= short, share[free][None, :] - share[held][:, None], -np.inf)
-            i, j = np.unravel_index(int(np.argmax(worth if np.isfinite(worth).any() else room)), room.shape)
-            names[held[i]], names[free[j]] = False, True
+        low, high = self.p.total
+        rows, need = np.vstack([self.p.upper, -self.floor]), np.array([low, -high])
+        names = self.top(share, size)
+        if (rows[:, names].sum(axis=1) >= need - 1e-12).all():
+            return names
+        finite = np.isfinite(need)
+        rows = np.clip(rows, -1e6, 1e6)                          # a missing bound is infinite
+        found = milp(
+            1e-3 - share,                                        # a name without any share comes in only when it is needed
+            constraints=[LinearConstraint(rows[finite], need[finite], np.inf), LinearConstraint(np.ones((1, self.n)), -np.inf, self.k)],
+            bounds=Bounds(self.forced.astype(float), (self.usable | self.forced).astype(float)), integrality=np.ones(self.n),
+        )
+        if found.x is None:
+            return None
+        names = found.x > 0.5
+        for i in np.argsort(-share, kind="stable"):              # more names never hurt where a weight can be zero
+            if names.sum() >= size:
+                break
+            names[i] |= self.usable[i] and self.floor[i] <= 0.0 <= self.p.upper[i]
+        return names
 
     # --------------------------------------------------------------------------------- the relaxation
     def relaxation(self) -> Tuple[float, Optional[np.ndarray]]:
@@ -243,12 +245,15 @@ class _Search:
         held, free = np.flatnonzero(names & ~self.forced), np.flatnonzero(~names & self.usable)
         inside = np.flatnonzero(names)
         inner = p.load[inside] @ p.load[inside].T + np.diag(d[inside])
-        inner[np.diag_indices_from(inner)] += 1e-10 * float(np.mean(np.diag(inner)))
+        typical = float(np.mean(np.diag(inner))) if len(inside) else float(np.mean(d))
+        inner[np.diag_indices_from(inner)] += 1e-10 * typical
         stiff = np.zeros(self.n)
         stiff[inside] = 1.0 / np.maximum(np.diag(np.linalg.inv(inner)), 1e-300)
         loss = curve * x[held] ** 2 * stiff[held] - np.maximum(lower[held], 0.0) * np.abs(self.floor[held])
         profit = upper[free] - lower[free]
-        own = curve * d[free] + 1e-12 * curve * float(np.mean(np.diag(inner))) + 1e-300
+        own = curve * d[free] + 1e-12 * curve * typical + 1e-300
+        if not len(inside):                                      # the first name brings its factor risk too
+            own = own + curve * np.sum(p.load[free] ** 2, axis=1)
         enter = np.where(
             profit >= 0.0,
             np.clip(profit / (2.0 * own), np.maximum(self.floor[free], 0.0), np.maximum(p.upper[free], 0.0)),
@@ -332,44 +337,40 @@ def solve_few_names(
     if share is None or (not np.isfinite(bound) and not relax):
         return None
 
-    # With a smallest position every name costs something, so the search starts from as many as the relaxation asks for.
-    size = k if min_position is None else min(k, max(1, int(np.ceil(float(share.sum()) - 1e-4))))
-    names = s.fit(s.top(share, size), share, k)
-    if min_position is not None:                                 # fewer names when all at the smallest position do not fit
-        probe = s.main if s.least is None else s.least
-        while s.on(names, probe) is None:
-            if names.sum() <= max(int(s.forced.sum()), 1):
-                return None
-            names[min(np.flatnonzero(names & ~s.forced), key=lambda i: share[i])] = False
-            names = s.fit(names, share, int(names.sum()))
+    # Holding nothing can beat every smallest position, and can meet a limit that every one of them breaks.
+    nothing = np.zeros(n, dtype=bool)
+    can_be_empty = min_position is not None and p.total[0] <= 0.0 <= p.total[1] and not s.forced.any()
+    cash = s.on(nothing, s.main) if can_be_empty else None
 
-    violation, ruled_out = np.zeros(s.n_soft), not np.isfinite(bound)
-    found = None if ruled_out else s.descend(s.main, names, s.by_objective, bound, int(search), s.tolerance)
-    if found is None:
-        if s.least is None:
-            return None
+    # With a smallest position every name costs something, so the search starts from as many as the relaxation asks for.
+    names = s.first(share, k if min_position is None else min(k, max(1, int(np.ceil(float(share.sum()) - 1e-4)))))
+    violation, ruled_out, given_up = np.zeros(s.n_soft), not np.isfinite(bound), False
+    found = None if ruled_out or names is None else s.descend(s.main, names, s.by_objective, bound, int(search), s.tolerance)
+    if found is None and names is not None and s.least is not None:
         nearest = s.descend(s.least, names, s.by_share(share), 0.0, int(search), _NO_VIOLATION)
-        if nearest is None:
-            return None
-        amount, _, names = nearest
-        s.on(names, s.least)
-        slacks = np.maximum(np.asarray(s.slack.value, dtype=float), 0.0)
-        if amount > _NO_VIOLATION:
-            if not relax:
-                return None
-            violation = np.where(slacks > 1e-7 * p.soft_scales, slacks, 0.0)
-        s.allowed.value = violation * (1.0 + 1e-4) + 1e-7 * p.soft_scales
-        found = s.descend(s.main, names, s.by_objective, bound, 0 if amount > _NO_VIOLATION else int(search), s.tolerance)
-        if found is None:
-            return None
-        if amount > _NO_VIOLATION:
-            bound = -np.inf                                       # other names could trade a violation against the objective
+        if nearest is not None:
+            amount, _, names = nearest
+            if can_be_empty and cash is None and amount > _NO_VIOLATION:
+                empty = s.on(nothing, s.least)
+                if empty is not None and empty[0] < amount:
+                    amount, names = empty[0], nothing
+            s.on(names, s.least)
+            slacks = np.maximum(np.asarray(s.slack.value, dtype=float), 0.0)
+            given_up = amount > _NO_VIOLATION
+            if given_up:
+                violation = np.where(slacks > 1e-7 * p.soft_scales, slacks, 0.0)
+            if relax or not given_up:
+                s.allowed.value = violation * (1.0 + 1e-4) + 1e-7 * p.soft_scales
+                found = s.descend(s.main, names, s.by_objective, bound, 0 if given_up else int(search), s.tolerance)
+    if cash is not None and (found is None or given_up or cash[0] < found[0]):
+        violation, given_up = np.zeros(s.n_soft), False
+        s.allowed.value = np.zeros(max(s.n_soft, 1))
+        found = s.descend(s.main, nothing, s.by_objective, bound, int(search), s.tolerance)
+    if found is None:
+        return None
+    if given_up:
+        bound = -np.inf                                           # other names could trade a violation against the objective
     value, x, names = found
-    if min_position is not None and p.total[0] <= 0.0 <= p.total[1] and not s.forced.any():
-        nothing = np.zeros(n, dtype=bool)                         # holding cash can beat every smallest position
-        cash = s.on(nothing, s.main)
-        if cash is not None and cash[0] < value:
-            value, x, names = cash[0], cash[1], nothing
     last = s.on(names, s.main)                                    # leaves the dual values of the answer in the constraints
     if last is not None:
         value, x = last

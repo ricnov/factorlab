@@ -192,6 +192,22 @@ def test_doubt_about_the_forecasts_that_leaves_the_benchmark(net_zero):
     assert np.isnan(a.transfer_coefficient) and a.summary["risk_share"].isna().all()       # there is no active risk to share out
 
 
+@pytest.mark.parametrize("net_zero", [False, True])
+@pytest.mark.parametrize("cost", [2e-5, 1e-4])
+def test_doubt_at_the_benchmark_and_trading_costs_are_not_counted_twice(cost, net_zero):
+    kwargs = dict(alpha_uncertainty=5.0, net_zero_uncertainty=net_zero, buy_cost=cost, sell_cost=cost, risk_aversion=3.0)
+    opt, w = _solve(score=0.3 * SCORE, benchmark=CAP, fully_invested=True, max_weight=0.3, **kwargs)
+    np.testing.assert_allclose(w, CAP / CAP.sum(), atol=1e-5)                               # trades were needed to get there
+    a = opt.attribution()
+    assert a.residual < 1e-6 and a.parts["costs"].abs().sum() > 1e-3
+    np.testing.assert_allclose(a.parts.sum(axis=1), a.weights - a.reference, atol=1e-6)
+    # nothing is held and nothing is traded: both kinks at the same point
+    for doubt in (0.1, 0.3):
+        kwargs.update(alpha_uncertainty=doubt, buy_cost=2e-4, sell_cost=4e-4, risk_aversion=1.0)
+        opt, w = _solve(score=0.3 * SCORE, prev=0.0 * PREV, dollar_neutral=True, min_weight=-0.05, max_weight=0.05, **kwargs)
+        assert w.abs().max() < 1e-6 and opt.attribution().residual < 1e-6
+
+
 def test_equal_bounds_do_not_show_two_offsetting_parts():
     """Where the smallest and the largest weight are one, the solver gives both a multiplier and only the difference counts."""
     opt, w = _solve(benchmark=CAP, fully_invested=True, max_weight=0.1, max_names=10, min_position=0.1, risk_aversion=3.0)

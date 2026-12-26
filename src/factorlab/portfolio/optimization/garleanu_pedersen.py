@@ -416,8 +416,7 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                 viol["max_active_weight"] = maw - float(self.max_active_weight)
 
         if self.min_effective_holdings is not None and weights.any():
-            held = float(np.abs(weights).sum() ** 2 / (weights @ weights))
-            short = float(self.min_effective_holdings) - held
+            short = float(self.min_effective_holdings) - self._effective_holdings(weights)
             if short > float(aim_rel.get("min_effective_holdings", 0.0)) + 1e-4:
                 viol["min_effective_holdings"] = short
 

@@ -223,7 +223,7 @@ def test_it_takes_the_place_of_the_model_in_the_optimizer(s):
 
 
 def test_the_extra_variance_does_not_make_the_forecasts_larger(s):
-    """``ic * volatility * score`` keeps the volatilities of the wrapped model, so the correction can only lower the risk taken."""
+    """``ic * volatility * score`` keeps the volatilities of the wrapped model, and the correction makes the portfolio smaller."""
     date = s.ret.index[450]
     window, score = s.ret.loc[:date].iloc[-5:], s.missing.loc[date]
     models = {
@@ -296,6 +296,13 @@ def test_wrong_arguments_are_refused(s):
         alignment_test(s.part, pd.concat([s.missing, s.missing]))
     with pytest.raises(ValueError, match="asset labels"):                  # it would correct nothing
         AlphaAlignedRiskModel(s.part, s.missing.rename(columns=lambda c: f"{c} US"))
+    inner = s.part                                                         # the interface the docstring asks for is enough
+
+    class Plain:
+        dates_, specific_returns_, ann_factor = inner.dates_, inner.specific_returns_, inner.ann_factor
+        first_date, factor_structure = staticmethod(inner.first_date), staticmethod(inner.factor_structure)
+
+    pd.testing.assert_series_equal(AlphaAlignedRiskModel(Plain(), s.missing).extra_variance_, AlphaAlignedRiskModel(inner, s.missing).extra_variance_)
     with pytest.warns(RuntimeWarning, match="changes nothing"):
         AlphaAlignedRiskModel(s.part, s.missing.iloc[-50:])
     long = s.missing.stack()

@@ -209,6 +209,8 @@ def test_the_frontier_leaves_out_what_breaks_a_limit_and_passes_other_errors_on(
     with pytest.warns(RuntimeWarning, match=r"max_names=3\)"):                      # the warning names the row it is about
         t = opt.names_frontier(m.score, names=(3, 25))
     assert t.loc[3].isna().all() and t.loc[25].notna().all()
+    spread = ConstrainedMeanVarianceOptimizer(min_effective_holdings=8, **kw).fit(m.window).names_frontier(m.score, names=(5, 12))
+    assert spread.loc[5].isna().all() and spread.loc[12].notna().all()       # five names are never eight effective ones
     wrong = ConstrainedMeanVarianceOptimizer(factor_bounds={"no such factor": (0.0, 1.0)}, **kw).fit(m.window)
     with pytest.raises(ValueError, match="unknown factor"):
         wrong.names_frontier(m.score, names=(3, 25))
@@ -287,6 +289,33 @@ def test_an_asset_that_must_be_short_is_one_of_the_names():
         )
 
 
+def test_a_name_that_must_be_short_takes_room_from_the_budget():
+    """The others have to hold 125%, so the names with the largest caps are needed."""
+    m = _market(n=10, seed=0)
+    bounds = {m.names[0]: (-0.3, -0.25), m.names[1]: (-0.3, 0.2), m.names[2]: (-0.3, 0.8)}
+    lower, upper = np.full(10, -0.3), np.full(10, 0.6)
+    upper[:3] = -0.25, 0.2, 0.8
+    for seed in range(4):
+        m = _market(n=10, seed=seed)
+        opt = ConstrainedMeanVarianceOptimizer(
+            risk_model=m.risk, ic=0.02, risk_aversion=3.0, fully_invested=True, min_weight=-0.3, max_weight=0.6, max_names=3, asset_bounds=bounds
+        )
+        w = opt.fit(m.window).transform(m.score)
+        assert w.sum() == pytest.approx(1.0, abs=1e-6) and (w != 0.0).sum() == 3 and w.iloc[0] <= -0.25 + 1e-9
+        best = _every_set_within(m, 3, lower, upper, benchmark=False)
+        x = w.to_numpy()
+        got = 252 * float(0.02 * np.sqrt(np.diag(m.risk.cov)) * m.score.to_numpy() @ x - 3.0 * x @ m.risk.cov @ x)
+        assert got <= best + 1e-5 and got + opt.diagnostics_["names_gap"] >= best - 1e-5
+    # both sides of the budget: a name that must be long needs names that may be short enough
+    bounds = {a: (-0.05, 0.4) for a in m.names[1:8]}
+    bounds[m.names[0]] = (0.3, 0.4)
+    opt = ConstrainedMeanVarianceOptimizer(
+        risk_model=m.risk, ic=0.02, risk_aversion=3.0, dollar_neutral=True, min_weight=-0.2, max_weight=0.4, max_names=3, asset_bounds=bounds
+    )
+    w = opt.fit(m.window).transform(m.score)
+    assert w.sum() == pytest.approx(0.0, abs=1e-6) and (w != 0.0).sum() == 3 and (w.iloc[8:] < -0.09).all()
+
+
 def test_an_asset_with_a_cap_below_the_smallest_position_is_not_held():
     m = _market(n=10, seed=3)
     m.score.iloc[:3] += 3.0                                                 # the most wanted ones may only be 5%
@@ -306,6 +335,32 @@ def test_cash_beats_a_smallest_position_nobody_wants():
     opt = ConstrainedMeanVarianceOptimizer(min_position=0.25, **kw)
     w = opt.fit(m.window).transform(m.score)
     assert (w == 0.0).all() and opt.diagnostics_["n_names"] == 0 and opt.diagnostics_["status"] == "optimal"
+
+
+def test_cash_meets_a_limit_that_every_smallest_position_breaks():
+    m = _market(n=10, seed=3)
+    kw = dict(risk_model=m.risk, ic=0.02, risk_aversion=3.0, max_weight=0.5, min_position=0.25)
+    for limits in (
+        dict(max_volatility=0.02), dict(max_volatility=0.02, on_infeasible="raise"), dict(max_volatility=0.02, min_effective_holdings=2.0),
+        dict(factor_bounds={"f0": (0.0, 0.1)}), dict(budget=0.2),
+    ):
+        opt = ConstrainedMeanVarianceOptimizer(**kw, **limits)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            w = opt.fit(m.window).transform(m.score)
+        d = opt.diagnostics_
+        assert (w == 0.0).all() and d["status"] == "optimal" and d["relaxed"] == {} and d["n_names"] == 0 and d["names_gap"] >= 0.0
+        a = opt.attribution()
+        assert a.residual < 1e-6 and np.isnan(a.transfer_coefficient)
+    # a single name can be better than cash when the names of the first search are worse
+    opt = ConstrainedMeanVarianceOptimizer(**{**kw, "max_weight": 0.6}, max_names=3, max_volatility=0.1)
+    for seed in range(6):
+        m = _market(n=8, seed=seed)
+        opt.risk_model = m.risk
+        w = opt.fit(m.window).transform(m.score)
+        mu, cov = 252 * 0.02 * np.sqrt(np.diag(m.risk.cov)) * m.score.to_numpy(), 252 * m.risk.cov
+        alone = [mu[i] * x - 3.0 * cov[i, i] * x ** 2 for i in range(8) for x in np.linspace(0.25, 0.6, 36) if x * np.sqrt(cov[i, i]) <= 0.1]
+        assert mu @ w - 3.0 * w @ cov @ w >= max(alone + [0.0]) - 2e-5
 
 
 def test_no_traces_of_positions_when_the_plain_portfolio_fits():
@@ -426,6 +481,22 @@ def test_effective_holdings_hold_after_a_partial_trade_too():
     assert d["n_names"] == int((w.abs() > 1e-7).sum()) and d["status"] == "optimal"
 
 
+def test_effective_holdings_of_a_small_long_short_book_do_not_force_trades():
+    """With short positions the limit is on the 2-norm against the budget, which a small book meets however few names it has."""
+    m = _market(n=30, k=4, seed=1)
+    prev = pd.Series(0.0, m.names)
+    prev.iloc[:4] = [0.02, -0.02, 0.02, -0.02]
+    kw = dict(
+        risk_model=m.risk, ic=0.02, risk_aversion=60.0, dollar_neutral=True, min_weight=-0.2, max_weight=0.2, tcost_aversion=600.0,
+        on_infeasible="raise",
+    )
+    free, limited = GarleanuPedersenOptimizer(**kw), GarleanuPedersenOptimizer(min_effective_holdings=20, **kw)
+    v, w = (o.fit(m.window).transform(m.score, prev) for o in (free, limited))
+    assert v.abs().sum() < 0.9 and v @ v < 1.0 / 20                          # the limit does not bind
+    pd.testing.assert_series_equal(v, w, atol=1e-6)
+    assert limited.diagnostics_["effective_trade_rate"] == pytest.approx(limited.diagnostics_["trade_rate"]) and limited.diagnostics_["status"] == "optimal"
+
+
 # ---------------------------------------------------------------------------------------------------
 # Arguments
 # ---------------------------------------------------------------------------------------------------
@@ -438,6 +509,7 @@ def test_effective_holdings_hold_after_a_partial_trade_too():
         (dict(max_names=5, max_weight=0.1, fully_invested=True), "cannot hold the budget"),
         (dict(min_position=0.2, max_weight=0.1), "min_position must be"),
         (dict(min_position=0.1, min_weight=-0.2), "long-only"),
+        (dict(min_position=0.1, asset_bounds={"A": (-0.1, 0.05)}), "long-only"),
         (dict(names_search=-1), "names_search"),
         (dict(min_effective_holdings=0.5), "min_effective_holdings must be"),
         (dict(max_names=5, min_effective_holdings=6), "above max_names"),

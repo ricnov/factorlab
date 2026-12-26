@@ -43,6 +43,7 @@ from typing import Any, Dict
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import brentq
 
 __all__ = ["ConstraintAttribution", "attribute_constraints"]
 
@@ -123,6 +124,22 @@ def _inverse(solution: Dict[str, Any]) -> Any:
     return apply
 
 
+def _balance(left: np.ndarray, low: np.ndarray, high: np.ndarray, se: np.ndarray) -> np.ndarray:
+    """
+    ``lean`` such that what ``clip(left - lean, low, high)`` leaves of ``left`` adds up to zero with the smallest sum of
+    ``(rest / se)^2``: a doubt about the forecasts that ignores their common level pulls with no net weight.
+    """
+    v = se ** 2
+    rest = lambda nu: float(np.sum(left - np.clip(left - nu * v, low, high)))
+    edges = np.concatenate([(left - low)[v > 0.0] / v[v > 0.0], (left - high)[v > 0.0] / v[v > 0.0]])
+    if not len(edges):
+        return np.zeros(len(left))
+    a, b = float(edges.min()), float(edges.max())
+    if rest(a) >= 0.0 or rest(b) <= 0.0:                         # no such split: as close as the ranges allow
+        return (a if rest(a) >= 0.0 else b) * v
+    return brentq(rest, a, b, xtol=1e-14 * max(abs(a), abs(b)), maxiter=500) * v
+
+
 def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
     """
     :class:`ConstraintAttribution` of the record that ``ConstrainedMeanVarianceOptimizer`` keeps of its last solve.
@@ -136,12 +153,16 @@ def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
     pull: Dict[str, np.ndarray] = {"alpha": mu.copy()}
     prices: Dict[str, float] = {}
     turnover_dual = gross_dual = 0.0
+    at_nothing = False
 
     # risk: weight of Q w (total risk) and of Q (w - benchmark) (active risk), with what binding limits on risk add
     total = 0.0 if solution["active_risk"] else 2.0 * solution["risk_aversion"]
     relative = 2.0 * solution["risk_aversion"] if solution["active_risk"] else 0.0
     for name, gradient, price in solution["limits"]:             # price: of one unit of the limit; gradient: its pull on the weights
         y = price * scale
+        if name == "min_effective_holdings" and float(np.max(np.abs(x), initial=0.0)) <= _KINK:
+            at_nothing = True                                    # |w| <= sum(w) / c has its kink at the empty portfolio
+            continue
         if y * ann <= _NEGLIGIBLE:
             continue
         if name in {"tracking_error", "max_volatility"}:
@@ -179,37 +200,51 @@ def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
     if solution["gross_dual"] is not None:
         gross_dual = float(np.sum(solution["gross_dual"])) * scale
         prices["gross"] = gross_dual * ann
+    ball = None
     if solution["uncertainty"] is not None:
         kappa, se, net_zero = solution["uncertainty"]
         held = active if solution["active_risk"] else x
         share = se ** 2 / max(float(se @ se), 1e-300) if net_zero else np.zeros(n)
         u = se * (held - share @ held)
         size = float(np.linalg.norm(u))
-        at_kink = size <= _KINK * float(np.max(se, initial=0.0))
-        g = np.zeros(n) if at_kink else se * u / size
-        pull["alpha_uncertainty"] = -kappa * (g - share * g.sum())
-        if at_kink:                                              # it holds the portfolio at the benchmark: what the rest leaves
-            left = risk_slope - sum(pull.values()) + (budget if solution["equality"] else 0.0)
-            reach = float(np.linalg.norm(np.divide(left, se, out=np.zeros(n), where=se > 0.0)))
-            pull["alpha_uncertainty"] = left * min(1.0, kappa / reach) if reach > 0.0 else left
+        if size > _KINK * float(np.max(se, initial=0.0)):
+            g = se * u / size
+            pull["alpha_uncertainty"] = -kappa * (g - share * g.sum())
+        else:                                                    # it holds the portfolio at the benchmark
+            ball = (kappa, se, net_zero)
 
-    # Costs, the turnover limit and the gross limit have a kink where nothing is traded or held. Elsewhere their pull is
-    # known; at the kink it is what the first-order condition leaves, within the range they allow.
+    # Costs, the turnover limit and the gross limit have a kink where nothing is traded or held, the doubt about the forecasts
+    # where the portfolio is the benchmark. Elsewhere their pull is known; at the kink it is what the first-order condition
+    # leaves, within the range they allow: first a range per name for trades and gross, then a joint one for the doubt.
     left = risk_slope - sum(pull.values()) + (budget if solution["equality"] else 0.0)
-    gross = np.where(np.abs(x) > _KINK, -gross_dual * np.sign(x), 0.0)
-    left = left - gross
+    known = -gross_dual * np.sign(x)
+    gross_low = np.where(np.abs(x) > _KINK, known, -gross_dual)
+    gross_high = np.where(np.abs(x) > _KINK, known, gross_dual)
+    trade_low = trade_high = buy = sell = np.zeros(n)
     if solution["previous"] is not None:
-        buy, sell = solution["costs"] if solution["costs"] is not None else (np.zeros(n), np.zeros(n))
+        buy, sell = solution["costs"] if solution["costs"] is not None else (buy, sell)
         move = x - solution["previous"]
-        pay_buy, pay_sell = buy + turnover_dual, sell + turnover_dual
-        known = np.where(move > 0.0, -pay_buy, pay_sell)
-        both = np.where(np.abs(move) > _KINK, known, np.clip(left, -pay_buy, pay_sell))
-        whole = np.where(both < 0.0, pay_buy, pay_sell)
-        of_costs = np.where(both < 0.0, buy, sell) / np.where(whole > 0.0, whole, 1.0)
-        pull["costs"] = both * of_costs
-        pull["max_turnover"] = both * np.where(whole > 0.0, 1.0 - of_costs, 0.0)
-        left = left - both
-    pull["gross"] = np.where(np.abs(x) > _KINK, gross, np.clip(left, -gross_dual, gross_dual))
+        known = np.where(move > 0.0, -(buy + turnover_dual), sell + turnover_dual)
+        trade_low = np.where(np.abs(move) > _KINK, known, -(buy + turnover_dual))
+        trade_high = np.where(np.abs(move) > _KINK, known, sell + turnover_dual)
+    low, high = trade_low + gross_low, trade_high + gross_high
+    lean = _balance(left, low, high, ball[1]) if ball is not None and ball[2] else 0.0
+    both = np.clip(left - lean, low, high)
+    trade = np.clip(both, np.maximum(trade_low, both - gross_high), np.minimum(trade_high, both - gross_low))
+    if solution["previous"] is not None:
+        whole = np.where(trade < 0.0, buy, sell) + turnover_dual
+        of_costs = np.where(trade < 0.0, buy, sell) / np.where(whole > 0.0, whole, 1.0)
+        pull["costs"] = trade * of_costs
+        pull["max_turnover"] = trade * np.where(whole > 0.0, 1.0 - of_costs, 0.0)
+    pull["gross"] = both - trade
+    left = left - both
+    if ball is not None:
+        kappa, se, _ = ball
+        reach = float(np.linalg.norm(np.divide(left, se, out=np.zeros(n), where=se > 0.0)))
+        pull["alpha_uncertainty"] = left * min(1.0, kappa / reach) if reach > 0.0 else np.zeros(n)
+        left = left - pull["alpha_uncertainty"]
+    if at_nothing:
+        pull["min_effective_holdings"] = left
 
     curvature = total + relative
     if curvature <= 0.0:

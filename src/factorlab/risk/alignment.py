@@ -436,9 +436,10 @@ class AlphaAlignedRiskModel:
         self.half_life = float(half_life)
         self.min_periods = int(min_periods)
         self._signals = _check_signals(signals)
-        if not self._signals.columns.isin(pd.Index(model.assets_)).any():
+        own = _returns_of(model, returns)
+        if not self._signals.columns.isin(pd.Index(getattr(model, "assets_", own.columns))).any():
             raise ValueError("No asset of signals is in the risk model: use the model's asset labels as columns.")
-        z, share = _standardized_returns(model, [self._signals], _returns_of(model, returns), self.scores)
+        z, share = _standardized_returns(model, [self._signals], own, self.scores)
         self.standardized_returns_ = z.iloc[:, 0].rename("standardized_return")
         self.unspanned_share_ = share.iloc[:, 0].rename("unspanned_share")
         self.extra_variance_ = self._forecast(self.standardized_returns_)
