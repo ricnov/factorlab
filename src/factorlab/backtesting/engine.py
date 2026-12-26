@@ -76,7 +76,8 @@ class BacktestEngine:
         min_trade_notional : float, default 0.0
             Trades smaller than this dollar amount are skipped (relevant for small accounts). When a limit
             cuts or skips a sale, the trades that open or enlarge positions are cut in proportion, so that
-            gross exposure does not exceed both the held and the target portfolio.
+            gross exposure does not exceed both the held and the target portfolio; the smallest of them are
+            left out until the others are at least this large.
         refit_every : int, optional
             Walk-forward refit interval (in bars) for stateful pipelines. If None, a stateful
             pipeline is fitted once on the warm-up window (original behaviour).
@@ -492,7 +493,8 @@ class BacktestEngine:
         Applies ADV participation caps and the minimum trade size. Returns (weights, unfilled_turnover).
 
         A sale that is cut short or skipped does not bring the money for the purchases of the same day. What opens or enlarges a
-        position is then cut in proportion, so that gross exposure does not exceed both the held and the target portfolio.
+        position is then cut in proportion, so that gross exposure does not exceed both the held and the target portfolio. With a
+        minimum trade size the smallest of these trades are left out until the others, sharing the money, are large enough.
         """
         delta = target - current
         wanted = delta
@@ -510,7 +512,16 @@ class BacktestEngine:
         if over > 1e-9:
             kept = np.where(weights * current > 0.0, np.minimum(np.abs(weights), np.abs(current)), 0.0)
             opened = np.where(np.isnan(weights), 0.0, np.abs(weights) - kept)
-            cut = opened * (over / opened.sum())
+            # A position too small to be closed by an order of its own stays when the trade to the other side is left out.
+            stuck = (weights * current < 0.0) & (np.abs(current) * market_value < self.min_trade_notional)
+            room = max(np.nansum(np.abs(target)), np.nansum(np.abs(current))) - kept.sum() - np.abs(current[stuck]).sum()
+            order = np.argsort(-opened, kind="stable")
+            ranked = opened[order]
+            share = np.minimum(1.0, room / np.cumsum(ranked))
+            n = int(((ranked > 0.0) & (ranked * share * market_value >= self.min_trade_notional)).sum())
+            cut = opened.copy()
+            if n > 0:
+                cut[order[:n]] = ranked[:n] * (1.0 - share[n - 1])
             delta = delta - np.sign(weights) * cut
             if self.min_trade_notional > 0.0:
                 delta = np.where((cut > 0.0) & (np.abs(delta) * market_value < self.min_trade_notional), 0.0, delta)

@@ -178,10 +178,43 @@ def test_purchases_wait_for_a_sale_that_is_cut_short():
     assert np.allclose(w, [0.4, 0.0, 0.5, 0.0])
     w, _ = eng._apply_trade_limits(np.array([0.0, 0.5, -0.5, 0.0]), np.array([0.5, -0.5, 0.0, 0.0]), adv, 1e6)
     assert np.allclose(w, [0.4, 0.3, -0.3, 0.0]) and np.isclose(np.abs(w).sum(), 1.0)
-    # purchases that become too small to be worth an order are left out
+    # the smallest purchases are left out until the others are worth an order: 0.1 for the 0.3 of C alone
     eng = _engine(_panel().assign(adv=1e6), max_participation=0.10, min_trade_notional=30_000.0)
     w, unfilled = eng._apply_trade_limits(np.array([0.0, 0.6, 0.3, 0.1]), held, adv, 1e6)
-    assert np.allclose(w, [0.4, 0.5, 0.06, 0.0]) and np.isclose(unfilled, 0.4 + 0.1 + 0.24 + 0.1)
+    assert np.allclose(w, [0.4, 0.5, 0.1, 0.0]) and np.isclose(unfilled, 0.4 + 0.1 + 0.2 + 0.1)
+    # ... and two of three equal ones go through in full rather than none
+    eng = _engine(_panel(), min_trade_notional=30_000.0)
+    w, unfilled = eng._apply_trade_limits(np.array([0.895, 0.035, 0.035, 0.035]), np.array([0.92, 0.0, 0.0, 0.0]), None, 1e6)
+    assert np.allclose(w, [0.92, 0.035, 0.035, 0.0]) and np.isclose(unfilled, 0.025 + 0.035)
+
+
+@pytest.mark.parametrize("long_short", [False, True])
+@pytest.mark.parametrize("smallest", [0.0, 20_000.0, 60_000.0])
+@pytest.mark.parametrize("part", [None, 0.05, 0.3])
+def test_trade_limits_keep_their_promises_in_random_portfolios(part, smallest, long_short):
+    eng = _engine(_panel().assign(adv=1e6), max_participation=part, min_trade_notional=smallest)
+    rng = np.random.default_rng(7)
+    binding = 0
+    for _ in range(300):
+        n = rng.integers(2, 15)
+        target, held = (rng.random((2, n)) + 0.01) * (rng.random((2, n)) < 0.6) * (rng.choice([-1.0, 1.0], (2, n)) if long_short else 1.0)
+        target, held = (w / max(np.abs(w).sum(), 1e-3) * rng.choice([0.7, 1.0, 1.3]) for w in (target, held))
+        adv = np.exp(rng.normal(14.0, 1.5, n))
+        most = max(np.abs(target).sum(), np.abs(held).sum())
+        w, unfilled = eng._apply_trade_limits(target, held, adv, 1e6)
+        alone = target - held                                          # each trade under the two limits, taken by itself
+        if part is not None:
+            alone = np.clip(alone, -part * adv / 1e6, part * adv / 1e6)
+        alone = np.where(np.abs(alone) * 1e6 < smallest, 0.0, alone)
+        binding += np.abs(held + alone).sum() > most + 1e-9
+        trade = w - held
+        assert np.abs(w).sum() <= most + 1e-9
+        assert (trade * alone >= -1e-15).all() and (np.abs(trade) <= np.abs(alone) + 1e-12).all()
+        assert ((np.abs(trade) < 1e-12) | (np.abs(trade) * 1e6 >= smallest - 1e-6)).all()
+        assert np.isclose(unfilled, np.abs(target - w).sum())
+        if np.abs(held + alone).sum() <= most:
+            assert np.allclose(w, held + alone)
+    assert (binding >= 10) if part is not None or smallest > 0.0 else binding == 0         # the rule had something to do
 
 
 @pytest.mark.parametrize("limit", [{"max_participation": 0.05}, {"min_trade_notional": 40_000.0}, {}])
