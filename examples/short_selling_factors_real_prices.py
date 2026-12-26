@@ -1,0 +1,329 @@
+"""
+Do stocks that short sellers sell heavily earn less? Five factors on the S&P 500 with FINRA's data
+==================================================================================================
+The catalogue `factorlab.factors.library.equity` has five factors built on FINRA's short selling data. This example
+loads that data through FINRA's official API for every S&P 500 member since 2018, departed companies included,
+puts it on the panel as it was known on each day, and tests the factors after trading costs.
+
+    short_interest_ratio    shares held short over shares outstanding          (Asquith, Pathak and Ritter 2005)
+    days_to_cover           shares held short over a normal day's volume       (Hong, Li, Ni, Scheinkman and Yan 2015)
+    short_interest_change   change of the first between two reports            (factorlab)
+    short_volume_ratio      short sales in the off-exchange volume, 5 days     (Diether, Lee and Werner 2009)
+    abnormal_short_volume   the same against the stock's own last 3 months     (factorlab)
+
+The rules, written on 26 December 2026 BEFORE any of the data was downloaded
+----------------------------------------------------------------------------
+* Direction and holding period are the catalogue's: heavy shorting is followed by LOW returns (sign -1); 21 bars for
+  the three short interest factors, 5 bars for the two volume factors.
+* MAIN TEST: the three short interest factors, from 1 February 2018 (the first day on which all three exist: the
+  oldest report is that of 29 December 2017) to the last day of the panel. Long the least shorted fifth of the index
+  members, short the most shorted fifth, equally weighted, traded one day after the value was known. Costs are those of
+  `equity_factor_zoo_real_prices.py`; the short side pays 30 basis points a year.
+* A factor HOLDS when its net return is positive, its Romano-Wolf p-value among the three is at most 5%, and what it
+  earns beyond the market and the eight textbook styles has a t-statistic of at least 2. Anything less is reported
+  as "not shown", with the size of an effect that this much data could have shown.
+* The two volume factors are DESCRIBED, not judged: FINRA's API holds one rolling year.
+* Reported next to the main test, whatever it says: the fee on borrowed shares at which nothing is left (heavily
+  shorted shares cost more to borrow than others, and the 30 basis points are an average); what an investor who
+  cannot sell short gets from the least shorted fifth and from avoiding the most shorted one; each market period;
+  the result when a report is used a few days later still (`wait_for_file`); and the result when tickers are matched
+  by their letters alone instead of being followed through symbol changes.
+
+Data
+----
+Short interest from 29 December 2017, daily short volume for the last 12 months, both from FINRA's API, for one's
+own non-commercial use (https://developer.finra.org/specific-terms-equity-data). The API needs a free credential in
+FINRA_API_CLIENT_ID and FINRA_API_CLIENT_SECRET. Source of the short selling data: FINRA.
+
+Run:
+    python examples/short_selling_factors_real_prices.py                    # builds the panel (15 minutes when cold)
+    python examples/short_selling_factors_real_prices.py --panel panel.pkl  # a panel saved before (pickle or csv)
+    python examples/short_selling_factors_real_prices.py --offline          # simulated market, no network
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import pickle
+import sys
+import time
+import warnings
+from pathlib import Path
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
+
+import numpy as np
+import pandas as pd
+
+from factorlab.data.sources.finra import FINRA_SHORT_PANEL_COLUMNS, finra_short_panel
+from factorlab.factors.analysis.net_of_cost import net_factor_returns
+from factorlab.factors.library.equity import EQUITY_FACTORS, compute_equity_factors, simulate_equity_panel
+from factorlab.research.factor_zoo import FactorZooResult, evaluate_factor_zoo, spanning_alpha
+from factorlab.research.sota import romano_wolf_stepdown
+
+INTEREST_FACTORS = ["short_interest_ratio", "days_to_cover", "short_interest_change"]
+VOLUME_FACTORS = ["short_volume_ratio", "abnormal_short_volume"]
+STYLES = [name for name, spec in EQUITY_FACTORS.items() if spec.origin == "style"]
+TEST_START = "2018-02-01"             # first day a return of the main test counts
+PANEL_START = "2017-01-03"            # the tests read rows from here on; the styles are computed on all rows first
+BORROW_BPS = 30.0
+FAMILY_LEVEL, ALPHA_T = 0.05, 2.0     # the verdict of the main test
+N_BOOT = 10_000
+ANN = 252
+
+
+def say(*parts: Any) -> None:
+    print(*parts, flush=True)
+
+
+def zoo_example() -> Any:
+    """The factor zoo example, for its panel, its cost model and its market periods."""
+    name = "equity_factor_zoo_real_prices"
+    if name not in sys.modules:
+        spec = importlib.util.spec_from_file_location(name, Path(__file__).resolve().parent / f"{name}.py")
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return sys.modules[name]
+
+
+# ====================================================================================================================
+# 1. The data
+# ====================================================================================================================
+def read_panel(path: str) -> pd.DataFrame:
+    """A research panel saved as a pickle or as a (gzipped) csv with the columns `date` and `ticker`."""
+    if str(path).endswith((".pkl", ".pickle")):
+        return pd.read_pickle(path)
+    panel = pd.read_csv(path, parse_dates=["date"], dtype={"cik": str, "ticker": str}).set_index(["date", "ticker"])
+    for column in [c for c in panel.columns if c.endswith("_fiscal_period")]:
+        panel[column] = pd.to_datetime(panel[column])
+    return panel
+
+
+def add_short_selling(panel: pd.DataFrame, client: Any, since: str = "2018-01-01", **options: Any) -> Tuple[pd.DataFrame, Dict[str, Any]]:
+    """
+    The panel with FINRA's five columns, each value on the first row on which it was known.
+
+    `options` go to `finra_short_panel`; tickers are followed through symbol changes unless `follow_symbols=False`
+    is given. Without a client the panel must carry the columns already (`--offline`).
+    """
+    if client is None:
+        return panel, {"symbol_history": pd.DataFrame()}
+    rows = panel.index[panel.index.get_level_values(0) >= pd.Timestamp(since)]
+    options = {"follow_symbols": True, **options}
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*one rolling year only.*")      # said in the report instead
+        short = finra_short_panel(rows, client=client, **options)
+    history = pd.DataFrame(short.attrs.get("symbol_history", {}))
+    out = panel.drop(columns=[c for c in FINRA_SHORT_PANEL_COLUMNS if c in panel.columns]).join(short)
+    return out, {"symbol_history": history, **short.attrs["finra"]}
+
+
+def coverage(panel: pd.DataFrame) -> pd.DataFrame:
+    """Per year: the share of member rows with short interest and with short volume."""
+    members = panel[panel["in_universe"].astype(bool)]
+    year = members.index.get_level_values(0).year
+    return members[["short_interest", "short_volume"]].notna().groupby(year).mean()
+
+
+# ====================================================================================================================
+# 2. The tests
+# ====================================================================================================================
+def market_return(panel: pd.DataFrame) -> pd.Series:
+    """Capitalization-weighted return of the members, weights and membership of the day before."""
+    by_asset = panel.groupby(level=1, sort=False)
+    cap = by_asset["mkt_cap"].shift(1).where(by_asset["in_universe"].shift(1).eq(True))
+    return (cap * panel["ret"]).groupby(level=0).sum() / cap.where(panel["ret"].notna()).groupby(level=0).sum()
+
+
+def main_test(factors: pd.DataFrame, panel: pd.DataFrame, costs: pd.Series, names: Sequence[str], start: Any,
+              periods: Mapping[str, Tuple[Any, Any]], n_boot: int = N_BOOT) -> Tuple[pd.DataFrame, FactorZooResult]:
+    """
+    The factors of one family, traded net of costs and corrected for one another.
+
+    Returns the table of the family with the columns of `evaluate_factor_zoo`, `p_family` (Romano-Wolf among
+    `names` only), `borrow_breakeven` (the yearly fee on the short side, in basis points, that takes the net return
+    to zero), `se_sharpe` and the verdict of the rules above. The styles are in the call as controls.
+    """
+    universe = panel["in_universe"].astype(bool)
+    controls = [s for s in STYLES if s in factors.columns]
+    result = evaluate_factor_zoo(
+        factors[[*names, *controls]], panel["ret"], universe=universe, cost_bps=costs, borrow_bps=BORROW_BPS, start=start,
+        periods=periods, controls=controls, market=market_return(panel), n_boot=n_boot,
+        trial_params={"study": "short_selling_factors"})
+    table = result.table.loc[list(names)].copy()
+    net = result.net_returns[list(names)]
+    family = romano_wolf_stepdown(net, n_boot=n_boot, ann_factor=ANN)
+    table["p_family"] = family["p_val_romano_wolf"].reindex(names)
+    table["borrow_breakeven"] = BORROW_BPS + table["ann_net"] * 1e4
+    table["se_sharpe"] = 1.0 / np.sqrt(result.settings["years"])
+    held = (table["ann_net"] > 0) & (table["p_family"] <= FAMILY_LEVEL) & (table["alpha_t"] >= ALPHA_T)
+    table["family_verdict"] = np.where(held, "holds", "not shown")
+    return table, result
+
+
+def without_short_selling(factor: pd.Series, panel: pd.DataFrame, costs: pd.Series, sign: int, holding: int, start: Any) -> Dict[str, float]:
+    """
+    What the factor is worth to an investor who only buys: yearly returns above an equally weighted index.
+
+    `least shorted` holds the fifth of the members with the best value, net of its own trading costs. `without the most
+    shorted` is the equally weighted index without the worst fifth, before costs. Both are measured against the
+    equally weighted return of all members that have a value, before costs, which is hard on the first.
+    """
+    values = (factor * sign).where(panel["in_universe"].astype(bool))
+    settings = dict(holding_period=holding, weighting="equal", lag=1, ann_factor=ANN)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        best = net_factor_returns(values, panel["ret"], quantiles=5, cost_bps=costs, long_only=True, **settings)
+        worst = net_factor_returns(-values, panel["ret"], quantiles=5, cost_bps=0.0, long_only=True, **settings)["gross_series"]
+    known = values.notna().groupby(level=1).shift(1, fill_value=False)
+    everyone = panel["ret"].where(known).groupby(level=0).mean()
+    window = everyone.index >= pd.Timestamp(start)
+    ahead = (best["net_series"] - everyone)[window].dropna()
+    avoided = ((everyone - 0.2 * worst) / 0.8 - everyone)[window].dropna()
+    out = {}
+    for name, series in (("least shorted", ahead), ("without the most shorted", avoided)):
+        fit = spanning_alpha(series, pd.DataFrame(index=series.index), ann_factor=ANN) if len(series) > 60 else None
+        out[name] = float(series.mean() * ANN) if len(series) else np.nan
+        out[f"{name}, t"] = float(fit["alpha_t"]) if fit is not None else np.nan
+    return out
+
+
+def run_study(panel: pd.DataFrame, client: Any, start: Any = TEST_START, periods: Optional[Mapping[str, Tuple[Any, Any]]] = None,
+              n_boot: int = N_BOOT, variants: bool = True) -> Dict[str, Any]:
+    """Load FINRA's columns, compute the factors and run every test of the rules above."""
+    zoo = zoo_example()
+    started = time.time()
+    costs = zoo.trading_costs(panel)
+    styles = [s for s in STYLES if s in EQUITY_FACTORS]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        controls = compute_equity_factors(panel, names=styles, universe_col="in_universe", return_col="ret")
+    say(f"   {len(styles)} textbook styles computed ({time.time() - started:.0f}s)")
+    started = time.time()
+
+    def factors_of(**options: Any) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, Any]]:
+        joined, info = add_short_selling(panel, client, **options)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", RuntimeWarning)
+            values = compute_equity_factors(joined, names=INTEREST_FACTORS + VOLUME_FACTORS, universe_col="in_universe", return_col="ret")
+        return joined, values.join(controls), info
+
+    keep = panel.index.get_level_values(0) >= min(pd.Timestamp(PANEL_START), pd.Timestamp(start))
+    joined, factors, info = factors_of()
+    say(f"   FINRA's columns joined and five factors computed ({time.time() - started:.0f}s)")
+    started = time.time()
+    out: Dict[str, Any] = {"info": info, "coverage": coverage(joined)}
+    out["interest"], result = main_test(factors[keep], joined[keep], costs[keep], INTEREST_FACTORS, start, periods or {}, n_boot)
+    out.update(by_period=result.by_period.loc[INTEREST_FACTORS], settings=result.settings, net_returns=result.net_returns[INTEREST_FACTORS])
+    first = {name: factors[name].dropna().index.get_level_values(0).min() for name in VOLUME_FACTORS}
+    out["volume"] = {}
+    for name, day in first.items():
+        days = joined.index.get_level_values(0).unique()
+        if pd.isna(day) or (days > day).sum() < 40:
+            continue
+        table, _ = main_test(factors[keep], joined[keep], costs[keep], [name], day + pd.Timedelta(days=1), {}, max(n_boot // 10, 1000))
+        out["volume"][name] = {**table.iloc[0].to_dict(), "start": day, "days": int((days > day).sum())}
+    out["long_only"] = pd.DataFrame({
+        name: without_short_selling(factors[name][keep], joined[keep], costs[keep], EQUITY_FACTORS[name].sign,
+                                    EQUITY_FACTORS[name].holding_bars, start) for name in INTEREST_FACTORS}).T
+    say(f"   main test and what comes with it ({time.time() - started:.0f}s)")
+    if variants:
+        started = time.time()
+        rows = {"as in the main test": out["interest"]}
+        for label, options in (("report used on the Monday after its publication", {"wait_for_file": True}),
+                               ("tickers matched by their letters alone", {"follow_symbols": False})):
+            other, values, _ = factors_of(**options)
+            rows[label], _ = main_test(values[keep], other[keep], costs[keep], INTEREST_FACTORS, start, {}, max(n_boot // 10, 1000))
+        out["variants"] = pd.concat({label: table[["ann_net", "net_sharpe", "net_t", "ic", "ic_t"]] for label, table in rows.items()})
+        say(f"   the two variants ({time.time() - started:.0f}s)")
+    return out
+
+
+# ====================================================================================================================
+# 3. The report
+# ====================================================================================================================
+def print_report(out: Mapping[str, Any]) -> None:
+    table, settings = out["interest"], out["settings"]
+    say("\nShare of index members with FINRA data")
+    say("   year   short interest   short volume")
+    for year, row in out["coverage"].iterrows():
+        say(f"   {year}   {row['short_interest']:>14.1%}   {row['short_volume']:>12.1%}")
+    history = out["info"]["symbol_history"]
+    if len(history):
+        renamed = history[history["begins"] == "renamed"]
+        broken = history[history["begins"] == "unlinked"]
+        say(f"   {len(renamed)} symbol changes followed; {len(broken)} tickers have an earlier position that no symbol matches "
+            "(their earlier rows stay empty)")
+
+    say(f"\nMain test, {settings['start']:%d %b %Y} to {settings['end']:%d %b %Y} ({settings['years']:.1f} years): long the least shorted fifth, "
+        "short the most shorted")
+    say(f"   {'factor':<24}{'gross':>7}{'net':>7}{'Sharpe':>8}{'t':>6}{'t alpha':>9}{'IC':>8}{'t IC':>6}{'turnover':>10}{'p family':>10}{'borrow b/e':>12}  verdict")
+    for name, row in table.iterrows():
+        say(f"   {name:<24}{row['ann_gross'] * 100:>6.1f}%{row['ann_net'] * 100:>6.1f}%{row['net_sharpe']:>8.2f}{row['net_t']:>6.1f}{row['alpha_t']:>9.1f}"
+            f"{row['ic']:>8.3f}{row['ic_t']:>6.1f}{row['ann_turnover']:>9.1f}x{row['p_family']:>10.2f}{row['borrow_breakeven']:>9.0f} bp  {row['family_verdict']}")
+    se = float(table["se_sharpe"].iloc[0])
+    say(f"   One standard error of a yearly Sharpe ratio over this window is {se:.2f}. To be found with 80% certainty at the 5% level,")
+    say(f"   a factor needs a true Sharpe ratio of about {2.5 * se:.2f}: a smaller effect can exist and not show here.")
+
+    by_period = out["by_period"]
+    periods = [c for c in by_period.columns if c != "all" and by_period[c].notna().any()]
+    if periods:
+        say("\nNet Sharpe ratio by period")
+        say("   " + f"{'factor':<24}" + "".join(f"{p[:14]:>15}" for p in periods))
+        for name, row in by_period.iterrows():
+            say("   " + f"{name:<24}" + "".join(f"{row[p]:>15.2f}" for p in periods))
+
+    say("\nFor an investor who only buys: yearly return above the equally weighted members")
+    for name, row in out["long_only"].iterrows():
+        say(f"   {name:<24} least shorted fifth, after costs {row['least shorted'] * 100:+.1f}% (t {row['least shorted, t']:+.1f});  "
+            f"all but the most shorted fifth {row['without the most shorted'] * 100:+.1f}% (t {row['without the most shorted, t']:+.1f})")
+
+    if "variants" in out:
+        say("\nThe same test with one choice changed (net return a year, Sharpe ratio)")
+        for label, rows in out["variants"].groupby(level=0, sort=False):
+            say(f"   {label:<50}" + "".join(f"{name}: {rows.loc[(label, name), 'ann_net'] * 100:+.1f}%, {rows.loc[(label, name), 'net_sharpe']:+.2f}   "
+                                            for name in rows.index.get_level_values(1)))
+
+    say("\nDaily short volume: described, not judged (FINRA's API holds one rolling year)")
+    for name, row in out["volume"].items():
+        half = 1.96 / np.sqrt(row["days"] / ANN)
+        say(f"   {name:<24} {row['days']} days from {row['start']:%d %b %Y}: net {row['ann_net'] * 100:+.1f}% a year, Sharpe {row['net_sharpe']:+.2f} "
+            f"(95% range {row['net_sharpe'] - half:+.1f} to {row['net_sharpe'] + half:+.1f}), turnover {row['ann_turnover']:.0f}x, IC {row['ic']:+.3f} (t {row['ic_t']:+.1f})")
+
+
+def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0], formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--panel", default=None, metavar="FILE", help="research panel saved before (pickle or csv); default: build it")
+    parser.add_argument("--finra-store", default=None, metavar="DIR",
+                        help="read FINRA's data from a copy of a store (the folder that holds finra/api) and make no request")
+    parser.add_argument("--offline", action="store_true", help="run on a simulated market (no network)")
+    parser.add_argument("--n-boot", type=int, default=N_BOOT, help="bootstrap draws (default %(default)s)")
+    parser.add_argument("--no-variants", action="store_true", help="skip the two runs with one choice changed")
+    parser.add_argument("--save", default=None, metavar="FILE", help="pickle every table and the daily returns to FILE")
+    args = parser.parse_args(argv)
+
+    if args.offline:
+        say("Simulated market: the short selling columns are noise, so nothing should hold.")
+        panel = simulate_equity_panel(n_dates=900, n_assets=80, seed=3)
+        days = panel.index.get_level_values(0).unique()
+        out = run_study(panel, None, start=days[300], periods={"first half": (days[300], days[600]), "second half": (days[601], None)},
+                        n_boot=args.n_boot, variants=False)
+    else:
+        from factorlab.data.sources import FinraApiClient
+
+        client = FinraApiClient(cache_dir=args.finra_store, offline=args.finra_store is not None)
+        client.available_dates("short_interest")          # a refused credential shows now, not after the panel is built
+        say("The S&P 500 panel")
+        panel = read_panel(args.panel) if args.panel else zoo_example().build_research_panel()[0]
+        say(f"   {len(panel):,} rows, {panel.index.get_level_values(1).nunique()} tickers")
+        out = run_study(panel, client, periods=zoo_example().risk_example().PERIODS, n_boot=args.n_boot, variants=not args.no_variants)
+    print_report(out)
+    if args.save:
+        with open(args.save, "wb") as handle:
+            pickle.dump(out, handle)
+        say(f"\nSaved to {args.save}")
+    return out
+
+
+if __name__ == "__main__":
+    main()
