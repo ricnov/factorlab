@@ -152,6 +152,60 @@ def test_yahoo_pit_fundamentals_ias21_fx_and_semiannual_ifrs():
     assert after_h2["mkt_cap"].iloc[0] == pytest.approx(60.0e9, rel=1e-9)
 
 
+@pytest.mark.parametrize("source", ["yahoo", "edgar"])
+def test_a_spin_off_listed_as_a_split_changes_the_value_and_no_share_count(daily_runner, source):
+    """
+    Yahoo lists the spin-off of a company in its split column (General Electric, 2 April 2024: 1.253). The
+    capitalization is the traded price times an unchanged share count, from Yahoo's statements and from filings.
+    """
+    day = pd.Timestamp("2025-03-14")
+
+    class ListsSpinOff(SyntheticYahoo):
+        def download(self, tickers, *args, **kwargs):
+            frame = super().download(tickers, *args, **kwargs)
+            if ("Stock Splits", "AAPL") in frame.columns and day in frame.index:
+                frame.loc[day, ("Stock Splits", "AAPL")] = 1.253
+            return frame
+
+    class Filings:
+        def fundamentals(self, ids, dates, fields=(), period_end_for=(), universe=None):
+            index = pd.MultiIndex.from_product([dates, ids], names=["date", "ticker"])
+            when = index.get_level_values(0)
+            # a count of January 2024, and the next one only in August 2025
+            late = when >= pd.Timestamp("2025-08-04")
+            return pd.DataFrame({
+                "shares_outstanding": np.where(late, 0.99e9, 1.0e9),
+                "shares_outstanding_period_end": np.where(late, pd.Timestamp("2025-07-21"), pd.Timestamp("2024-01-22")),
+                "net_income": 1.0e10, "revenue": 5.0e10,
+            }, index=index)
+
+        def sic_codes(self, ids, universe=None):
+            return pd.Series("3571", index=list(ids))
+
+        def resolve_ciks(self, ids, universe=None):
+            return pd.Series(dtype=object)
+
+    yahoo = ListsSpinOff(seed=5, today="2026-12-11", rich_statements=True, split_tickers={})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        panel = daily_runner.ingest_market_and_pit_panel(
+            market="us", tickers=("AAPL", "MSFT"), start="2024-06-03", as_of="2026-12-11", yf_module=yahoo,
+            **({"fundamentals": "edgar", "edgar": Filings()} if source == "edgar" else {}),
+        )["panel"]
+    apple = panel.xs("AAPL", level=1)
+    before = apple.index < day
+    assert np.allclose(apple["split_factor"], np.where(before, 1.253, 1.0)) and (apple["share_factor"] == 1.0).all()
+    shares = (apple["mkt_cap"] / apple["close_unadj"]).dropna()
+    if source == "edgar":
+        assert np.allclose(shares, np.where(shares.index >= pd.Timestamp("2025-08-04"), 0.99e9, 1.0e9))
+    else:
+        assert np.allclose(shares, yahoo.Ticker("AAPL")._fund["shares_restated"].iloc[-1])
+    assert len(shares) > 400 and (shares.index < day).any()
+    issued = compute_equity_factors(panel, ["net_stock_issuance"])["net_stock_issuance"].xs("AAPL", level=1)
+    year_after = issued.loc[day: pd.Timestamp("2025-07-31")].dropna()
+    assert len(year_after) > 20 and np.abs(year_after.to_numpy()).max() < 1e-9
+
+
 # ---------------------------------------------------------------------------
 # 2. Gârleanu-Pedersen (2013) Multi-Period Dynamic Aim-Portfolio Optimizer
 # ---------------------------------------------------------------------------

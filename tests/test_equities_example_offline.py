@@ -20,6 +20,7 @@ import pytest
 
 from factorlab.data.sources import SyntheticYahoo
 from factorlab.data.universe import SurvivorshipBiasError, SurvivorshipBiasWarning
+from factorlab.risk.characteristics import style_characteristics
 
 EXAMPLE_FILE = Path(__file__).resolve().parents[1] / "examples" / "equities_etf_end_to_end_yfinance.py"
 EQUITIES = ("AAPL", "MSFT", "JPM", "UNH", "AMZN", "PG", "CAT", "XOM", "GOOGL", "NEE")
@@ -99,16 +100,16 @@ def test_cache_is_reused_the_same_day_and_refreshed_the_next(example, tmp_path):
     _fetch(example, later, cache_dir=str(closed_dir), end="2026-06-30", as_of="2026-12-14")
     assert later.calls == []
 
-    # A cache written before the panel gained columns (cash dividends, total assets) is downloaded again.
+    # A cache written before the panel gained columns (the split factors) is downloaded again.
     meta_path = closed_dir / "yf_cache_meta.json"
     meta = json.loads(meta_path.read_text())
-    assert meta["panel_columns"] == example.PANEL_COLUMNS_VERSION == 2
-    meta["panel_columns"] = 1
+    assert meta["panel_columns"] == example.PANEL_COLUMNS_VERSION == 3
+    meta["panel_columns"] = 2
     meta_path.write_text(json.dumps(meta))
     older = _yahoo(example, today="2026-12-14")
     rebuilt, *_ = _fetch(example, older, cache_dir=str(closed_dir), end="2026-06-30", as_of="2026-12-14")
-    assert len(older.calls) > 0 and {"dividends", "pit_total_assets"} <= set(rebuilt.columns)
-    assert json.loads(meta_path.read_text())["panel_columns"] == 2
+    assert len(older.calls) > 0 and {"dividends", "pit_total_assets", "share_factor"} <= set(rebuilt.columns)
+    assert json.loads(meta_path.read_text())["panel_columns"] == 3
     served, *_ = _fetch(example, _yahoo(example, today="2026-12-14"), cache_dir=str(closed_dir), end="2026-06-30", as_of="2026-12-14")
     pd.testing.assert_frame_equal(served, rebuilt, check_freq=False)           # the two new columns survive the cache
 
@@ -224,6 +225,40 @@ def test_market_cap_is_continuous_through_a_split(example, restated):
     assert cap.pct_change().abs().max() < 0.30           # a 4-for-1 basis error would show as +300% or -75%
     truth = yahoo.download(["AAPL"], start="2023-01-02")["Close"]["AAPL"] * yahoo.Ticker("AAPL")._fund["shares_restated"].iloc[-1]
     assert np.allclose(cap, truth.reindex(cap.index), rtol=1e-9)
+
+
+class ListsSpinOff(SyntheticYahoo):
+    """Yahoo with a spin-off of AAPL: its older prices are divided by 1.253, the split column says so, no share count changes."""
+
+    DAY = "2025-03-14"
+
+    def download(self, tickers, *args, **kwargs):
+        frame = super().download(tickers, *args, **kwargs)
+        if ("Stock Splits", "AAPL") in frame.columns and pd.Timestamp(self.DAY) in frame.index:
+            frame.loc[self.DAY, ("Stock Splits", "AAPL")] = 1.253
+        return frame
+
+
+def test_market_cap_loses_what_is_spun_off(example):
+    """The value of the parent before a spin-off includes the company it owned then, and does not afterwards."""
+    yahoo = ListsSpinOff(seed=3, today=TODAY, split_tickers={})
+    panel, *_ = _fetch(example, yahoo)
+    apple = panel.xs("AAPL", level=1)
+    cap = apple["mkt_cap"].dropna()
+    shares = yahoo.Ticker("AAPL")._fund["shares_restated"].iloc[-1]
+    ratio = np.where(cap.index < pd.Timestamp(ListsSpinOff.DAY), 1.253, 1.0)
+    assert set(ratio) == {1.0, 1.253}
+    assert np.allclose(cap, apple["raw_close"].reindex(cap.index) * ratio * shares, rtol=1e-9)
+    # the risk stage reads the share count from these columns: no share was issued or bought back
+    traded = apple["raw_close"] * np.where(apple.index < pd.Timestamp(ListsSpinOff.DAY), 1.253, 1.0)
+    assert np.allclose(apple["close_unadj"], traded) and (apple["share_factor"] == 1.0).all()
+    issued = style_characteristics(
+        panel, assets_col="pit_total_assets", raw_price_col="close_unadj", styles=["investment_quality"], descriptors=True
+    )["net_issuance"].xs("AAPL", level=1).dropna()
+    assert len(issued) > 100 and (issued.index > pd.Timestamp(ListsSpinOff.DAY)).any() and np.abs(issued).max() < 1e-9
+    other = panel.xs("MSFT", level=1)["mkt_cap"]
+    plain, *_ = _fetch(example, SyntheticYahoo(seed=3, today=TODAY, split_tickers={}))
+    pd.testing.assert_series_equal(other, plain.xs("MSFT", level=1)["mkt_cap"])
 
 
 def test_share_counts_are_put_on_the_current_split_basis(example):
