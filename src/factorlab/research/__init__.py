@@ -29,6 +29,13 @@ from factorlab.research.data_snooping import (
     storey_qvalues,
 )
 from factorlab.research.factor_zoo import FactorZooResult, bootstrap_draws, evaluate_factor_zoo, spanning_alpha
+from factorlab.research.hedged_learning import (
+    DesignLadder,
+    constant_risk_weights,
+    design_ladder,
+    hedged_labels,
+    hedged_portfolio_weights,
+)
 from factorlab.research.overfitting import (
     TrialRegistry,
     deflated_sharpe_table,

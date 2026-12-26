@@ -316,6 +316,7 @@ def walk_forward_combination(
     return_weights: bool = False,
     lag: int = 0,
     allow_closed_bars: int = 0,
+    target: Optional[pd.Series] = None,
 ) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
     """
     A combination of the factors learned on the past and applied to the present, refitted as time passes.
@@ -326,6 +327,11 @@ def walk_forward_combination(
     (``d + lag + horizon + embargo <= t``); it then scores every day until the next refit from that day's
     factor values. Nothing is tuned inside: ``ridge`` and the settings of ``estimator`` are yours to fix
     beforehand, and every variant you try belongs in the trial registry.
+
+    ``target`` replaces the return rank by labels of your own on the ``(date, asset)`` index, for example
+    :func:`factorlab.research.hedged_learning.hedged_labels`. A label of day ``d`` must be known at
+    ``d + lag + horizon``: pass the ``horizon`` and ``lag`` it was made with, because they decide which days a fit
+    may see. Labels are used as they are; stocks outside ``universe`` and missing labels are left out.
     """
     horizon, refit_every, train_step, embargo, lag = (
         int(horizon), int(refit_every), int(train_step), int(embargo), int(lag)
@@ -341,11 +347,18 @@ def walk_forward_combination(
     need = max(1, int(np.ceil(n_factors / 2.0))) if min_features is None else int(min_features)
     finite = np.isfinite(cube)
     scored = member & (finite.sum(axis=2) >= need)
-    ret = grid.wide(returns.reindex(factors.index).to_numpy(dtype=float))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        log_return = np.where(ret > -1.0, np.log1p(ret), np.nan)
-    target = cs_rank(_forward_log_return(log_return, horizon, lag=lag, allow_closed_bars=allow_closed_bars), member)
-    trained = scored & np.isfinite(target)
+    if target is None:
+        ret = grid.wide(returns.reindex(factors.index).to_numpy(dtype=float))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            log_return = np.where(ret > -1.0, np.log1p(ret), np.nan)
+        label = cs_rank(_forward_log_return(log_return, horizon, lag=lag, allow_closed_bars=allow_closed_bars), member)
+    else:
+        if not isinstance(target, pd.Series) or target.index.has_duplicates:
+            raise ValueError("target must be a Series on the (date, asset) index, without duplicate rows.")
+        label = grid.wide(target.reindex(factors.index).to_numpy(dtype=float))
+        if not np.isfinite(label).any():
+            raise ValueError("target has no finite value on the dates and assets of the factors.")
+    trained = scored & np.isfinite(label)
     has_rows = trained.any(axis=1)
     seen = np.concatenate([[0], np.cumsum(has_rows)])               # training days among the first t
 
@@ -358,7 +371,7 @@ def walk_forward_combination(
             rows = trained[t]
             if rows.any():
                 x = np.nan_to_num(cube[t][rows].astype(float))
-                gram[t + 1], moment[t + 1] = x.T @ x, x.T @ target[t][rows]
+                gram[t + 1], moment[t + 1] = x.T @ x, x.T @ label[t][rows]
         gram, moment = np.cumsum(gram, axis=0), np.cumsum(moment, axis=0)
     else:
         from sklearn.base import clone
@@ -390,7 +403,7 @@ def walk_forward_combination(
             if not days:
                 continue
             x = np.concatenate([cube[d][trained[d]] for d in days]).astype(float)
-            y = np.concatenate([target[d][trained[d]] for d in days])
+            y = np.concatenate([label[d][trained[d]] for d in days])
             # Factors with longer lookbacks than the early training window can be 100% NaN at early refits;
             # drop completely empty columns so tree binnners (e.g. HistGradientBoostingRegressor) never crash.
             active_cols = np.isfinite(x).any(axis=0)

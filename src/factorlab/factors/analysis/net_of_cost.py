@@ -97,15 +97,20 @@ def factor_portfolio_weights(
             w = w - neg / neg.groupby(level=0).transform("sum")
 
     wide = w.unstack(level=1).reindex(index=all_dates, columns=all_tickers)
+    return _overlap(wide, h, lg)
+
+
+def _overlap(wide: pd.DataFrame, holding_period: int, lag: int) -> pd.DataFrame:
+    """Average of the portfolios formed on the last `holding_period` dates, traded `lag` bars later. NaN rows: no portfolio."""
     formed = wide.notna().any(axis=1)
     wide = wide.fillna(0.0)
     wide.loc[~formed] = np.nan
-    if h > 1:
-        any_cohort = formed.astype(int).rolling(h, min_periods=1).sum() > 0
-        wide = wide.rolling(h, min_periods=1).mean()
+    if holding_period > 1:
+        any_cohort = formed.astype(int).rolling(holding_period, min_periods=1).sum() > 0
+        wide = wide.rolling(holding_period, min_periods=1).mean()
         wide.loc[~any_cohort] = np.nan
-    if lg > 0:
-        wide = wide.shift(lg)
+    if lag > 0:
+        wide = wide.shift(lag)
     return wide
 
 
@@ -211,6 +216,63 @@ def _net_from(gross: np.ndarray, cost_frac: np.ndarray) -> np.ndarray:
     return (1.0 - prev_cost) * (1.0 + gross) - 1.0
 
 
+def _account(
+    w: pd.DataFrame,
+    wide_r: pd.DataFrame,
+    cost_bps: Union[float, pd.Series, pd.DataFrame],
+    caller: str,
+    delisting_return: Optional[float],
+    ann_factor: int,
+    nw_lags: Optional[int],
+    borrow_bps: float = 0.0,
+) -> Dict[str, Any]:
+    """Costs, simulation and statistics of the target weights `w` on the returns `wide_r` (same dates and assets)."""
+    if np.isscalar(cost_bps):
+        if not np.isfinite(float(cost_bps)) or float(cost_bps) < 0.0:
+            raise ValueError("cost_bps must be finite and >= 0.")
+        cost_arr = None
+        unit = float(cost_bps) / 1e4
+    else:
+        c_wide = _as_panel_series(cost_bps, "cost_bps").unstack(level=1).reindex(index=wide_r.index, columns=wide_r.columns)
+        if not bool(c_wide.notna().any().any()):
+            raise ValueError("cost_bps has no finite value on the dates and assets of `returns`.")
+        if bool((c_wide < 0.0).any().any()):
+            raise ValueError("cost_bps must be >= 0.")
+        # An asset trades on the dates it is held and on the date it leaves the portfolio. Missing costs
+        # are always filled, so no trade is ever free by accident.
+        held = w.ffill().fillna(0.0).ne(0.0)
+        traded = held | held.shift(1, fill_value=False)
+        n_missing = int((c_wide.isna() & traded).sum().sum())
+        fill = float(np.nanmedian(c_wide.to_numpy(dtype=float)))
+        if n_missing > 0:
+            warn(
+                f"{caller}: {n_missing} asset-dates in the portfolio have no cost data; using the "
+                f"panel median ({fill:.2f} bps).",
+                RuntimeWarning,
+            )
+        cost_arr = c_wide.fillna(fill).to_numpy(dtype=float) / 1e4
+        unit = 1.0
+
+    gross, turnover, cost_frac = _simulate(
+        w.to_numpy(dtype=float), wide_r.to_numpy(dtype=float), cost_arr,
+        None if delisting_return is None else float(delisting_return),
+    )
+    cost_frac = cost_frac * unit
+    net = _net_from(gross, cost_frac)
+    if borrow_bps > 0.0:                    # the short positions set at the close of a bar pay for the next one
+        short = np.nan_to_num(-np.minimum(w.ffill().to_numpy(dtype=float), 0.0)).sum(axis=1)
+        net = net - np.concatenate([[0.0], short[:-1]]) * borrow_bps / 1e4 / ann_factor
+
+    idx = wide_r.index
+    gross_s = pd.Series(gross, index=idx, name="gross")
+    net_s = pd.Series(net, index=idx, name="net")
+    to_s = pd.Series(turnover, index=idx, name="turnover")
+    cost_s = pd.Series(np.where(np.isfinite(turnover), cost_frac, np.nan), index=idx, name="cost")
+    out: Dict[str, Any] = {"gross_series": gross_s, "net_series": net_s, "turnover_series": to_s, "cost_series": cost_s}
+    out.update(_stats(gross_s, net_s, to_s, ann_factor, nw_lags))
+    return out
+
+
 def net_factor_returns(
     factor: Union[pd.Series, pd.DataFrame],
     returns: Union[pd.Series, pd.DataFrame],
@@ -260,46 +322,63 @@ def net_factor_returns(
         raise ValueError("delisting_return must be finite and >= -1.0.")
     wide_r, w = _prepare(factor, returns, quantiles, weighting, long_only, holding_period, lag)
 
-    if np.isscalar(cost_bps):
-        if not np.isfinite(float(cost_bps)) or float(cost_bps) < 0.0:
-            raise ValueError("cost_bps must be finite and >= 0.")
-        cost_arr = None
-        unit = float(cost_bps) / 1e4
-    else:
-        c_wide = _as_panel_series(cost_bps, "cost_bps").unstack(level=1).reindex(index=wide_r.index, columns=wide_r.columns)
-        if not bool(c_wide.notna().any().any()):
-            raise ValueError("cost_bps has no finite value on the dates and assets of `returns`.")
-        if bool((c_wide < 0.0).any().any()):
-            raise ValueError("cost_bps must be >= 0.")
-        # An asset trades on the dates it is held and on the date it leaves the portfolio. Missing costs
-        # are always filled, so no trade is ever free by accident.
-        held = w.ffill().fillna(0.0).ne(0.0)
-        traded = held | held.shift(1, fill_value=False)
-        n_missing = int((c_wide.isna() & traded).sum().sum())
-        fill = float(np.nanmedian(c_wide.to_numpy(dtype=float)))
-        if n_missing > 0:
-            warn(
-                f"net_factor_returns: {n_missing} asset-dates in the portfolio have no cost data; using the "
-                f"panel median ({fill:.2f} bps).",
-                RuntimeWarning,
-            )
-        cost_arr = c_wide.fillna(fill).to_numpy(dtype=float) / 1e4
-        unit = 1.0
+    return _account(w, wide_r, cost_bps, "net_factor_returns", delisting_return, int(ann_factor), nw_lags)
 
-    gross, turnover, cost_frac = _simulate(
-        w.to_numpy(dtype=float), wide_r.to_numpy(dtype=float), cost_arr,
-        None if delisting_return is None else float(delisting_return),
-    )
-    cost_frac = cost_frac * unit
-    net = _net_from(gross, cost_frac)
 
-    idx = wide_r.index
-    gross_s = pd.Series(gross, index=idx, name="gross")
-    net_s = pd.Series(net, index=idx, name="net")
-    to_s = pd.Series(turnover, index=idx, name="turnover")
-    cost_s = pd.Series(np.where(np.isfinite(turnover), cost_frac, np.nan), index=idx, name="cost")
-    out: Dict[str, Any] = {"gross_series": gross_s, "net_series": net_s, "turnover_series": to_s, "cost_series": cost_s}
-    out.update(_stats(gross_s, net_s, to_s, int(ann_factor), nw_lags))
+def net_portfolio_returns(
+    weights: pd.DataFrame,
+    returns: Union[pd.Series, pd.DataFrame],
+    cost_bps: Union[float, pd.Series, pd.DataFrame] = 10.0,
+    holding_period: int = 1,
+    lag: int = 0,
+    borrow_bps: float = 0.0,
+    ann_factor: int = 252,
+    delisting_return: Optional[float] = None,
+    nw_lags: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Gross and net-of-cost returns of any table of target weights, with the accounting of `net_factor_returns`.
+
+    Parameters
+    ----------
+    weights : pd.DataFrame
+        dates x assets. The row of date t must use data <= t. A missing row means no portfolio is formed on that
+        date; a missing cell in a row with other weights means no position. The rows need not add up to anything.
+    returns : pd.Series or pd.DataFrame
+        One-period simple returns on a (date, asset) index; the value at date t is earned over (t-1, t].
+    holding_period, lag
+        With a holding period of h the portfolio held is the average of the last h rows, traded `lag` bars after the
+        last of them (see `factor_portfolio_weights`).
+    borrow_bps : float
+        Annual fee in basis points on the value of the short positions.
+    cost_bps, delisting_return, nw_lags
+        See `net_factor_returns`.
+
+    Returns
+    -------
+    dict
+        The entries of `net_factor_returns`, and `exposure_series`: the sum of absolute target weights over which each
+        bar's return was earned. `net_series` is after trading costs and the borrow fee.
+    """
+    h, lg, borrow = int(holding_period), int(lag), float(borrow_bps)
+    if h < 1 or lg < 0:
+        raise ValueError("holding_period must be >= 1 and lag must be >= 0.")
+    if not np.isfinite(borrow) or borrow < 0.0:
+        raise ValueError("borrow_bps must be finite and >= 0.")
+    if delisting_return is not None and (not np.isfinite(float(delisting_return)) or float(delisting_return) < -1.0):
+        raise ValueError("delisting_return must be finite and >= -1.0.")
+    if weights.index.has_duplicates or weights.columns.has_duplicates:
+        raise ValueError("weights has duplicate dates or assets.")
+    wide_r = _as_panel_series(returns, "returns").unstack(level=1).sort_index()
+    table = weights.astype("float64").replace([np.inf, -np.inf], np.nan).sort_index()
+    if not table.index.isin(wide_r.index).all():
+        raise ValueError("weights has dates that are not among the dates of `returns`.")
+    cols = wide_r.columns.union(table.columns)
+    wide_r = wide_r.reindex(columns=cols)
+    w = _overlap(table.reindex(index=wide_r.index, columns=cols), h, lg)
+    out = _account(w, wide_r, cost_bps, "net_portfolio_returns", delisting_return, int(ann_factor), nw_lags, borrow)
+    held = w.abs().sum(axis=1, min_count=1).ffill().shift(1)
+    out["exposure_series"] = held.where(out["gross_series"].notna()).rename("exposure")
     return out
 
 
