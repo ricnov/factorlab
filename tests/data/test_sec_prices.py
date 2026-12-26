@@ -10,7 +10,7 @@ import pytest
 
 from factorlab.data.sources import SecInsiderClient, sec_insiders
 from factorlab.data.sources._http import DataSourceError, HttpClient
-from factorlab.data.sources.sec_prices import _names_agree, companies_of_cusips, company_prices, issuer_symbols
+from factorlab.data.sources.sec_prices import _is_common, _names_agree, _tickers, companies_of_cusips, company_prices, issuer_symbols
 
 SESSIONS = pd.bdate_range("2020-01-01", periods=300)
 A, B, C = "00000010", "00000020", "00000030"
@@ -56,7 +56,7 @@ def test_a_split_is_put_where_the_price_steps_even_when_the_files_are_late(late)
     panel = company_prices(_fails({(A + "1", "SPL", "SPLIT CO"): traded}), _companies(**{"_" + A + "1": "x"}), SESSIONS, splits=splits)
     np.testing.assert_allclose(panel["close"].to_numpy(), true.to_numpy() / 4.0)
     assert panel["split_factor"].iloc[99 + late] == 1.0 and panel["split_factor"].iloc[100 + late] == 4.0
-    assert panel.attrs["prices"]["splits"] == 2 and panel.attrs["prices"]["splits confirmed by a step"] == 1   # the second never happened
+    assert panel.attrs["prices"]["splits"] == 2 and panel.attrs["prices"]["splits placed"] == 1   # the second never happened
 
 
 def test_dividends_go_back_into_the_adjusted_price():
@@ -100,6 +100,122 @@ def test_a_split_goes_to_the_company_that_had_the_ticker_then():
     assert factor["old"].max() == 1.0 and factor["new"].max() == 2.0
 
 
+# ------------------------------------------------------------------------------- one investment or two, true prices or not
+def test_new_shares_after_a_bankruptcy_are_another_series():
+    old, new = _walk(8, 0, 100, level=0.05), _walk(9, 101, 299, level=60.0)
+    fails = _fails({(A + "1", "ACIIQ", "ARCH CO"): old, (A + "2", "ARCH", "ARCH CO NEW"): new})
+    panel = company_prices(fails, _companies(**{"_" + A + "1": "0001", "_" + A + "2": "0001"}), SESSIONS)
+    series = panel["adj_close"].unstack()
+    assert list(series.columns) == ["0001", "0001/2"] and set(panel["company"]) == {"0001"}
+    assert series["0001"].last_valid_index() == SESSIONS[99] and series["0001/2"].first_valid_index() == SESSIONS[101]
+    assert panel.attrs["prices"]["new series after a jump"] == 1
+
+
+def test_a_company_goes_on_under_another_sec_number():
+    price = _walk(10)
+    fails = _fails({(A + "1", "GOOG", "GOOGLE INC"): price.iloc[:150], (B + "1", "GOOG", "ALPHABET INC"): price.iloc[150:]})
+    pairs = _companies(**{"_" + A + "1": "old", "_" + B + "1": "new"})
+    panel = company_prices(fails, pairs, SESSIONS)
+    assert set(panel.index.get_level_values("asset")) == {"new"} and len(panel) == 299
+    assert panel["company"].iloc[149] == "old" and panel["company"].iloc[150] == "new"
+    assert set(company_prices(fails, pairs, SESSIONS, join_successors=False).index.get_level_values("asset")) == {"old", "new"}
+
+
+def test_a_late_line_under_the_old_number_does_not_hide_the_new_one():
+    price = _walk(11)
+    old = price.iloc[:100].copy()
+    old.loc[SESSIONS[290]] = 24.0
+    fails = _fails({(A + "1", "DISCA", "DISCOVERY"): old, (B + "1", "WBD", "WARNER"): price.iloc[100:]})
+    panel = company_prices(fails, _companies(**{"_" + A + "1": "x", "_" + B + "1": "x"}), SESSIONS)
+    np.testing.assert_allclose(panel["close_unadj"], price)
+
+
+def test_placeholders_and_single_false_prices_are_left_out():
+    price = _walk(12)
+    old, new = price.iloc[:100], price.iloc[100:].copy()
+    new.iloc[0] = 1.0
+    new.iloc[60] = 500.0
+    fails = _fails({(A + "1", "FOSL", "FOSSIL"): old, (A + "2", "FOSL", "FOSSIL NEW"): new})
+    panel = company_prices(fails, _companies(**{"_" + A + "1": "x", "_" + A + "2": "x"}), SESSIONS)
+    np.testing.assert_allclose(panel["close_unadj"], price.drop(SESSIONS[[100, 160]]))
+    assert panel.attrs["prices"]["false prices left out"] == 2
+
+
+def test_prices_after_the_last_session_are_not_moved_into_it():
+    price = _walk(13)
+    fails = _fails({(A + "1", "ONE", "ONE CO"): price, (B + "1", "TWO", "TWO CO"): price.iloc[200:]})
+    pairs = _companies(**{"_" + A + "1": "one", "_" + B + "1": "two"})
+    panel = company_prices(fails, pairs, SESSIONS[:100])
+    assert set(panel.index.get_level_values("asset")) == {"one"}
+    np.testing.assert_allclose(panel["close_unadj"], price.iloc[:100])
+
+
+def test_the_exchange_s_own_calendar_is_the_default():
+    fails = pd.DataFrame({"date": pd.to_datetime(["2024-02-16", "2024-02-20", "2024-02-21"]), "cusip": A + "1", "symbol": "WMT", "name": "WALMART",
+                          "price": [170.0, 171.0, 172.0]})
+    panel = company_prices(fails, _companies(**{"_" + A + "1": "x"}))
+    assert list(panel.index.get_level_values("date")) == list(pd.to_datetime(["2024-02-15", "2024-02-16", "2024-02-20"]))   # the 19th was a holiday
+
+
+# ------------------------------------------------------------------------------------------------------- splits
+def _split_panel(price: pd.Series, splits: list, dividends=None, extra=None):
+    fails = _fails({(A + "1", "SPL", "SPLIT CO"): price, **(extra or {})})
+    numbers = {"_" + key[0]: "x" for key in [(A + "1",), *(extra or {})]}
+    table = pd.DataFrame(splits, columns=["date", "ticker", "ratio"])
+    return company_prices(fails, _companies(**numbers), SESSIONS, splits=table, dividends=dividends)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_two_splits_close_to_each_other_keep_their_days(seed):
+    true = _walk(20 + seed)
+    traded = true.copy()
+    traded.iloc[100:] /= 2.0
+    traded.iloc[105:] /= 3.0
+    panel = _split_panel(traded, [(SESSIONS[100], "SPL", 2.0), (SESSIONS[105], "SPL", 3.0)])
+    np.testing.assert_allclose(panel["close"], true / 6.0)
+
+
+def test_a_split_between_two_distant_prices_is_found():
+    true = _walk(30)
+    traded = true.copy()
+    traded.iloc[102:] /= 4.0
+    traded.iloc[102:118] = np.nan
+    panel = _split_panel(traded, [(SESSIONS[100], "SPL", 4.0)])
+    np.testing.assert_allclose(panel["close"], true[traded.notna()] / 4.0)
+
+
+def test_a_stock_dividend_is_taken_at_its_day():
+    true = _walk(31) * np.exp(np.random.default_rng(1).normal(0.0, 0.03, 299))
+    traded = true.copy()
+    traded.iloc[100:] /= 1.05
+    panel = _split_panel(traded, [(SESSIONS[100], "SPL", 1.05)])
+    np.testing.assert_allclose(panel["close"], true / 1.05)
+
+
+def test_a_reverse_split_with_a_large_dividend_on_the_same_day():
+    before, after = pd.Series(20.0, index=SESSIONS[:100]), pd.Series(18.0, index=SESSIONS[100:299])       # 14 dollars paid, then 3 old shares for a new one
+    panel = _split_panel(before, [(SESSIONS[100], "SPL", 1.0 / 3.0)], extra={(A + "2", "SPL", "SPLIT CO NEW"): after},
+                         dividends=pd.DataFrame({"date": [SESSIONS[100]], "ticker": ["SPL"], "amount": [14.0]}))
+    assert panel["split_factor"].iloc[-1] == pytest.approx(1.0 / 3.0)
+    np.testing.assert_allclose(panel["adj_close"], 18.0)
+
+
+def test_a_dividend_and_a_split_without_a_price_between_them():
+    price = pd.Series(np.r_[np.full(100, 40.0), np.full(199, 395.0)], index=SESSIONS[:299])
+    price.iloc[100:106] = np.nan
+    panel = _split_panel(price, [(SESSIONS[100], "SPL", 0.1)], pd.DataFrame({"date": [SESSIONS[104]], "ticker": ["SPL"], "amount": [5.0]}))
+    np.testing.assert_allclose(panel["adj_close"], 395.0)
+
+
+def test_a_list_that_uses_the_latest_ticker():
+    true = _walk(32)
+    traded = true.copy()
+    traded.iloc[100:] /= 2.0
+    fails = _fails({(A + "1", "BLL", "BALL CORP"): traded.iloc[:200], (A + "1", "BALL", "BALL CORP"): traded.iloc[200:]})
+    panel = company_prices(fails, _companies(**{"_" + A + "1": "x"}), SESSIONS, splits=pd.DataFrame({"date": [SESSIONS[100]], "ticker": ["BALL"], "ratio": [2.0]}))
+    np.testing.assert_allclose(panel["close"], true / 2.0)
+
+
 # ------------------------------------------------------------------------------------------------- who is who
 def _insider_zip(rows) -> bytes:
     head = "ACCESSION_NUMBER\tFILING_DATE\tISSUERCIK\tISSUERNAME\tISSUERTRADINGSYMBOL\n"
@@ -126,9 +242,32 @@ def test_companies_are_found_by_ticker_and_name():
     assert "000361113" in set(companies_of_cusips(fails, issuers, common_only=False)["cusip"])
 
 
+@pytest.mark.parametrize("field, tickers", [
+    ("HEI, HEI.A", ["HEI", "HEIA"]), ("NYSE: MOG.A, MOG.B", ["MOGA", "MOGB"]), ("BRK B", ["BRKB"]), ("BF/B", ["BFB"]), ("HEI/HEI.A", ["HEI", "HEIA"]),
+    ("VIA and VIAB", ["VIA", "VIAB"]), ("NYSE American: XYZ", ["XYZ"]), ("ABC.OB", ["ABC"]), ("N/A", []), ("none", []),
+])
+def test_a_field_with_several_tickers(field, tickers):
+    assert _tickers(field) == tickers
+
+
+def test_common_stock_by_name():
+    common = ["MPLX LP COM UIT REPSTG LTD PAR", "UNIT CORP", "PREFORMED LINE PRODS CO", "PREFERRED BANK LOS ANGELES", "PURPLE INNOVATION INC COM (UT)"]
+    other = ["UNIT CORP WTS", "CITIGROUP INC PREF SER A", "TWC TECH HLDGS II CORP UNIT 1", "SLAM CORP UNIT 1 CL A & 1/4 WT", "GARRETT MOTION INC PFD CONV"]
+    assert _is_common(pd.Series(common)).all() and not _is_common(pd.Series(other)).any()
+
+
+def test_columns_of_categories():
+    price = _walk(14)
+    fails = _fails({(A + "1", "ONE", "ONE CO"): price}).astype({"cusip": "category", "symbol": "category", "name": "category"})
+    issuers = issuer_symbols(_insider_zip([("15-JAN-2020", 111, "ONE CO", "ONE")]))
+    pairs = companies_of_cusips(fails, issuers)
+    np.testing.assert_allclose(company_prices(fails, pairs, SESSIONS)["close"], price)
+
+
 @pytest.mark.parametrize("one, other, same", [
     ("INTL BUSINESS MACHS CORP", "INTERNATIONAL BUSINESS MACHINES CORP", True), ("AT&T INC", "AT&T INC.", True),
     ("GENERAL MTRS CO", "GENERAL MOTORS CO", True), ("APPLE INC", "BANK OF AMERICA CORP", False), ("THE GAP INC", "GAP INC", True),
+    ("F N B CORP", "FNB CORP/PA/", True), ("A A R CORP", "AAR CORP", True),
 ])
 def test_names(one, other, same):
     assert _names_agree(one, other) is same
@@ -150,3 +289,5 @@ def test_wrong_input():
     fails = _fails({(A + "1", "X", "X CO"): _walk(1)})
     with pytest.raises(ValueError, match="sessions"):
         company_prices(fails, _companies(**{"_" + A + "1": "x"}), [])
+    with pytest.raises(ValueError, match="max_jump"):
+        company_prices(fails, _companies(**{"_" + A + "1": "x"}), SESSIONS, max_jump=1.0)
