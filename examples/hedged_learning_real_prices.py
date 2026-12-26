@@ -7,7 +7,7 @@ month and boosted trees refitted every year, on past data only), changed in two 
     label       the rank of the stock's return over the next 21 days     (what most studies train on)
                 the same return with market and beta taken out, in units of the stock's own risk (`hedged_labels`)
     portfolio   rank weights, one dollar long and one short
-                the same, resized every day to a forecast volatility of 10% a year
+                the same, each day's portfolio resized to a forecast volatility of 10% a year
                 the same, with the exposures to market and beta taken out
                 the same, with every stock measured in units of its specific risk (`hedged_portfolio_weights`)
 
@@ -20,7 +20,7 @@ the top fifth of the stocks, against holding every member of the index in equal 
 
 What was fixed, and when. The settings of the two models, the horizon, the costs and the test window are those of the
 factor zoo example, fixed before this study. The choice of market and beta as the hedge was made after seeing three
-alternatives on this panel and on 195 portfolios of the Ken French library since 1973 (docs/hedged_learning.md lists
+alternatives on this panel and on 195 portfolios of the Ken French library since 1966 (docs/hedged_learning.md lists
 every variant that was tried). Every portfolio of this example is a trial: pass `--registry` to count them.
 
 Run:

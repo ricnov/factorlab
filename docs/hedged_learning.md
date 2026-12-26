@@ -13,6 +13,8 @@ Write `G` for the exposures of the day's stocks to the factors to hedge (market 
 | label | `z = P D^(-1/2) r`: the return with the hedge factors taken out, in units of the stock's own risk | `hedged_labels` |
 | portfolio of a score `s` | `w = D^(-1/2) P s`, resized to a forecast volatility of 10% a year | `hedged_portfolio_weights` |
 
+Every day's portfolio is hedged and sized with that day's forecasts and then held for the holding period. The book is the average of the portfolios of the last 21 days (overlapping cohorts), so its own forecast risk follows a jump in volatility with a delay, and a small exposure to the hedge factors builds up as betas move. Section 5 has the test of the alternative, sizing the whole book again every day: it costs more than it is worth.
+
 `P` is symmetric, so `w'r = s'z`: what the portfolio earns is exactly the covariance of the score with the label. A least-squares fit of `z` therefore maximises the profit of the portfolio for a given size of score, and `G'w = 0`: the portfolio has no exposure to the hedge factors. The two maps are the two halves of a generalised least squares regression. Kozak and Nagel (2023) show that portfolios built this way span the stochastic discount factor when expected returns are linear in the characteristics, and that sorted portfolios in general do not; Ledoit, Wolf and Zhao (2019) use the covariance matrix to sharpen the test of single anomalies. The pairing of a residual label with the matching residual portfolio is also used by Gehling (2026), a model description on the leaderboard of the Common Task Framework of Jensen, Kelly and Pedersen, which is not a refereed paper.
 
 ```python
@@ -34,6 +36,7 @@ ladder.steps        # a paired test for every step
 - `hedge` takes names of factors, or kinds: `("market", "beta", "industry")` also makes the portfolio neutral to every industry. `"all"` hedges every factor of the model.
 - `constant_risk_weights` resizes any table of weights, and `net_portfolio_returns` runs any table of weights through the cost accounting of `net_factor_returns`, with overlapping cohorts, a borrow fee and the gross exposure.
 - `evaluate_factor_zoo(..., risk_model=risk)` tests single factors through the hedged portfolio instead of the quintile spread.
+- A date on which a factor to hedge has no exposures yet (beta needs a year of returns) gets no label and no portfolio. A risk model that knows the earnings calendar (`event_col`) should be fitted with the `horizon` of the label.
 - The risk model has to fit the universe. On a simulated market of 80 stocks a model with 13 styles forecast more than twice the risk that came, and the resizing did harm; with 4 styles the forecast was right within 4%. `factorlab.risk.size_factor_structure` gives the number of factors a universe can carry.
 
 ## 2. The S&P 500, 2016 to 2026
@@ -49,7 +52,21 @@ Members on each day, departed companies included; 132 factors as centred ranks; 
 
 ## 3. Single factors through the hedged portfolio
 
-@@ZOO@@
+The factor zoo test of the 132 catalogue factors, once with the quintile spread and once with the hedged portfolio (`evaluate_factor_zoo(..., risk_model=risk)`), on the same data, days and costs:
+
+| | Quintile spread | Hedged portfolio |
+| :--- | ---: | ---: |
+| Mean Sharpe ratio before costs | 0.03 | 0.11 |
+| Factors with a profit before costs | 48% | 61% |
+| Median turnover a year | 12x | 22x |
+| Mean Sharpe ratio after costs | -0.08 | -0.06 |
+| Factors with a profit after costs | 32% | 44% |
+| Significant alone after costs (t of 2 or more, expected direction) | 2 | 3 |
+| Hold after the correction for 132 trials | 0 | 0 |
+
+The gain before costs is 0.08 with a standard error of 0.03 (block bootstrap of the days), after costs 0.02 with a standard error of 0.03: the hedge takes noise away from the average factor, and the trading it needs costs as much as that is worth. The verdict of the zoo does not change, no factor holds. What changes is which factors lead. The first ten through the hedged portfolio are measures of investment, research spending, profitability and quality (`expected_investment_growth` 0.79 after costs, `rd_cash_self_funding` 0.69, `cash_operating_profitability` 0.62, `operating_profitability` 0.58), next to `overnight_intraday_vol_ratio` (0.73) and `rd_to_market` (0.52, down from 0.77). Accounts change slowly, so their hedged portfolios are cheap to hold.
+
+Choose one of the two portfolios before looking. Testing every factor both ways doubles the number of trials.
 
 ## 4. 195 portfolios of the Ken French library since 1966
 
@@ -94,6 +111,7 @@ Every variant that was run on the two benches while this module was designed, so
 | Label scaled by own risk without a hedge | no gain: it is the hedge that helps, not the scale |
 | Generalised least squares on daily moments with a prior on the largest Sharpe ratio (Kozak, Nagel and Santosh 2020), reverse regression for the horizon (Hodrick 1992) | no better than the ridge regression with the same portfolio |
 | Averaging those models with weights from their predictive likelihood | the likelihood rewards models that describe risk better, not models that forecast returns better; no gain |
+| Hedging and sizing the whole book again every day, instead of only the new portfolio | worse after costs: by 0.07 to 0.13 on the long bench (standard error 0.02) and by 0.01 to 0.07 on the S&P 500 (standard error 0.04); the realised volatility varies less from quarter to quarter, the turnover is higher by 13% to 28% |
 | Training on the last 2, 5 or 10 years | worse than all history on the long bench (0.42, 0.63 and 0.77 against 1.10), no order on the S&P 500 |
 | Ridge regression first, boosted trees on what it leaves over | no better than the plain average of the two models |
 | Bayesian state-space filter for the premium of each factor (after Alti, Johnson and Titman 2026), on 153 published factors | forecasts of the right size (slope 0.76 for the US and 1.04 for the world without the US, against 0.65 and 0.69 for the past mean), but a portfolio weighted by them earns a lower Sharpe ratio than one weighted by the past mean |

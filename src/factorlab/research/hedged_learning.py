@@ -24,7 +24,7 @@ scale, not the default: the styles of a risk model are also where much of the ex
 Three more pieces make the effect of every choice visible:
 
 :func:`constant_risk_weights`
-    any portfolio, resized every day to the same forecast volatility (Barroso and Santa-Clara 2015; Moreira
+    any table of weights, each day resized to the same forecast volatility (Barroso and Santa-Clara 2015; Moreira
     and Muir 2017), with the full risk model rather than the portfolio's own past.
 :func:`design_ladder`
     the same scores through four portfolios, each of which changes one thing: rank weights, the same at
@@ -45,6 +45,7 @@ Moreira, A., and Muir, T. (2017). Volatility-managed portfolios. Journal of Fina
 """
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -62,7 +63,7 @@ __all__ = ["hedged_labels", "hedged_portfolio_weights", "constant_risk_weights",
 LADDER_RUNGS = ("rank weights", "constant risk", "hedged", "specific risk")
 
 _STEP_TEXT = {
-    "constant risk": "resize every day to the same forecast volatility",
+    "constant risk": "resize each day's portfolio to the same forecast volatility",
     "hedged": "take the hedge factors out of the weights",
     "specific risk": "size the positions by specific risk",
 }
@@ -82,12 +83,36 @@ def _hedge_columns(risk_model: Any, hedge: Union[None, str, Sequence[str]]) -> n
     for item in hedge:
         if item in names:
             out.append(names.index(item))
-        elif item in kinds:
+        elif kinds.get(item):
             out.extend(names.index(f) for f in kinds[item])
         else:
             raise ValueError(f"hedge: the risk model has no factor or kind of factor {item!r}. Its factors are {names}"
-                             + (f" and its kinds {sorted(kinds)}." if kinds else "."))
+                             + (f" and its kinds {sorted(k for k, v in kinds.items() if v)}." if kinds else "."))
     return np.unique(np.asarray(out, dtype=int))
+
+
+def _groups_only(risk_model: Any) -> np.ndarray:
+    """True for the factors that are groups of stocks: such a factor may have no member on a date."""
+    kinds = getattr(risk_model, "factor_groups_", None) or {}
+    groups = {str(f) for kind, members in kinds.items() if str(kind) in ("industry", "country") for f in members}
+    return np.array([str(f) in groups for f in risk_model.factors_], dtype=bool)
+
+
+def _measured(exposures: np.ndarray, may_be_empty: np.ndarray) -> bool:
+    """
+    False when a factor to hedge has no exposures on the date: a style is 0 for every stock until its window is full
+    (beta needs a year), and a label or a portfolio of that date would only look hedged.
+    """
+    return bool((np.any(exposures != 0.0, axis=0) | may_be_empty).all())
+
+
+def _check_event_horizon(risk_model: Any, bars: int, what: str) -> None:
+    own = getattr(risk_model, "horizon", None)
+    if getattr(risk_model, "event_col", None) is not None and own is not None and int(own) != int(bars):
+        warnings.warn(
+            f"The risk model knows the calendar of events (event_col) and its specific variances are forecasts for {int(own)} bars, but "
+            f"{what} covers {int(bars)}: a stock with an event tomorrow is treated as if every bar were an event. Fit the model with "
+            f"horizon={int(bars)}.", RuntimeWarning, stacklevel=3)
 
 
 class _Metric:
@@ -139,6 +164,7 @@ class _Snapshots:
         self.dates_ = getattr(risk_model, "dates_", None)
         self.factors_ = risk_model.factors_
         self.factor_groups_ = getattr(risk_model, "factor_groups_", None)
+        self.event_col, self.horizon = getattr(risk_model, "event_col", None), getattr(risk_model, "horizon", None)
 
     @classmethod
     def of(cls, risk_model: Any) -> "_Snapshots":
@@ -223,7 +249,9 @@ def hedged_labels(
     returns : pd.Series
         One-bar simple returns on a ``(date, asset)`` index.
     risk_model : FactorRiskModel
-        Fitted on the same stocks. Dates and stocks it does not cover get no label.
+        Fitted on the same stocks. Dates and stocks it does not cover get no label, nor do dates on which a factor to
+        hedge has no exposures yet (the first year of a panel for beta). A model with ``event_col`` should be fitted
+        with the ``horizon`` of the label, so that one event counts as one bar of it.
     hedge : sequence of str, str or None
         Factors to take out: names of the model's factors, or kinds of factors (``"industry"``, ``"country"``,
         ``"style"``). ``"all"`` takes every factor out, ``None`` none.
@@ -248,6 +276,8 @@ def hedged_labels(
         if not standardize:
             raise ValueError("clip needs standardize=True.")
     cols = _hedge_columns(risk_model, hedge)
+    empty = _groups_only(risk_model)[cols]
+    _check_event_horizon(risk_model, horizon, "the label")
     need = max(int(min_assets), len(cols) + 2)
     grid = _Grid(returns.index)
     member = grid.flags(universe)
@@ -267,7 +297,10 @@ def hedged_labels(
         if ok.sum() < need:
             continue
         rows = grid.assets.get_indexer(b.index[ok])
-        z = _Metric(b.to_numpy(dtype=float)[ok][:, cols], d[ok] * horizon, specific_risk).label(ahead[t, rows])
+        g = b.to_numpy(dtype=float)[ok][:, cols]
+        if not _measured(g, empty):
+            continue
+        z = _Metric(g, d[ok] * horizon, specific_risk).label(ahead[t, rows])
         if standardize:
             size = float(np.sqrt(np.mean(z * z)))
             if not size > 0.0:
@@ -299,6 +332,11 @@ def hedged_portfolio_weights(
     ``target_vol`` a year with the full risk model (hedged and unhedged factors, and specific risk). Hedging the
     market makes the weights add up to zero.
 
+    Hedge and size are those of the day the portfolio is formed. Held as overlapping cohorts (``holding_period`` of
+    :func:`~factorlab.factors.analysis.net_of_cost.net_portfolio_returns`), the book is the average of the last
+    portfolios, and its risk follows a jump in volatility with a delay. Doing both again for the whole book every day
+    was tried and cost more than it was worth (``docs/hedged_learning.md``).
+
     Parameters
     ----------
     scores : pd.Series
@@ -326,6 +364,7 @@ def hedged_portfolio_weights(
         max_gross = _positive(max_gross, "max_gross")
     risk_model = _Snapshots.of(risk_model)
     cols = _hedge_columns(risk_model, hedge)
+    empty = _groups_only(risk_model)[cols]
     need = max(int(min_assets), len(cols) + 2)
     grid = _Grid(scores.index)
     member = grid.flags(universe)
@@ -341,6 +380,8 @@ def hedged_portfolio_weights(
         if parts is None or len(parts[0]) < need:
             continue
         pos, b, f, d = parts
+        if not _measured(b[:, cols], empty):
+            continue
         rows = rows[pos]
         s = raw[t, rows]
         if rank:
@@ -372,7 +413,8 @@ def constant_risk_weights(
     ----------
     weights : pd.DataFrame
         ``dates x assets``, for example from
-        :func:`~factorlab.factors.analysis.net_of_cost.factor_portfolio_weights`.
+        :func:`~factorlab.factors.analysis.net_of_cost.factor_portfolio_weights`. A row of zeros is a flat portfolio
+        and stays one; a row of missing values is a day without a portfolio.
     min_coverage : float
         Share of the gross exposure the risk model must cover. The positions it does not cover are dropped; on a
         day below this share there is no portfolio.
@@ -388,7 +430,11 @@ def constant_risk_weights(
     known, numbers = _model_dates(risk_model, weights.index), risk_model.numbers(weights.columns)
     for t in range(values.shape[0]):
         rows = np.flatnonzero(np.isfinite(values[t]) & (values[t] != 0.0))
-        if not known[t] or not len(rows):
+        if not len(rows):
+            if np.isfinite(values[t]).any():                        # flat on purpose: no risk to resize
+                out[t] = 0.0
+            continue
+        if not known[t]:
             continue
         parts = risk_model.structure(weights.index[t], numbers[rows])
         if parts is None:
@@ -448,6 +494,7 @@ def design_ladder(
     ann_factor: int = 252,
     delisting_return: Optional[float] = None,
     registry: Optional[TrialRegistry] = None,
+    min_assets: int = 20,
 ) -> DesignLadder:
     """
     Which part of the portfolio's construction earns the difference: four portfolios, each changing one thing.
@@ -456,7 +503,7 @@ def design_ladder(
     rung               weights
     =================  ===============================================================================
     ``rank weights``   centred ranks, one unit long and one short
-    ``constant risk``  the same, resized every day to a forecast volatility of ``target_vol``
+    ``constant risk``  the same, each day's portfolio resized to a forecast volatility of ``target_vol``
     ``hedged``         the same with the exposures to ``hedge`` taken out
     ``specific risk``  the same with every stock measured in units of its specific volatility
     =================  ===============================================================================
@@ -474,6 +521,8 @@ def design_ladder(
         One or several scores on a ``(date, asset)`` index.
     borrow_bps : float
         Annual cost of the short side, per unit of short exposure.
+    min_assets : int
+        The hedged portfolios need this many stocks on a day.
     """
     if isinstance(scores, pd.Series):
         scores = {str(scores.name or "score"): scores}
@@ -487,6 +536,7 @@ def design_ladder(
     if not np.isfinite(borrow) or borrow < 0.0:
         raise ValueError("borrow_bps must be finite and not negative.")
     risk_model = _Snapshots.of(risk_model)                          # eight portfolios read the same dates
+    _check_event_horizon(risk_model, holding_period, "the holding period")
     results: Dict[Tuple[str, str], Dict[str, Any]] = {}
     for label, score in scores.items():
         if universe is not None:
@@ -496,13 +546,16 @@ def design_ladder(
         books = {
             "rank weights": plain,
             "constant risk": constant_risk_weights(plain, risk_model, target_vol, ann_factor),
-            "hedged": hedged_portfolio_weights(score, risk_model, hedge, False, target_vol, ann_factor),
-            "specific risk": hedged_portfolio_weights(score, risk_model, hedge, True, target_vol, ann_factor),
+            "hedged": hedged_portfolio_weights(score, risk_model, hedge, False, target_vol, ann_factor, min_assets=min_assets),
+            "specific risk": hedged_portfolio_weights(score, risk_model, hedge, True, target_vol, ann_factor, min_assets=min_assets),
         }
         for rung, weights in books.items():
             results[(label, rung)] = net_portfolio_returns(
                 weights, returns, cost_bps=cost_bps, holding_period=holding_period, lag=lag, borrow_bps=borrow,
                 ann_factor=ann_factor, delisting_return=delisting_return)
+            if not weights.notna().any(axis=None):
+                raise ValueError(f"The portfolio '{rung}' of '{label}' never forms: the risk model covers fewer than min_assets="
+                                 f"{int(min_assets)} of its stocks, or a hedge factor has no exposures, on every date.")
     frame = pd.DataFrame({key: res["net_series"] for key, res in results.items()})
     lo = frame.index[0] if start is None else pd.Timestamp(start)
     hi = frame.index[-1] if end is None else pd.Timestamp(end)

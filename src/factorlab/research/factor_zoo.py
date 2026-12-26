@@ -39,7 +39,7 @@ import pandas as pd
 
 from factorlab.factors.analysis.ic import _newey_west_se_mean
 from factorlab.factors.analysis.net_of_cost import net_factor_returns, net_portfolio_returns
-from factorlab.research.hedged_learning import _Snapshots, hedged_portfolio_weights
+from factorlab.research.hedged_learning import _check_event_horizon, _Snapshots, hedged_portfolio_weights
 from factorlab.research.overfitting import TrialRegistry
 from factorlab.research.signal_monitor import cross_sectional_ic
 
@@ -203,6 +203,7 @@ def evaluate_factor_zoo(
     risk_model: Optional[Any] = None,
     hedge: Union[None, str, Sequence[str]] = ("market", "beta"),
     target_vol: float = 0.10,
+    min_assets: int = 20,
 ) -> FactorZooResult:
     """
     Trade every factor net of costs, log every trial, and judge each one against the whole set.
@@ -263,8 +264,9 @@ def evaluate_factor_zoo(
         quantile: ``quantiles`` and ``discrete`` then play no part. Market and beta moves are most of the noise of a
         quantile spread, so the same factor gets a sharper test, at about twice the turnover. Choose the portfolio
         before looking: testing every factor both ways doubles the number of trials.
-    hedge, target_vol
-        Risk factors to hedge and yearly forecast volatility of the portfolios, with ``risk_model``.
+    hedge, target_vol, min_assets
+        With ``risk_model``: risk factors to hedge, yearly forecast volatility of the portfolios, and the stocks a day
+        needs for a portfolio.
 
     Returns
     -------
@@ -316,6 +318,10 @@ def evaluate_factor_zoo(
     cost_text = f"{float(cost_bps):g} bps" if np.isscalar(cost_bps) else "per asset and date"
 
     forecasts = None if risk_model is None else _Snapshots.of(risk_model)   # read once, used by every factor
+    if forecasts is not None:
+        holds = list(hold_of.values())
+        _check_event_horizon(forecasts, max(sorted(set(holds)), key=holds.count), "the holding period of most factors")
+    never = []
     gross, net, net_active, gross_active, rows = {}, {}, {}, {}, {}
     for name in names:
         sign, hold = sign_of[name], hold_of[name]
@@ -330,7 +336,10 @@ def evaluate_factor_zoo(
                                          weighting=weighting, lag=lag, ann_factor=ann_factor, delisting_return=delisting_return)
                 fee = float(borrow_bps) / 1e4 / ann_factor
             else:                                                   # the short side varies: its fee is in the net return
-                weights = hedged_portfolio_weights(values, forecasts, hedge=hedge, target_vol=target_vol, ann_factor=ann_factor)
+                weights = hedged_portfolio_weights(values, forecasts, hedge=hedge, target_vol=target_vol, ann_factor=ann_factor,
+                                                   min_assets=min_assets)
+                if not weights.notna().any(axis=None):
+                    never.append(name)
                 res = net_portfolio_returns(weights, returns, cost_bps=cost_bps, holding_period=hold, lag=lag,
                                             borrow_bps=float(borrow_bps), ann_factor=ann_factor, delisting_return=delisting_return)
                 fee = 0.0
@@ -367,6 +376,11 @@ def evaluate_factor_zoo(
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", RuntimeWarning)
             rows[name]["trial_id"] = reg.log(net[name], name=name, params=params, tags=tags)
+
+    if never:
+        warnings.warn(f"evaluate_factor_zoo: {len(never)} factors never form a hedged portfolio and are judged on returns of zero "
+                      f"({', '.join(never[:5])}{', ...' if len(never) > 5 else ''}). On no date does the risk model cover "
+                      f"min_assets={int(min_assets)} of their stocks with exposures to every factor to hedge.", RuntimeWarning, stacklevel=2)
 
     net_frame, gross_frame = pd.DataFrame(net, index=window), pd.DataFrame(gross, index=window)
     gross_active_frame = pd.DataFrame(gross_active, index=window)

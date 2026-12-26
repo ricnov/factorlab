@@ -10,7 +10,7 @@ import pandas as pd
 import pytest
 
 from factorlab.factors.analysis.net_of_cost import factor_portfolio_weights, net_factor_returns, net_portfolio_returns
-from factorlab.research import TrialRegistry, walk_forward_combination
+from factorlab.research import TrialRegistry, evaluate_factor_zoo, walk_forward_combination
 from factorlab.research.hedged_learning import (
     LADDER_RUNGS, constant_risk_weights, design_ladder, hedged_labels, hedged_portfolio_weights,
 )
@@ -364,8 +364,6 @@ def test_net_portfolio_returns_by_hand():
 
 # -------------------------------------------------------------------------------------------------- the factor zoo
 def test_factor_zoo_with_hedged_portfolios():
-    from factorlab.research import evaluate_factor_zoo
-
     factors, returns, model = world(n_dates=600, premium=0.03, seed=2)
     kw = dict(holding_bars=5, cost_bps=0.0, borrow_bps=0.0, start="2020-03-02", n_boot=200)
     with warnings.catch_warnings():
@@ -378,3 +376,74 @@ def test_factor_zoo_with_hedged_portfolios():
     direct = net_portfolio_returns(hedged_portfolio_weights(factors["a"], model), returns, cost_bps=0.0, holding_period=5, lag=1)
     assert np.allclose(hedged.net_returns["a"], direct["net_series"].reindex(hedged.net_returns.index))
     assert (hedged.net_returns["a"].std() * np.sqrt(252)) == pytest.approx(0.10, abs=0.02)
+
+
+# ---------------------------------------------------------------------------------------------- what may go wrong quietly
+def test_a_kind_without_factors_is_refused(market):
+    factors, _, model = market
+    bare = Exposures(model.dates_, model._assets, model.factors_, model._b, model._f, model._v,
+                     groups={"market": [], "industry": [], "style": ["beta"]})
+    with pytest.raises(ValueError, match="no factor or kind of factor 'industry'"):
+        hedged_portfolio_weights(factors["a"], bare, hedge="industry")
+    no_market = Exposures(model.dates_, model._assets, ["size", "beta"], model._b, model._f, model._v,
+                          groups={"market": [], "style": ["size", "beta"]})
+    with pytest.raises(ValueError, match="'market'"):                         # the default hedge on a model without a market
+        hedged_portfolio_weights(factors["a"], no_market)
+
+
+def test_no_label_and_no_portfolio_before_the_hedge_can_be_measured(market):
+    factors, returns, model = market
+    b = model._b.copy()
+    b[:100, :, 1] = 0.0                                                       # beta still waits for its window
+    young = Exposures(model.dates_, model._assets, model.factors_, b, model._f, model._v)
+    first = model.dates_[100]
+    labels = hedged_labels(returns, young, horizon=5)
+    weights = hedged_portfolio_weights(factors["a"], young)
+    assert labels[labels.index.get_level_values(0) < first].isna().all() and labels.loc[first].notna().all()
+    assert weights.loc[: model.dates_[99]].isna().all(axis=None) and weights.loc[first].notna().all()
+    assert hedged_labels(returns, young, horizon=5, hedge="market").loc[model.dates_[0]].notna().all()
+    # a group of stocks may have no member on a date
+    grouped = Exposures(model.dates_, model._assets, model.factors_, b, model._f, model._v,
+                        groups={"market": ["market"], "industry": ["beta"]})
+    assert hedged_portfolio_weights(factors["a"], grouped, hedge=("market", "industry")).loc[model.dates_[0]].notna().all()
+
+
+def test_a_flat_portfolio_stays_flat(market):
+    factors, returns, model = market
+    weights = factor_portfolio_weights(factors["a"], weighting="rank")
+    weights.iloc[50:60] = 0.0
+    weights.iloc[70:80] = np.nan
+    sized = constant_risk_weights(weights, model)
+    assert (sized.iloc[50:60] == 0.0).all(axis=None) and sized.iloc[70:80].isna().all(axis=None)
+    net = net_portfolio_returns(sized, returns, cost_bps=0.0)["net_series"]
+    assert (net.iloc[52:60] == 0.0).all()
+
+
+def test_event_forecasts_for_another_horizon_raise_a_warning(market):
+    factors, returns, model = market
+    model = Exposures(model.dates_, model._assets, model.factors_, model._b, model._f, model._v)
+    model.event_col, model.horizon = "bars_to_event", 1
+    with pytest.warns(RuntimeWarning, match="horizon=21"):
+        hedged_labels(returns, model, horizon=21)
+    with pytest.warns(RuntimeWarning, match="horizon=5"):
+        design_ladder({"a": factors["a"]}, returns, model, holding_period=5)
+    model.horizon = 21
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        hedged_labels(returns, model, horizon=21)
+
+
+def test_a_universe_too_small_for_the_hedge_is_said(market):
+    factors, returns, model = market
+    few = factors.index.get_level_values(1).isin([f"A{i:02d}" for i in range(15)])
+    with pytest.raises(ValueError, match="never forms"):
+        design_ladder({"a": factors["a"][few]}, returns, model)
+    small = design_ladder({"a": factors["a"][few]}, returns, model, min_assets=10)
+    assert small.table["net_sharpe"].notna().all()
+    with pytest.warns(RuntimeWarning, match="never form"):
+        result = evaluate_factor_zoo(factors[few], returns, risk_model=model, n_boot=50)
+    assert (result.table["coverage"] == 0.0).all()
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*never form.*")
+        result = evaluate_factor_zoo(factors[few], returns, risk_model=model, n_boot=50, min_assets=10)
+    assert (result.table["coverage"] > 0.5).all()

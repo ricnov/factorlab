@@ -1316,7 +1316,7 @@ Guide: `docs/hedged_learning.md`, with the formulas, every variant that was trie
 | :--- | :--- | :--- |
 | `hedged_labels(returns, risk_model)` | The label a hedged portfolio is paid for: the forward return with market and beta (or any factors of the risk model) taken out, in units of the stock's own risk | **Kozak & Nagel (2023)**, Gehling (2026, not refereed) |
 | `hedged_portfolio_weights(scores, risk_model)` | The matching portfolio: no exposure to the hedge factors, constant forecast volatility. What it earns is exactly the covariance of the score with the label | **Ledoit, Wolf & Zhao (2019)** for single anomalies |
-| `constant_risk_weights(weights, risk_model)` | Any portfolio resized every day to the same forecast volatility | **Barroso & Santa-Clara (2015)**, **Moreira & Muir (2017)** |
+| `constant_risk_weights(weights, risk_model)` | Any table of weights, each day's portfolio resized to the same forecast volatility | **Barroso & Santa-Clara (2015)**, **Moreira & Muir (2017)** |
 | `design_ladder(scores, returns, risk_model)` | The same scores through four portfolios that change one thing at a time, net of costs, with a paired test for every step | FactorLab |
 | `walk_forward_combination(..., target=labels)` | The walk-forward ridge or any scikit-learn regressor on labels of your own | FactorLab |
 | `evaluate_factor_zoo(..., risk_model=model)` | Every factor tested through its hedged portfolio instead of the quintile spread | FactorLab |
