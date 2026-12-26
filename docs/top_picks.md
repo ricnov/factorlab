@@ -9,6 +9,8 @@ What came out on the members of the S&P 500 from February 2016 to December 2026,
 - **No list here shows skill in picking stocks.** The long horizons beat neither the average member nor the index by two standard errors, and not a list of the stocks with the highest beta, which needs no model and earned 17.1% (6.4%) and 12.0% (5.4%) a year above the average member thanks to a few semiconductor companies.
 - **These numbers come out of a search** over 17 labels, two kinds of models and five selling limits on the same ten years. After a correction for that number no difference between models is significant.
 
+How far a stock should be allowed to fall, given what a trade costs and how fast the scores fade, is worked out in [replacing top picks](replacing_top_picks.md), with an optimizer that applies it.
+
 This is research, not advice.
 
 ## 1. How to use it

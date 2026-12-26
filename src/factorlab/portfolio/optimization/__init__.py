@@ -20,6 +20,9 @@ from factorlab.portfolio.optimization.garleanu_pedersen import GarleanuPedersenO
 from factorlab.portfolio.optimization.epo import (
     EnhancedPortfolioOptimizer, EPOSelection, epo_covariance, epo_weights, select_epo_shrinkage,
 )
+from factorlab.portfolio.optimization.top_picks import (
+    ReplacementBand, TopPicksOptimizer, ic_per_bar, plan_top_picks, replacement_band,
+)
 
 __all__ = [
     'PortfolioOptimizerBase', 'PortfolioOptimizer', 'EqualWeighted', 'InverseVolatility', 'InverseVariance',
@@ -27,4 +30,5 @@ __all__ = [
     'ConstrainedMeanVarianceOptimizer', 'ConstraintAttribution', 'GarleanuPedersenOptimizer', 'BlackLittermanOptimizer',
     'HRP', 'HERC', 'NCO', 'CVaROptimizer', 'CDaROptimizer',
     'EnhancedPortfolioOptimizer', 'EPOSelection', 'epo_covariance', 'epo_weights', 'select_epo_shrinkage',
+    'TopPicksOptimizer', 'ReplacementBand', 'replacement_band', 'plan_top_picks', 'ic_per_bar',
 ]
