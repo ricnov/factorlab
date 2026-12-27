@@ -409,6 +409,24 @@ def test_the_page_of_a_past_day_does_not_divide_later_days(account, first):
     assert (whole["days"], early["days"]) == (5, 3) and str(pd.Timestamp(early["end"]).date()) == str(days[3].date())
 
 
+def test_what_the_signals_on_trial_may_read(account):
+    """Yahoo's research spending and an old list of members are not what the rule was tested on."""
+    read = account.module.signal_trial_data
+    day = pd.Timestamp("2026-12-24")
+    panel = pd.DataFrame({"ret": 0.0, "mkt_cap": 1e9, "close_unadj": 10.0, "rd_expense": 1e8}, index=pd.MultiIndex.from_product([[day], ["A", "B"]], names=["date", "ticker"]))
+
+    def research(source, copies=()):
+        return {"ingested": {"panel": panel, "notes": {"fundamentals_source": source, "members_from_copy": list(copies)}}}
+
+    assert {"rd_expense", "close_unadj", "class_cap"} == set(read(research("edgar"), lambda d: ["A"], "us_large", False).fields)
+    yahoo = read(research("yfinance"), lambda d: ["A"], "us_large", False)
+    assert "rd_expense" not in yahoo.fields and list(yahoo.candidates(day)) == ["A"]
+    for waits in (read(research("edgar", ["an old copy"]), lambda d: ["A"], "us_large", False), read(research("edgar"), None, "us_large", False)):
+        assert waits == "the members of the index could not be read today"
+    block = account.module.follow_signal_trials(account.root / "waits.json", waits, [], {})
+    assert len(block["problems"]) == 2 and all("could not be read today" in text for text in block["problems"]) and not (account.root / "waits.json").exists()
+
+
 def test_signals_on_trial_change_no_pick_and_no_order(account, first, monkeypatch, capsys):
     """Two runs with live-like dates, with and without the trial: one more section and one more file, and nothing else."""
     from factorlab.research.signal_trial import TrialData, TrialSignal
@@ -416,14 +434,14 @@ def test_signals_on_trial_change_no_pick_and_no_order(account, first, monkeypatc
     module, name = account.module, account.module.SIGNAL_TRIAL_NAME
     # simulated prices, a day in the past, a small universe: the rule cannot be followed, and nothing is written
     assert first["trials"] is None and not (account.root / "first" / name).exists()
-    for members, universe, simulated in ((list, "us_large", True), (None, "us_large", False), (list, "us_50", False)):
-        assert module.signal_trial_data({}, members, universe, simulated) is None
+    for universe, simulated in (("us_large", True), ("us_50", False)):
+        assert module.signal_trial_data({}, list, universe, simulated) is None
 
     def inputs(research, members, universe_mode, simulated):
         assert universe_mode == "us_large"
         return TrialData.from_panel(research["ingested"]["panel"], lambda day: TICKERS["us"], ("volume",))
 
-    rule = TrialSignal("volume", "Trading volume", "shares that trade much", lambda data, day: data.fields["volume"].loc[day], 1.0, 0.01, "2015 to 2026", "2026-09")
+    rule = TrialSignal("volume", "Trading volume", "shares that trade much", lambda data, day: data.fields["volume"].loc[day], 1.0, 0.03, 0.01, "2015 to 2026", "2026-09")
     monkeypatch.setattr(module, "signal_trial_data", inputs)
     monkeypatch.setattr(module, "default_signals", lambda: (rule,))
     monkeypatch.setattr("factorlab.research.signal_trial.MIN_CANDIDATES", 10)
@@ -450,6 +468,7 @@ def test_signals_on_trial_change_no_pick_and_no_order(account, first, monkeypatc
     # a record that cannot be read is a remark, never a reason not to place the orders
     (account.root / "trial" / name).write_text('{"version": 0}', encoding="utf-8")
     broken = today("trial")
+    assert "could not be followed" in (account.root / "trial" / "latest.html").read_text(encoding="utf-8")
     assert broken["trials"] is None and broken["blocking"] == with_trial["blocking"]
     assert any("signals on trial could not be followed" in text and kind == "info" for kind, text in broken["day"].status)
     pd.testing.assert_frame_equal(broken["day"].sheet, without["day"].sheet)

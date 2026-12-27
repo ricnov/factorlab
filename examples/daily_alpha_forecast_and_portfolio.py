@@ -9469,14 +9469,29 @@ def account_market_data(
 
 def signal_trial_data(
     research: Mapping[str, Any], members: Optional[Callable[[pd.Timestamp], Iterable[str]]], universe_mode: str, simulated: bool
-) -> Optional[TrialData]:
+) -> Union[TrialData, str, None]:
     """
-    What the signals on trial read, or None where their rule cannot be followed: it ranks the members the S&P 500 had on each
-    day, so it needs live prices of all of them.
+    What the signals on trial read, or why they have to wait, or None where their rule cannot be followed: it ranks the members
+    the S&P 500 had on each day, so it needs live prices of all of them.
     """
-    if simulated or members is None or universe_mode not in PIT_UNIVERSE_MODES:
+    if simulated or universe_mode not in PIT_UNIVERSE_MODES:
         return None
-    return TrialData.from_panel(research["ingested"]["panel"], members)
+    notes = research["ingested"]["notes"]
+    if members is None or notes.get("members_from_copy"):
+        return "the members of the index could not be read today"
+    # Yahoo's research spending has other definitions and dates than the reports to the SEC the rule was tested on
+    return TrialData.from_panel(research["ingested"]["panel"], members, ("close_unadj", *(["rd_expense"] if notes["fundamentals_source"] == "edgar" else [])))
+
+
+def follow_signal_trials(path: Path, inputs: Union[TrialData, str], picks: Sequence[str], names: Mapping[str, str]) -> Dict[str, Any]:
+    """Move the record at ``path`` to today and return what the page shows of it. With a text for ``inputs`` it only says why it waits."""
+    trial = SignalTrial.load(path, default_signals())
+    if isinstance(inputs, str):
+        trial.problems = dict.fromkeys(trial.signals, inputs)
+    else:
+        trial.advance(inputs)
+        write_text_atomic(path, json.dumps(trial.to_dict()))
+    return trial.report(picks, names)
 
 
 def upcoming_reports(source: Any, tickers: Sequence[str], day: pd.Timestamp, within_days: int = 10) -> Dict[str, pd.Timestamp]:
@@ -9825,7 +9840,7 @@ def _private_account_day(
     taxes = PurchaseTaxes()
     problems: List[str] = []
     cash_rate = 0.02
-    trial_data: Optional[TrialData] = None
+    trial_data: Union[TrialData, str, None] = None
     for key in markets:
         if verbose:
             print(f"[account] researching {key} ...", flush=True)
@@ -10016,11 +10031,12 @@ def _private_account_day(
     )
     title = ("Top picks and account orders" if picks else "Daily account report") + (" (SIMULATED DATA)" if simulated else "")
 
-    def page_with(parts: Sequence[Mapping[str, Any]]) -> str:
+    def page_with(parts: Sequence[Mapping[str, Any]], trials: Optional[Mapping[str, Any]] = None) -> str:
         return account_html(
             day.plan, day.inputs, day.sheet, day.ideas, fees, as_of_by_market, mix, day.status, evidence=evidence, alternatives=day.alternatives,
             simulation=sim_block, unresearched=day.unresearched, my_ideas=[t.upper() for t in my_ideas], paper=paper_block, figures=figures,
-            title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own, sources=parts,
+            title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own, trials=trials,
+            sources=parts,
         )
 
     try:
@@ -10055,6 +10071,21 @@ def _private_account_day(
     }
     if not keep_state:
         write_text_atomic(state_path, to_json({**run_state(day, data, holdings, last_run), "simulated": simulated}))
+
+    # Signals followed on paper, after everything else is written: no pick and no order depends on them
+    trial_block: Optional[Dict[str, Any]] = None
+    if trial_data is not None:
+        if verbose:
+            print("[account] following the signals on trial (a new list reads five quarters of fund holdings: some minutes the first time) ...", flush=True)
+        try:
+            trial_block = follow_signal_trials(out_dir / SIGNAL_TRIAL_NAME, trial_data, day.listed, next(m.names for m in data_by_market if m.key == "us"))
+            html = page_with(sources, trial_block)
+        except Exception as exc:
+            trial_block = None
+            day.notes.append(f"The signals on trial could not be followed today ({type(exc).__name__}: {exc}). The picks and the orders do not depend on them.")
+            html = page_with(sources)
+        for key in ("html", "html_dated"):
+            write_text_atomic(paths[key], html)
     if verbose:
         s = day.plan.summary
         print("=" * 100)
@@ -10082,7 +10113,7 @@ def _private_account_day(
         print("=" * 100)
     return {
         "day": day, "data": data, "fees": fees, "evidence": evidence, "record": past, "simulation": simulation, "paper": ledger, "settings": settings,
-        "diary": diary, "sources": sources,
+        "diary": diary, "sources": sources, "trials": trial_block,
         "blocking": day.blocking, "paths": {k: str(v) for k, v in paths.items()}, "exit_code": 3 if day.blocking else 0,
     }
 

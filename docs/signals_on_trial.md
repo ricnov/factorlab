@@ -12,25 +12,38 @@ on 27 December 2026, before the first list that counts.
 
 ## On the page
 
-The section *Signals on trial, on paper only* stands after the skill of the forecasts.
+The section *Signals on trial, on paper only* stands after the skill of the forecasts, with one column for each signal.
 
-| Column | What it tells you |
+| Row | What it tells you |
 |---|---|
 | Followed since | The first purchase on paper: 4 January 2027 for the list of 31 December 2026. Until then the page shows a preview, which does not count |
-| Ranking, before costs | All candidates, the good ones held long and the bad ones short, in proportion to their rank. It shows whether the signal says anything. It is a measure, not something to buy |
+| Ranking, before costs | All candidates, the good ones held long and the bad ones short, in proportion to their rank and without a bet on the market. It shows whether the signal says anything. It is a measure, not something to buy |
 | Best fifth less average, after costs | What a buyer of the best fifth would have had, less all candidates with equal weights. Beside it, what the same rule earned a year in the past |
-| Evidence | The odds against "it earns nothing or loses", from the ranking. 20 is what a verdict needs. It may be read every day without raising the chance of a false alarm ([anytime-valid evidence](anytime_valid_evidence.md)) |
+| Evidence that it works | What 1 euro has become that was staked, day after day and at fair odds, on the ranking earning more than nothing. It starts at 1. 20 is needed, once, on a settled day. It may be read every day without raising the chance of a false alarm ([anytime-valid evidence](anytime_valid_evidence.md)) |
+| Evidence that it is weaker than in the past | The same for a stake on the ranking being weaker than from 2015 to 2026 |
 | Verdict | *none yet*, *works*, *weaker than in the past*, or both of the last two |
-| Years to a verdict | How long it takes if the signal is as good as in the past, or half as good |
+| Years until a verdict | How long it takes from the start if the signal is as good as in the past, or half as good, and how many years have passed |
 
-Below the table stand the best ten names of each signal, and which of today's picks are in its best or its worst fifth. That is
-information, not advice: nothing is known yet that would justify buying them for the signal.
+How to read it:
+
+- **Evidence is no probability.** Of five signals without any value one may reach 5 by luck, of twenty one may reach 20.
+- **"None yet" says nothing for or against a signal.** It is what the page will show for years.
+- **"Works" is about the ranking before costs.** It does not say that the best fifth pays: that is the row above, and it moves too much for a
+  verdict of its own (20 to 30 years at the strength of the past).
+- **The warning is as slow as the proof.** Of worthless signals with the past of research spending one in eight is flagged within five years and
+  half within ten; with the past of the active funds one in four and three in four.
+
+Below the table stand the ten highest names of each signal, and which of today's picks are in its highest or its lowest fifth. That is
+no advice to buy: nothing is known yet that would justify it.
 
 ## The rule
 
 - **Candidates**: members of the S&P 500 at the last session of the month, with a value of the signal. In smaller US companies
   neither signal earned anything reliable, and research spending did not work in the Eurozone ([tests](stock_picking_tests.md)).
 - **Purchase** at the close of the next session. A list is held for three months; one third of the money is renewed each month.
+- **No bet on the market**: the weights of the ranking are made orthogonal to the betas of the 252 sessions before. Companies that do
+  much research rise and fall more than the market; without this step the record would mostly tell how the market did.
+- **Market value** is that of the whole company for research spending, and that of the share class for what funds hold (Alphabet has two).
 - **Fund holdings** of a quarter enter with the list of the third month after its end (September's with the one of 31 December).
   Reports are due after 45 days, but the SEC's file with all of them appeared 2 to 14 days after the end of February, May,
   August and November in 2024 to 2026: too late for a list of that month.
@@ -46,26 +59,39 @@ it is what to compare with, not evidence.
 
 | | Research spending | Active funds |
 |---|---:|---:|
-| Ranking, before costs, a year | +7.2% | +3.3% |
-| its Sharpe ratio (each day over the volatility of the 63 before) | 0.62 | 0.94 |
-| Best fifth less average, after costs, a year | +4.0% | +1.6% |
-| its volatility | 6.8% | 3.1% |
-| Years to a verdict if this is the truth | 16 | 7 |
-| Years to a verdict at half the strength | 62 | 27 |
+| Ranking, before costs, a year | +5.8% | +3.0% |
+| its Sharpe ratio (each day over the volatility of the 63 before) | 0.68 | 0.94 |
+| Best fifth less average, after costs, a year | +3.7% | +1.5% |
+| its volatility | 6.9% | 3.1% |
+| the same until the end of 2025 | +2.1% | +1.6% |
+| Years to a verdict if this is the truth | 13 | 7 |
+| Years to a verdict at half the strength | 52 | 27 |
+
+Nearly half of what the best fifth of research spending gained in twelve years came in 2026 alone.
 
 PLACEBO
 
-**Expect no quick answer.** Returns of published signals were 26% lower on data their authors had not seen and 58% lower after publication
-(McLean and Pontiff 2016), so half the strength is the better guess. What the record gives in the first years is a warning if
-a signal turns out worthless, and a rule that nobody can bend afterwards.
+**What to expect.** Luck alone gives the best of more than a hundred signals a Sharpe ratio of about 0.8 on these stocks and years, so the
+truth may be half of the table, or nothing. Returns of published signals were 26% lower on data their authors had not seen and 58% lower
+after publication (McLean and Pontiff 2016). Research spending has more behind it than these twelve years: it also earned 4.6% a year (t
+3.6) in the developed markets outside the United States from 1986 to 2025, before costs, and showed nothing in the euro area since 2016,
+where too few companies report it to rule it out ([tests](stock_picking_tests.md)). For large US stocks half a point to one and a half points a year is
+a fair guess. The record will not give a quick answer. What it gives is an honest one, by a rule nobody can bend afterwards.
 
 ## The file
 
-The record is `signal_trials.json` in the report folder. Keep it: it cannot be made again as it was. The script may be run
-daily or once a month; days and lists in between are filled in by the same rule, from data that carry their publication
-dates. A list is never changed once it is made, and a day is final five sessions later. When a source does not answer, or
-a download has holes, the record waits and the page says why. Pages for a day in the past (`--as-of`), simulated prices and the
-small universe (`--us-universe us_50`) leave it alone.
+The record is `signal_trials.json` in the report folder. **Keep a copy of it**: it cannot be made again as it was. The script may be run
+daily or once a month; days and lists in between are filled in by the same rule, from data that carry their publication dates. The
+section is made after the picks and the orders are written, and an error in it only leaves a remark.
+
+- A list is final with the first settled day it is held; a day is settled five sessions later.
+- A share has left the market when its prices end, or when two downloads at least five sessions apart lack it. Its last returns count even
+  when the source has dropped the company since, if a run saw them.
+- When a source does not answer, or more than 5% of the prices are missing, the record waits and the page says why. After 21 sessions the
+  gap is taken as final: the days count without those shares, and a month without a list keeps the shares it had.
+- Research spending waits when the companies' reports come from Yahoo instead of the SEC, because these figures have other
+  definitions and dates. Both signals wait when the members of the index could not be read.
+- Pages for a day in the past (`--as-of`), simulated prices and the small universe (`--us-universe us_50`) leave the record alone.
 
 Research spending and fund holdings come from the SEC and need `SEC_USER_AGENT` ([data guide](free_data_layer.md)). The first run
 downloads five quarters of fund holdings, about 500 MB, and takes some minutes longer; after that one file of about 110 MB
@@ -74,12 +100,16 @@ a quarter. `--no-signal-trials` switches the section off.
 ## In your own code
 
 ```python
+import json
+from pathlib import Path
+
 from factorlab.research.signal_trial import SignalTrial, TrialData, TrialSignal
 
-mine = TrialSignal("my_signal", "My signal", "what it buys", score=lambda data, day: ..., past_sharpe=0.8, past_buyer=0.02,
-                   past_years="2015 to 2026", first="2027-01")
+mine = TrialSignal("my_signal", "My signal", "what it buys", score=lambda data, day: ..., past_sharpe=0.8, past_ranking=0.04,
+                   past_buyer=0.02, past_years="2015 to 2026", first="2027-01")
 trial = SignalTrial.load("my_trial.json", [mine])
 trial.advance(TrialData.from_panel(panel, members))          # makes the lists that are due, moves to the last session
+Path("my_trial.json").write_text(json.dumps(trial.to_dict()))
 trial.evidence("my_signal")                                  # odds, verdict, years needed
 ```
 
@@ -90,7 +120,7 @@ A changed definition needs a new `rule` text, and with it a new record: the old 
 - A share that leaves the market is taken out at its last price. A bankruptcy between two closes would be missed; in the S&P 500 that is rare.
 - A ticker that changes its name counts as leaving and is back with the next list.
 - The candidates of a list filled in late come from the download of that day. Yahoo no longer has some companies that have
-  been taken over since; a month in which more than 5% of the members lack a price makes no list.
+  been taken over since. The page names shares that today's download lacks.
 - Two signals, each with a chance of at most 5% of a false *works*, over the whole life of the record.
 
 ## References

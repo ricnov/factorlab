@@ -40,7 +40,7 @@ def until(data: TrialData, end: int) -> TrialData:
 
 
 SIGNAL = TrialSignal("value", "A value", "stocks with a high value", lambda data, day: data.fields["value"].loc[day],
-                     past_sharpe=1.0, past_buyer=0.03, past_years="2015 to 2026", first="2026-12")
+                     past_sharpe=1.0, past_ranking=0.1, past_buyer=0.03, past_years="2015 to 2026", first="2026-12")
 
 
 def test_the_best_fifth_shares_a_tie_at_its_border():
@@ -69,15 +69,15 @@ def test_research_spending_needs_a_report_and_a_market_value():
 
 
 def test_the_record_is_what_the_rule_says():
-    """Against a calculation of its own: lists of three months ends, prices followed by hand, costs at each purchase and sale."""
-    data = world(110)
+    """Against a calculation of its own: lists of three month ends, prices followed by hand, costs at each purchase and sale."""
+    data = world(305, start="2026-02-02")
     trial = SignalTrial([SIGNAL])
     assert trial.advance(data, "2027-04-02") == {}
     days = trial.days("value")
     r, value = data.ret, data.fields["value"]
     month = pd.Series(r.index.to_period("M"), index=r.index)
     opening = [d for d in r.index[1:] if month[d] != month.shift()[d] and month[d] >= pd.Period("2027-01")]
-    assert days.index[0] == opening[0] == pd.Timestamp("2027-01-01") and days.index[-1] == r.index[-1]
+    assert days.index[0] == opening[0] == pd.Timestamp("2027-01-01") and days.index[-1] == r.index[-1] and len(opening) == 4
     cost = pd.Series(np.where(data.cap.iloc[0] >= 1e10, 0.0015, np.where(data.cap.iloc[0] >= 2e9, 0.0020, 0.0040)), index=STOCKS)
     money = np.zeros((3, 40))
     expected, everyone, ranking, signed = [], [], [], np.zeros((3, 40))
@@ -96,12 +96,14 @@ def test_the_record_is_what_the_rule_says():
                 new = fifth(before)
                 fee[third] = np.abs(new - money[third]) @ cost.to_numpy()
                 money[third] = new
-                z = before.rank() - before.rank().mean()
+                year = r.loc[:d].iloc[:-1].iloc[-252:]                               # no bet on the market: the rest of a regression on the betas
+                beta = np.round(np.polyfit(year.mean(axis=1), year, 1)[0], 3)
+                z = before.rank() - np.polyval(np.polyfit(beta, before.rank(), 1), beta)
                 signed[third] = z / z.clip(lower=0).sum()
         expected.append(gain.mean() - fee.mean())
         everyone.append(np.nan)
     np.testing.assert_allclose(days["best"], expected, atol=2e-8)
-    np.testing.assert_allclose(days["ranking"], ranking, atol=2e-8)
+    np.testing.assert_allclose(days["ranking"], ranking, atol=1e-6)                      # the record keeps the ranks with five digits
     # all candidates: equal weights that drift for three months, so close to the plain average of the day
     assert np.abs(days["all"].iloc[1:] - r.mean(axis=1).reindex(days.index[1:])).max() < 1.5e-3
     assert days["all"].iloc[1] == pytest.approx(r.loc[days.index[1]].mean(), abs=1e-8)
@@ -151,7 +153,7 @@ def test_before_the_first_list_there_is_only_a_preview():
     shown = trial.latest("value")
     assert shown["month"] == "2026-11" and shown["counts"] is False
     report = trial.report(["S01"])
-    assert "a preview that does not count" in report["lists"][0] and report["table"]["Followed since"].iloc[0] == "list of the end of December 2026"
+    assert "a preview that does not count" in report["lists"][0] and report["table"].loc["Followed since", "A value"] == "the list of the end of December 2026"
     trial.advance(world(46), "2027-01-04")
     assert trial.latest("value")["month"] == "2026-12" and trial.state["value"]["preview"] is None
 
@@ -164,7 +166,7 @@ def test_a_share_that_leaves_the_market_goes_to_the_others_and_a_closed_day_coun
     ret = data.ret.copy()
     ret.iloc[60:, ret.columns.get_loc(first)] = np.nan                                     # gone from the 61st session on
     other = next(t for t in trial.state["value"]["best"][0] if t != first)
-    ret.iloc[55, ret.columns.get_loc(other)] = np.nan                                      # one day without a price
+    ret.iloc[55, ret.columns.get_loc(other)] = np.nan                                      # one day without a price; the next return covers it
     gone = TrialData(ret, data.cap, data.members, data.fields)
     zero = TrialData(ret.assign(**{other: ret[other].where(ret.index != ret.index[55], 0.0)}), data.cap, data.members, data.fields)
     a, b = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
@@ -174,6 +176,67 @@ def test_a_share_that_leaves_the_market_goes_to_the_others_and_a_closed_day_coun
     assert first not in a.state["value"]["best"][0] and sum(a.state["value"]["best"][0].values()) == pytest.approx(1.0)
     held = [t for t in trial.state["value"]["best"][0] if t != first]
     assert min(ret[held].iloc[60]) <= a.days("value")["best"].loc[ret.index[60]] <= max(ret[held].iloc[60])
+    for part in a.state["value"]["ranking"]:                                               # still one unit long and one short
+        assert sum(max(w, 0.0) for w in part.values()) == pytest.approx(1.0) == -sum(min(w, 0.0) for w in part.values())
+
+
+def test_two_prices_on_a_holiday_make_no_session():
+    data = world(90, seed=16)
+    holiday = pd.Timestamp("2027-01-16")
+    row = pd.DataFrame([[0.01, 0.02]], index=[holiday], columns=["S01", "S02"]).reindex(columns=STOCKS)
+    odd = TrialData(pd.concat([data.ret, row]).sort_index(), data.cap.reindex(data.cap.index.union([holiday])).ffill(), data.members, data.fields)
+    a, b = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    assert a.advance(odd) == {} == b.advance(data)
+    pd.testing.assert_frame_equal(a.days("value"), b.days("value"))
+
+
+def test_a_share_that_one_download_lacks_is_waited_for():
+    data = world(100, seed=12)
+    lost = data.ret.drop(columns="S07")
+    ends = [50, 58, 66, 100]
+    trial, right = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    for end in ends:                                                                       # the second run lacks the share altogether
+        part = until(data, end)
+        assert trial.advance(TrialData(lost.iloc[:end], part.cap, part.members, part.fields) if end == 58 else part) == {}
+        if end == 58:
+            assert trial.days("value", settled=True).index[-1] == data.ret.index[44] and "Without a price in today's download: S07." in trial.report()["lists"][0]
+            assert len(trial.days("value")) == 58 - 44                                     # shown to today, but not settled
+    right.advance(data)
+    pd.testing.assert_frame_equal(trial.days("value"), right.days("value"), atol=1e-7)
+    assert trial.state["value"]["absent"] == {} and "Without a price" not in trial.report()["lists"][0]
+
+
+def test_the_last_losses_of_a_company_do_not_disappear_with_it():
+    """A crash that an earlier run saw counts, also when the source has since dropped the company with its whole past."""
+    data = world(100, seed=13)
+    crash = data.ret.copy()
+    crash.iloc[47, 5], crash.iloc[48, 5] = -0.6, -0.7
+    crash.iloc[49:, 5] = np.nan
+    seen = TrialData(crash, data.cap, data.members, data.fields)
+    dropped = TrialData(crash.drop(columns="S05"), data.cap, data.members, data.fields)
+    trial, right = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    trial.advance(until(seen, 49))
+    for end in (52, 60, 70):
+        assert trial.advance(until(dropped, end)) == {}
+    right.advance(until(seen, 70))
+    money = ["ranking", "best", "all"]                                                      # the volatility before needs the past the source has dropped
+    pd.testing.assert_frame_equal(trial.days("value")[money], right.days("value")[money], atol=1e-6)
+    assert trial.days("value")["all"].iloc[3] < -0.01 and "S05" not in trial.state["value"]["all"][0]
+
+
+def test_a_list_waits_for_the_shares_its_download_lacked():
+    data = world(100, seed=14)
+    first, whole = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    lost = data.ret.assign(S00=np.nan)
+    first.advance(TrialData(lost.iloc[:46], data.cap.iloc[:46], data.members, {k: v.iloc[:46] for k, v in data.fields.items()}))
+    assert first.state["value"]["lists"]["2026-12"]["missing"] == ["S00"] and len(first.latest("value")["ranks"]) == 39
+    first.advance(until(data, 48))                                                         # the list has not been used for a settled day
+    whole.advance(until(data, 48))
+    assert first.state["value"]["lists"] == {"2026-12": {**whole.state["value"]["lists"]["2026-12"], "made": first.state["value"]["lists"]["2026-12"]["made"]}}
+    first.advance(data)
+    kept = json.dumps(first.state["value"]["lists"])
+    first.advance(TrialData(lost, data.cap, data.members, data.fields))
+    assert json.dumps(first.state["value"]["lists"]) == kept
 
 
 def test_a_failed_download_makes_the_record_wait():
@@ -187,6 +250,47 @@ def test_a_failed_download_makes_the_record_wait():
     assert any("not moved on today" in t for t in trial.report()["problems"])
     assert trial.advance(data) == {} and right.advance(data) == {}
     pd.testing.assert_frame_equal(trial.days("value"), right.days("value"))
+
+
+def test_nothing_waits_for_ever():
+    """Shares that no download brings back: after 21 sessions the month goes without a list and the days go on."""
+    data = world(150, seed=5)
+    holes = data.ret.copy()
+    holes.iloc[70:, :10] = np.nan
+    kept = TrialData(holes, data.cap, data.members, data.fields)
+    trial = SignalTrial([SIGNAL])
+    assert "10 of 40 candidates" in trial.advance(until(kept, 90))["value"]
+    assert "10 of 40 candidates" in trial.advance(until(kept, 100))["value"]
+    assert "10 of 40 candidates have no price on 2027-03-31" in trial.advance(until(kept, 111))["value"]
+    lists = trial.state["value"]["lists"]
+    assert lists["2027-02"]["skipped"] == "10 of 40 candidates have no price on 2027-02-26" and trial.latest("value")["month"] == "2027-01"
+    assert trial.days("value").index[-1] == pd.Timestamp("2027-03-31") and np.isfinite(trial.days("value")["best"]).all()
+    assert not set(STOCKS[:10]) & {t for part in trial.state["value"]["all"] for t in part}
+    # the prices are back: the months without a list stay as they are, and April has one again
+    back = data.ret.copy()
+    back.iloc[70:110, :10] = np.nan
+    assert trial.advance(TrialData(back, data.cap, data.members, data.fields)) == {}
+    assert "skipped" in lists["2027-02"] and len(trial.latest("value")["ranks"]) == 40 and trial.latest("value")["month"] == "2027-04"
+    assert trial.days("value").index[-1] == data.ret.index[-1] and trial.state["value"]["waits"] == {}
+
+
+def test_a_lost_session_is_waited_for_and_the_first_purchase_keeps_its_month():
+    data = world(100, seed=15)
+    trial = SignalTrial([SIGNAL])
+    trial.advance(until(data, 60))
+    last = pd.Timestamp(trial.state["value"]["last"])
+    lost = TrialData(data.ret.drop(index=last), data.cap, data.members, data.fields)
+    assert "is missing in today's prices" in trial.advance(until(lost, 62))["value"]
+    assert trial.advance(data) == {}
+    right = SignalTrial([SIGNAL])
+    right.advance(data)
+    pd.testing.assert_frame_equal(trial.days("value"), right.days("value"), atol=1e-7)
+    # the last session of December came with the third run only: the list is remade never, the purchase is in January
+    short = TrialData(data.ret.drop(index=pd.Timestamp("2026-12-31")), data.cap, data.members, data.fields)
+    other = SignalTrial([SIGNAL])
+    other.advance(until(short, 50))
+    other.advance(data)
+    assert other.state["value"]["lists"]["2026-12"]["on"] == "2026-12-30" and other.days("value").index[0] == pd.Timestamp("2027-01-01")
 
 
 def test_a_source_that_does_not_answer_stops_only_its_own_signal():
@@ -233,6 +337,11 @@ def test_a_record_under_another_rule_is_refused(tmp_path):
     for other in (replace(SIGNAL, rule="2"), replace(SIGNAL, first="2027-01")):
         with pytest.raises(ValueError, match="another rule"):
             SignalTrial.load(path, [other])
+    half = tmp_path / "half.json"
+    for text in (path.read_text()[:500], "[]", '{"version": 1, "signals": {"value": {"rule": "1"}}}'):
+        half.write_text(text)
+        with pytest.raises(ValueError, match="half.json cannot be read. Put back a copy"):
+            SignalTrial.load(half, [SIGNAL])
     # a signal that is no longer followed keeps its record
     kept = SignalTrial.load(path, [replace(SIGNAL, key="new")])
     assert kept.to_dict()["signals"]["value"] == trial.to_dict()["signals"]["value"]
@@ -244,7 +353,7 @@ def test_the_verdicts():
     noise.advance(world(500, seed=8))
     s, n = strong.evidence("value"), noise.evidence("value")
     assert s["verdict"] == "works" and s["best_odds"] >= 20.0 and s["sharpe"] > 2.0
-    assert n["verdict"] == "weaker" and n["best_odds"] < 20.0
+    assert n["verdict"] == "weaker" and n["best_odds"] < 20.0 and n["best_odds_weaker"] >= 20.0
     assert s["years_needed"] == pytest.approx(5.99, abs=0.01) and s["years_if_half"] == pytest.approx(4 * 5.99, abs=0.04)
     empty = SignalTrial([SIGNAL]).evidence("value")
     assert empty["verdict"] == "open" and empty["odds"] == 1.0 and empty["days"] == 0
@@ -255,10 +364,12 @@ def test_the_report_names_the_best_and_places_the_picks():
     trial.advance(world(70, seed=9))
     ranks = list(trial.latest("value")["ranks"])
     out = trial.report([ranks[0], ranks[-1], ranks[20], "UNKNOWN"], {ranks[0]: "First Inc"}, top=3)
-    assert f"First Inc ({ranks[0]}), {ranks[1]}, {ranks[2]}." in out["lists"][0]
-    assert f"{ranks[0]} in the best fifth and {ranks[-1]} in the worst fifth" in out["lists"][0]
-    row = out["table"].loc["A value"]
-    assert row["Verdict"] == "none yet" and row["Evidence (20 needed)"] and "in the past +3.0% a year" in row["Best fifth less average, after costs"]
+    assert f"no advice to buy: First Inc ({ranks[0]}), {ranks[1]}, {ranks[2]}." in out["lists"][0]
+    assert f"{ranks[0]} in the highest fifth and {ranks[-1]} in the lowest fifth" in out["lists"][0]
+    column = out["table"]["A value"]
+    assert column["Verdict"] == "none yet" and "in the past +3.0% a year" in column["Best fifth less average, after costs"]
+    assert column["Ranking, before costs"].endswith("% in all, in the past +10.0% a year") and column["Evidence that it works (20 needed)"].count("at its highest") == 1
+    assert "none in the highest or the lowest fifth" in trial.report([ranks[20]])["lists"][0]
 
 
 class Holdings:
@@ -302,10 +413,10 @@ def fund_world() -> TrialData:
     rng = np.random.default_rng(3)
     path = np.round((20.0 + np.arange(40)) * np.exp(np.cumsum(rng.normal(0, 1e-3, (len(sessions), 40)), axis=0)), 2)
     close = pd.DataFrame(path, index=sessions, columns=STOCKS)
-    return TrialData(close.pct_change(), close * 1e7, lambda day: STOCKS, {"close_unadj": close})
+    return TrialData(close.pct_change(), close * 1e7, lambda day: STOCKS, {"close_unadj": close, "class_cap": close * 1e7})
 
 
-def test_fund_holdings_are_read_for_five_quarters_and_only_once():
+def test_fund_holdings_are_read_for_five_quarters_and_for_the_candidates_only():
     data = fund_world()
     holdings, fails = Holdings(), Fails(data.fields["close_unadj"])
     score = FundHoldingsScore(holdings, fails)
@@ -314,7 +425,12 @@ def test_fund_holdings_are_read_for_five_quarters_and_only_once():
     assert out["S00"] == pytest.approx(4 * 1e5 / 1e7, rel=0.02)                            # four managers hold 1% more each
     (start, end, cusips), = holdings.asked
     assert start == pd.Timestamp("2025-10-01") and end == pd.Timestamp("2026-11-16") and len(cusips) == 40
-    assert score(data, pd.Timestamp("2026-12-30")) is out and len(holdings.asked) == 1
+    # a stock that is not a candidate, and half of a company with two share classes
+    more = TrialData(data.ret.assign(X=0.0), data.cap.assign(X=1e9), data.members, {"close_unadj": data.fields["close_unadj"].assign(X=33.0),
+                                                                                  "class_cap": data.fields["class_cap"].assign(X=1e9, S00=lambda c: c["S00"] / 2)})
+    again = score(more, pd.Timestamp("2026-12-31"))
+    assert holdings.asked[1] == holdings.asked[0] and again["S00"] == pytest.approx(2 * out["S00"])
+    pd.testing.assert_series_equal(again.drop("S00"), out.drop("S00"))
 
 
 def test_a_quarter_the_sec_has_not_published_is_waited_for():
@@ -328,4 +444,16 @@ def test_the_two_signals_of_the_daily_script():
     assert [s.key for s in signals] == ["rd_to_market", "abnormal_fund_ownership"] and {s.first for s in signals} == {"2026-12"}
     panel = pd.concat({d: pd.DataFrame({"ret": 0.0, "mkt_cap": 10.0, "rd_expense": 1.0, "other": 2.0}, index=["a", "b"]) for d in pd.bdate_range("2026-12-01", periods=3)})
     data = TrialData.from_panel(panel, lambda day: ["b", "c"])
-    assert set(data.fields) == {"rd_expense"} and list(data.candidates(data.ret.index[-1])) == ["b"]
+    assert set(data.fields) == {"rd_expense", "class_cap"} and list(data.candidates(data.ret.index[-1])) == ["b"]
+    assert data.fields["class_cap"].equals(data.cap)
+
+
+def test_two_share_classes_of_one_company():
+    """The panel gives each class the value of the whole company: right for its research, twice too much for the shares funds hold."""
+    days = pd.bdate_range("2026-12-01", periods=2)
+    rows = pd.MultiIndex.from_product([days, ["GOOG", "GOOGL", "MRK"]], names=["date", "ticker"])
+    panel = pd.DataFrame({"ret": 0.0, "mkt_cap": [4000.0, 4000.0, 200.0, np.nan, 4100.0, 200.0], "rd_expense": [50.0, 50.0, 20.0] * 2}, index=rows)
+    data = TrialData.from_panel(panel, lambda day: ["GOOG", "GOOGL", "MRK"])
+    assert data.fields["class_cap"].loc[days[0]].to_dict() == {"GOOG": 2000.0, "GOOGL": 2000.0, "MRK": 200.0}
+    assert data.fields["class_cap"].loc[days[1], "GOOGL"] == 4100.0
+    assert rd_to_market_score(data, days[0]).to_dict() == {"GOOG": 0.0125, "GOOGL": 0.0125, "MRK": 0.1}

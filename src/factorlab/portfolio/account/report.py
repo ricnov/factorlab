@@ -502,6 +502,11 @@ def _trials_section(page: Any, trials: Mapping[str, Any]) -> None:
         "long and the bad ones short; it is a measure, not something to buy. The best fifth is what a buyer would have had."
     )
     page.table(trials["table"])
+    page.paragraph(
+        "Evidence is what 1 euro would have become that was staked, day after day and at fair odds, on the ranking being better than nothing (or weaker "
+        "than in the past). It starts at 1 and is no probability: of five signals without any value one may reach 5, of twenty one may reach 20. "
+        "\"None yet\" says nothing for or against a signal."
+    )
     for text in trials.get("lists", ()):
         page.paragraph(str(text))
     if trials.get("problems"):
