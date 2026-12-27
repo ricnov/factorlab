@@ -59,13 +59,21 @@ Two points about the deflation, both found by testing the test on simulated tria
 
 ## 2. Selection controls
 
-Three views of the same question, all in `factorlab.research.data_snooping`, with shortcuts on `TrialRegistry` (`rademacher()`, `shrunk_sharpe()`).
+Four views of the same question, all in `factorlab.research.data_snooping`, with shortcuts on `TrialRegistry` (`rademacher()`, `simultaneous_bounds()`, `shrunk_sharpe()`).
 
 **Rademacher bounds** (`rademacher_antiserum`, after Paleologo 2025). The Rademacher complexity of a set of strategies is how well the best of them fits random signs: `R = E[max_n mean_t(eps_t x_tn)]`. It measures the room for selection directly from the return matrix, so correlated trials count for less without any estimate of the number of independent trials. With probability `1 - delta`, for every strategy at once,
 
     true Sharpe >= estimate - 2 R - 3 sqrt(2 log(2 / delta) / T) - sqrt(2 log(2 N / delta) / T)
 
 (`kind="sharpe"`), and a version for bounded quantities such as information coefficients (`kind="bounded"`: `estimate - 2 R - 3 a sqrt(2 log(2 / delta) / T)` for values in `[-a, a]`, the standard uniform bound of Mohri, Rostamizadeh and Talwalkar 2018, theorem 3.3, rescaled). The table separates the data-snooping haircut `2 R` from the estimation error, because the first is informative even when the full bound is not.
+
+The theorem needs independent periods. Information coefficients of overlapping 21-day returns are not, and the haircut is then too small: `rademacher_antiserum(..., block=42)` averages the periods in blocks first (twice the holding period or more), and without `block` it warns when neighbouring periods are correlated.
+
+**Simultaneous bounds** (`simultaneous_bounds`). The Rademacher bound holds for every sample and is far wider than the errors are: it charges the search twice and adds a term three times the error of one trial. `simultaneous_bounds` answers the same question, a lower bound for all trials at once, from the bootstrap distribution of the largest standardized error over the trials (Chernozhukov, Chetverikov and Kato 2013), in blocks of days:
+
+    true Sharpe_n >= estimate_n - q x standard error_n        for all n together, with probability 1 - delta
+
+`q` falls from about `sqrt(2 log N)` for unrelated trials to 1.64 for copies of one. It is right when the sample is long enough, not for every sample, so it was measured: 21 simulated settings with 100 to 5,000 trials, 750 to 5,000 days, pairwise correlations of 0.04 to 0.64, normal, fat-tailed and skewed returns, with and without serial correlation, a fifth of the trials with a true Sharpe ratio. All bounds held together in 94% to 98% of the samples (target 95%, 60 to 500 samples a setting). With 500 trials, ten years and a true annual Sharpe ratio of 1.6 it finds 83% to 96% of the good trials (44% to 61% when returns have a serial correlation of 0.3); at 0.8 it finds 12% to 25%. The Rademacher bound found none in any setting. Trials may start late: with half of them present for the last 260 to 1,200 of 2,500 days, some bound was too high in 4% to 6% of the samples (target 5%, 200 samples a setting), because a trial with values in fewer than 20 blocks gets no bound and the others pay for the length of their own history. Three years of daily values of 21-day returns are too short (11% instead of 5% at 600 days); a warning says so.
 
 **Empirical-Bayes shrinkage** (`empirical_bayes_shrinkage`, `empirical_bayes_sharpe`, after Chen and Zimmermann 2020). If the true t-statistics of the trials are drawn from a normal distribution, the expected true value given the observed one is `m + (1 - 1 / Var[t]) (t - m)`. The shrinkage factor `1 - 1 / Var[t]` is the share of an observed t-statistic expected to survive out of sample, read from the dispersion of all trials: when the t-statistics are no more dispersed than noise (`Var[t] <= 1`) it is zero. `prior="mixture"` fits two normal components by EM for a zoo with a mass of nulls and a tail of real effects.
 
@@ -74,9 +82,10 @@ Three cautions. The default prior has mean zero, and it is the one to use also w
 **False discovery estimates** (`storey_qvalues`, `easy_fdr_bound`). Storey's q-values estimate the share of true nulls from the p-values instead of assuming it is one. `easy_fdr_bound(t, 2.0)` is the bound of Chen (2022): the false discovery rate among `|t| > 2` is at most `0.05 / share of |t| > 2`.
 
 ```python
-from factorlab.research import rademacher_antiserum, empirical_bayes_sharpe, storey_qvalues, easy_fdr_bound
+from factorlab.research import rademacher_antiserum, simultaneous_bounds, empirical_bayes_sharpe, storey_qvalues, easy_fdr_bound
 
 ras = rademacher_antiserum(returns_matrix, kind="sharpe", ann_factor=252)   # one row per trial
+bounds = simultaneous_bounds(returns_matrix, ann_factor=252)                  # estimate, std_error, lower_bound, p_value per trial
 ras.attrs["complexity"], ras[["estimate", "data_snooping", "estimation_error", "lower_bound", "significant"]]
 eb = empirical_bayes_sharpe(returns_matrix)                                   # sorted by shrunk Sharpe ratio
 eb.attrs["shrinkage_factor"]
@@ -88,7 +97,10 @@ eb.attrs["shrinkage_factor"]
 - Storey's estimate of the share of true nulls is 1.00 net and 0.98 before costs. No q-value is below 0.20. 2.5% of the t-statistics exceed 2 in absolute value, half of what noise alone gives, so the easy bound is 1.
 - The Rademacher complexity is 0.70 in units of annual Sharpe ratio (the bound of Massart's lemma for 120 independent trials is 0.94). The haircut for selection alone is 1.39, against a best net Sharpe ratio of 0.77 (`rd_to_market`), so no factor passes even before the estimation error of 3.71 is charged. At daily frequency over eleven years this bound cannot be passed by anything with a Sharpe ratio below about 5: it is useful as a measure of the room for selection, and as a test only for many trials at lower frequency or for information coefficients.
 
-All three agree with the Romano-Wolf and Benjamini-Yekutieli results of `evaluate_factor_zoo`.
+- `simultaneous_bounds` on the long-short portfolios of 120 factors in both directions (240 trials, June 2014 to December 2026, before costs) gives no positive bound. The best, `rd_to_market` with a Sharpe ratio of 0.75, has a bound of -0.13 and a corrected p-value of 0.20; its Rademacher bound is -4.3.
+- The same factors as pure portfolios beside a risk model (no exposure to its industries and styles, 115 trials, sign as published) gave the first positive bounds: `rd_cash_self_funding`, Sharpe ratio 1.10 and bound 0.17, and `cross_industry_network_lead`, 0.93 and 0.00. Neither survived the follow-up, whose rules were written down first. With one day of delay and 5 basis points for each dollar traded the first falls to 0.5, the second to -3.0 (it is short-term reversal under another name). Published counterparts of the first (cash profitability and research capital to assets, hedged with six common factors) do hold elsewhere: 6.4% a year before costs in the US from 1975 to May 2014 (t 6.1) and 5.8% in developed markets outside the US from 1993 to 2025 (t 8.6). In the S&P 500 a long-only tilt towards it earned 1.4% a year over the index (t 1.3).
+
+All of them agree with the Romano-Wolf and Benjamini-Yekutieli results of `evaluate_factor_zoo`.
 
 ## 3. The minimum-variance test of covariance estimators
 
@@ -232,7 +244,8 @@ What to know:
 | Method | Source read | Check |
 | :--- | :--- | :--- |
 | Sharpe variance with serial correlation | Formula of the 2026 paper; MIT code `jsharpe` | Coefficients derived again and simulated; the equicorrelated maximum uses `sqrt(1 - c)`, a deliberate deviation from the code, confirmed by simulation |
-| Rademacher bounds | Standard theorem (Mohri et al.); MIT code of `ml4t-diagnostic` | Bounded case derived from the theorem; the book itself was not read |
+| Rademacher bounds | Paleologo (2025), chapter 8 and its appendix; Mohri et al.; MIT code of `ml4t-diagnostic` | Both bounds agree with theorem 8.3 and equation 8.13. The procedure printed in the book has a smaller constant for the estimation error than the theorem it rests on; the proved one is used |
+| Simultaneous bounds | Chernozhukov et al. (2013, 2019), Zhang and Cheng (2018): abstracts and statements | Coverage and power in 21 simulated settings |
 | Empirical Bayes, easy bound | Chen and Zimmermann (2020), Chen (2022), Chen and Dim (2023) abstracts and formulas | Simulated populations with known truth |
 | Minimum-variance test | Accepted manuscript of Dom et al. (2025): equation 3, the penalty grid, the test, table 3 | Closed forms, KKT conditions, test size and power |
 | CM-IEWMA | Paper (arXiv 2305.19484); Apache-2.0 code `cov_pred_finance` read, not copied | Weights against CVXPY; explicit sums on a tiny panel |
@@ -245,6 +258,8 @@ What to know:
 
 - Asquith, P., Pathak, P. A. & Ritter, J. R. (2005). Short interest, institutional ownership, and stock returns. *Journal of Financial Economics*, 78(2), 243-276.
 - Boehmer, E., Jones, C. M. & Zhang, X. (2008). Which shorts are informed? *Journal of Finance*, 63(2), 491-527.
+- Chernozhukov, V., Chetverikov, D. & Kato, K. (2013). Gaussian approximations and multiplier bootstrap for maxima of sums of high-dimensional random vectors. *Annals of Statistics*, 41(6), 2786-2819.
+- Chernozhukov, V., Chetverikov, D. & Kato, K. (2019). Inference on causal and structural parameters using many moment inequalities. *Review of Economic Studies*, 86(5), 1867-1900.
 - Chen, A. Y. (2022). Most claimed statistical findings in cross-sectional return predictability are likely true. arXiv:2206.15365.
 - Chen, A. Y. & Dim, C. (2023). High-throughput asset pricing. arXiv:2311.10685.
 - Chen, A. Y. & Zimmermann, T. (2020). Publication bias and the cross-section of stock returns. *Review of Asset Pricing Studies*, 10(2), 249-289.
@@ -265,3 +280,4 @@ What to know:
 - Ruelloux, P., Bongiorno, C. & Challet, D. (2025). Noise-proofing universal portfolio shrinkage. arXiv:2511.10478.
 - Storey, J. D. (2002). A direct approach to false discovery rates. *Journal of the Royal Statistical Society: Series B*, 64(3), 479-498.
 - Tu, J. & Zhou, G. (2011). Markowitz meets Talmud: a combination of sophisticated and naive diversification strategies. *Journal of Financial Economics*, 99(1), 204-215.
+- Zhang, X. & Cheng, G. (2018). Gaussian approximation for high dimensional vector under physical dependence. *Bernoulli*, 24(4A).

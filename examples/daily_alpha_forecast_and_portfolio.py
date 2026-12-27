@@ -228,6 +228,7 @@ from factorlab.portfolio.account import (
     BrokerFees,
     Holdings,
     MarketData,
+    MarketFactors,
     PaperAccount,
     PurchaseTaxes,
     account_html,
@@ -6255,15 +6256,15 @@ def run_walk_forward_backtest_validation(
     # Pre-attenuate the 3 multi-horizon sleeves by their exact Gârleanu-Pedersen persistence multipliers m(phi_k)
     gp_gamma = float(mandate_bt_kw["risk_aversion"])
     gp_kappa, gp_rho = 6.0, 0.99
-    gp_a = GarleanuPedersenOptimizer.compute_optimal_trade_rate(gp_gamma, gp_kappa, gp_rho)
+    # The decays, the discount and the cost aversion are per bar and this portfolio is rebuilt every 21 bars, so the
+    # policy is solved per step of 21 bars. The sleeves are average daily returns over 21 days already.
+    gp_step: Dict[str, float] = {"bars_per_step": 21.0, "signal_horizon": 21.0}
     bt_df_gp = bt_df.copy()
     if {"alpha_5d", "alpha_21d", "alpha_63d"} <= set(combs_hist.columns):
         gp_blend = pd.Series(0.0, index=bt_df.index, dtype=float)
         gp_has = pd.Series(False, index=bt_df.index, dtype=bool)
         for s_key in ("alpha_5d", "alpha_21d", "alpha_63d"):
-            m_k = GarleanuPedersenOptimizer.compute_persistence_multiplier(
-                HORIZON_DECAYS[s_key], gp_gamma, gp_kappa, gp_rho, gp_a
-            )
+            m_k = GarleanuPedersenOptimizer.step_multiplier(HORIZON_DECAYS[s_key], gp_gamma, gp_kappa, gp_rho, **gp_step)
             s_val = combs_hist[s_key].reindex(bt_df.index)
             gp_has = gp_has | s_val.notna()
             gp_blend = gp_blend + float(HORIZON_PRIORS[s_key] * m_k) * s_val.fillna(0.0)
@@ -6273,6 +6274,7 @@ def run_walk_forward_backtest_validation(
         tcost_aversion=gp_kappa,
         alpha_decay=0.0,
         discount_factor=gp_rho,
+        **gp_step,
         **common_bt_kw,
         **mandate_bt_kw,
     )
@@ -6439,6 +6441,7 @@ def run_walk_forward_backtest_validation(
                     tcost_aversion=gp_kappa,
                     alpha_decay=0.12,
                     discount_factor=gp_rho,
+                    **gp_step,
                     **common_bt_kw,
                     **mandate_bt_kw,
                 )
@@ -9384,20 +9387,30 @@ def account_market_data(
         extra = later.reindex(columns=names)
         close = pd.concat([close, extra.loc[extra.index > dates[-1]].dropna(how="all")])
 
-    def covariance(day: pd.Timestamp) -> pd.DataFrame:
-        """Annual covariance; a share without a bar on ``day`` is found in the matrix of one of the days before."""
+    def model_on(day: pd.Timestamp) -> Tuple[pd.Timestamp, pd.DataFrame]:
+        """Covariance per bar and its date; a share without a bar on ``day`` is found in the matrix of one of the days before."""
         pos = int(dates.searchsorted(pd.Timestamp(day), side="right")) - 1
         want = set(names[priced.iloc[max(pos - 4, 0) : pos + 1].any().to_numpy()])
-        best = pd.DataFrame()
+        best, on = pd.DataFrame(), dates[max(pos, 0)]
         for back in range(5):
             if pos - back < 0:
                 break
             cov = model.covariance(dates[pos - back], on_missing="drop")
             if len(cov) > len(best):
-                best = cov
+                best, on = cov, dates[pos - back]
             if len(want - set(best.index)) == 0:
                 break
-        return best * float(ANN_FACTOR)
+        return on, best
+
+    def covariance(day: pd.Timestamp) -> pd.DataFrame:
+        """Annual covariance matrix."""
+        return model_on(day)[1] * float(ANN_FACTOR)
+
+    def factors(day: pd.Timestamp) -> MarketFactors:
+        """What is behind that matrix, so that the account knows which risks two markets share."""
+        on, _ = model_on(day)
+        exposures, factor_cov, _ = model.factor_structure(on, on_missing="drop")
+        return MarketFactors(exposures, factor_cov * float(ANN_FACTOR), model.factor_returns_.loc[:on])
 
     company = {**dict(panel.attrs.get("company_names", {})), **dict(mkt.names)}
     fixed = bool(research["ingested"]["universe"].is_survivor_only)      # today's list for every past day
@@ -9412,6 +9425,7 @@ def account_market_data(
         member=wide(panel["in_universe"]).astype(float).ffill(limit=3).fillna(0.0) > 0.5,
         alpha=alpha,
         covariance=covariance,
+        factors=factors,
         half_spread=wide(panel["half_spread"]),
         names={str(t): str(company.get(t, t)) for t in names},
         # "Unknown" marks companies that have left the index: as a sector of its own it would tell the past who was going to leave

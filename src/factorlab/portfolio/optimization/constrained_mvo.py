@@ -12,7 +12,7 @@ stays fast and well conditioned for thousands of assets.
 
 The constraints act as regularization as much as restriction: they keep the
 optimizer from loading on the estimation errors of the expected returns and of
-the covariance (Jagannathan & Ma 2003; Paleologo 2025, ch. 9).
+the covariance (Jagannathan & Ma 2003; Paleologo 2025, section 10.2).
 
 When the constraints cannot all hold on a date, the optimizer either raises or
 (default) finds the portfolio that violates the portfolio-level limits by the
