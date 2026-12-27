@@ -408,7 +408,8 @@ def fund_books(
         left_out["of these settled by the shares"] += len(by_shares)
         usually = pd.Series(agrees[fits]).groupby(row[fits]).mean()
         odd_unit = np.isin(row[by_shares], usually.index[usually < 0.5].to_numpy(dtype=int))      # the whole book in one odd unit: weights are right
-        size[by_shares] = np.where(odd_unit, size[by_shares], size[by_shares] * expected[by_shares] / value[by_shares])
+        with np.errstate(divide="ignore", invalid="ignore"):                                      # a value of zero: the weight stays unknown
+            size[by_shares] = np.where(odd_unit, size[by_shares], size[by_shares] * expected[by_shares] / value[by_shares])
         held[by_value] = from_value[by_value]
         agrees[by_value], agrees[by_shares] = True, True
         right = pd.Series(agrees[fits]).groupby(row[fits]).mean()

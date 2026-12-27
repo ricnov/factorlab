@@ -114,6 +114,7 @@ Update the file after every order that was really filled. The script never sees 
 | The whole ranking | Every researched share and ETF. `--ideas NVDA,ENEL.MI` puts your own ideas at the top; `--ticket 3000` sets the size of the order they are costed at |
 | The same money in index funds | The account beside index funds only, and beside the same account with the Multicurrency service |
 | How much the forecasts can be trusted | The measured skill of the forecasts out of sample, with its t statistic |
+| Signals on trial, on paper only | Two signals that did well in the past, followed on new months only. They change no pick and no order ([guide](signals_on_trial.md)) |
 | The same rules in the past | From `--simulate`: the account against the same money in the core funds, after all fees and taxes |
 
 The same content is in `latest_picks.csv`, `orders_<date>.md`, `latest_orders.csv`, `latest_ideas.csv`,
@@ -322,6 +323,7 @@ models in both markets; the page shows it beside the record every day.
 | `--shares-checked` | | Tickers whose number of shares is right although old prices changed (a spin-off) |
 | `--simulate` | off | Run the rules over the past |
 | `--paper` | off | Keep a hypothetical account |
+| `--no-signal-trials` | followed | Do not follow the two [signals on trial](signals_on_trial.md); saves about 500 MB of downloads the first time |
 | `--report-dir` | `factorlab_account` | One folder for each account |
 | `--offline` | off | Simulated prices, no network; the page is marked and refuses to be traded |
 

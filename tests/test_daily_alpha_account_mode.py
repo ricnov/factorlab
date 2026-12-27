@@ -318,3 +318,50 @@ def test_the_account_knows_the_risks_that_the_two_markets_share(first):
     assert not apart.info["linked"]
     pd.testing.assert_frame_equal(inputs.risk.covariance.loc[eu, eu], apart.risk.covariance.loc[eu, eu], rtol=1e-8)
     assert np.abs(inputs.risk.covariance.loc[us, eu] - apart.risk.covariance.loc[us, eu]).to_numpy().max() > 1e-4
+
+
+def test_signals_on_trial_change_no_pick_and_no_order(account, first, monkeypatch, capsys):
+    """Two runs with live-like dates, with and without the trial: one more section and one more file, and nothing else."""
+    from factorlab.research.signal_trial import TrialData, TrialSignal
+
+    module, name = account.module, account.module.SIGNAL_TRIAL_NAME
+    # simulated prices, a day in the past, a small universe: the rule cannot be followed, and nothing is written
+    assert first["trials"] is None and not (account.root / "first" / name).exists()
+    for members, universe, simulated in ((list, "us_large", True), (None, "us_large", False), (list, "us_50", False)):
+        assert module.signal_trial_data({}, members, universe, simulated) is None
+
+    def inputs(research, members, universe_mode, simulated):
+        assert universe_mode == "us_large"
+        return TrialData.from_panel(research["ingested"]["panel"], lambda day: TICKERS["us"], ("volume",))
+
+    rule = TrialSignal("volume", "Trading volume", "shares that trade much", lambda data, day: data.fields["volume"].loc[day], 1.0, 0.01, "2015 to 2026", "2026-09")
+    monkeypatch.setattr(module, "signal_trial_data", inputs)
+    monkeypatch.setattr(module, "default_signals", lambda: (rule,))
+    monkeypatch.setattr("factorlab.research.signal_trial.MIN_CANDIDATES", 10)
+
+    def today(folder, **options):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            return module.run_private_account(
+                yf_module={"us": None, "eurozone": None}, start="2024-01-01", report_dir=str(account.root / folder), verbose=False, n_boot=10,
+                capital=20_000.0, **options,
+            )
+
+    without, with_trial = today("no_trial", signal_trials=False), today("trial")
+    assert without["trials"] is None and not (account.root / "no_trial" / name).exists()
+    pd.testing.assert_frame_equal(with_trial["day"].sheet, without["day"].sheet)
+    pd.testing.assert_frame_equal(with_trial["day"].ideas, without["day"].ideas)
+    assert with_trial["day"].listed == without["day"].listed and with_trial["day"].status == without["day"].status
+    stored = json.loads((account.root / "trial" / name).read_text(encoding="utf-8"))["signals"]["volume"]
+    assert list(stored["lists"]) == ["2026-09", "2026-10", "2026-11"] and stored["days"][0][0] == "2026-10-01"
+    pages = {k: (account.root / k / "latest.html").read_text(encoding="utf-8") for k in ("trial", "no_trial")}
+    assert "Signals on trial, on paper only" in pages["trial"] and "Trading volume: shares that trade much." in pages["trial"]
+    assert "Signals on trial" not in pages["no_trial"]
+
+    # a record that cannot be read is a remark, never a reason not to place the orders
+    (account.root / "trial" / name).write_text('{"version": 0}', encoding="utf-8")
+    broken = today("trial")
+    assert broken["trials"] is None and broken["blocking"] == with_trial["blocking"]
+    assert any("signals on trial could not be followed" in text and kind == "info" for kind, text in broken["day"].status)
+    pd.testing.assert_frame_equal(broken["day"].sheet, without["day"].sheet)
+    assert (account.root / "trial" / name).read_text(encoding="utf-8") == '{"version": 0}'

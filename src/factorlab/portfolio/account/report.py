@@ -493,6 +493,20 @@ def _views_section(page: Any, inputs: AccountInputs, plan: AccountPlan, views: O
         )
 
 
+def _trials_section(page: Any, trials: Mapping[str, Any]) -> None:
+    page.heading("Signals on trial, on paper only")
+    page.paragraph(
+        "These signals were chosen because they did well in the past, so only months that nobody had seen can show whether they work. They are "
+        "followed here by a rule fixed beforehand and change no pick, no order and no forecast. The ranking holds every candidate, the good ones "
+        "long and the bad ones short; it is a measure, not something to buy. The best fifth is what a buyer would have had."
+    )
+    page.table(trials["table"])
+    for text in trials.get("lists", ()):
+        page.paragraph(str(text))
+    if trials.get("problems"):
+        page.status_list([("info", str(text)) for text in trials["problems"]])
+
+
 def fixed_lists_text(markets: Sequence[str]) -> str:
     """What is wrong with the past of a market whose members are the list of today, as the start of a sentence."""
     if not len(markets):
@@ -567,6 +581,7 @@ def account_html(
     views: Optional[pd.DataFrame] = None,
     cash_rate: float = 0.02,
     own: Optional[pd.DataFrame] = None,
+    trials: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """
     The report as one self-contained HTML page.
@@ -574,7 +589,8 @@ def account_html(
     For an account of top picks (``plan.summary["style"] == "picks"``) the page opens with the list: ``listed`` are
     its tickers, ``why`` the words for each, ``record`` what the list earned in the past
     (:func:`~factorlab.portfolio.account.picks.picks_record`) and ``views`` the forecasts for whole sectors. ``own`` is
-    the ranking for another order size, in which ``my_ideas`` are priced.
+    the ranking for another order size, in which ``my_ideas`` are priced. ``trials`` are signals that are followed on paper
+    only (:meth:`~factorlab.research.signal_trial.SignalTrial.report`).
     """
     from factorlab.visualization.report import HtmlReport
 
@@ -644,6 +660,8 @@ def account_html(
     if evidence is not None and len(evidence):
         page.heading("How much the forecasts can be trusted")
         page.table(evidence)
+    if trials:
+        _trials_section(page, trials)
     if simulation:
         page.heading("The same rules in the past")
         page.paragraph(str(simulation.get("text", "")))
