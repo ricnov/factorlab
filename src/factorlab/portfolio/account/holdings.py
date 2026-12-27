@@ -8,6 +8,7 @@ import io
 import math
 import re
 from dataclasses import dataclass, field
+from fractions import Fraction
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Union
 
@@ -154,6 +155,21 @@ def read_holdings(source: Union[str, Path], account_currency: str = "EUR") -> Ho
         cash=cash,
         source=str(path),
     )
+
+
+def shares_after_split(shares: float, ratio: float) -> float:
+    """
+    What ``shares`` become with ``ratio`` new ones for each old one: whole shares, the bank pays the fraction in cash.
+
+    A ratio read from two rounded prices is a little off, and 299.99 is not 299 shares: one that is close to a ratio of
+    small whole numbers is taken as that. Holdings that are no whole number keep their fractions.
+    """
+    n, up = float(shares), float(ratio) >= 1.0
+    if n != math.floor(n):
+        return n * float(ratio)
+    near = Fraction(float(ratio) if up else 1.0 / float(ratio)).limit_denominator(50)
+    exact = near if up else 1 / near
+    return float(math.floor(int(n) * exact)) if abs(float(exact) / float(ratio) - 1.0) < 5e-4 else float(math.floor(n * float(ratio) + 1e-6))
 
 
 def split_suspects(before: Mapping[str, float], now: Mapping[str, float], tolerance: float = 0.15) -> Dict[str, float]:

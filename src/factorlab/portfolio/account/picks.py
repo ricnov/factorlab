@@ -353,7 +353,9 @@ def picks_record(
     can look like skill, so the result of a model has to be read beside them.
 
     Returns ``daily`` (``gross``, ``net`` of costs, ``longer``, ``average`` and the plain lists after costs), ``lists``
-    (day -> tickers), ``table`` (one row per list with its return over the holding period) and ``summary``. The means of
+    (day -> tickers), ``weights`` (day x share: what the average of the running lists holds, so that ``gross`` is the sum
+    of weight times return against the index), ``dividend_tax`` (the part of the daily costs that is tax on dividends, more than
+    the index fund pays), ``table`` (one row per list with its return over the holding period) and ``summary``. The means of
     the summary are those of ``daily``, for one holding period, and belong to its ``t_stat``; ``ahead``, ``worst`` and
     ``best`` count the lists whose holding period is over.
     """
@@ -391,7 +393,8 @@ def picks_record(
 
     lists: Dict[pd.Timestamp, List[str]] = {}
     running = {k: [np.zeros(n), np.zeros(n)] for k in ("gross", "longer", "average", *plain)}
-    cost_sum = np.zeros(n)
+    cost_sum, tax_sum = np.zeros(n), np.zeros(n)
+    held = np.zeros_like(values)
     rows = []
     for d in days[:-2][:: int(step)]:
         parts: List[pd.Series] = []
@@ -437,19 +440,26 @@ def picks_record(
             order = table.assign(net=z[~z.index.duplicated()].reindex(table.index)).dropna(subset=["net"]).sort_values("net", ascending=False, kind="stable")
             names = pick(order, top)
             path[k] = np.nan_to_num(_mean(values[begin:end][:, [column[t] for t in names]])) - (float(load[names].mean()) / hold if names else 0.0)
+        own = [column[t] for t in best]
+        priced = np.isfinite(values[begin:end][:, own])
+        held[begin:end, own] += priced / np.maximum(priced.sum(axis=1, keepdims=True), 1)
         for name, x in path.items():
             running[name][0][begin:end] += x
             running[name][1][begin:end] += 1.0
         cost_sum[begin:end] += cost / hold
+        tax_sum[begin:end] += float(drag[~drag.index.duplicated()].reindex(best).mean()) / hold
         lists[d] = best
         done = begin + hold <= n
         rows.append({"date": d, **{k: float(x.sum()) if done else float("nan") for k, x in path.items()}, "cost": cost})
     if not lists:
-        return {"daily": pd.DataFrame(columns=["gross", "net", "longer", "average"]), "lists": {}, "table": pd.DataFrame(), "summary": {"years": 0.0}}
+        empty = pd.DataFrame(columns=["gross", "net", "longer", "average"])
+        return {"daily": empty, "lists": {}, "weights": pd.DataFrame(), "dividend_tax": pd.Series(dtype=float), "table": pd.DataFrame(), "summary": {"years": 0.0}}
     count = running["gross"][1]
     on = count > 0
     daily = pd.DataFrame({k: v[0][on] / v[1][on] for k, v in running.items()}, index=days[on])
     daily.insert(1, "net", daily["gross"] - cost_sum[on] / count[on])
+    weights = pd.DataFrame(held[on] / count[on][:, None], index=days[on], columns=wide.columns)
+    weights = weights.loc[:, (weights != 0.0).any()]
     table = pd.DataFrame(rows).set_index("date")
     done = table.dropna()
     monthly = daily["net"].rolling(21).sum().iloc[20::21]
@@ -467,7 +477,8 @@ def picks_record(
         "best": float((done["gross"] - done["cost"]).max()) if len(done) else float("nan"),
         "years_to_prove": float((2.0 * te / mean) ** 2) if mean > 0.0 and np.isfinite(te) else float("inf"),
     }
-    return {"daily": daily, "lists": lists, "table": table, "summary": summary}
+    tax = pd.Series(tax_sum[on] / count[on], index=days[on], name="dividend_tax")
+    return {"daily": daily, "lists": lists, "weights": weights, "dividend_tax": tax, "table": table, "summary": summary}
 
 
 def _plain_score(kind: str, ret: pd.DataFrame, index_ret: pd.Series) -> pd.DataFrame:
