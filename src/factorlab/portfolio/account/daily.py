@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from factorlab.portfolio.account.broker import BrokerFees
-from factorlab.portfolio.account.holdings import Holdings, split_suspects
+from factorlab.portfolio.account.holdings import Holdings, shares_after_split, split_suspects
 from factorlab.portfolio.account.inputs import AccountData, AccountInputs, account_inputs
 from factorlab.portfolio.account.optimizer import AccountPlan
 from factorlab.portfolio.account.picks import decide, index_rules, pick_table
@@ -333,6 +333,8 @@ def plan_day(
             if t not in holdings.shares.index or t in checked:
                 continue
             since, count = pd.Timestamp(seen.get(t, last_run["as_of"])).date(), float(holdings.shares[t])
+            if ratio > 1.0 and shares_after_split(count, ratio) == count:
+                continue                                # one free share for ten: eight held give none
             if abs(float(last_run.get("shares", {}).get(t, 0.0)) - count) < 1e-9:
                 splits[t] = ratio
                 if abs(np.log(ratio)) <= np.log(1.0 + LARGE_SPLIT):
@@ -483,7 +485,7 @@ class PaperAccount:
             for t, ratio in _splits_since(self.prices, self.dates, self.last, data).items():
                 self.account.split(t, ratio)
                 self.reference.split(t, ratio)
-        prices = AccountPrices(data, days)
+        prices = AccountPrices(data, self.account.days_to_see(data, days))
         for d in days:
             row, done = self.account.step(d, prices, data, fees)
             ref, _ = self.reference.step(d, prices, data, fees)

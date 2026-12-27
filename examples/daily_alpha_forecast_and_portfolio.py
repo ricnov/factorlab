@@ -9572,7 +9572,13 @@ def account_sources(
             "the estimated fees; money that they do not explain counts as paid in or out."
         )
         if diary.waiting:
-            note += f" The file of {diary.waiting[-1]['day']} counts with the next run, once New York has closed on that day and its prices are there."
+            note += f" The file of {diary.waiting[-1]['day']} counts with the next run, once every market of the account has closed on that day and its prices are there."
+        if diary.passed_over:
+            names = ", ".join(diary.passed_over["shares"])
+            note += (
+                f" The file of {diary.passed_over['day']} was passed over, and the account stands still since the last file before it: {names} had a split or a "
+                f"spin-off, and the file has the number of shares from before. Correct it, or if the number is right run once with --shares-checked {names.replace(' ', '')}."
+            )
         if diary.left_out:
             note += f" Left out, because there are no prices for them: {', '.join(diary.left_out)}."
         if own:
@@ -9929,7 +9935,8 @@ def _private_account_day(
     if not (holdings.empty and not holdings.cash) and not past_page:
         try:
             diary = AccountDiary.load(diary_path)
-            opened = None if simulated else max(last_started_session(m.key) for m in data.markets)      # the last day the file can hold an order of
+            # the last day of which the file can hold an order; the funds of every account trade in Milan
+            opened = None if simulated else max(last_started_session(k) for k in {"eurozone", *(m.key for m in data.markets)})
             if diary.advance(data, fees, holdings, latest, shares_checked, opened):
                 write_text_atomic(diary_path, to_json(diary.to_dict()))
         except Exception as exc:  # the orders of today do not depend on it

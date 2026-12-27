@@ -42,10 +42,7 @@ def restated(data, ticker, ratio):
 
 def stored(diary):
     """The diary as the next run finds it on the disk."""
-    raw, out = json.loads(to_json(diary.to_dict())), AccountDiary()
-    out._restore(raw)
-    out.history, out._before, out.waiting = raw["history"], raw["before"], raw["waiting"]
-    return out
+    return AccountDiary.from_dict(json.loads(to_json(diary.to_dict())))
 
 
 class Bank:
@@ -301,3 +298,150 @@ def test_a_file_read_before_a_split_counts_in_the_new_shares(world):
     assert len(diary.history) == 2 and diary.history[1]["orders"] == 2 and diary.book.shares == {US: 70.0, "U0007": 12.0}
     diary.advance(seen(after, days[2]), FEES, file_of({US: 70, "U0007": 12}, 1_000.0), days[2], (), days[2])
     assert [h["orders"] for h in diary.history] == [0, 2, 0] and diary.waiting == []
+
+
+# -- splits and the hour of the run
+def follow(world, days, file, hours=(23,), split=None, checked=lambda k, turn: (), out=(), without=lambda k: ()):
+    """
+    The diary after runs on each of ``days``. ``file(k, turn)`` is the holdings file of a run and ``split`` (ticker, ratio, k):
+    until its exchange has closed on day k the data have the old prices. New York's prices stand still on the days ``out``.
+    """
+    diary, us_seen = AccountDiary(), None
+    for k in range(1, len(days)):
+        for turn, hour in enumerate(hours):
+            day, us_day = days[k], days[k] if hour == 23 else days[k - 1]
+            us_seen = us_seen if k in out else us_day
+            data = seen(world, day, us_seen, without(k))
+            if split is not None and (us_seen if "." not in split[0] else day) < days[split[2]]:
+                data = restated(data, split[0], 1.0 / split[1])
+            diary.advance(data, FEES, file(k, turn), day, checked(k, turn), days[k])
+            diary = stored(diary)
+    return diary
+
+
+def assert_same(diary, right, flow=0.3):
+    """The same orders and returns on every day that both have, up to what the stamp duty makes."""
+    got, want = returns_of(diary), returns_of(right)
+    assert len(diary.history) >= len(right.history) - 1 and diary.passed_over is None
+    for h, r in zip(diary.history, right.history):
+        assert (h["date"], h["orders"]) == (r["date"], r["orders"]) and abs(h["flow"] - r["flow"]) < flow, (h["date"], h["flow"], r["flow"])
+    for d in got:
+        assert got[d] == pytest.approx(want[d], abs=1e-5), d
+
+
+def holding(world, days, t, n, cost=0.5, cash=3_000.0):
+    """Holdings files with ``n`` of a share, bought for ``cost`` times its last price (of a new share), and 15 of a fund."""
+    price = Bank(world, 0.0).price(t, days[0])
+    return lambda number, paid=1.0, money=0.0: file_of(
+        {t: number, "VUAA.MI": 15} if number else {"VUAA.MI": 15}, cash + money, {t: paid * cost * price, "VUAA.MI": 90.0}
+    )
+
+
+@pytest.mark.parametrize("ticker, hours, late", [(EU, (19,), 1), (EU, (23,), 2), (EU, (19, 23), 1), (US, (19,), 2), (US, (19,), 3), (US, (23,), 1)])
+def test_a_file_corrected_days_after_a_split_is_no_sale_at_any_hour(world, ticker, hours, late):
+    """20 shares, split two for one on day 5; the file has 20 for ``late`` more days. The page says so until it is corrected."""
+    days, split = world.calendar()[-12:], (ticker, 2.0, 5)
+    file = holding(world, days, ticker, 40)
+    right = follow(world, days, lambda k, turn: file(20, 2.0) if k < 5 else file(40), split=split)
+    wrong = lambda k, turn: file(20, 2.0) if k < 5 + late else file(40)
+    assert_same(follow(world, days, wrong, hours, split), right)
+    held_up = follow(world, days, lambda k, turn: file(20, 2.0), hours, split)
+    assert held_up.passed_over == {"day": days[-1 if 23 in hours else -2].strftime("%Y-%m-%d"), "shares": [ticker]} and len(held_up.history) <= 5
+    assert sum(h["orders"] for h in held_up.history) == 0
+
+
+@pytest.mark.parametrize("ticker, hours, named", [
+    (EU, (19,), {(5, 0)}), (EU, (19, 19), {(5, 1)}), (US, (19, 19), {(6, 1)}), (US, (19,), {(8, 0)}),       # before New York has closed
+    (US, (23, 23), {(5, 0)}), (EU, (19, 23), {(5, 0)}),                                                     # a second run without the option
+])
+def test_a_spin_off_that_was_confirmed_once_is_no_order(world, ticker, hours, named):
+    """The old prices fall by a fifth on day 5, the 20 shares stay. ``named``: the runs with ``shares_checked``."""
+    days, split = world.calendar()[-12:], (ticker, 1.25, 5)
+    file = holding(world, days, ticker, 20)
+    diary = follow(world, days, lambda k, turn: file(20), hours, split, lambda k, turn: (ticker.lower(),) if (k, turn) in named else ())
+    right = follow(world, days, lambda k, turn: file(20))                                                   # as if nothing had been split off
+    assert sum(h["orders"] for h in diary.history) == 0 and len(diary.history) >= len(right.history) - 1 and diary.book.shares[ticker] == 20.0
+    assert max(abs(h["flow"]) for h in diary.history) < 0.3 and diary.passed_over is None and diary.moved == {}
+    got, want = returns_of(diary), returns_of(right)
+    for d in (x for x in got if x > days[8]):                                                               # before, the share was worth more
+        assert got[d] == pytest.approx(want[d], abs=1e-5), d
+
+
+def test_a_split_confirmed_by_mistake_and_corrected_the_same_evening_counts(world):
+    days, split = world.calendar()[-10:], (EU, 2.0, 5)
+    file = holding(world, days, EU, 40)
+    right = follow(world, days, lambda k, turn: file(20, 2.0) if k < 5 else file(40), split=split)
+    files = lambda k, turn: file(20, 2.0) if (k, turn) < (5, 1) else file(40)
+    assert_same(follow(world, days, files, (23, 23), split, lambda k, turn: (EU,) if (k, turn) == (5, 0) else ()), right)
+    # the option for a file that is right already changes nothing
+    assert_same(follow(world, days, lambda k, turn: file(20, 2.0) if k < 5 else file(40), (19,), split, lambda k, turn: (EU,) if k == 5 else ()), right)
+
+
+@pytest.mark.parametrize("hours", [(23,), (19,)])
+def test_files_that_waited_over_a_split_count_once(world, hours):
+    """New York's prices stand still from day 4 to 6, a share is split on day 5 and the file is right all the time."""
+    days, split = world.calendar()[-12:], (US, 2.0, 5)
+    file = holding(world, days, US, 40)
+    right = follow(world, days, lambda k, turn: file(20, 2.0) if k < 5 else file(40), split=split)
+    assert_same(follow(world, days, lambda k, turn: file(20, 2.0) if k < 5 else file(40), hours, split, out=(4, 5, 6)), right)
+
+
+@pytest.mark.parametrize("ticker, had, ratio, has", [(EU, 8, 1.1, 8), (US, 19, 1.05, 19), (EU, 7, 0.1, 0), (US, 33, 0.1, 3)])
+@pytest.mark.parametrize("hours", [(23,), (19,)])
+def test_the_fraction_of_a_share_after_a_split_is_paid_in_cash(world, ticker, had, ratio, has, hours):
+    """Eight shares and one free for ten: the number stays, and the file is right. A reverse split can take the last share."""
+    days, split = world.calendar()[-10:], (ticker, ratio, 5)
+    file, bank = holding(world, days, ticker, 0), Bank(world, 0.0)
+    money = (had * ratio - has) * bank.price(ticker, days[4])
+    diary = follow(world, days, lambda k, turn: file(had, 1.0 / ratio) if k < 5 else file(has, 1.0, money), hours, split)
+    assert len(diary.history) >= len(days) - 2 and sum(h["orders"] for h in diary.history) == 0 and diary.passed_over is None
+    assert sum(x["account"]["costs"] for x in diary.paired_days()) == 0.0 and max(abs(h["flow"]) for h in diary.history) < 0.1
+    assert diary.book.shares.get(ticker, 0.0) == has
+
+
+@pytest.mark.parametrize("order", [10, -14, -26, -40, 5])
+def test_an_order_on_the_day_of_a_split_read_before_the_close(world, order):
+    """The bank has the new number from the morning on, the prices only in the evening."""
+    days, split = world.calendar()[-10:], (US, 2.0, 5)
+    held = 0 if order == 10 else 40
+    file, value = holding(world, days, US, 40, 1.0), Bank(world, 0.0).price(US, days[5])
+    files = lambda k, turn: file(held / 2, 2.0) if k < 5 else file(held + order, 1.0, -order * value)
+    right = follow(world, days, files, split=split)
+    assert [h["orders"] for h in right.history] == [0, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert_same(follow(world, days, files, (19,), split), right, flow=1.0)
+
+
+# -- closes that come late
+@pytest.mark.parametrize("bought", [OTHER, "U0007", "SECT.MI"])
+@pytest.mark.parametrize("since", [4, 1])
+def test_a_new_share_whose_download_failed_is_waited_for(world, bought, since):
+    """Bought on day ``since``, or held at the first run, and without a column on that evening and the next."""
+    days = world.calendar()[-10:]
+    listed = replace(world, markets=[replace(m, expected=tuple(m.close.columns)) for m in world.markets])
+    file = lambda k, turn: file_of({"VUAA.MI": 15, **({bought: 30} if k >= since else {})}, 9_000.0 - (30 * Bank(world, 0.0).price(bought, days[since]) if k >= since else 0.0))
+    gap = follow(listed, days, file, without=lambda k: (bought,) if k in (since, since + 1) else ())
+    assert_same(gap, follow(listed, days, file), flow=1.0)
+    assert gap.left_out == [] and gap.waiting == [] and len(gap.history) == 9
+    never = follow(listed, days, file, without=lambda k: (bought,))
+    assert never.left_out == [bought] and never.waiting == [] and len(never.history) == 9
+
+
+@pytest.mark.parametrize("k_late", [1, 4])
+def test_the_dividend_of_a_day_whose_close_came_late_is_counted(world, k_late):
+    """The share falls by a dividend of 5% on a day whose close is only there on the next evening."""
+    days, m = world.calendar()[-8:], world.markets[1]
+    ex = days[k_late]
+    ret = m.ret.assign(**{EU: m.ret[EU] + 0.05 * (m.ret.index == ex)})
+    paying = replace(world, markets=[world.markets[0], replace(m, ret=ret)])
+    late = replace(world, markets=[world.markets[0], replace(m, ret=ret, close=m.close.assign(**{EU: m.close[EU].where(m.close.index != ex)}))])
+    dividend = float(paying.markets[1].dividends.at[ex, EU])
+    assert dividend == pytest.approx(0.05 * float(m.close.at[days[k_late - 1], EU]), rel=0.2)
+    whole, gap = AccountDiary(), AccountDiary()
+    for k, d in enumerate(days):
+        if k >= min(1, k_late - 1):
+            file = file_of({EU: 80, "VUAA.MI": 15}, 500.0)
+            whole.advance(seen(paying, d), FEES, file, d)
+            gap.advance(seen(late if k == k_late else paying, d), FEES, file, d)
+            gap = stored(gap)
+    end = [np.prod([1.0 + r for r in returns_of(x).values()]) for x in (gap, whole)]
+    assert end[0] == pytest.approx(end[1], abs=2e-4) and len(gap.history) == len(whole.history)

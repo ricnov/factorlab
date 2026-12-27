@@ -288,6 +288,12 @@ def test_the_section_shows_every_record_and_reads_what_was_stored(divided, accou
     assert "<table" not in only.to_html() and "It starts today." in only.to_html()
 
 
+def test_an_account_without_a_day_has_an_empty_table(world):
+    out = attribute_account([], world[0])
+    assert out.summary() == {"days": 0} and "no day yet" in out.describe()
+    assert list(out.table().index) == ["difference"] and out.table().loc["difference", ["total", "a_year"]].tolist() == [0.0, 0.0]
+
+
 def test_a_book_without_facts_gives_the_same_account_as_before():
     data = market_world(seed=3, days=330)
     book = AccountBook.from_dict({**AccountBook(5_000.0).to_dict(), "worth": None})

@@ -125,7 +125,7 @@ class AccountAttribution:
 
     def _lines(self, daily: pd.DataFrame) -> pd.DataFrame:
         n = len(daily)
-        out = pd.DataFrame({"total": self.cumulative(daily).iloc[-1] if n else 0.0, "a_year": daily.mean() * ANN if n else 0.0})
+        out = pd.DataFrame({"total": self.cumulative(daily).iloc[-1] if n else 0.0, "a_year": daily.mean() * ANN if n else 0.0}, index=daily.columns)
         se = [(_hac_se(daily[c].to_numpy(dtype=float), None) if n >= MIN_DAYS and c not in _KNOWN else np.nan) for c in daily.columns]
         out["t_stat"] = (daily.mean() / pd.Series(se, index=daily.columns, dtype=float).replace(0.0, np.nan)).astype(float)
         return out

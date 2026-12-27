@@ -115,6 +115,21 @@ class AccountPrices:
             for t in map(str, self.px.columns)
         }
 
+    def dividends_since(self, ticker: str, seen: Optional[Any], day: pd.Timestamp) -> float:
+        """
+        Cash per share on ``day``, with that of the days since ``seen``, when the holding last had a price: the close of an
+        ex-date may come a day late, and the dividend is known only with it.
+        """
+        if ticker not in self.dividends.columns:
+            return 0.0
+        at = self.dividends.index.get_loc(day)
+        if seen is None or at == 0 or self.dividends.index[at - 1] <= pd.Timestamp(seen):
+            return float(self.dividends.at[day, ticker])
+        if pd.isna(self.traded.at[day, ticker]):
+            return 0.0                                  # it counts when the next price is there
+        paid = self.dividends[ticker].iloc[: at + 1]
+        return float(paid[paid.index > pd.Timestamp(seen)].sum())
+
 
 def day_facts(row: Mapping[str, Any]) -> Dict[str, Any]:
     """
@@ -151,6 +166,13 @@ class AccountBook:
         self.marks: Dict[str, Tuple[float, str]] = {}  # last price seen of each holding, and its day
         self.worth: Dict[str, float] = {}             # value of each holding and of foreign cash at the last close
 
+    def days_to_see(self, data: AccountData, days: pd.DatetimeIndex) -> pd.DatetimeIndex:
+        """``days`` and those before on which a holding had no price yet (at most a month): its dividends may have come since."""
+        seen = [pd.Timestamp(self.marks[t][1]) for t in self.shares if t in self.marks]
+        first = max(min([*seen, days[0]]), days[0] - pd.Timedelta(days=30))
+        calendar = data.calendar()
+        return days.union(calendar[(calendar > first) & (calendar < days[0])])
+
     def queue(self, assets: pd.DataFrame, target: pd.Series, date: Any) -> None:
         """Replace the waiting orders by those that lead from the shares held to ``target``."""
         held = pd.Series({t: n for t, n in self.shares.items() if t in assets.index}, dtype=float)
@@ -177,6 +199,7 @@ class AccountBook:
         row: Dict[str, Any] = dict.fromkeys(("commission", "fx_cost", "tax", "spread", "gains_tax", "dividends", "dividend_tax", "stamp"), 0.0)
         px = prices.px.loc[d]
         trades: List[Dict[str, Any]] = []
+        seen_on = {t: m[1] for t, m in self.marks.items()}
 
         def is_fund(t: str) -> bool:
             return bool(prices.is_fund.get(t, t in data.funds))
@@ -212,7 +235,7 @@ class AccountBook:
 
         # Dividends of the shares held overnight, after both taxes
         for t, n in self.shares.items():
-            amount = float(prices.dividends.at[d, t]) * n if t in prices.dividends.columns else 0.0
+            amount = prices.dividends_since(t, seen_on.get(t), d) * n
             if amount > 0.0:
                 net = amount * prices.kept[t]
                 self.cash += net

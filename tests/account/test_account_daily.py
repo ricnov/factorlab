@@ -81,6 +81,11 @@ def test_free_shares_warn_and_do_not_stop_the_orders(world):
     right = Holdings(pd.Series({"SAP.DE": 22.0, "VUAA.MI": 30.0}), old.avg_cost, old.cash)
     fixed = plan_day(now, FEES, right, now=evening(d), last_run=state, **QUICK)
     assert fixed.blocking == [] and not any("free shares" in w for w in fixed.warnings)
+    # nine held give no whole new share: the number is right and nothing is asked
+    few = Holdings(pd.Series({"SAP.DE": 9.0, "VUAA.MI": 30.0}), old.avg_cost, old.cash)
+    state = run_state(plan_day(first, FEES, few, now=evening(days[0]), **QUICK), first, few)
+    now = cut(split, days[1])
+    assert not any("SAP.DE seems" in w or "SAP.DE had" in w for w in plan_day(now, FEES, few, now=evening(days[1]), last_run=state, **QUICK).warnings)
 
 
 def test_only_whole_shares_are_sold(world):
@@ -264,6 +269,24 @@ def test_the_paper_account_as_a_table(world):
     assert len(table) and set(table.index) >= set(paper.account.shares)
     held = next(iter(paper.account.shares))
     assert float(table.at[held, "Average cost"].replace(",", "")) == pytest.approx(paper.account.costs.average_cost(held), abs=0.006)
+
+
+def test_the_paper_account_gets_the_dividend_of_a_day_whose_close_came_late(world):
+    days, m = world.calendar()[-5:], world.markets[1]
+    paying = replace(m, ret=m.ret.assign(**{"SAP.DE": m.ret["SAP.DE"] + 0.05 * (m.ret.index == days[2])}))
+    late = replace(paying, close=m.close.assign(**{"SAP.DE": m.close["SAP.DE"].where(m.close.index != days[2])}))
+    cash = []
+    for on_the_day in (paying, late):
+        paper = PaperAccount(20_000.0, {})
+        paper.account.shares, paper.account.cash = {"SAP.DE": 40.0}, 0.0
+        paper.account.costs.buy("SAP.DE", 40.0, 4_000.0)
+        for k, d in enumerate(days):
+            data = replace(world, markets=[world.markets[0], on_the_day if k == 2 else paying])
+            paper.advance(cut(data, d), FEES, d, 126.0, "all", risk_aversion=3.0, hurdle=1e9)
+        cash.append(paper.account.cash)
+    dividend = float(paying.dividends.at[days[2], "SAP.DE"])
+    assert dividend > 0.03 * float(m.close.at[days[2], "SAP.DE"]) and cash[0] == pytest.approx(40.0 * dividend * (1.0 - 0.26375) * 0.74, rel=0.01)
+    assert cash[1] == pytest.approx(cash[0], rel=1e-3)
 
 
 def test_a_paper_account_goes_on_under_the_same_settings_only(tmp_path):

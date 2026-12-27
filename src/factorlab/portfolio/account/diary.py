@@ -19,6 +19,10 @@ What the file cannot say is assumed, and the report says so:
 
 A file belongs to the last trading day that had begun when it was read. It counts once every market has closed on that day:
 an order seen at seven in the evening in Rome would otherwise be booked at the close of the day before in New York.
+
+After a share split the bank and the prices do not change on the same evening. A file read before the split was in the prices
+is counted in the new shares, and one that still has the old number afterwards is passed over until it is corrected: it would
+look like the sale of half the shares.
 """
 from __future__ import annotations
 
@@ -31,8 +35,8 @@ import numpy as np
 import pandas as pd
 
 from factorlab.portfolio.account.broker import BrokerFees
-from factorlab.portfolio.account.daily import _last_closes, _new_days, _splits_since
-from factorlab.portfolio.account.holdings import Holdings
+from factorlab.portfolio.account.daily import LARGE_SPLIT, _last_closes, _new_days, _splits_since
+from factorlab.portfolio.account.holdings import Holdings, shares_after_split
 from factorlab.portfolio.account.inputs import AccountData
 from factorlab.portfolio.account.simulation import ANN, AccountBook, AccountPrices, day_facts
 from factorlab.portfolio.account.taxes import STAMP_DUTY
@@ -41,6 +45,11 @@ __all__ = ["AccountDiary"]
 
 #: Days for which a file waits when a share that was traded has no closing price of that day yet.
 _PATIENCE = 4
+
+
+def _still(has: float, had: float, ratio: float) -> bool:
+    """Whether ``has`` shares are rather the ``had`` of before, less or more an order, than what a split has made of them."""
+    return has <= 0.0 or had <= 0.0 or abs(np.log(has / had)) <= abs(np.log(has / (had * ratio)))
 
 
 def _value(book: AccountBook) -> float:
@@ -80,7 +89,8 @@ class AccountDiary:
 
     ``history`` has one row per day: ``date``, ``value`` in the evening, ``flow`` (money paid in, negative when taken out; also
     shares that came or went without a price), ``orders`` found and ``facts``, what every holding of the account and of the
-    reference gained. ``waiting`` holds the files read before their day was over.
+    reference gained. ``waiting`` holds the files read before their day was over. ``passed_over`` has the day of the last file
+    and the ``shares`` for which it still showed the number from before a split; it is None once a later file could be used.
     """
 
     VERSION = 1
@@ -93,36 +103,49 @@ class AccountDiary:
         self.dates: Dict[str, str] = {}
         self.left_out: List[str] = []
         self.waiting: List[Dict[str, Any]] = []             # files read before every market had closed on their day
+        self.passed_over: Optional[Dict[str, Any]] = None
+        self.moved: Dict[str, List[float]] = {}             # splits counted for an earlier file: the number it had, and the ratio
+        self.confirmed: Dict[str, Any] = {}                 # the shares that a run of ``day`` named as checked, and their number
         self._before: Optional[Dict[str, Any]] = None       # the diary before the last run, for a second run on one day
 
     @classmethod
     def load(cls, path: Union[str, Path]) -> "AccountDiary":
         """Read the diary at ``path``, or open a new one."""
         source = Path(path)
+        if not source.exists():
+            return cls()
+        raw = json.loads(source.read_text(encoding="utf-8"))
+        if raw.get("version") != cls.VERSION:
+            raise ValueError(f"{source} was written by another version of the account diary.")
+        return cls.from_dict(raw)
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> "AccountDiary":
+        """The diary that :meth:`to_dict` has written."""
         out = cls()
-        if source.exists():
-            raw = json.loads(source.read_text(encoding="utf-8"))
-            if raw.get("version") != cls.VERSION:
-                raise ValueError(f"{source} was written by another version of the account diary.")
-            out._restore(raw)
-            out.history, out._before, out.waiting = list(raw["history"]), raw.get("before"), list(raw["waiting"])
+        out._restore(raw)
+        out.history, out.waiting = list(raw["history"]), list(raw["waiting"])
+        out.passed_over, out.confirmed, out._before = raw["passed_over"], dict(raw["confirmed"]), raw["before"]
         return out
 
     def _state(self) -> Dict[str, Any]:
         return {
             "book": None if self.book is None else self.book.to_dict(), "last": self.last, "prices": dict(self.prices), "dates": dict(self.dates),
-            "left_out": list(self.left_out), "days": len(self.history),
+            "left_out": list(self.left_out), "moved": {t: list(v) for t, v in self.moved.items()}, "days": len(self.history),
         }
 
     def _restore(self, raw: Mapping[str, Any]) -> None:
         self.book = None if raw["book"] is None else AccountBook.from_dict(raw["book"])
         self.last, self.prices, self.dates = raw["last"], dict(raw["prices"]), dict(raw["dates"])
-        self.left_out = list(raw["left_out"])
+        self.left_out, self.moved = list(raw["left_out"]), {t: list(v) for t, v in raw["moved"].items()}
         self.history = self.history[: int(raw["days"])]
 
     def to_dict(self) -> Dict[str, Any]:
         """Plain data for a JSON file."""
-        return {"version": self.VERSION, **self._state(), "history": self.history, "waiting": self.waiting, "before": self._before}
+        return {
+            "version": self.VERSION, **self._state(), "history": self.history, "waiting": self.waiting, "passed_over": self.passed_over,
+            "confirmed": self.confirmed, "before": self._before,
+        }
 
     def paired_days(self) -> List[Dict[str, Any]]:
         """The gains of each day for :func:`~factorlab.portfolio.account.attribution.attribute_account`."""
@@ -137,8 +160,9 @@ class AccountDiary:
         ``day`` is the day of the newest prices and ``read_on`` the last day on which the file can hold an order
         (:func:`~factorlab.portfolio.account.sessions.last_started_session`; default: the newest day that every market has
         closed). A file read before New York has closed waits in the diary and counts at the next run. A later file of the same
-        day replaces the earlier one, so a correction counts. A file that does not show a share split yet is passed over;
-        ``shares_checked`` names the shares whose number is right although their old prices have changed.
+        day replaces the earlier one, so a correction counts. A file that does not show a share split yet is passed over
+        (``passed_over``); ``shares_checked`` names the shares whose number is right although their old prices have changed. That
+        holds for the later files of the same day too, unless one of them has the number after the split.
         """
         newest = _new_days(data, day, None)
         if (holdings.empty and not holdings.cash) or not len(newest):
@@ -152,6 +176,7 @@ class AccountDiary:
                 return False
             self._restore(self._before)
         file = self._file(data, holdings, of, day, shares_checked)
+        self._confirm(data, file)
         self.waiting = [w for w in self.waiting if w["day"] < file["day"]] + [file]
         while self.waiting and pd.Timestamp(self.waiting[0]["day"]) <= end and self._take(data, fees, self.waiting[0], end):
             self.waiting.pop(0)
@@ -168,6 +193,17 @@ class AccountDiary:
             "checked": sorted({str(t).upper() for t in shares_checked}),
         }
 
+    def _confirm(self, data: AccountData, file: Dict[str, Any]) -> None:
+        """Take over what an earlier run of the same day has confirmed: its file is replaced by this one."""
+        shares = file["shares"]
+        if self.confirmed.get("day") == file["day"]:
+            splits = {} if self.last is None else _splits_since(self.prices, self.dates, self.last, data)
+            for t, n in self.confirmed["shares"].items():
+                ratio = splits.get(t, self.moved[t][1] if t in self.moved else 1.0)
+                if _still(float(shares.get(t, 0.0)), float(n), float(ratio)):
+                    file["checked"] = sorted({*file["checked"], t})
+        self.confirmed = {"day": file["day"], "shares": {t: float(shares.get(t, 0.0)) for t in file["checked"]}}
+
     def _take(self, data: AccountData, fees: BrokerFees, file: Mapping[str, Any], end: pd.Timestamp) -> bool:
         """Move the account to the day of ``file``. False when it has to wait for a price."""
         calendar = data.calendar()
@@ -176,44 +212,84 @@ class AccountDiary:
         if not len(days):
             return True
         before, last = self._state(), pd.Timestamp(days[-1])
-        file = self._restated(data, file)
-        prices = AccountPrices(data, days if self.last is None else days.union([pd.Timestamp(self.last)]))
+        if (end - last).days < _PATIENCE and self._price_is_missing(data, file, last):
+            return False
+        file, moved = self._restated(data, file)
         if self.book is None:
+            prices = AccountPrices(data, days)
             self.book = self._as_in(file, data, prices, last, None)
             self.history.append({"date": last.strftime("%Y-%m-%d"), "value": _value(self.book), "flow": 0.0, "orders": 0})
         else:
-            if not self._split(data, file["shares"], set(file["checked"])):
+            old = self._split(data, file, moved)
+            if old:
                 self._restore(before)
+                self.passed_over = {"day": file["day"], "shares": old}
                 return True
+            prices = AccountPrices(data, self.book.days_to_see(data, days).union([pd.Timestamp(self.last)]))
             orders = self._orders(data, file["shares"], prices, last)
             if (end - last).days < _PATIENCE and self._close_is_late(data, orders, prices, days):
                 self._restore(before)
                 return False
             self._walk(data, fees, file, prices, days, orders)
         self.left_out = sorted(set(file["shares"]) - set(self.book.shares))
-        self._before, self.last = before, last.strftime("%Y-%m-%d")
+        self._before, self.last, self.passed_over = before, last.strftime("%Y-%m-%d"), None
+        self.moved.update(moved)
         closes, dates = _last_closes(data, sorted(self.book.shares), last)
         # a holding that is missing from today's download keeps the price it was last seen at
         self.prices = {**{t: p for t, p in self.prices.items() if t in self.book.shares}, **closes}
         self.dates = {**{t: d for t, d in self.dates.items() if t in self.book.shares}, **dates}
         return True
 
-    def _restated(self, data: AccountData, file: Mapping[str, Any]) -> Dict[str, Any]:
-        """The file in the shares of today: a split between the reading of the file and now is counted, unless the file had it already."""
+    def _restated(self, data: AccountData, file: Mapping[str, Any]) -> Tuple[Dict[str, Any], Dict[str, List[float]]]:
+        """
+        The file in the shares of today: a split between the reading of the file and now is counted, unless the file had it
+        already. Also returns the shares for which that was done, with the number in the file and the ratio. The fraction of a
+        share is still there on that day; the next file does not have it any more.
+        """
         shares, paid = dict(file["shares"]), dict(file["avg_cost"])
-        since = _splits_since(self.prices, self.dates, self.last, data)
+        moved: Dict[str, List[float]] = {}
         for t, ratio in _splits_since(file["prices"], file["dates"], file["day"], data).items():
-            if t in file["checked"] or t not in shares:
+            if t not in shares or t in file["checked"] or self._has_new_shares(data, file, t, ratio):
                 continue
             n = shares[t]
-            if self.book is not None and t in self.book.shares:
-                should = self.book.shares[t] * since.get(t, ratio)
-                if abs(np.log(n / should)) <= abs(np.log(n * ratio / should)):
-                    continue
-            shares[t] = float(np.floor(n * ratio + 1e-6)) if n == np.floor(n) else n * ratio
+            whole = shares_after_split(n, ratio)
+            if whole == n and file["dates"][t] < file["day"]:       # the number says nothing, and the bank may have paid the fraction already
+                continue
+            shares[t], moved[t] = whole if abs(n * ratio - whole) < 0.02 else n * ratio, [n, ratio]
             if t in paid:
-                paid[t] = paid[t] / ratio
-        return {**file, "shares": shares, "avg_cost": paid}
+                paid[t] /= ratio
+        return {**file, "shares": shares, "avg_cost": paid}, moved
+
+    def _has_new_shares(self, data: AccountData, file: Mapping[str, Any], t: str, ratio: float) -> bool:
+        """
+        Whether a file read before the split was in the prices has the number after it. The bank has it from the morning on.
+        The average cost says it best, when it fell with the split; the number alone is wrong after a large sale on that day.
+        """
+        if self.book is None:
+            return False
+        n, paid, large = float(file["shares"][t]), file["avg_cost"].get(t), abs(np.log(ratio)) > np.log(1.0 + LARGE_SPLIT)
+        if t not in self.book.shares:                   # bought since the last file, at about the price of these days
+            price = self._price(data, t, file["day"])   # of one new share
+            return bool(large and paid and price > 0.0 and _still(paid, price, ratio))
+        since = _splits_since(self.prices, self.dates, self.last, data).get(t, 1.0)
+        cost = float(self.book.costs.average_cost(t) or 0.0) / since
+        if large and paid and cost > 0.0 and abs(np.log(paid / cost)) < 0.02:
+            return True
+        should = self.book.shares[t] * since
+        return bool(abs(np.log(n / should)) <= abs(np.log(n * ratio / should)))
+
+    @staticmethod
+    def _price(data: AccountData, t: str, day: Any) -> float:
+        """The last close of a share or fund up to ``day`` in the account's currency, by the data of today."""
+        price = _last_closes(data, [t], day)[0].get(t, float("nan"))
+        home = next((m.currency.upper() for m in data.markets if t in m.close.columns and t not in data.fund_close.columns), data.currency.upper())
+        return price if home == data.currency.upper() else price / float(data.fx[home].loc[: pd.Timestamp(day)].dropna().iloc[-1])
+
+    def _price_is_missing(self, data: AccountData, file: Mapping[str, Any], day: pd.Timestamp) -> bool:
+        """Whether the file has a new share of the researched markets or a fund without any price: its download may have failed."""
+        known = {*data.funds, *data.fund_close.columns, *(t for m in data.markets for t in (*m.expected, *m.close.columns))}
+        new = [t for t in file["shares"] if t in known and t not in self.left_out and (self.book is None or t not in self.book.shares)]
+        return len(_last_closes(data, new, day)[0]) < len(new)
 
     def _as_in(
         self, file: Mapping[str, Any], data: AccountData, prices: AccountPrices, day: pd.Timestamp, old: Optional[AccountBook]
@@ -223,6 +299,7 @@ class AccountDiary:
         purchase costs, earlier losses and the price of a holding that is missing from the data is kept.
         """
         book, last, date = AccountBook(0.0), prices.px.loc[day], day.strftime("%Y-%m-%d")
+        seen = _last_closes(data, [t for t in file["shares"] if old is None or t not in old.marks], day)[1]
         for t, n in file["shares"].items():
             mark = old.marks.get(t) if old is not None else None
             price = float(last[t]) if t in last.index and pd.notna(last[t]) else (mark[0] if mark is not None else float("nan"))
@@ -231,7 +308,7 @@ class AccountDiary:
             paid = file["avg_cost"].get(t) or (old.costs.average_cost(t) if old is not None else 0.0) or price
             book.shares[t], book.worth[t] = float(n), float(n) * price
             book.costs.buy(t, float(n), float(n) * paid)
-            book.marks[t] = (price, mark[1] if mark is not None else date)
+            book.marks[t] = (price, mark[1] if mark is not None else seen.get(t, date))
         for c, amount in file["cash"].items():
             if c == data.currency.upper():
                 book.cash += float(amount)
@@ -242,27 +319,51 @@ class AccountDiary:
             book.costs.losses = [list(x) for x in old.costs.losses]
         return book
 
-    def _split(self, data: AccountData, now: Mapping[str, float], checked: set) -> bool:
-        """Count the share splits since the last file. False when this one still has the old number of a split share."""
+    def _split(self, data: AccountData, file: Mapping[str, Any], moved: Mapping[str, Any]) -> List[str]:
+        """
+        Count the share splits since the last file, all but the ``moved`` ones for which this one was restated. Returns the
+        shares whose number in it is still the old one.
+        """
+        book, now, checked, old = self.book, file["shares"], set(file["checked"]), []
+        for t, (n, ratio) in [(t, v) for t, v in self.moved.items() if t not in moved]:
+            has = float(now.get(t, 0.0))
+            if t in checked and t in book.shares and _still(has, n, ratio):         # it was no split: take it back
+                book.costs.split(t, n / book.shares[t])
+                book.shares[t], book.worth[t] = n, n * book.marks[t][0]
+            elif abs(has - n) < 1e-9 and shares_after_split(n, ratio) != n:
+                old.append(t)
+                continue
+            elif t in book.shares:
+                self._pay_fraction(t, n, ratio, has)
+            self.moved.pop(t)
         for t, ratio in _splits_since(self.prices, self.dates, self.last, data).items():
-            if t not in self.book.shares:
+            if t not in book.shares:
                 continue
-            if t in checked:                            # a spin-off: the old price was restated, the number of shares was not
-                self.book.worth[t] = self.book.worth.get(t, 0.0) / ratio
-                self.book.marks[t] = (self.book.marks[t][0] / ratio, self.book.marks[t][1])
+            had, has = book.shares[t], float(now.get(t, 0.0))
+            if t in checked and _still(has, had, ratio):        # a spin-off: the old price was restated, the number of shares was not
+                book.worth[t] = book.worth.get(t, 0.0) / ratio
+                book.marks[t] = (book.marks[t][0] / ratio, book.marks[t][1])
                 continue
-            count = float(now.get(t, 0.0))
-            if abs(count - self.book.shares[t]) < 1e-9:
-                return False
-            self.book.split(t, ratio)
-            part = self.book.shares[t] - count
-            if count > 0.0 and abs(part) < 1.0:         # the bank pays the fraction of a share in cash
-                money = part * self.book.marks[t][0]
-                self.book.cash += money
-                self.book.worth[t] = self.book.worth.get(t, 0.0) - money
-                self.book.costs.split(t, count / self.book.shares[t])
-                self.book.shares[t] = count
-        return True
+            if abs(has - had) < 1e-9 and shares_after_split(had, ratio) != had:
+                old.append(t)
+                continue
+            book.split(t, ratio)
+            if t not in moved:
+                self._pay_fraction(t, had, ratio, has)
+        return sorted(old)
+
+    def _pay_fraction(self, t: str, had: float, ratio: float, has: float) -> None:
+        """After a split of ``had`` shares the bank pays the fraction of a share in cash. ``has`` is the number in the file."""
+        book = self.book
+        whole = has if abs(book.shares[t] - has) < 1.0 else shares_after_split(had, ratio)
+        money = (book.shares[t] - whole) * book.marks[t][0]
+        book.cash += money
+        book.worth[t] = book.worth.get(t, 0.0) - money
+        book.costs.split(t, whole / book.shares[t])
+        book.shares[t] = whole
+        if whole <= 0.0:
+            for table in (book.shares, book.worth, book.marks):
+                table.pop(t)
 
     def _orders(self, data: AccountData, now: Mapping[str, float], prices: AccountPrices, day: pd.Timestamp) -> List[Dict[str, Any]]:
         """The orders that lead from the shares of the last file to those of this one, for all that has a price."""

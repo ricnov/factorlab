@@ -96,6 +96,8 @@ CASH.USD;400
 - **After a share split** correct the number of shares. The page notices the split and says `DO NOT TRADE` until you
   do. A spin-off changes old prices too but not your number of shares: run once with `--shares-checked GE`.
   Free shares (one new share for ten held, say) are a small split: the page asks for the new number and lets you trade.
+  Until the file has the new number, the record of [your own account](#where-the-result-comes-from) stands still, and the
+  page says so.
 
 Update the file after every order that was really filled. The script never sees your account.
 
@@ -310,6 +312,25 @@ only eight half-years. The euro-area list contains only companies that are in th
 who did well (the average share on it beat the index by 1.9% every six months). For US shares the members of every past
 day are known, and **there the lists fell behind the index**. A simple list of last year's winners did better than the
 models in both markets; the page shows it beside the record every day.
+
+**What was in these results** ([how to read it](#where-the-result-comes-from)). The same lists, December 2022 to
+December 2026, €2,000 a place, percentage points a year against the indices, t statistics in brackets:
+
+| | Both markets | US alone | Euro area alone |
+|---|---:|---:|---:|
+| Industries | +4.3 (1.4) | -3.7 (-1.0) | +6.1 (2.9) |
+| Countries | -2.2 (-1.1) | | -3.0 (-1.0) |
+| Styles | +3.2 (0.9) | -0.8 (-0.2) | +4.3 (1.2) |
+| Markets | +0.8 (0.8) | +0.6 (0.4) | +0.9 (1.2) |
+| **Choice of the shares** | **-0.4 (-0.2)** | **-0.1 (-0.0)** | **-1.0 (-0.6)** |
+| Shares not chosen | +0.3 (1.0) | +0.2 (0.4) | +0.0 (0.0) |
+| Costs and taxes | -1.2 | -1.9 | -1.0 |
+| Difference | +4.7 (1.1) | -5.7 (-1.1) | +6.4 (1.6) |
+
+In no market did the choice of the companies add anything that can be measured. What the lists won or lost came from the
+industries and styles they leaned to. The industries of the euro-area list look strong, but that list knows today's index
+members. The numbers move by about a point when the prices are downloaded again, because places near the end of a list change
+hands on small differences.
 
 - **Put into picks only what you can leave behind the market for years.** For today's numbers the usual rule for mixing
   picks with an index fund (Treynor and Black) puts nearly nothing into picks; the page shows the figure of the day.

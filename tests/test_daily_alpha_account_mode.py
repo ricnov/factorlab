@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from factorlab.portfolio.account import FINECO_PLANS, UCITS_FUNDS, AccountDiary, PaperAccount, account_inputs, attribute_account, fineco_fees, read_holdings
+from factorlab.portfolio.account import FINECO_PLANS, UCITS_FUNDS, AccountDiary, Holdings, PaperAccount, account_inputs, attribute_account, fineco_fees, read_holdings
 from factorlab.portfolio.account.report import to_json
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
@@ -360,6 +360,20 @@ def test_the_real_account_is_followed_from_one_holdings_file_to_the_next(account
     daily = attribute_account(out["diary"].paired_days(), data)
     np.testing.assert_allclose(daily.parts.sum(axis=1), daily.returns["account"] - daily.returns["reference"], atol=1e-8)
     assert json.loads(path.read_text(encoding="utf-8"))["last"] == DAY
+
+
+def test_the_page_says_when_the_account_stands_still_for_a_split(account, first):
+    data, fees = first["data"], first["fees"]
+    days = data.calendar()[-3:]
+    us = data.markets[0]
+    before = replace(data, markets=[replace(us, close=us.close.assign(AAPL=us.close["AAPL"] * 4.0)), *data.markets[1:]])
+    file, diary = Holdings(pd.Series({"AAPL": 10.0, "VUAA.MI": 40.0}), pd.Series(dtype=float), {"EUR": 500.0}), AccountDiary()
+    assert diary.advance(before, fees, file, days[0]) and diary.advance(data, fees, file, days[1])
+    text = account.module.account_sources(data, None, None, diary)[0]["text"]
+    assert f"The file of {days[1]:%Y-%m-%d} was passed over" in text and "run once with --shares-checked AAPL." in text
+    diary.advance(data, fees, file, days[2], ["AAPL"], days[2] + pd.Timedelta(days=3))
+    text = account.module.account_sources(data, None, None, diary)[0]["text"]
+    assert "once every market of the account has closed on that day" in text
 
 
 def test_a_division_that_fails_does_not_stop_the_orders(account, monkeypatch):
