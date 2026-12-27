@@ -26,6 +26,9 @@
 | Massive, formerly Polygon.io (free key) | `MassiveClient`, `fetch_massive_prices` | Daily prices, dividends, splits for the last two years; list of delisted tickers | Keeps delisted stocks |
 | Finnhub (free key) | `FinnhubClient`, `finnhub_pit_panel` | Quarterly consensus EPS surprises, monthly analyst recommendation trends/revisions, 10-year monthly SEC Form 4 insider MSPR, and live quotes (60 req/min) | Append-only local `pit_archive` |
 | FINRA (files without a key, or the query API with a free credential) | `FinraClient`, `FinraApiClient`, `finra_short_panel` | Twice-monthly short interest from the end of 2017; daily short-sale volume of off-exchange trades (API: the last 12 months) | Keeps delisted stocks, under the symbols of their time |
+| SEC Insider Transactions Data Sets (no key) | `SecInsiderClient`, `insider_panel` | Trades of officers, directors and large holders (Forms 3, 4 and 5) from 2006 | Covers delisted companies |
+| SEC Form 13F Data Sets (no key) | `Sec13FClient`, `fund_books`, `fund_ownership_panel` | Quarterly holdings of every large investment manager from mid-2013 | Covers delisted companies |
+| SEC fails-to-deliver files (no key) | `SecFailsClient`, `match_cusips` | Which CUSIP belongs to which stock, found by comparing prices | Covers delisted companies |
 | Price waterfall | `fetch_delisting_aware_prices` | Yahoo first, Tiingo then Massive for what Yahoo lacks | Measured by the audit |
 
 ## Point-in-time fundamentals
@@ -323,3 +326,34 @@ panel = panel.join(short)                    # short_volume, short_total_volume,
 - **Terms.** FINRA's specific terms for equity data allow one's own non-commercial use and derived data, with FINRA named as the source. Do not commit the data.
 
 What the five factors built on it are worth: `docs/short_selling_factors.md`.
+
+## Insiders and investment managers (SEC)
+
+Two sets of reports say who trades and who owns a stock. Both are free and need no key, only the contact line the SEC asks for (`SEC_USER_AGENT`).
+
+```python
+from factorlab.data.sources import (
+    Sec13FClient, SecFailsClient, SecInsiderClient, fund_books, fund_ownership_panel, fund_ownership_table, insider_panel, match_cusips,
+)
+
+# insiders: 5 to 17 MB a quarter; start three years or more before the panel, to know who trades by habit
+trades = SecInsiderClient().trades("2009-01-01", ciks=panel["cik"].dropna().unique())
+panel = panel.join(insider_panel(panel, trades))           # insider_buys, insider_sales, insider_silent_sellers, insider_silent_buyers
+
+# managers: Form 13F names a stock by its CUSIP, so the map comes first
+cusips = match_cusips(SecFailsClient().fails("2013-01-01"), panel["close_unadj"])
+filings, holdings = Sec13FClient().reports("2013-01-01", cusips=cusips["cusip"].unique())      # up to 110 MB a file, 3.2 GB in all
+books = fund_books(filings, holdings, cusips, panel)
+panel = panel.join(fund_ownership_panel(panel.index, fund_ownership_table(books)))      # fund_ownership, fund_conviction, ...
+```
+
+- **When a value is known.** A trade counts from the first session after the day it was filed. A quarter's holdings count from the first session after the reporting deadline (45 days after the quarter, moved past weekends and federal holidays). Reports after the deadline are left out. A corrected report filed by the deadline replaces the first one.
+- **Which insiders.** Officers and directors, purchases and sales in the open market. Left out: insiders who traded in the same calendar month in each of the last three years, trades under a plan fixed in advance (Rule 10b5-1), and prices more than a factor of two away from that day's close (the forms are typed by hand). A trade that a fund, its manager and its director each report counts once. A company without any form in the files is missing, not quiet.
+- **Share counts are checked against values.** Form 13F is typed by hand too: one manager "held" 43% of Nike at the end of 2014. `fund_books` keeps a position when its value and its number of shares agree with the stock's price within a factor of two. When they don't, it uses the one that fits what the manager held a quarter before, and drops the position when neither does; a report in which most positions stay doubtful is dropped whole. When all managers together hold more than 125% of a company, or a later number of shares outstanding is more than 15% higher without a split and brings the total closer to the quarter before, the number of shares outstanding is out of date (a merger paid in shares, a second share class); the number known at the deadline is used, or the stock is missing for the quarter. `books.counts` says how often each happened.
+- **Not for the last weeks.** The SEC publishes both sets by the quarter. After the last quarter of the insider files the columns are missing, not zero, so a daily signal from insiders would need the single Form 4 filings, which the library doesn't read yet. The 13F file with a quarter's reports appears weeks after the deadline too, so a live run with these files trades later than a backtest, which counts a quarter from the day after the deadline. All reports are on EDGAR by then.
+- **CUSIPs without a licence.** The fails-to-deliver files give CUSIP, symbol and the close of the day before. `match_cusips` compares that close with the panel's, day by day, and accepts a pair after five different prices agree to the cent and at least 70% of all days do. On the S&P 500 panel 730 of 732 tickers got their numbers this way, through every rename and merger.
+- **Hedge funds without a list.** There is no free list of hedge funds, and one made of today's famous names would look ahead. `focused_managers` takes managers that hold 10 to 200 stocks and trade at least 20% of their book in an average quarter: 825 to 1,665 managers a quarter. Most well-known stock pickers are in it; the index houses and the large banks are not.
+- **What is not there.** Short positions, swaps, cash and most foreign shares. The holdings are 45 to 135 days old when they are used.
+- **A company that changed its SEC number.** After a merger or a new holding company, the earlier trades are filed under the former number. `insider_panel(former_ciks=...)` joins them; the list for the S&P 500 is in `examples/ownership_factors_real_prices.py`.
+
+What the factors built on it are worth: `docs/ownership_factors.md`.
