@@ -31,9 +31,9 @@ warning about a signal of which nothing is left. That is the price of new data.
 
 What keeps the record honest
 ----------------------------
-* A list is final with the first settled day it is held, and is never changed afterwards. Until then one that was made without some
-  shares or before the last session of the month had come is made again from a better download. A month in which nobody ran the
-  script is filled in later by the same rule, from data that carry their publication dates, and marked ``late``.
+* A list is final with the first settled day it is held, and is never changed afterwards. Until then each run makes it again and takes
+  the new one if that has all shares of the first and more, or comes from a later session of the month. A month in which nobody ran
+  the script is filled in later by the same rule, from data that carry their publication dates, and marked ``late``.
 * A day is settled ``SETTLE_SESSIONS`` sessions later, so that a repaired price or a missing one has shown, and then it stays.
 * A share has left the market when its prices end, or when two downloads ``SETTLE_SESSIONS`` sessions apart lack it altogether.
   What an earlier run saw of its last days counts, so that a crash does not disappear with the company; a day nobody saw is not
@@ -301,7 +301,7 @@ class SignalTrial:
     @staticmethod
     def _empty(signal: TrialSignal) -> Dict[str, Any]:
         return {"rule": signal.rule, "first": signal.first, "lists": {}, "preview": None, "last": None, "days": [],
-                **{book: [{} for _ in range(THIRDS)] for book in _BOOKS}, "seen": {}, "absent": {}, "waits": {}}
+                **{book: [{} for _ in range(THIRDS)] for book in _BOOKS}, "seen": {}, "absent": {}, "waits": {}, "left": []}
 
     @classmethod
     def load(cls, path: Union[str, Path], signals: Sequence[TrialSignal]) -> "SignalTrial":
@@ -368,7 +368,7 @@ class SignalTrial:
         waited: Optional[str] = None                                      # since when, if a month had to be left out in this run
         for month in [str(m) for m in over if m >= begun]:
             held, day = lists.get(month), last_day[month]
-            if held is not None and not ("ranks" in held and (held["missing"] or held["on"] < f"{day.date()}") and self._unused(state, month)):
+            if held is not None and not ("ranks" in held and self._unused(state, month)):
                 continue
             if waited is not None:                                        # the same gap: its months do not wait one after the other
                 state["waits"].setdefault(f"list {month}", max(waited, f"{sessions[sessions > day][0].date()}"))
@@ -382,7 +382,8 @@ class SignalTrial:
                 lists[month] = {"on": f"{day.date()}", "made": f"{today.date()}", "skipped": f"{exc}"}
                 waited = state["waits"].pop(f"list {month}")
                 continue
-            if held is None or held["on"] < made["on"] or (held["on"] == made["on"] and len(made["missing"]) < len(held["missing"])):
+            # a share the first list has and the second lacks may have left since: its last days must not disappear
+            if held is None or (set(held["ranks"]) <= set(made["ranks"]) and (held["on"], len(held["ranks"])) < (made["on"], len(made["ranks"]))):
                 lists[month] = made
             state["waits"].pop(f"list {month}", None)
             state["preview"] = None
@@ -466,11 +467,16 @@ class SignalTrial:
             state["waits"].pop("prices", None)
         elif self._patient(state, "prices", sessions):
             return r, (), f"{len(lacking)} of {len(held)} candidates have no price on {day.date()}"
-        ends = data.ret.reindex(columns=lacking).loc[day:].isna().all()    # by date: the table may have rows that are no sessions
-        seen, gone = state["seen"].get(f"{day.date()}", {}), set()
-        later = {t for d, row in state["seen"].items() if d > f"{day.date()}" for t in row}
+        table = data.ret.reindex(columns=lacking)                          # by date: the table may have rows that are no sessions
+        ends, starts = table.loc[day:].isna().all(), table.loc[:day].isna().all()
+        seen, later, gone = {}, set(), set()
+        for d, row in sorted(state["seen"].items()):
+            if d > f"{day.date()}":
+                later |= set(row)
+            elif d > (state["last"] or ""):                               # also a session that today's download lacks
+                seen.update({t: (1.0 + seen.get(t, 0.0)) * (1.0 + v) - 1.0 for t, v in row.items() if t in r.index})
         for t in lacking:
-            r[t] = seen.get(t, 0.0) if ends[t] else 0.0
+            r[t] = seen.get(t, 0.0) if ends[t] or starts[t] else 0.0      # else its next return covers this day
             if settle and ends[t] and t not in seen and t not in later:
                 if t in state["absent"] and int((sessions > pd.Timestamp(state["absent"][t])).sum()) < SETTLE_SESSIONS:
                     return r, (), "wait"                                  # settled once a second download has shown whether it is back
@@ -502,6 +508,7 @@ class SignalTrial:
                 r, gone, waits = self._returns(state, data, sessions, p, settle)
                 if waits:
                     return "" if waits == "wait" else waits
+                state["left"] += [[f"{day.date()}", t] for t in sorted(gone)]
                 for part in state["ranking"]:
                     _take_out(part, gone)
                 ranking, x = self._ranking(state, data, sessions, p, r)
@@ -626,6 +633,13 @@ class SignalTrial:
             absent = sorted(self.state[key]["absent"])
             if absent:
                 text += f" Without a price in today's download: {', '.join(absent)}."
+            state = self.state[key]
+            left = [f"{t} ({d})" for d, t in state["left"] if pd.Timestamp(d) > pd.Timestamp(state["last"]) - pd.DateOffset(months=3)]
+            if left:
+                text += f" Taken out in the last three months because their prices ended: {', '.join(left)}."
+            skipped = [f"{pd.Period(m, freq='M').strftime('%B %Y')} ({v['skipped']})" for m, v in state["lists"].items() if "skipped" in v]
+            if skipped:
+                text += f" Months without a list: {'; '.join(skipped)}."
             lists.append(text)
         problems = [f"{self.signals[k].label}: not moved on today, {text}. The next run goes on from there." for k, text in self.problems.items()]
         return {"table": pd.DataFrame(columns).rename_axis(""), "lists": lists, "problems": problems, "evidence": evidence}

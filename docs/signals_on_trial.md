@@ -90,12 +90,12 @@ The record is `signal_trials.json` in the report folder. **Keep a copy of it**: 
 daily or once a month; days and lists in between are filled in by the same rule, from data that carry their publication dates. The
 section is made after the picks and the orders are written, and an error in it only leaves a remark.
 
-- A day is settled five sessions later. A list is final with the first settled day it is held; until then it is made again if it lacked shares or
-  the last session of its month. A list that was filled in later is marked with the day it was made.
+- A day is settled five sessions later. A list is final with the first settled day it is held; until then each run makes it again and takes the
+  new one if that is more complete. A list that was filled in later is marked with the day it was made.
 - A share has left the market when its prices end, or when two downloads at least five sessions apart lack it. Its last returns count even
   when the source has dropped the company since, if a run saw them. This is a reason to run the script often.
 - When more than 5% of the prices or 20% of the values are missing, the record waits and the page says why. After 21 sessions the gap is taken as
-  final: the days count without those shares, and a month without a list keeps the shares it had.
+  final: the days count without those shares, and a month without a list keeps the shares it had. The page names both.
 - A source that does not answer at all is waited for as long as it takes, and the months are then filled in.
 - Research spending waits when the companies' reports come from Yahoo instead of the SEC, because these figures have other
   definitions and dates. Both signals wait when the members of the index could not be read.

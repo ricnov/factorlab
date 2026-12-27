@@ -250,6 +250,79 @@ def test_a_crash_that_one_run_saw_counts(case):
     assert trial.days("value")["all"].min() < -0.01 and "S05" not in trial.state["value"]["all"][0]
 
 
+@pytest.mark.parametrize("lost", ["two shares", "the last session"])
+def test_a_second_look_does_not_drop_a_share_that_crashed_since(lost):
+    data = world(80, seed=13)
+    crash = data.ret.copy()
+    crash.iloc[46, 5], crash.iloc[47, 5] = -0.6, -0.7
+    crash.iloc[48:, 5] = np.nan
+    full = TrialData(crash, data.cap, data.members, data.fields)
+    flawed = crash.assign(S20=np.nan, S21=np.nan) if lost == "two shares" else crash.drop(index=pd.Timestamp("2026-12-31"))
+    dropped = TrialData(crash.drop(columns="S05"), data.cap, data.members, data.fields)
+    trial, right = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    trial.advance(until(TrialData(flawed, data.cap, data.members, data.fields), 48 if lost == "two shares" else 47))
+    for end in range(49, 81):
+        trial.advance(until(dropped, end))
+    right.advance(full)
+    assert "S05" in trial.state["value"]["lists"]["2026-12"]["ranks"]
+    a, b = trial.days("value")["all"], right.days("value")["all"]
+    assert abs(a.sum() - b.sum()) < 1e-3 and a.min() == pytest.approx(b.min(), abs=1e-4) and b.min() < -0.011
+
+
+def test_a_list_made_from_fewer_values_is_made_again():
+    data = world(60, seed=19)
+    few = data.fields["value"].copy()
+    few.iloc[:, :5] = np.nan
+    trial, right = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    trial.advance(until(TrialData(data.ret, data.cap, data.members, {"value": few}), 46))
+    assert len(trial.latest("value")["ranks"]) == 35
+    for part in (until(data, 47), until(TrialData(data.ret, data.cap, data.members, {"value": few}), 48)):
+        trial.advance(part)                                                                # better, then worse again
+        assert len(trial.latest("value")["ranks"]) == 40
+    right.advance(data)
+    trial.advance(data)
+    pd.testing.assert_frame_equal(trial.days("value"), right.days("value"))
+
+
+def test_a_share_whose_past_the_source_has_cut_off_keeps_the_return_a_run_saw():
+    data = world(90, seed=20)
+    data.ret.iloc[62, 5] = -0.5
+    cut = data.ret.copy()
+    cut.iloc[:64, 5] = np.nan
+    trial, right = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    for end in range(50, 91):
+        trial.advance(until(data if end <= 64 else TrialData(cut, data.cap, data.members, data.fields), end))
+    right.advance(data)
+    money = ["ranking", "best", "all"]
+    pd.testing.assert_frame_equal(trial.days("value")[money], right.days("value")[money], atol=1e-6)
+
+
+def test_a_session_and_a_share_that_one_download_lacks():
+    data = world(80, seed=13)
+    data.ret.iloc[47, 5], data.ret.iloc[48, 5] = -0.6, -0.7
+    data.ret.iloc[49:, 5] = np.nan
+    trial, right = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    trial.advance(until(data, 49))
+    lost = data.ret.drop(columns="S05").drop(index=data.ret.index[47])
+    lost.iloc[47] = (1.0 + data.ret.drop(columns="S05").iloc[47]) * (1.0 + data.ret.drop(columns="S05").iloc[48]) - 1.0
+    for end in range(56, 79, 7):
+        trial.advance(until(TrialData(lost, data.cap, data.members, data.fields), end))
+    right.advance(until(data, 78))
+    # the money at the end is the same: one row fewer, with the return of two days in one
+    assert (1.0 + trial.days("value")["all"]).prod() == pytest.approx((1.0 + right.days("value")["all"].loc[:trial.days("value").index[-1]]).prod(), abs=2e-4)
+
+
+def test_the_page_names_what_was_taken_out_and_left_out():
+    data = world(150, seed=5)
+    data.ret.iloc[70:, :6] = np.nan
+    trial = SignalTrial([SIGNAL])
+    for end in range(50, 131, 4):
+        trial.advance(until(data, end))
+    text = trial.report()["lists"][0]
+    assert "Months without a list: February 2027 (6 of 40 candidates have no price on 2027-02-26); March 2027" in text
+    assert f"because their prices ended: S00 ({data.ret.index[70].date()})" in text and [t for _, t in trial.state["value"]["left"]] == STOCKS[:6]
+
+
 def test_a_list_waits_for_the_shares_its_download_lacked():
     data = world(100, seed=14)
     first, whole = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
