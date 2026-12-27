@@ -31,15 +31,16 @@ warning about a signal of which nothing is left. That is the price of new data.
 
 What keeps the record honest
 ----------------------------
-* A list is final with the first settled day it is held, and is never changed afterwards. A month in which nobody ran the
+* A list is final with the first settled day it is held, and is never changed afterwards. Until then one that was made without some
+  shares or before the last session of the month had come is made again from a better download. A month in which nobody ran the
   script is filled in later by the same rule, from data that carry their publication dates, and marked ``late``.
 * A day is settled ``SETTLE_SESSIONS`` sessions later, so that a repaired price or a missing one has shown, and then it stays.
 * A share has left the market when its prices end, or when two downloads ``SETTLE_SESSIONS`` sessions apart lack it altogether.
-  Until then its days are not settled. What an earlier run saw of its last days counts, so that a crash does not disappear with
-  the company. It is taken out at its last price and its money goes to the others.
+  What an earlier run saw of its last days counts, so that a crash does not disappear with the company; a day nobody saw is not
+  settled before that. The share is taken out at its last price and its money goes to the others.
 * A day or a list for which many shares lack a price or a value points to a failed download: the record waits for a better one,
   for ``WAIT_SESSIONS`` sessions. After that the gap is taken as final: the day counts without those shares, the month without a
-  list, and the third that was due keeps its shares.
+  list, and the third that was due keeps its shares. A source that does not answer at all is waited for as long as it takes.
 * A record kept under another rule is refused: a changed rule needs a new record.
 
 References
@@ -364,21 +365,24 @@ class SignalTrial:
         over = months.unique()[:-1]                                       # a month is over when the next one has a session
         begun = pd.Period(max([signal.first, *lists]), freq="M")
         last_day = {str(m): sessions[months == m][-1] for m in over if m >= begun - 1}
+        waited: Optional[str] = None                                      # since when, if a month had to be left out in this run
         for month in [str(m) for m in over if m >= begun]:
-            held = lists.get(month)
-            if held is not None and not (held.get("missing") and self._unused(state, month)):
+            held, day = lists.get(month), last_day[month]
+            if held is not None and not ("ranks" in held and (held["missing"] or held["on"] < f"{day.date()}") and self._unused(state, month)):
                 continue
+            if waited is not None:                                        # the same gap: its months do not wait one after the other
+                state["waits"].setdefault(f"list {month}", max(waited, f"{sessions[sessions > day][0].date()}"))
             try:
-                made = self._list(signal, state, data, last_day[month], sessions, today)
+                made = self._list(signal, state, data, day, sessions, today)
             except Exception as exc:
-                if held is not None:                                      # a second look for the shares that were missing: the first list stands
+                if held is not None:                                      # only a second look: the first list stands
                     continue
                 if not isinstance(exc, _Gap) or self._patient(state, f"list {month}", sessions):
                     return _words(exc)
-                lists[month] = {"on": f"{last_day[month].date()}", "made": f"{today.date()}", "skipped": f"{exc}"}
-                state["waits"].pop(f"list {month}")
+                lists[month] = {"on": f"{day.date()}", "made": f"{today.date()}", "skipped": f"{exc}"}
+                waited = state["waits"].pop(f"list {month}")
                 continue
-            if held is None or len(made["missing"]) < len(held["missing"]):
+            if held is None or held["on"] < made["on"] or (held["on"] == made["on"] and len(made["missing"]) < len(held["missing"])):
                 lists[month] = made
             state["waits"].pop(f"list {month}", None)
             state["preview"] = None
@@ -451,7 +455,8 @@ class SignalTrial:
         Returns of the followed shares on session ``p``, those that have left the market by then, and why the day has to wait.
 
         A share without a return is one whose prices end (it has left), one that the whole download lacks (it has left when an
-        earlier download, long enough ago, lacked it too), or one with a gap: its next return covers the days of the gap.
+        earlier download, long enough ago, lacked it too), or one with a gap: its next return covers the days of the gap. It has not
+        left while an earlier run saw a return of this day or of a later one.
         """
         day = sessions[p]
         held = pd.Index(sorted({t for book in ("all", "ranking") for part in state[book] for t in part}))
@@ -461,18 +466,15 @@ class SignalTrial:
             state["waits"].pop("prices", None)
         elif self._patient(state, "prices", sessions):
             return r, (), f"{len(lacking)} of {len(held)} candidates have no price on {day.date()}"
-        ends = data.ret.reindex(columns=lacking).iloc[p:].isna().all()
+        ends = data.ret.reindex(columns=lacking).loc[day:].isna().all()    # by date: the table may have rows that are no sessions
         seen, gone = state["seen"].get(f"{day.date()}", {}), set()
+        later = {t for d, row in state["seen"].items() if d > f"{day.date()}" for t in row}
         for t in lacking:
-            if t in state["absent"]:
-                if settle and int((sessions > pd.Timestamp(state["absent"][t])).sum()) < SETTLE_SESSIONS:
+            r[t] = seen.get(t, 0.0) if ends[t] else 0.0
+            if settle and ends[t] and t not in seen and t not in later:
+                if t in state["absent"] and int((sessions > pd.Timestamp(state["absent"][t])).sum()) < SETTLE_SESSIONS:
                     return r, (), "wait"                                  # settled once a second download has shown whether it is back
-                r[t] = seen.get(t, 0.0)
-                gone |= {t} if settle and t not in seen else set()
-            else:
-                over = bool(ends[t])                                      # with prices later on, the next return covers this day
-                r[t] = seen.get(t, 0.0) if over else 0.0
-                gone |= {t} if settle and over and t not in seen else set()
+                gone.add(t)
         return r, gone, ""
 
     # ............................................................................................... days
@@ -533,7 +535,7 @@ class SignalTrial:
             old = pd.Series(state["best"][third], dtype=float)
             names = old.index.union(best.index)
             change = (best.reindex(names).fillna(0.0) - old.reindex(names).fillna(0.0)).abs()
-            fee += float(change @ _cost(data.cap.loc[day].reindex(names)))
+            fee += float(change @ _cost(data.cap.loc[:day].iloc[-WAIT_SESSIONS:].reindex(columns=names).ffill().iloc[-1]))
             for book, w in zip(_BOOKS, (best, everyone, ranking)):
                 state[book][third] = {str(t): float(v) for t, v in w.items()}
         return fee / THIRDS
@@ -608,13 +610,14 @@ class SignalTrial:
                 f"Evidence that it works ({level} needed)": f"{e['odds']:.1f}, at its highest {e['best_odds']:.1f}",
                 f"Evidence that it is weaker than in the past ({level} needed)": f"at its highest {e['best_odds_weaker']:.1f}",
                 "Verdict": words[e["verdict"]],
-                "Years until a verdict": f"{e['years_needed']:.0f} from the start if as good as {signal.past_years}, {e['years_if_half']:.0f} if half as good; "
-                                         f"{e['years']:.1f} so far",
+                "Years until a verdict": f"about {e['years_needed']:.0f} from the start if as good as {signal.past_years}, {e['years_if_half']:.0f} if half as good"
+                                         + (f"; {e['years']:.1f} so far" if e["days"] else ""),
             }
             if now is None:
                 continue
             best = [f"{names[t]} ({t})" if names.get(t, t) != t else t for t in list(now["ranks"])[:top]]
             text = (f"{signal.label}: {signal.note}. The {len(best)} highest of {len(now['ranks'])} on {now['on']}"
+                    f"{'' if not now['counts'] else ' (filled in on ' + now['made'] + ')' if now['late'] else ''}"
                     f"{'' if now['counts'] else ' (a preview that does not count)'}, no advice to buy: {', '.join(best)}.")
             where = self.places(key, picks).dropna()
             if len(where):

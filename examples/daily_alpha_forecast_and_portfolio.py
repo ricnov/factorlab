@@ -9192,7 +9192,7 @@ def index_members_on_dates(simulated: bool = False) -> Dict[str, Optional[Callab
     Date -> members of the Nasdaq-100 (``nasdaq100``) and of the S&P 500 (``sp500``) on it.
 
     Without the change log of the Nasdaq-100 its pinned list of today is used; without the one of the S&P 500 the entry
-    is None and the whole universe counts as the index.
+    is None and the whole universe counts as the index. ``from_copy`` of a function tells whether it reads an older copy.
     """
     out: Dict[str, Optional[Callable[[pd.Timestamp], List[str]]]] = {"nasdaq100": lambda day: list(NASDAQ100_MEMBERS), "sp500": None}
 
@@ -9206,6 +9206,7 @@ def index_members_on_dates(simulated: bool = False) -> Dict[str, Optional[Callab
             return cache[key]
 
         members(pd.Timestamp(universe.known_through))
+        members.from_copy = any(str(n).startswith(COPY_IN_USE) for n in universe.notes)  # type: ignore[attr-defined]
         return members
 
     sources = {"nasdaq100": fetch_nasdaq100_universe, "sp500": fetch_sp500_universe}
@@ -9476,11 +9477,14 @@ def signal_trial_data(
     """
     if simulated or universe_mode not in PIT_UNIVERSE_MODES:
         return None
-    notes = research["ingested"]["notes"]
-    if members is None or notes.get("members_from_copy"):
+    panel, notes = research["ingested"]["panel"], research["ingested"]["notes"]
+    if members is None or getattr(members, "from_copy", False) or notes.get("members_from_copy"):
         return "the members of the index could not be read today"
     # Yahoo's research spending has other definitions and dates than the reports to the SEC the rule was tested on
-    return TrialData.from_panel(research["ingested"]["panel"], members, ("close_unadj", *(["rd_expense"] if notes["fundamentals_source"] == "edgar" else [])))
+    table = panel[["ret", "mkt_cap", "close_unadj", "volume", *(["rd_expense"] if notes["fundamentals_source"] == "edgar" else [])]].copy()
+    # A bar that was carried forward (no volume) has a return of zero that nobody measured
+    table["ret"] = table["ret"].where(table["volume"].notna())
+    return TrialData.from_panel(table, members)
 
 
 def follow_signal_trials(path: Path, inputs: Union[TrialData, str], picks: Sequence[str], names: Mapping[str, str]) -> Dict[str, Any]:
@@ -9872,7 +9876,10 @@ def _private_account_day(
             rates = pd.Series(research["ingested"]["rf_annual"]).dropna()
             cash_rate = float(rates.iloc[-1]) if len(rates) else cash_rate
         elif signal_trials and as_of is None:
-            trial_data = signal_trial_data(research, market_data.index_members, us_universe, simulated)
+            try:
+                trial_data = signal_trial_data(research, market_data.index_members, us_universe, simulated)
+            except Exception as exc:  # the picks and the orders do not depend on it
+                trial_data = f"the data could not be prepared ({type(exc).__name__}: {exc})"
         del research
         gc.collect()
     # One yardstick for one ranking; a list of picks needs an order even when no skill has been shown
@@ -10079,13 +10086,14 @@ def _private_account_day(
             print("[account] following the signals on trial (a new list reads five quarters of fund holdings: some minutes the first time) ...", flush=True)
         try:
             trial_block = follow_signal_trials(out_dir / SIGNAL_TRIAL_NAME, trial_data, day.listed, next(m.names for m in data_by_market if m.key == "us"))
-            html = page_with(sources, trial_block)
         except Exception as exc:
-            trial_block = None
             day.notes.append(f"The signals on trial could not be followed today ({type(exc).__name__}: {exc}). The picks and the orders do not depend on them.")
-            html = page_with(sources)
-        for key in ("html", "html_dated"):
-            write_text_atomic(paths[key], html)
+        try:
+            html = page_with(sources, trial_block)
+            for key in ("html", "html_dated"):
+                write_text_atomic(paths[key], html)
+        except Exception as exc:  # the page written before is complete but for this section
+            print(f"[account] the signals on trial could not be added to the page ({type(exc).__name__}: {exc}).", flush=True)
     if verbose:
         s = day.plan.summary
         print("=" * 100)

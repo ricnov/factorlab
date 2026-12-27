@@ -31,6 +31,7 @@ def world(days: int = 150, seed: int = 0, skill: float = 0.0, start: str = "2026
     value = pd.DataFrame(rng.normal(size=(month.nunique(), len(STOCKS))), index=month.unique(), columns=STOCKS)
     known = value.shift(1).bfill().reindex(month).to_numpy()                             # the return of a month follows the value of the month before
     ret = pd.DataFrame(0.0004 + skill * known + 0.01 * rng.normal(size=known.shape), index=sessions, columns=STOCKS)
+    ret.iloc[0] = np.nan                                                                 # as in every panel: the first day has no return
     cap = pd.DataFrame(np.tile(np.geomspace(1e9, 1e11, len(STOCKS)), (days, 1)), index=sessions, columns=STOCKS)
     return TrialData(ret, cap, lambda day: STOCKS, {"value": pd.DataFrame(value.reindex(month).to_numpy(), index=sessions, columns=STOCKS)})
 
@@ -96,7 +97,7 @@ def test_the_record_is_what_the_rule_says():
                 new = fifth(before)
                 fee[third] = np.abs(new - money[third]) @ cost.to_numpy()
                 money[third] = new
-                year = r.loc[:d].iloc[:-1].iloc[-252:]                               # no bet on the market: the rest of a regression on the betas
+                year = r.iloc[1:].loc[:d].iloc[:-1].iloc[-252:]                               # no bet on the market: the rest of a regression on the betas
                 beta = np.round(np.polyfit(year.mean(axis=1), year, 1)[0], 3)
                 z = before.rank() - np.polyval(np.polyfit(beta, before.rank(), 1), beta)
                 signed[third] = z / z.clip(lower=0).sum()
@@ -184,9 +185,11 @@ def test_two_prices_on_a_holiday_make_no_session():
     data = world(90, seed=16)
     holiday = pd.Timestamp("2027-01-16")
     row = pd.DataFrame([[0.01, 0.02]], index=[holiday], columns=["S01", "S02"]).reindex(columns=STOCKS)
+    data.ret.iloc[70:, 9] = np.nan                                                         # and a company that leaves afterwards does so on its day
     odd = TrialData(pd.concat([data.ret, row]).sort_index(), data.cap.reindex(data.cap.index.union([holiday])).ffill(), data.members, data.fields)
     a, b = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
     assert a.advance(odd) == {} == b.advance(data)
+    assert "S09" not in a.state["value"]["all"][0]
     pd.testing.assert_frame_equal(a.days("value"), b.days("value"))
 
 
@@ -199,10 +202,13 @@ def test_a_share_that_one_download_lacks_is_waited_for():
         part = until(data, end)
         assert trial.advance(TrialData(lost.iloc[:end], part.cap, part.members, part.fields) if end == 58 else part) == {}
         if end == 58:
-            assert trial.days("value", settled=True).index[-1] == data.ret.index[44] and "Without a price in today's download: S07." in trial.report()["lists"][0]
-            assert len(trial.days("value")) == 58 - 44                                     # shown to today, but not settled
+            # settled as far as the first run saw its returns, no further
+            assert trial.days("value", settled=True).index[-1] == data.ret.index[49] and "Without a price in today's download: S07." in trial.report()["lists"][0]
+            assert trial.days("value").index[-1] == data.ret.index[57]                     # shown to today
     right.advance(data)
-    pd.testing.assert_frame_equal(trial.days("value"), right.days("value"), atol=1e-7)
+    a, b = trial.days("value"), right.days("value")
+    pd.testing.assert_frame_equal(a.drop(columns="x"), b.drop(columns="x"), atol=1e-7)
+    assert (a["x"] / b["x"] - 1.0).abs().max() < 0.06                                      # the volatility before lacks one share of 40 on five days
     assert trial.state["value"]["absent"] == {} and "Without a price" not in trial.report()["lists"][0]
 
 
@@ -222,6 +228,26 @@ def test_the_last_losses_of_a_company_do_not_disappear_with_it():
     money = ["ranking", "best", "all"]                                                      # the volatility before needs the past the source has dropped
     pd.testing.assert_frame_equal(trial.days("value")[money], right.days("value")[money], atol=1e-6)
     assert trial.days("value")["all"].iloc[3] < -0.01 and "S05" not in trial.state["value"]["all"][0]
+
+
+@pytest.mark.parametrize("case", ["the last day is taken back", "a halt before the crash"])
+def test_a_crash_that_one_run_saw_counts(case):
+    data = world(100, seed=17)
+    crash = data.ret.copy()
+    crash.iloc[51, 5], crash.iloc[52, 5] = -0.6, -0.8
+    crash.iloc[53:, 5] = np.nan
+    if case == "a halt before the crash":
+        crash.iloc[47:50, 5] = np.nan
+    full = TrialData(crash, data.cap, data.members, data.fields)
+    later = crash.copy()
+    later.iloc[52 if case == "the last day is taken back" else 46:, 5] = np.nan
+    trial, right = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    for end in range(46, 75):
+        trial.advance(until(full if end <= 53 else TrialData(later, data.cap, data.members, data.fields), end))
+        right.advance(until(full, end))
+    money = ["ranking", "best", "all"]
+    pd.testing.assert_frame_equal(trial.days("value")[money], right.days("value")[money], atol=1e-6)
+    assert trial.days("value")["all"].min() < -0.01 and "S05" not in trial.state["value"]["all"][0]
 
 
 def test_a_list_waits_for_the_shares_its_download_lacked():
@@ -274,6 +300,17 @@ def test_nothing_waits_for_ever():
     assert trial.days("value").index[-1] == data.ret.index[-1] and trial.state["value"]["waits"] == {}
 
 
+@pytest.mark.parametrize("step", [1, 10, 20, 30])
+def test_a_lasting_gap_does_not_leave_the_record_further_and_further_behind(step):
+    data = world(300, seed=5)
+    data.ret.iloc[60:, :6] = np.nan                                                        # 15% of the members never come back
+    trial = SignalTrial([SIGNAL])
+    for end in range(50, 301, step):
+        trial.advance(until(data, end))
+    assert (data.ret.index[:end] > trial.days("value", settled=True).index[-1]).sum() <= 21 + 5 + step
+    assert len(trial.state["value"]["seen"]) <= 21 + 5 + step
+
+
 def test_a_lost_session_is_waited_for_and_the_first_purchase_keeps_its_month():
     data = world(100, seed=15)
     trial = SignalTrial([SIGNAL])
@@ -285,12 +322,24 @@ def test_a_lost_session_is_waited_for_and_the_first_purchase_keeps_its_month():
     right = SignalTrial([SIGNAL])
     right.advance(data)
     pd.testing.assert_frame_equal(trial.days("value"), right.days("value"), atol=1e-7)
-    # the last session of December came with the third run only: the list is remade never, the purchase is in January
+    # the last session of December is missing in the first run: the list is made again while no settled day has used it
     short = TrialData(data.ret.drop(index=pd.Timestamp("2026-12-31")), data.cap, data.members, data.fields)
-    other = SignalTrial([SIGNAL])
-    other.advance(until(short, 50))
-    other.advance(data)
-    assert other.state["value"]["lists"]["2026-12"]["on"] == "2026-12-30" and other.days("value").index[0] == pd.Timestamp("2027-01-01")
+    for end, day in ((47, "2026-12-31"), (50, "2026-12-30")):
+        other = SignalTrial([SIGNAL])
+        other.advance(until(short, end))
+        assert other.state["value"]["lists"]["2026-12"]["on"] == "2026-12-30"
+        other.advance(data)
+        assert other.state["value"]["lists"]["2026-12"]["on"] == day and other.days("value").index[0] == pd.Timestamp("2027-01-01")
+
+
+def test_a_missing_market_value_does_not_make_a_purchase_dearer():
+    data = world(60, seed=18)
+    lost = TrialData(data.ret, data.cap.copy(), data.members, data.fields)
+    lost.cap.loc["2026-12-31"] = np.nan
+    a, b = SignalTrial([SIGNAL]), SignalTrial([SIGNAL])
+    a.advance(data)
+    b.advance(lost)
+    pd.testing.assert_frame_equal(a.days("value"), b.days("value"))
 
 
 def test_a_source_that_does_not_answer_stops_only_its_own_signal():
@@ -370,6 +419,12 @@ def test_the_report_names_the_best_and_places_the_picks():
     assert column["Verdict"] == "none yet" and "in the past +3.0% a year" in column["Best fifth less average, after costs"]
     assert column["Ranking, before costs"].endswith("% in all, in the past +10.0% a year") and column["Evidence that it works (20 needed)"].count("at its highest") == 1
     assert "none in the highest or the lowest fifth" in trial.report([ranks[20]])["lists"][0]
+    trial.advance(world(72, seed=9))
+    assert "filled in" not in trial.report()["lists"][0]
+    trial = SignalTrial([SIGNAL])
+    trial.advance(world(72, seed=9))
+    out = trial.report()
+    assert f"on 2027-01-29 (filled in on {trial.latest('value')['made']}), no advice" in out["lists"][0]
 
 
 class Holdings:

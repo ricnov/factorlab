@@ -499,7 +499,8 @@ def _trials_section(page: Any, trials: Mapping[str, Any]) -> None:
     page.paragraph(
         "These signals were chosen because they did well in the past, so only months that nobody had seen can show whether they work. They are "
         "followed here by a rule fixed beforehand and change no pick, no order and no forecast. The ranking holds every candidate, the good ones "
-        "long and the bad ones short; it is a measure, not something to buy. The best fifth is what a buyer would have had."
+        "long and the bad ones short; it is a measure, not something to buy. The best fifth is what a large buyer would have had, at 0.15% to "
+        "0.40% an order: a broker's fee for each of its several hundred orders a year is not in it."
     )
     page.table(trials["table"])
     page.paragraph(

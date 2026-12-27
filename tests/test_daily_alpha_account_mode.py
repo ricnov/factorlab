@@ -7,6 +7,7 @@ import sys
 import warnings
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -413,18 +414,34 @@ def test_what_the_signals_on_trial_may_read(account):
     """Yahoo's research spending and an old list of members are not what the rule was tested on."""
     read = account.module.signal_trial_data
     day = pd.Timestamp("2026-12-24")
-    panel = pd.DataFrame({"ret": 0.0, "mkt_cap": 1e9, "close_unadj": 10.0, "rd_expense": 1e8}, index=pd.MultiIndex.from_product([[day], ["A", "B"]], names=["date", "ticker"]))
+    panel = pd.DataFrame({"ret": 0.0, "mkt_cap": 1e9, "close_unadj": 10.0, "volume": [1e6, 1e6, np.nan], "rd_expense": 1e8},
+                         index=pd.MultiIndex.from_product([[day], ["A", "B", "HALTED"]], names=["date", "ticker"]))
 
     def research(source, copies=()):
         return {"ingested": {"panel": panel, "notes": {"fundamentals_source": source, "members_from_copy": list(copies)}}}
 
     assert {"rd_expense", "close_unadj", "class_cap"} == set(read(research("edgar"), lambda d: ["A"], "us_large", False).fields)
-    yahoo = read(research("yfinance"), lambda d: ["A"], "us_large", False)
-    assert "rd_expense" not in yahoo.fields and list(yahoo.candidates(day)) == ["A"]
-    for waits in (read(research("edgar", ["an old copy"]), lambda d: ["A"], "us_large", False), read(research("edgar"), None, "us_large", False)):
+    yahoo = read(research("yfinance"), lambda d: ["A", "HALTED"], "us_large", False)
+    assert "rd_expense" not in yahoo.fields and list(yahoo.candidates(day)) == ["A"]           # a price carried forward is no price
+    old = lambda d: ["A"]  # noqa: E731
+    old.from_copy = True
+    for waits in (read(research("edgar", ["an old copy"]), lambda d: ["A"], "us_large", False), read(research("edgar"), None, "us_large", False),
+                  read(research("edgar"), old, "us_large", False)):
         assert waits == "the members of the index could not be read today"
     block = account.module.follow_signal_trials(account.root / "waits.json", waits, [], {})
     assert len(block["problems"]) == 2 and all("could not be read today" in text for text in block["problems"]) and not (account.root / "waits.json").exists()
+
+
+def test_members_read_from_an_old_copy_are_marked(account, monkeypatch):
+    module = account.module
+
+    def read(name, fetch):
+        note = f"{module.COPY_IN_USE} (HttpError); the copy of 2026-11-17 is used." if name == "sp500" else "Read today."
+        return SimpleNamespace(notes=[note], known_through=pd.Timestamp("2026-12-24"), members=lambda day: ["A", "B"])
+
+    monkeypatch.setattr(module, "read_index_universe", read)
+    members = module.index_members_on_dates()
+    assert members["sp500"].from_copy and not members["nasdaq100"].from_copy and members["sp500"](pd.Timestamp("2026-12-01")) == ["A", "B"]
 
 
 def test_signals_on_trial_change_no_pick_and_no_order(account, first, monkeypatch, capsys):
@@ -464,6 +481,25 @@ def test_signals_on_trial_change_no_pick_and_no_order(account, first, monkeypatc
     pages = {k: (account.root / k / "latest.html").read_text(encoding="utf-8") for k in ("trial", "no_trial")}
     assert "Signals on trial, on paper only" in pages["trial"] and "Trading volume: shares that trade much." in pages["trial"]
     assert "Signals on trial" not in pages["no_trial"]
+
+    # neither data that cannot be prepared nor a disk that is full when the page is written again stops the orders
+    def full(path, text):
+        if "Signals on trial, on paper only" in text:
+            raise OSError(28, "No space left on device")
+        return write(path, text)
+
+    write = module.write_text_atomic
+    with monkeypatch.context() as patch:
+        patch.setattr(module, "signal_trial_data", lambda *a: (_ for _ in ()).throw(KeyError("volume")))
+        unprepared = today("unprepared")
+        patch.setattr(module, "write_text_atomic", full)
+        unwritten = today("unwritten")
+    assert "the data could not be prepared (KeyError" in unprepared["trials"]["problems"][0] and unprepared["exit_code"] == without["exit_code"]
+    assert unwritten["exit_code"] == without["exit_code"] and "could not be added to the page" in capsys.readouterr().out
+    for run in (unprepared, unwritten):
+        pd.testing.assert_frame_equal(run["day"].sheet, without["day"].sheet)
+    assert "Signals on trial, on paper only" not in (account.root / "unwritten" / "latest.html").read_text(encoding="utf-8")
+    assert (account.root / "unwritten" / "latest_orders.csv").read_bytes() == (account.root / "no_trial" / "latest_orders.csv").read_bytes()
 
     # a record that cannot be read is a remark, never a reason not to place the orders
     (account.root / "trial" / name).write_text('{"version": 0}', encoding="utf-8")
