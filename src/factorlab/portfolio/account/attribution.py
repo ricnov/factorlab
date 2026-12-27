@@ -23,8 +23,8 @@ exchanges were open, the risk model books the move with the next full day: it is
 back on the second.
 
 The parts of many days are added so that they give the difference in the value of the two accounts, for an account that
-started with 1 (:func:`~factorlab.analytics.link_parts`). Every part has a t statistic, because a few years of any part are
-mostly luck.
+started with 1 (:func:`~factorlab.analytics.link_parts`). Every part but costs and taxes has a t statistic from 60 days
+on, because a few years of any part are mostly luck.
 """
 from __future__ import annotations
 
@@ -409,8 +409,7 @@ def _collect(dates: Sequence[pd.Timestamp], tallies: Sequence[_Tally], weights: 
     index = pd.DatetimeIndex(dates)
 
     def frame(rows: List[Dict[Any, float]]) -> pd.DataFrame:
-        out = pd.DataFrame.from_records([{}] * len(rows), index=index) if not any(rows) else pd.DataFrame(rows, index=index)
-        return out.fillna(0.0)
+        return pd.DataFrame(rows, index=index).fillna(0.0) if any(rows) else pd.DataFrame(index=index)
 
     factors = frame([t.factors for t in tallies])
     if len(factors.columns):

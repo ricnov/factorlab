@@ -35,7 +35,7 @@ import numpy as np
 import pandas as pd
 
 from factorlab.portfolio.account.broker import BrokerFees
-from factorlab.portfolio.account.daily import LARGE_SPLIT, _last_closes, _new_days, _splits_since
+from factorlab.portfolio.account.daily import _last_closes, _new_days, _splits_since
 from factorlab.portfolio.account.holdings import Holdings, shares_after_split
 from factorlab.portfolio.account.inputs import AccountData
 from factorlab.portfolio.account.simulation import ANN, AccountBook, AccountPrices, day_facts
@@ -212,8 +212,10 @@ class AccountDiary:
         if not len(days):
             return True
         before, last = self._state(), pd.Timestamp(days[-1])
-        if (end - last).days < _PATIENCE and self._price_is_missing(data, file, last):
+        if (end - last).days < _PATIENCE and (self._price_is_missing(data, file, last) or self._split_is_ahead(data, file)):
             return False
+        if self.book is None and _splits_since(file["prices"], file["dates"], file["day"], data):
+            return True                                 # nothing says which number it has: the account starts with the next file
         file, moved = self._restated(data, file)
         if self.book is None:
             prices = AccountPrices(data, days)
@@ -262,21 +264,24 @@ class AccountDiary:
 
     def _has_new_shares(self, data: AccountData, file: Mapping[str, Any], t: str, ratio: float) -> bool:
         """
-        Whether a file read before the split was in the prices has the number after it. The bank has it from the morning on.
-        The average cost says it best, when it fell with the split; the number alone is wrong after a large sale on that day.
+        Whether a file read before the split was in the prices has the number after it: the bank has it from the morning on.
+
+        The average cost says it best: it falls with the split, and a purchase moves it by a known amount. When it is missing, or is
+        the one from before because only the number was corrected, the number decides, and that is wrong after a large sale on that day.
         """
-        if self.book is None:
-            return False
-        n, paid, large = float(file["shares"][t]), file["avg_cost"].get(t), abs(np.log(ratio)) > np.log(1.0 + LARGE_SPLIT)
-        if t not in self.book.shares:                   # bought since the last file, at about the price of these days
-            price = self._price(data, t, file["day"])   # of one new share
-            return bool(large and paid and price > 0.0 and _still(paid, price, ratio))
-        since = _splits_since(self.prices, self.dates, self.last, data).get(t, 1.0)
-        cost = float(self.book.costs.average_cost(t) or 0.0) / since
-        if large and paid and cost > 0.0 and abs(np.log(paid / cost)) < 0.02:
-            return True
-        should = self.book.shares[t] * since
-        return bool(abs(np.log(n / should)) <= abs(np.log(n * ratio / should)))
+        book, n, paid = self.book, float(file["shares"][t]), file["avg_cost"].get(t)
+        held = t in book.shares
+        since = _splits_since(self.prices, self.dates, self.last, data).get(t, 1.0) if held else 1.0
+        should, cost = (book.shares[t] * since, float(book.costs.average_cost(t) or 0.0) / since) if held else (0.0, 0.0)       # in new shares
+        price = self._price(data, t, file["day"])       # of one new share
+
+        def off(shares: float, average: float) -> float:
+            kept = min(shares, should)
+            return abs(np.log(average * shares / (kept * cost + (shares - kept) * price)))
+
+        if paid and price > 0.0 and (cost > 0.0 or not held) and not (held and abs(paid / (cost * ratio) - 1.0) < 0.005):
+            return bool(off(n, paid) <= off(n * ratio, paid / ratio))
+        return held and bool(abs(np.log(n / should)) <= abs(np.log(n * ratio / should)))
 
     @staticmethod
     def _price(data: AccountData, t: str, day: Any) -> float:
@@ -290,6 +295,23 @@ class AccountDiary:
         known = {*data.funds, *data.fund_close.columns, *(t for m in data.markets for t in (*m.expected, *m.close.columns))}
         new = [t for t in file["shares"] if t in known and t not in self.left_out and (self.book is None or t not in self.book.shares)]
         return len(_last_closes(data, new, day)[0]) < len(new)
+
+    def _split_is_ahead(self, data: AccountData, file: Mapping[str, Any]) -> bool:
+        """
+        Whether a number has changed as in a split, at the same total cost, and the prices do not show one yet. On the morning of the
+        split the bank is ahead of them; an order would have changed the total cost.
+        """
+        if self.book is None:
+            return False
+        shown = {*file["checked"], *self.moved, *_splits_since(self.prices, self.dates, self.last, data)}
+        for t, had in self.book.shares.items():
+            n, paid, cost = float(file["shares"].get(t, 0.0)), file["avg_cost"].get(t), float(self.book.costs.average_cost(t) or 0.0)
+            if t in shown or not paid or n <= 0.0 or cost <= 0.0 or abs(n / had - 1.0) < 0.02:
+                continue
+            should, rounded = had * cost / paid, max(1e-3, 0.006 / paid)        # the bank shows the average cost in cents
+            if abs(should / had - 1.0) > 0.02 and n <= should * (1.0 + rounded) and should < n + 1.0 + rounded * n:
+                return True
+        return False
 
     def _as_in(
         self, file: Mapping[str, Any], data: AccountData, prices: AccountPrices, day: pd.Timestamp, old: Optional[AccountBook]
@@ -344,7 +366,7 @@ class AccountDiary:
                 book.worth[t] = book.worth.get(t, 0.0) / ratio
                 book.marks[t] = (book.marks[t][0] / ratio, book.marks[t][1])
                 continue
-            if abs(has - had) < 1e-9 and shares_after_split(had, ratio) != had:
+            if t not in moved and abs(has - had) < 1e-9 and shares_after_split(had, ratio) != had:
                 old.append(t)
                 continue
             book.split(t, ratio)
@@ -354,12 +376,14 @@ class AccountDiary:
 
     def _pay_fraction(self, t: str, had: float, ratio: float, has: float) -> None:
         """After a split of ``had`` shares the bank pays the fraction of a share in cash. ``has`` is the number in the file."""
-        book = self.book
-        whole = has if abs(book.shares[t] - has) < 1.0 else shares_after_split(had, ratio)
-        money = (book.shares[t] - whole) * book.marks[t][0]
+        book, exact, whole = self.book, self.book.shares[t], shares_after_split(had, ratio)
+        if abs(exact - round(exact)) > 0.02 and abs(exact - has) < 1.0:
+            whole = has                                 # some companies round up
+        money = (exact - whole) * book.marks[t][0]
         book.cash += money
         book.worth[t] = book.worth.get(t, 0.0) - money
-        book.costs.split(t, whole / book.shares[t])
+        book.costs.split(t, whole / exact)
+        book.costs.cost[t] *= whole / exact
         book.shares[t] = whole
         if whole <= 0.0:
             for table in (book.shares, book.worth, book.marks):
