@@ -409,8 +409,7 @@ def _collect(dates: Sequence[pd.Timestamp], tallies: Sequence[_Tally], weights: 
     index = pd.DatetimeIndex(dates)
 
     def frame(rows: List[Dict[Any, float]]) -> pd.DataFrame:
-        out = pd.DataFrame.from_records([{}] * len(rows), index=index) if not any(rows) else pd.DataFrame(rows, index=index)
-        return out.fillna(0.0)
+        return pd.DataFrame(rows, index=index).fillna(0.0) if any(rows) else pd.DataFrame(index=index)
 
     factors = frame([t.factors for t in tallies])
     if len(factors.columns):
