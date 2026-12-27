@@ -499,14 +499,14 @@ def _events(table: Optional[pd.DataFrame], value: str, slack: int, calendar: pd.
     used = span.groupby(["key", "company"], sort=False).agg(first=("place", "min"), last=("place", "max"), since=("since", "first"), until=("until", "last"))
     used = used.reset_index()
     used["since"], used["until"] = used["since"].fillna(used["first"]), used["until"].fillna(used["last"])
+    used["born"] = used.groupby("company", sort=False)["first"].transform("min")
     both = rows.merge(used, on="key")
     both["away"] = np.maximum(np.maximum(both["since"] - both["day"], both["day"] - both["until"]), 0)
     direct = both[both["away"] <= slack].sort_values(["line", "away"], kind="stable").drop_duplicates("line")
-    used["born"] = used.groupby("company", sort=False)["first"].transform("min")
     if value != "ratio":
         renamed = _under_a_later_name(rows, dict(zip(direct["line"], direct["company"])), used, direct)
         direct = direct.assign(company=[renamed.get(n, c) for n, c in zip(direct["line"], direct["company"])])
-    later = both[(both["first"] > both["day"]) & (both["company"].map(used.groupby("company")["born"].first()) <= both["day"])]
+    later = both[(both["first"] > both["day"]) & (both["born"] <= both["day"])]
     later = later.assign(spare=later["line"].isin(direct["line"]))
     later = later[~later["spare"] | (value == "ratio")].sort_values(["line", "away"], kind="stable").drop_duplicates("line")
     own = {c: (g["day"].to_numpy(), g["value"].to_numpy()) for c, g in direct.groupby("company", sort=False)}
