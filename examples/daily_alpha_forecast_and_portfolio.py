@@ -293,6 +293,7 @@ from factorlab.research import (
     walk_forward_combination,
 )
 from factorlab.research import paper_portfolio as paper_ledger
+from factorlab.research.signal_trial import SignalTrial, TrialData, default_signals
 from factorlab.risk import FactorRiskModel, RiskMetrics, size_factor_structure
 from factorlab.risk.characteristics import style_characteristics
 from factorlab.strategy.strategy import Strategy
@@ -317,6 +318,7 @@ EURO_LISTINGS = ("MI", "DE", "PA", "AS", "BR", "MC", "HE", "VI", "LS", "IR", "F"
 ACCOUNT_STATE_NAME = "account_state.json"            # what the last run saw: tells a share split from a crash
 ACCOUNT_SIMULATION_NAME = "account_simulation.json"  # --simulate: the rules in the past, shown until the next run of it
 PAPER_ACCOUNT_NAME = "paper_account.json"            # --paper with --account
+SIGNAL_TRIAL_NAME = "signal_trials.json"             # --account: signals followed on paper (factorlab.research.signal_trial)
 ACCOUNT_DIARY_NAME = "account_diary.json"            # the real account from one holdings file to the next
 FINECO_PLAN_ENV = "FACTORLAB_FINECO_PLAN"            # price list of the account when --fineco-plan is not given
 DEFAULT_HALF_SPREAD = 0.0002      # 2 bps fallback half-spread on liquid large caps
@@ -9190,7 +9192,7 @@ def index_members_on_dates(simulated: bool = False) -> Dict[str, Optional[Callab
     Date -> members of the Nasdaq-100 (``nasdaq100``) and of the S&P 500 (``sp500``) on it.
 
     Without the change log of the Nasdaq-100 its pinned list of today is used; without the one of the S&P 500 the entry
-    is None and the whole universe counts as the index.
+    is None and the whole universe counts as the index. ``from_copy`` of a function tells whether it reads an older copy.
     """
     out: Dict[str, Optional[Callable[[pd.Timestamp], List[str]]]] = {"nasdaq100": lambda day: list(NASDAQ100_MEMBERS), "sp500": None}
 
@@ -9204,6 +9206,7 @@ def index_members_on_dates(simulated: bool = False) -> Dict[str, Optional[Callab
             return cache[key]
 
         members(pd.Timestamp(universe.known_through))
+        members.from_copy = any(str(n).startswith(COPY_IN_USE) for n in universe.notes)  # type: ignore[attr-defined]
         return members
 
     sources = {"nasdaq100": fetch_nasdaq100_universe, "sp500": fetch_sp500_universe}
@@ -9465,6 +9468,36 @@ def account_market_data(
     return data, record
 
 
+def signal_trial_data(
+    research: Mapping[str, Any], members: Optional[Callable[[pd.Timestamp], Iterable[str]]], universe_mode: str, simulated: bool
+) -> Union[TrialData, str, None]:
+    """
+    What the signals on trial read, or why they have to wait, or None where their rule cannot be followed: it ranks the members
+    the S&P 500 had on each day, so it needs live prices of all of them.
+    """
+    if simulated or universe_mode not in PIT_UNIVERSE_MODES:
+        return None
+    panel, notes = research["ingested"]["panel"], research["ingested"]["notes"]
+    if members is None or getattr(members, "from_copy", False) or notes.get("members_from_copy"):
+        return "the members of the index could not be read today"
+    # Yahoo's research spending has other definitions and dates than the reports to the SEC the rule was tested on
+    table = panel[["ret", "mkt_cap", "close_unadj", "volume", *(["rd_expense"] if notes["fundamentals_source"] == "edgar" else [])]].copy()
+    # A bar that was carried forward (no volume) has a return of zero that nobody measured
+    table["ret"] = table["ret"].where(table["volume"].notna())
+    return TrialData.from_panel(table, members)
+
+
+def follow_signal_trials(path: Path, inputs: Union[TrialData, str], picks: Sequence[str], names: Mapping[str, str]) -> Dict[str, Any]:
+    """Move the record at ``path`` to today and return what the page shows of it. With a text for ``inputs`` it only says why it waits."""
+    trial = SignalTrial.load(path, default_signals())
+    if isinstance(inputs, str):
+        trial.problems = dict.fromkeys(trial.signals, inputs)
+    else:
+        trial.advance(inputs)
+        write_text_atomic(path, json.dumps(trial.to_dict()))
+    return trial.report(picks, names)
+
+
 def upcoming_reports(source: Any, tickers: Sequence[str], day: pd.Timestamp, within_days: int = 10) -> Dict[str, pd.Timestamp]:
     """Next earnings date of each ticker that falls within ``within_days`` days of ``day``, from Yahoo; silent when unknown."""
     out: Dict[str, pd.Timestamp] = {}
@@ -9694,6 +9727,7 @@ def run_private_account(
     refresh: bool = False,
     simulate: bool = False,
     paper: bool = False,
+    signal_trials: bool = True,
     yf_module: Any = None,
     seed: int = 7,
     ic_prior: str = "sceptical",
@@ -9729,6 +9763,9 @@ def run_private_account(
     ``simulate=True`` also runs the same rules over the past; the result is kept in ``account_simulation.json`` and
     shown on later days too. ``paper=True`` keeps a hypothetical account in ``paper_account.json``; it starts with
     ``capital``, or with what the account is worth on its first day.
+
+    ``signal_trials=True`` follows two signals on paper in ``signal_trials.json`` (:mod:`factorlab.research.signal_trial`). They
+    change no forecast, pick or order. It needs live data and a US universe with the members of each past day.
     """
     fees = fineco_fees(fineco_plan, free_etfs)
     if multicurrency:
@@ -9755,8 +9792,8 @@ def run_private_account(
         return _private_account_day(
             fees, rules, settings, holdings, ledger, out_dir, markets=markets, us_universe=us_universe, us_share=us_share, capital=capital,
             holding_days=holding_days, fund_menu=fund_menu, my_ideas=my_ideas, ticket=ticket, shares_checked=shares_checked, start=start, as_of=as_of,
-            cache_dir=cache_dir, refresh=refresh, simulate=simulate, yf_module=yf_module, seed=seed, ic_prior=ic_prior, verbose=verbose,
-            research_options=research_options,
+            cache_dir=cache_dir, refresh=refresh, simulate=simulate, signal_trials=signal_trials, yf_module=yf_module, seed=seed,
+            ic_prior=ic_prior, verbose=verbose, research_options=research_options,
         )
     except Exception as exc:                                      # yesterday's orders must not look like today's
         paths = _failed_account_run(out_dir, exc, simulated)
@@ -9790,6 +9827,7 @@ def _private_account_day(
     cache_dir: Optional[str],
     refresh: bool,
     simulate: bool,
+    signal_trials: bool,
     yf_module: Any,
     seed: int,
     ic_prior: str,
@@ -9806,6 +9844,7 @@ def _private_account_day(
     taxes = PurchaseTaxes()
     problems: List[str] = []
     cash_rate = 0.02
+    trial_data: Union[TrialData, str, None] = None
     for key in markets:
         if verbose:
             print(f"[account] researching {key} ...", flush=True)
@@ -9836,6 +9875,11 @@ def _private_account_day(
             taxes = PurchaseTaxes.of_market(mkt)
             rates = pd.Series(research["ingested"]["rf_annual"]).dropna()
             cash_rate = float(rates.iloc[-1]) if len(rates) else cash_rate
+        elif signal_trials and as_of is None:
+            try:
+                trial_data = signal_trial_data(research, market_data.index_members, us_universe, simulated)
+            except Exception as exc:  # the picks and the orders do not depend on it
+                trial_data = f"the data could not be prepared ({type(exc).__name__}: {exc})"
         del research
         gc.collect()
     # One yardstick for one ranking; a list of picks needs an order even when no skill has been shown
@@ -9994,11 +10038,12 @@ def _private_account_day(
     )
     title = ("Top picks and account orders" if picks else "Daily account report") + (" (SIMULATED DATA)" if simulated else "")
 
-    def page_with(parts: Sequence[Mapping[str, Any]]) -> str:
+    def page_with(parts: Sequence[Mapping[str, Any]], trials: Optional[Mapping[str, Any]] = None) -> str:
         return account_html(
             day.plan, day.inputs, day.sheet, day.ideas, fees, as_of_by_market, mix, day.status, evidence=evidence, alternatives=day.alternatives,
             simulation=sim_block, unresearched=day.unresearched, my_ideas=[t.upper() for t in my_ideas], paper=paper_block, figures=figures,
-            title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own, sources=parts,
+            title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own, trials=trials,
+            sources=parts,
         )
 
     try:
@@ -10033,6 +10078,22 @@ def _private_account_day(
     }
     if not keep_state:
         write_text_atomic(state_path, to_json({**run_state(day, data, holdings, last_run), "simulated": simulated}))
+
+    # Signals followed on paper, after everything else is written: no pick and no order depends on them
+    trial_block: Optional[Dict[str, Any]] = None
+    if trial_data is not None:
+        if verbose:
+            print("[account] following the signals on trial (a new list reads five quarters of fund holdings: some minutes the first time) ...", flush=True)
+        try:
+            trial_block = follow_signal_trials(out_dir / SIGNAL_TRIAL_NAME, trial_data, day.listed, next(m.names for m in data_by_market if m.key == "us"))
+        except Exception as exc:
+            day.notes.append(f"The signals on trial could not be followed today ({type(exc).__name__}: {exc}). The picks and the orders do not depend on them.")
+        try:
+            html = page_with(sources, trial_block)
+            for key in ("html", "html_dated"):
+                write_text_atomic(paths[key], html)
+        except Exception as exc:  # the page written before is complete but for this section
+            print(f"[account] the signals on trial could not be added to the page ({type(exc).__name__}: {exc}).", flush=True)
     if verbose:
         s = day.plan.summary
         print("=" * 100)
@@ -10060,7 +10121,7 @@ def _private_account_day(
         print("=" * 100)
     return {
         "day": day, "data": data, "fees": fees, "evidence": evidence, "record": past, "simulation": simulation, "paper": ledger, "settings": settings,
-        "diary": diary, "sources": sources,
+        "diary": diary, "sources": sources, "trials": trial_block,
         "blocking": day.blocking, "paths": {k: str(v) for k, v in paths.items()}, "exit_code": 3 if day.blocking else 0,
     }
 
@@ -10325,6 +10386,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
             "every run, beside the real one of --holdings or on its own."
         ),
     )
+    g_ord.add_argument(
+        "--no-signal-trials",
+        action="store_true",
+        help=(
+            "With --account fineco: do not follow the two signals on trial in <report-dir>/signal_trials.json. They change no pick and no "
+            "order; the first run downloads about 500 MB of fund holdings from the SEC, each later quarter about 110 MB."
+        ),
+    )
     g_cal = p.add_argument_group("forecast calibration")
     g_cal.add_argument(
         "--ic-prior",
@@ -10435,6 +10504,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
             refresh=args.refresh,
             simulate=args.simulate,
             paper=args.paper,
+            signal_trials=not args.no_signal_trials,
             yf_module=(
                 {m: build_offline_yahoo("us_50" if m == "us" else m, seed=args.seed, today=args.as_of, rich_statements=True) for m in account_markets}
                 if args.offline

@@ -4,7 +4,7 @@ None of the catalogue's 137 factors held on the S&P 500 from 2016 to 2026 after 
 
 **Result: none of the ten passes.** The factors, their signs, the holding periods and the pass marks were written down on 26 December 2026 before any return was computed.
 
-- **`abnormal_fund_ownership` comes closest**: buy the stocks that hedge-fund-like managers hold more of than they used to, sell those they hold less of. It earned 3.2% a year after costs, Sharpe ratio 0.65, with an alpha against the market and eight styles at t = 2.8. Among the eight factors tried in its window, luck alone gives a result this good about one time in 14 (p = 0.07; the pass mark was 0.04). Across the 147 factors tried on these stocks so far, luck alone would give a best Sharpe ratio of 0.80.
+- **`abnormal_fund_ownership` comes closest**: buy the stocks that hedge-fund-like managers hold more of than they used to, sell those they hold less of. It earned 3.2% a year after costs, Sharpe ratio 0.65, with an alpha against the market and eight styles at t = 2.8. Among the eight factors tried in its window, luck alone gives a result this good about one time in 14 (p = 0.07; the pass mark was 0.04). **From 2000 to 2014 it lost 0.5% to 0.9% a year** (section 3). Across the 147 factors tried on these stocks so far, luck alone would give a best Sharpe ratio of 0.80.
 - The other nine are further away. Insiders' purchases and sales, broken selling habits and the breadth of ownership earn 1% to 2% a year with t-statistics of at most 1. The size of a position in the managers' books and the returns of companies with a similar business lose money.
 - For risk, one of four new exposures passes a test of its own: stocks crowded among these managers move together, by more than the risk model knew (section 5).
 - With 1.03 as the smallest true Sharpe ratio that this test finds with 80% certainty, "does not pass" means "not shown here".
@@ -104,7 +104,27 @@ These checks were made after the result was known. They describe it and can't ch
 - **By calendar year** the net return ranges from -4.5% (2021) to +7.5% (2022); 2021 and 2023 are negative and 2020 is zero.
 - **A second program**, written without the library's factor and backtest code, gives the same return before costs (3.9%).
 
-What would settle it is time: the rule is fixed since 26 December 2026, and every quarter from now on is a test nobody has looked at.
+**It did not work before 2015.** The same measure was tested on 27 December 2026 on years nobody here had looked at, with the rule, the
+main figure and the limits written down before the first result. It failed.
+
+| A year, before costs | Oct 2000 to Dec 2014, 57 quarters | 2015 to 2026, measured the same way |
+| :--- | ---: | ---: |
+| Focused managers, ranking of the S&P 500, no bet on the market | **-0.9% (t -1.1)** | +2.2% (t 2.3) |
+| the same with the mistakes repaired that a second reader found afterwards | -0.7% (t -0.8) | |
+| the same by a second program from another copy of the reports | -0.5% (t -0.6) | +3.0% (t 2.5, to 2020) |
+| Best fifth less all members, after costs (second program: -0.5%) | +0.5% (t 0.4) | +0.4% (t 0.6) |
+| Managers that are not focused | -4.6% (t -3.1) | -1.5% (t -1.3) |
+
+- **The limit was set beforehand**: *clearly weaker* if the upper end of the 95% range (one side) lies below 1.1% a year, half of what the same
+  measurement shows for 2015 to 2026. It lies at +0.4%, +0.8% and +1.0% in the three versions.
+- **How it was measured.** Fund reports of 1999 to 2013 as filed with the SEC (171,000, from the public copy of
+  [Mory Elsaify](https://elsaifym.github.io/EDGAR-Parsing)), later ones from the SEC's tables. Prices are what the managers themselves report (value over shares). The
+  members of the index are what the managers that copy it hold, so Enron and Lehman are in. No licensed data. Quarterly and without ordinary
+  dividends, so it is cruder than the test above: where the true prices and share counts give +3.0% for 2015 to 2026, it shows +2.2%.
+- **What it cannot say.** Whether it works among smaller companies. Chen, Da and Huang found a gain among all listed companies, in a sample that overlaps with these years.
+- **A lead, seen afterwards and not tested**: what focused managers buy did better than what all others buy in both periods, by 3% to 4% a year (t 2 each).
+  From 2000 to 2014 that came from the others: what they bought did badly. The best fifth by the difference of the two earns 0.7% a year after costs (t 1.2),
+  too little to act on.
 
 ## 4. Notes on the others
 

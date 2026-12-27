@@ -534,6 +534,22 @@ def test_an_old_number_of_shares_outstanding_is_replaced_or_missing():
     assert np.isnan(fund_ownership_table(never).loc[(ends[4], "AAA"), "ownership_breadth_change"])
 
 
+def test_a_report_in_a_wrong_unit_takes_no_stock_from_the_others():
+    # the fifth manager writes a thousand times its shares and its values, which agree with each other: 20,000 shares of a company that has 1,000
+    filings, holdings, cusip_map, panel, ends = fund_market({**{f"m{i}": holder for i in range(4)}, "m4": lambda q, k: (20.0, 20.0, 0.1)[k]})
+    wrong = holdings["accession"] == "m4-3"
+    absurd = holdings.copy()
+    absurd.loc[wrong, ["shares", "value"]] *= 1000.0
+    one = fund_books(filings, absurd, cusip_map, panel)                                                         # two above half of a company, the third at a tenth
+    assert one.cap.notna().all(axis=None) and one.counts["stocks above the largest total"] == 0 and one.counts["positions too large"] == 2
+    np.testing.assert_allclose(one.ownership[ends[3]].toarray()[:4], 0.03)
+    assert one.ownership[ends[3]].toarray()[4].tolist() == [0.0, 0.0, 0.1]
+    absurd.loc[wrong & (holdings["cusip"] == CUSIPS["CCC"]), ["shares", "value"]] *= 200.0                      # a third one: nothing in the report is believed
+    whole = fund_books(filings, absurd, cusip_map, panel)
+    assert whole.ownership[ends[3]].toarray()[4].tolist() == [0.0, 0.0, 0.0] and np.isnan(whole.positions.loc[ends[3], "m4"])
+    assert whole.cap.notna().all(axis=None) and whole.counts["reports with mostly wrong positions"] == 1
+
+
 def test_the_first_report_of_a_manager_is_not_a_purchase():
     filings, holdings, cusip_map, panel, ends = fund_market({"m1": holder, "m2": holder})
     new = filings["accession"].isin([f"m2-{q}" for q in range(5)])

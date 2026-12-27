@@ -494,6 +494,26 @@ def _views_section(page: Any, inputs: AccountInputs, plan: AccountPlan, views: O
         )
 
 
+def _trials_section(page: Any, trials: Mapping[str, Any]) -> None:
+    page.heading("Signals on trial, on paper only")
+    page.paragraph(
+        "These signals were chosen because they did well in the past, so only months that nobody had seen can show whether they work. They are "
+        "followed here by a rule fixed beforehand and change no pick, no order and no forecast. The ranking holds every candidate, the good ones "
+        "long and the bad ones short; it is a measure, not something to buy. The best fifth is what a large buyer would have had, at 0.15% to "
+        "0.40% an order: a broker's fee for each of its several hundred orders a year is not in it."
+    )
+    page.table(trials["table"])
+    page.paragraph(
+        "Evidence is what 1 euro would have become that was staked, day after day and at fair odds, on the ranking being better than nothing (or weaker "
+        "than in the past). It starts at 1 and is no probability: of five signals without any value one may reach 5, of twenty one may reach 20. "
+        "\"None yet\" says nothing for or against a signal."
+    )
+    for text in trials.get("lists", ()):
+        page.paragraph(str(text))
+    if trials.get("problems"):
+        page.status_list([("info", str(text)) for text in trials["problems"]])
+
+
 def fixed_lists_text(markets: Sequence[str]) -> str:
     """What is wrong with the past of a market whose members are the list of today, as the start of a sentence."""
     if not len(markets):
@@ -634,6 +654,7 @@ def account_html(
     cash_rate: float = 0.02,
     own: Optional[pd.DataFrame] = None,
     sources: Sequence[Mapping[str, Any]] = (),
+    trials: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """
     The report as one self-contained HTML page.
@@ -645,6 +666,7 @@ def account_html(
     one mapping per record with ``name``, ``summary`` and ``text``
     (:meth:`~factorlab.portfolio.account.attribution.AccountAttribution.summary`, ``describe``) and, if there are any,
     ``factors``, ``shares`` and ``figure`` (a figure and its caption).
+    ``trials`` are signals that are followed on paper only (:meth:`~factorlab.research.signal_trial.SignalTrial.report`).
     """
     from factorlab.visualization.report import HtmlReport
 
@@ -714,6 +736,8 @@ def account_html(
     if evidence is not None and len(evidence):
         page.heading("How much the forecasts can be trusted")
         page.table(evidence)
+    if trials:
+        _trials_section(page, trials)
     if sources:
         _sources_section(page, sources)
     if simulation:
