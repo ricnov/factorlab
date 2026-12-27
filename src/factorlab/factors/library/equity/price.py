@@ -38,6 +38,8 @@ __all__ = [
     "tail_risk_beta", "abdi_ranaldo_spread",
     "salience_filtered_momentum", "panic_hedged_momentum", "peer_overnight_intraday_divergence",
     "delayed_information_drift",
+    # wave 5
+    "asymmetric_residual_reversal",
 ]
 
 
@@ -100,6 +102,67 @@ def share_turnover(v: PanelView, window: int = 63) -> np.ndarray:
     """Log of the average daily traded value over the capitalization (Datar, Naik and Radcliffe 1998: heavily traded stocks earn less)."""
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.log(_turnover(v, window))
+
+
+def _characteristic_residuals(v: PanelView) -> np.ndarray:
+    """
+    Daily returns less what industry and seven characteristics of the day before explain, by a regression across the
+    members of each day (weights: square root of the capitalization).
+
+    The characteristics are size, beta, residual volatility, momentum, the last month's return, turnover and, where the panel
+    has book equity, book-to-price, each as a clipped z-score; a missing one counts as average. A day with fewer than two stocks
+    per coefficient has no residuals.
+    """
+    def build() -> np.ndarray:
+        traits = [size(v), market_beta(v), idiosyncratic_volatility(v), momentum(v), short_term_reversal(v)]
+        if v.has("dollar_volume") or v.has("volume"):
+            traits.append(share_turnover(v))
+        if v.has("book_equity"):
+            traits.append(ratio(v.wide("book_equity"), v.cap))
+        exposures = np.stack([np.nan_to_num(cs_zscore(np.where(v.member, t, np.nan))) for t in traits], axis=2)
+        codes = v.industry if v.has(v.industry_col) else np.zeros(v.shape, dtype=int)
+        out = np.full(v.shape, np.nan)
+        for t in range(1, v.shape[0]):
+            use = np.flatnonzero(v.member[t - 1] & np.isfinite(v.ret[t]) & np.isfinite(v.cap[t - 1]))
+            groups, place = np.unique(codes[t - 1, use], return_inverse=True)
+            if len(use) < 2 * (len(groups) + exposures.shape[2]):
+                continue
+            x = np.hstack([np.eye(len(groups))[place], exposures[t - 1, use]])
+            root = np.sqrt(np.sqrt(v.cap[t - 1, use]))
+            coef = np.linalg.lstsq(x * root[:, None], v.ret[t, use] * root, rcond=None)[0]
+            out[t, use] = v.ret[t, use] - x @ coef
+        return out
+    return v._memo("__characteristic_residuals", build)
+
+
+def asymmetric_residual_reversal(v: PanelView, window: int = 21, loser_weight: float = 0.4, min_coverage: float = 0.7,
+                                 column: str = "earnings_announcement") -> np.ndarray:
+    """
+    Sum of the last month's residual returns, the rises at full weight and the falls at 0.4 (Baldi-Lanfranchi,
+    Collin-Dufresne and Daniel 2026): what industry and characteristics do not explain reverses, for a rise slowly over
+    weeks, for a fall mostly on the next day, before anyone can trade on it.
+
+    Residuals of :func:`_characteristic_residuals`. The day before, of and after an earnings release are left out, because
+    a move on news continues; a panel without the column ``earnings_announcement`` keeps them. The day before a release is left
+    out once the release is known, not in advance. At least ``min_coverage`` of the window must be there.
+
+    Differences from the paper: it regresses on more characteristics across the whole market, and weighs the days of the
+    window by their age; here every day counts the same.
+    """
+    if not 0.0 <= loser_weight <= 1.0:
+        raise ValueError("loser_weight must be between 0 and 1.")
+    residual = _characteristic_residuals(v)
+    shock = np.where(residual > 0.0, residual, loser_weight * residual)
+    flag = v.optional(column)
+    release = np.isfinite(flag) & (flag > 0.0)
+    known = release.copy()
+    known[1:] |= release[:-1]
+    ahead = np.zeros(v.shape, dtype=bool)
+    ahead[:-1] = release[1:]
+    kept = np.where(known | ahead, 0.0, shock)
+    total, count = window_sum(np.where(np.isfinite(shock), kept, np.nan), window)
+    total = total + np.where(ahead & ~known & np.isfinite(shock), shock, 0.0)       # tomorrow's release is not known today
+    return _masked(total, count, min_coverage * window)
 
 
 # --------------------------------------------------------------------------------------------- momentum family

@@ -161,6 +161,28 @@ from factorlab.data.sources.yahoo_fundamentals import (
     fetch_yahoo_pit_fundamentals,
     shares_on_current_split_basis,
 )
+from factorlab.data.sources.sec_13f import (
+    FUND_PANEL_COLUMNS,
+    FundBooks,
+    Sec13FClient,
+    filing_deadline_13f,
+    focused_managers,
+    fund_books,
+    fund_ownership_panel,
+    fund_ownership_table,
+    parse_13f_set,
+)
+from factorlab.data.sources.sec_fails import SecFailsClient, match_cusips, parse_fails_file
+from factorlab.data.sources.sec_insiders import (
+    INSIDER_PANEL_COLUMNS,
+    SecInsiderClient,
+    classify_insider_trades,
+    insider_panel,
+    insider_silence_events,
+    join_insider_quarters,
+    parse_insider_quarter,
+)
+from factorlab.data.sources.sec_prices import companies_of_cusips, company_prices, issuer_symbols
 
 __all__ = [
     "SyntheticMarket",
@@ -271,4 +293,28 @@ __all__ = [
     "YAHOO_FUNDAMENTAL_FIELDS",
     "shares_on_current_split_basis",
     "fetch_yahoo_pit_fundamentals",
+    # SEC: insiders' trades, managers' holdings, CUSIPs
+    "FUND_PANEL_COLUMNS",
+    "FundBooks",
+    "INSIDER_PANEL_COLUMNS",
+    "Sec13FClient",
+    "SecFailsClient",
+    "SecInsiderClient",
+    "classify_insider_trades",
+    "filing_deadline_13f",
+    "focused_managers",
+    "fund_books",
+    "fund_ownership_panel",
+    "fund_ownership_table",
+    "insider_panel",
+    "insider_silence_events",
+    "join_insider_quarters",
+    "match_cusips",
+    "parse_13f_set",
+    "parse_fails_file",
+    "parse_insider_quarter",
+    # SEC: prices of all US companies, dead ones included
+    "companies_of_cusips",
+    "company_prices",
+    "issuer_symbols",
 ]

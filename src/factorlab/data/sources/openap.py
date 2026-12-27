@@ -95,6 +95,7 @@ FACTORLAB_THEME_TO_OPENAP: Dict[str, Tuple[str, ...]] = {
     "intangibles": ("R&D", "asset composition"),
     "seasonality": ("seasonality", "other"),
     "filings": (),
+    "ownership": ("ownership",),
     "shorting": ("short sale constraints",),
 }
 

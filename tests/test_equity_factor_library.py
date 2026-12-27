@@ -70,6 +70,14 @@ def make_panel(n_dates: int = 700, n_assets: int = 40, seed: int = 0) -> pd.Data
     panel["short_volume"] = (off_exchange * short_rng.uniform(0.2, 0.7, shape)).reshape(-1)
     panel["short_interest"] = np.where((known >= 0)[:, None], reports[np.clip(known, 0, None)], np.nan).reshape(-1)
     panel["short_interest_settlement"] = np.repeat(np.where(known >= 0, dates.to_numpy()[np.clip(known, 0, None) * 10], np.datetime64("NaT", "ns")), n_assets)
+    # insiders and fund managers (SEC Forms 4 and 13F): one more stream
+    own_rng = np.random.default_rng(seed + 30011)
+    for name, chance, size in (("insider_buys", 0.01, 1e-5), ("insider_sales", 0.05, 3e-5), ("insider_silent_sellers", 0.01, 1.0),
+                               ("insider_silent_buyers", 0.003, 1.0)):
+        panel[name] = np.where(own_rng.random(shape) < chance, size, 0.0).reshape(-1)
+    for name, centre, spread in (("fund_ownership", 0.05, 0.01), ("fund_ownership_usual", 0.05, 0.01), ("fund_conviction", 0.0, 0.5),
+                                 ("ownership_breadth_change", 0.0, 0.01)):
+        panel[name] = own_rng.normal(centre, spread, (quarter.max() + 1, n_assets))[quarter].reshape(-1)
     return panel
 
 
@@ -138,7 +146,7 @@ def test_no_factor_uses_future_data(name):
     changed = base.copy()
     after = changed.index.get_level_values(0) > cutoff
     rng = np.random.default_rng(11)
-    numeric = [c for c in changed.columns if c not in ("industry", "in_universe", "net_income_fiscal_period", "revenue_fiscal_period", "short_interest_settlement")]
+    numeric = [c for c in changed.columns if c not in ("industry", "in_universe", "net_income_fiscal_period", "revenue_fiscal_period", "short_interest_settlement", "fund_holdings_period")]
     changed.loc[after, numeric] = changed.loc[after, numeric].to_numpy() * rng.uniform(0.5, 1.5, size=(int(after.sum()), len(numeric)))
     changed.loc[after, "earnings_announcement"] = (rng.random(int(after.sum())) > 0.9).astype(float)
     changed.loc[after, "industry"] = "I0"
