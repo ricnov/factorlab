@@ -3,7 +3,8 @@
 The daily script (`--account fineco`) follows two stock signals on paper. **They change no pick, no order and no forecast.**
 Both did well from 2015 to 2026, but that is why they were chosen: more than a hundred signals were tested on those years,
 and the best of so many looks good by luck alone. Only months that nobody had seen can settle it, so the rule was written down
-on 27 December 2026, before the first list that counts.
+on 27 December 2026, before the first list that counts. **Expect nothing from the second one**: in the 14 years before 2015 it did not work
+([below](#the-active-funds-before-2015)).
 
 | Signal | Buys | Where it comes from |
 |---|---|---|
@@ -19,6 +20,7 @@ The section *Signals on trial, on paper only* stands after the skill of the fore
 | Followed since | The first purchase on paper: 4 January 2027 for the list of 31 December 2026. Until then the page shows a preview, which does not count |
 | Ranking, before costs | All candidates, the good ones held long and the bad ones short, in proportion to their rank and without a bet on the market. It shows whether the signal says anything. It is a measure, not something to buy |
 | Best fifth less average, after costs | What a large buyer of the best fifth would have had, less all candidates with equal weights. Beside it, what the same rule earned a year in the past |
+| In other years or markets | What is known from years or markets the signal was not chosen on. It weighs more than the past figures above it |
 | Evidence that it works | What 1 euro has become that was staked, day after day and at fair odds, on the ranking earning more than nothing. It starts at 1. 20 is needed, once, on a settled day. It may be read every day without raising the chance of a false alarm ([anytime-valid evidence](anytime_valid_evidence.md)) |
 | Evidence that it is weaker than in the past | The same for a stake on the ranking being weaker than from 2015 to 2026 |
 | Verdict | *none yet*, *works*, *weaker than in the past*, or both of the last two |
@@ -75,9 +77,22 @@ Nearly half of what the best fifth of research spending gained in twelve years c
 **Against chance.** Sixty random signals that change as slowly as these went through the same program and the same twelve years. Three reached
 *works*, where the rule allows one in twenty; 46 were found *weaker than in the past* against the past of the active funds.
 
-**What to expect.** Luck alone gives the best of more than a hundred signals a Sharpe ratio of about 0.8 on these stocks and years, so the
-truth may be half of the table, or nothing. Returns of published signals were 26% lower on data their authors had not seen and 58% lower
-after publication (McLean and Pontiff 2016). Research spending has more behind it than these twelve years: in the developed markets
+### The active funds before 2015
+
+On 27 December 2026, after the rule above was fixed, the signal of the active funds was measured on years nobody here had looked at: fund reports from
+1999 on and the S&P 500 of each quarter from October 2000 to December 2014, companies that no longer exist included. The rule and the limits were written down before the
+first result. **The ranking lost 0.9% a year (t -1.1)**; the same crude measurement shows +2.2% for 2015 to 2026. A second program with another copy of the reports
+found -0.5%, and -0.7% is left when all mistakes found since are repaired. By the limits set beforehand that is *clearly weaker*, and close to nothing.
+The best fifth gained 0.5% a year on the average after costs in the first program and lost 0.5% in the second: nothing that chance does not explain. Details: [ownership factors, section 3](ownership_factors.md).
+
+The good years of this signal were therefore probably luck of the choice for the most part. It stays on the page because following it costs nothing and its rule was
+fixed before this test; the record can still surprise.
+
+### What to expect
+
+Luck alone gives the best of more than a hundred signals a Sharpe ratio of about 0.8 on these stocks and years, so the
+truth may be half of the table, or nothing. For the active funds it is probably nothing. Returns of published signals were 26% lower on data their authors had not seen and 58% lower
+after publication (McLean and Pontiff 2016). Research spending has more behind it than its twelve years: in the developed markets
 outside the United States companies with much research earned 4.6% a year more than those with little from 1986 to 2025 (t 3.6, long and short, before
 costs). In the euro area it showed nothing since 2016, where too few companies report it to rule it out ([tests](stock_picking_tests.md)). For someone
 who only buys large US stocks for their research, half a point to one and a half points a year is a fair guess. If that is the truth, the proof would

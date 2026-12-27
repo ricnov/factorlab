@@ -150,8 +150,8 @@ class TrialSignal:
     ``score(data, day)`` gives a value for each ticker, high = expected to do well, from what was public on ``day``.
     ``first`` is the month of the first list that counts: the one after the rule was written down. What the rule gave in the years
     the signal was chosen on (``past_years``): ``past_sharpe``, the yearly Sharpe ratio of its ranking; ``past_ranking``, the yearly
-    return of the ranking; ``past_buyer``, the yearly gain of its best fifth after costs. ``rule`` names the definition: a record
-    kept under another one is refused.
+    return of the ranking; ``past_buyer``, the yearly gain of its best fifth after costs. ``elsewhere`` says what is known of it from
+    years or markets it was not chosen on. ``rule`` names the definition: a record kept under another one is refused.
     """
 
     key: str
@@ -164,6 +164,7 @@ class TrialSignal:
     past_years: str
     first: str
     rule: str = "1"
+    elsewhere: str = ""
 
 
 def best_fifth(score: pd.Series, share: float = 0.2) -> pd.Series:
@@ -272,11 +273,13 @@ def default_signals() -> Tuple[TrialSignal, ...]:
             "rd_to_market", "Research spending against market value",
             "companies that spend much on research for what the market pays for them",
             rd_to_market_score, past_sharpe=0.68, past_ranking=0.058, past_buyer=0.037, past_years="2015 to 2026", first="2026-12",
+            elsewhere="good: outside the United States much research earned 4.6% a year more than little, 1986 to 2025",
         ),
         TrialSignal(
             "abnormal_fund_ownership", "Active funds hold more than usual",
             "companies of which hedge-fund-like managers hold more than they did over the year before",
             FundHoldingsScore(), past_sharpe=0.94, past_ranking=0.030, past_buyer=0.015, past_years="2015 to 2026", first="2026-12",
+            elsewhere="bad: the ranking lost 0.5% to 0.9% a year from October 2000 to December 2014",
         ),
     )
 
@@ -614,6 +617,7 @@ class SignalTrial:
                 "Followed since": f"{d.index[0].date()}" if len(d) else f"the list of the end of {start}",
                 "Ranking, before costs": gain(d["ranking"], signal.past_ranking),
                 "Best fifth less average, after costs": gain(d["best"] - d["all"], signal.past_buyer),
+                "In other years or markets": signal.elsewhere or "not tested",
                 f"Evidence that it works ({level} needed)": f"{e['odds']:.1f}, at its highest {e['best_odds']:.1f}",
                 f"Evidence that it is weaker than in the past ({level} needed)": f"at its highest {e['best_odds_weaker']:.1f}",
                 "Verdict": words[e["verdict"]],

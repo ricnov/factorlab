@@ -155,6 +155,7 @@ def test_before_the_first_list_there_is_only_a_preview():
     assert shown["month"] == "2026-11" and shown["counts"] is False
     report = trial.report(["S01"])
     assert "a preview that does not count" in report["lists"][0] and report["table"].loc["Followed since", "A value"] == "the list of the end of December 2026"
+    assert report["table"].loc["In other years or markets", "A value"] == "not tested"
     trial.advance(world(46), "2027-01-04")
     assert trial.latest("value")["month"] == "2026-12" and trial.state["value"]["preview"] is None
 

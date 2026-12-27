@@ -307,11 +307,13 @@ def fund_books(
     grace_days : int
         Days before and after the dates of ``cusip_map`` in which a number is still accepted (managers are slow to change it).
     max_ownership : float
-        A position above this share of the company is left out: it is a typing error or a parent company.
+        A position above this share of the company is left out: it is a typing error or a parent company. A report with three of them
+        has the wrong unit for everything and is left out whole.
     max_total : float
-        Largest share of a company that all managers together can report (more than one, as lent shares are reported twice). Above
-        it the number of shares outstanding is out of date (a merger paid in shares, a second share class): the number of the
-        first session after the reporting deadline is used instead, and if that is no better the stock is missing for the quarter.
+        Largest share of a company that all managers together can report (more than one, as lent shares are reported twice), without
+        the positions that ``max_ownership`` leaves out. Above it the number of shares outstanding is out of date (a merger paid in
+        shares, a second share class): the number of the first session after the reporting deadline is used instead, and if that is
+        no better the stock is missing for the quarter.
         The later number also replaces one that hides below the limit: it is more than 15% higher, no split explains it, and with
         it the managers' total is closer to the quarter before.
     price_band : float
@@ -413,10 +415,13 @@ def fund_books(
         held[by_value] = from_value[by_value]
         agrees[by_value], agrees[by_shares] = True, True
         right = pd.Series(agrees[fits]).groupby(row[fits]).mean()
-        poor = right.index[right < 0.5].to_numpy(dtype=int)
+        with np.errstate(invalid="ignore"):
+            huge = fits & (held > max_ownership * np.fmax(outstanding, later)[column])
+        poor = np.union1d(right.index[right < 0.5].to_numpy(dtype=int), np.flatnonzero(np.bincount(row[huge], minlength=len(managers)) >= 3))
         unusable.extend((period, managers[j]) for j in poor)
         good = fits & agrees & ~np.isin(row, poor)
-        total = np.bincount(column[good], held[good], minlength=len(assets))
+        counted = good & ~huge                                                              # one absurd number must not take the stock from everybody
+        total = np.bincount(column[counted], held[counted], minlength=len(assets))
         usual_total = np.asarray(past.sum(axis=0)).ravel()
         with np.errstate(divide="ignore", invalid="ignore"):
             late = total / outstanding > max_total
