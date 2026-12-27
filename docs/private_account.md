@@ -205,8 +205,11 @@ every day how much more a better pick has to promise over the next 126 trading d
 - **How long a forecast lasts**, measured on the forecasts until that day.
 - **How often you look.** The page and the paper account take a week; the past simulation takes its own step.
 
-It plans with 60% of what the forecasts promise, because that did best when they were worth all, half or none of it. On 24 December 2026, with €2,500 a place and the price list of €2.95 and
-$3.95, the forecasts lay 0.4% apart, half of one was gone after 105 trading days, and the best was 0.9%:
+It plans with 60% of what the forecasts promise. In a model of this account that was the best compromise between forecasts
+that are worth all, half or none of what they say.
+
+On 24 December 2026, with €2,500 a place and the price list of €2.95 and $3.95, the forecasts lay 0.4% apart (one standard
+deviation), half of one was gone after 105 trading days, and the best was 0.9%:
 
 | A switch into a | Costs, buying and selling | Has to promise | Three times the costs would be |
 |---|---:|---:|---:|
@@ -216,7 +219,28 @@ $3.95, the forecasts lay 0.4% apart, half of one was gone after 105 trading days
 | US share | 0.9% | 1.6% more | 2.8% |
 | share in Paris | 1.2% | 2.0% more | 3.7% |
 
-@@EVAL@@
+**It is an option and not the default, because it earns about the same.** The table compares both in the whole account, with
+all fees and limits, on real prices of both markets from December 2022 to December 2026 and a look a week. Random scores took
+the place of the forecasts, so that what each pick was worth is known (four draws for each line). "As today" claims a
+correlation of 0.01 with the returns of the next 21 days and loses half of it in 105 days, "twice as good" claims 0.02 and
+loses half in 63 days. The table shows the return a year above the index funds that is left after the fees, in percentage
+points:
+
+| Account | Forecasts | Worth what they say: 3 times | `auto` | Worth half: 3 times | `auto` | Orders a year: 3 times | `auto` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| €5,000 | as today | 0.3 | 0.3 | 0.1 | 0.1 | 3 | 3 |
+| | twice as good | 0.6 | 1.0 | 0.2 | 0.4 | 3 | 7 |
+| €10,000 | as today | 0.3 | 0.5 | 0.1 | 0.2 | 3 | 5 |
+| | twice as good | 0.9 | 1.3 | 0.4 | 0.6 | 6 | 9 |
+| €25,000 | as today | 0.5 | 0.6 | 0.3 | 0.3 | 5 | 6 |
+| | twice as good | 1.5 | 1.4 | 0.7 | 0.6 | 11 | 13 |
+
+The difference between the two has a standard error of about 0.1 point (0.3 for €5,000 with the better forecasts). With
+€25,000 they cannot be told apart. With €10,000 `auto` leaves 0.2 to 0.4 points more, because three times the costs then
+asks for more than the forecasts usually promise. Forecasts that are worth nothing cost up to 0.3 points a year either way, and
+with the real forecasts of these four years the two accounts ended within luck of each other. What decides the result is the
+quality of the forecasts, not this rule.
+
 With places for half of the candidates, or forecasts that do not tell them apart, the rule has nothing to work with and
 three times the costs apply. The mathematics, and how close it comes to the best that any rule can do, are in
 [Replacing top picks](replacing_top_picks.md).

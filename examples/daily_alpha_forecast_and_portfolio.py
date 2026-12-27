@@ -9623,8 +9623,8 @@ def run_private_account(
     ``hurdle`` is how many times an order has to earn its costs before it is placed. At 1 an account that is looked at
     every day trades at the first small gain and again when the forecasts have moved on, and the fees eat what the
     forecasts add. ``"auto"`` works out each day what the exchange of a pick has to bring, from its costs and the
-    forecasts; it is meant for accounts of less than about 10,000 euro. ``docs/private_account.md`` has the measurements
-    behind both.
+    forecasts; with about 10,000 euro it leaves a little more, with 25,000 the same. ``docs/private_account.md`` has the
+    measurements behind both.
 
     The account is what ``holdings_path`` says. Without a file it is a new one that starts with ``capital`` in cash.
 
