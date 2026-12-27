@@ -11,7 +11,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from factorlab.portfolio.account import FINECO_PLANS, UCITS_FUNDS, account_inputs, fineco_fees
+from factorlab.portfolio.account import FINECO_PLANS, UCITS_FUNDS, AccountDiary, account_inputs, attribute_account, fineco_fees, read_holdings
+from factorlab.portfolio.account.report import to_json
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
 DAY = "2026-12-10"
@@ -318,3 +319,56 @@ def test_the_account_knows_the_risks_that_the_two_markets_share(first):
     assert not apart.info["linked"]
     pd.testing.assert_frame_equal(inputs.risk.covariance.loc[eu, eu], apart.risk.covariance.loc[eu, eu], rtol=1e-8)
     assert np.abs(inputs.risk.covariance.loc[us, eu] - apart.risk.covariance.loc[us, eu]).to_numpy().max() > 1e-4
+
+
+def test_the_page_says_where_the_results_come_from(first):
+    kinds = {x["name"]: x for x in first["sources"]}
+    assert "Simulation" in kinds and "Paper account" not in kinds and "Your account" not in kinds      # the paper account was opened today
+    html = Path(first["paths"]["html"]).read_text(encoding="utf-8")
+    assert "Where the result comes from" in html and "Simulation, %" in html
+    note = json.loads(Path(first["paths"]["json"]).read_text(encoding="utf-8"))["sources"]
+    assert [x["name"] for x in note] == list(kinds)
+    parts = {r["part"]: r for r in kinds["Simulation"]["summary"]["parts"]}
+    assert sum(r["total"] for k, r in parts.items() if k != "difference") == pytest.approx(parts["difference"]["total"], abs=1e-6)
+    curve = first["simulation"]["curve"]
+    if len(first["record"]["daily"]):
+        assert "Past lists" in kinds
+    assert parts["difference"]["total"] == pytest.approx((curve[-1]["account"] - curve[-1]["reference"]) / 100.0, abs=0.02)
+
+
+def test_the_real_account_is_followed_from_one_holdings_file_to_the_next(account):
+    holdings = account.root / "own.csv"
+    holdings.write_text("ticker,shares,avg_cost\nVUAA.MI,40,100.5\nAAPL,10,50.00\nCASH,1500.00\n", encoding="utf-8")
+    out = account("own", holdings_path=str(holdings))
+    path = account.root / "own" / "account_diary_offline.json"
+    assert len(out["diary"].history) == 1 and f"followed from {DAY}" in Path(out["paths"]["html"]).read_text(encoding="utf-8")
+    # The same, but the first run was four trading days ago, with five shares fewer
+    data, fees = out["data"], out["fees"]
+    days = data.calendar()
+    earlier = account.root / "earlier.csv"
+    earlier.write_text(holdings.read_text(encoding="utf-8").replace("AAPL,10", "AAPL,5"), encoding="utf-8")
+    diary = AccountDiary()
+    assert diary.advance(data, fees, read_holdings(earlier), days[-5])
+    path.write_text(to_json(diary.to_dict()), encoding="utf-8")
+    out = account("own", holdings_path=str(holdings))
+    assert [h["orders"] for h in out["diary"].history] == [0, 1, 0, 0, 0]
+    mine = next(x for x in out["sources"] if x["name"] == "Your account")
+    assert mine["summary"]["days"] == 4 and list(mine["shares"].index) == ["AAPL"]
+    html = Path(out["paths"]["html"]).read_text(encoding="utf-8")
+    assert "Your account, %" in html and "Orders are read from the changes in the holdings file" in html
+    daily = attribute_account(out["diary"].paired_days(), data)
+    np.testing.assert_allclose(daily.parts.sum(axis=1), daily.returns["account"] - daily.returns["reference"], atol=1e-8)
+    assert json.loads(path.read_text(encoding="utf-8"))["last"] == DAY
+
+
+def test_a_division_that_fails_does_not_stop_the_orders(account, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("no such luck")
+
+    monkeypatch.setattr(account.module, "attribute_lists", broken)
+    monkeypatch.setattr(account.module.AccountDiary, "advance", broken)
+    holdings = account.root / "small.csv"
+    holdings.write_text("ticker,shares\nVUAA.MI,40\nCASH,900.00\n", encoding="utf-8")
+    out = account("no_division", holdings_path=str(holdings))
+    assert out["sources"] == [] and out["blocking"] == ["the prices are simulated, not real."]
+    assert any("could not be divided" in w for w in out["day"].warnings) and any("could not be worked out" in w for w in out["day"].warnings)

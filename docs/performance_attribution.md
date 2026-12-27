@@ -25,6 +25,8 @@ The parts add up exactly. Four things are reported that the plain sum leaves ope
 - **The order of credit.** Factors move together. The nested split goes through market, industries, countries and styles: each group takes all that its factors explain of what is left, and passes on a rest that is uncorrelated with it.
 - **The kind of skill.** `skill_table` writes the specific return, without a rest, as *selection* (being on the right side) times breadth, *sizing* (being large when right) and *timing* (more risk on the days that pay). `needed_years` says how long a record with this information ratio has to be for a t-statistic of two. Days in cash count in the returns and ratios of this table; days on which too few stocks traded for a regression are booked as *uncovered*.
 
+**Results that are booked elsewhere**, such as those of an account with funds, currencies and fees, are divided one day at a time: `factor_day(model, day)` is what the model says about the returns of that day, `split_day` divides the return of some positions with it, and `link_parts` adds up the parts of many days so that they give the growth of the portfolio, or its difference to a reference, without a rest (Frongello 2002). The daily report of the private account is built on them ([Where the result comes from](private_account.md#where-the-result-comes-from)).
+
 With a benchmark all of this is about the active weights, and the specific return is divided into the names that are held and those that are not.
 
 **Example.** The 20 stocks of the S&P 500 with the highest momentum, equal weights, renewed monthly, 2016 to 2026: the specific return is +0.6% a year with a standard error of 1.9%. The errors of the split were checked on simulated markets, where the 95% intervals hold the true factor and specific returns about 95% of the time (`tests/test_performance_attribution.py`).
@@ -62,6 +64,7 @@ Look at this table before the start. A fall of 30% within ten years is what such
 ## 3. Differences from the books
 
 - The error of the split is given for any regression weights, and the credit between correlated factors for groups in order.
+- The nested split leaves out the directions in which the regression of the day cannot return anything. Industries and countries add up to the market, so their weighted sum is zero by construction, with weights that move with the market values. A covariance estimated over months has a sliver of variance there, and dividing by it gave single groups coefficients of 10 to 40 on some days.
 - Sizing and timing are covariances that complete the sum. The simulation of a second portfolio with equal sizes (Paleologo 2021, section 8.2) leaves a rest.
 - The hit-rate formula of Paleologo (2021), section 8.2.2, lacks a factor of 0.8 in the main text (its appendix has it): 51% right on 70 independent stocks a day is an information ratio of 2.1, not 2.6.
 - The formula for the Grossman-Zhou exposure in a note of Paleologo (2021), chapter 9, is printed upside down; the version here is the one of the paper and of Paleologo (2025).
@@ -69,6 +72,7 @@ Look at this table before the start. A fall of 30% within ten years is what such
 ## References
 
 - Broadie, M., Glasserman, P. & Kou, S. G. (1999). Connecting discrete and continuous path-dependent options. *Finance and Stochastics*, 3(1), 55-82.
+- Frongello, A. S. B. (2002). Attribution linking: proofed and clarified. *Journal of Performance Measurement*, 7(1), 54-67.
 - Grossman, S. J. & Zhou, Z. (1993). Optimal investment strategies for controlling drawdowns. *Mathematical Finance*, 3(3), 241-276.
 - Paleologo, G. A. (2021). *Advanced Portfolio Management*. Wiley. Chapters 8 to 10.
 - Paleologo, G. A. (2025). *The Elements of Quantitative Investing*. Wiley. Chapters 13 and 14.

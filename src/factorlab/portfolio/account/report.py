@@ -9,11 +9,12 @@ import os
 import re
 import tempfile
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
+from factorlab.portfolio.account.attribution import PARTS
 from factorlab.portfolio.account.broker import BrokerFees
 from factorlab.portfolio.account.inputs import AccountInputs
 from factorlab.portfolio.account.optimizer import AccountPlan
@@ -501,6 +502,71 @@ def fixed_lists_text(markets: Sequence[str]) -> str:
     return f"The {names} shares are the index members of today, a list that already knows who did well"
 
 
+def _sources_section(page: Any, sources: Sequence[Mapping[str, Any]]) -> None:
+    """Where the results come from: one table for all records, a line of text for each, the figure and the details."""
+    page.heading("Where the result comes from")
+    page.paragraph(
+        "Each result is the difference to the index funds, divided so that the parts add up to it. Only the choice of the shares needs a "
+        "forecast for each company: markets, industries and styles can be bought with a few funds."
+    )
+    told = [x for x in sources if x["summary"].get("parts")]
+    columns: Dict[str, pd.Series] = {}
+    names: Dict[str, str] = {}
+    periods = []
+    for i, x in enumerate(told):
+        s = x["summary"]
+        rows = {str(r["part"]): r for r in s["parts"]}
+        value = "a_year" if s["annual"] else "total"
+        columns[f"value{i}"] = pd.Series({k: _number(r[value]) * 100.0 for k, r in rows.items()}, dtype=float)
+        columns[f"t{i}"] = pd.Series({k: _number(r["t_stat"]) for k, r in rows.items()}, dtype=float)
+        names[f"value{i}"], names[f"t{i}"] = f"{x['name']}, %" + (" a year" if s["annual"] else ""), "t"
+        periods.append(f"{x['name']}: {pd.Timestamp(s['start']).date()} to {pd.Timestamp(s['end']).date()}, " + ("a year" if s["annual"] else "in total"))
+    order = [k for k in (*PARTS, "difference") if any(k in c.index for c in columns.values())]
+    table = pd.DataFrame(columns).reindex(order)
+    table.index = pd.Index([PARTS[k][0] if k in PARTS else "Difference" for k in order], name="Part")
+    if told:
+        page.table(
+            table, formats={c: "{:+.2f}" if c.startswith("value") else "{:+.1f}" for c in table.columns}, rename=names,
+            caption="; ".join(periods) + ". t: the part against its own ups and downs; between -2 and 2 it cannot be told from luck, below 60 days it is left out.",
+        )
+    for x in sources:
+        page.paragraph(str(x["text"]))
+    for x in sources:
+        if x.get("figure") is not None:
+            page.figure(*x["figure"])
+    if not told:
+        return
+    meaning = pd.DataFrame({"What it stands for": [PARTS[k][1] for k in order if k in PARTS]}, index=pd.Index([PARTS[k][0] for k in order if k in PARTS], name="Part"))
+    page.table(meaning, collapsed="What the parts mean")
+    for x in told:
+        annual = bool(x["summary"]["annual"])
+        factors = x.get("factors")
+        if isinstance(factors, pd.DataFrame) and len(factors):
+            show = factors.head(12)
+            show = pd.DataFrame(
+                {"Kind": [str(g).capitalize() for g, _ in show.index], "value": show["a_year" if annual else "total"].to_numpy() * 100.0, "t": show["t_stat"].to_numpy()},
+                index=pd.Index([str(f).replace("_", " ") for _, f in show.index], name="Factor"),
+            )
+            page.table(
+                show, formats={"value": "{:+.2f}", "t": "{:+.1f}"}, rename={"value": "%" + (" a year" if annual else "")},
+                caption="The industries, countries and styles that brought or cost the most, each after what the groups before it explain.",
+                collapsed=f"{x['name']}: the largest industries, countries and styles",
+            )
+        shares = x.get("shares")
+        if isinstance(shares, pd.DataFrame) and len(shares):
+            page.table(
+                shares.assign(total=shares["total"] * 100.0, weight=shares["weight"] * 100.0), formats={"total": "{:+.2f}", "days": "{:,.0f}", "weight": "{:.1f}"},
+                rename={"total": "Own return, % of the account", "days": "Days held", "weight": "Average weight, %"}, index_label="Ticker", max_rows=30,
+                caption="What each share brought after market, industry, country and style. A single share proves nothing.",
+                collapsed=f"{x['name']}: the shares one by one",
+            )
+
+
+def _number(x: Any) -> float:
+    """A number read from JSON, where what is missing is null."""
+    return float("nan") if x is None else float(x)
+
+
 def _record_text(record: Mapping[str, Any], months: float) -> str:
     """What the lists of the past have earned, in words."""
     s = record.get("summary") or {}
@@ -567,6 +633,7 @@ def account_html(
     views: Optional[pd.DataFrame] = None,
     cash_rate: float = 0.02,
     own: Optional[pd.DataFrame] = None,
+    sources: Sequence[Mapping[str, Any]] = (),
 ) -> str:
     """
     The report as one self-contained HTML page.
@@ -574,7 +641,10 @@ def account_html(
     For an account of top picks (``plan.summary["style"] == "picks"``) the page opens with the list: ``listed`` are
     its tickers, ``why`` the words for each, ``record`` what the list earned in the past
     (:func:`~factorlab.portfolio.account.picks.picks_record`) and ``views`` the forecasts for whole sectors. ``own`` is
-    the ranking for another order size, in which ``my_ideas`` are priced.
+    the ranking for another order size, in which ``my_ideas`` are priced. ``sources`` divides results into their parts:
+    one mapping per record with ``name``, ``summary`` and ``text``
+    (:meth:`~factorlab.portfolio.account.attribution.AccountAttribution.summary`, ``describe``) and, if there are any,
+    ``factors``, ``shares`` and ``figure`` (a figure and its caption).
     """
     from factorlab.visualization.report import HtmlReport
 
@@ -644,6 +714,8 @@ def account_html(
     if evidence is not None and len(evidence):
         page.heading("How much the forecasts can be trusted")
         page.table(evidence)
+    if sources:
+        _sources_section(page, sources)
     if simulation:
         page.heading("The same rules in the past")
         page.paragraph(str(simulation.get("text", "")))

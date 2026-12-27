@@ -18,7 +18,7 @@ from factorlab.portfolio.account.optimizer import AccountPlan
 from factorlab.portfolio.account.picks import decide, index_rules, pick_table
 from factorlab.portfolio.account.report import MARKET_NAMES, order_sheet, to_json
 from factorlab.portfolio.account.sessions import complete_through, last_completed_session, sessions_between
-from factorlab.portfolio.account.simulation import AccountBook, AccountPrices
+from factorlab.portfolio.account.simulation import AccountBook, AccountPrices, day_facts
 from factorlab.portfolio.account.switching import forecast_half_life
 
 __all__ = ["AccountDay", "check_data", "plan_day", "run_state", "PaperAccount"]
@@ -150,6 +150,23 @@ def _splits_since(prices: Mapping[str, float], dates: Mapping[str, str], default
             if t in frame.columns and then in frame.index and pd.notna(frame.at[then, t]):
                 now[str(t)] = float(frame.at[then, t])
     return split_suspects(prices, now)
+
+
+def _new_days(data: AccountData, day: Any, last: Optional[str]) -> pd.DatetimeIndex:
+    """
+    The trading days after ``last`` up to ``day`` on which every open market has closed; only the newest without ``last``.
+
+    While one market is still open the days stop at the last one that all of them have closed, so that no close, no
+    dividend and no order of the later market is passed over.
+    """
+    end = pd.Timestamp(day).normalize()
+    for m in data.markets:
+        known = m.close.loc[:end].dropna(how="all")
+        if len(known):
+            end = min(end, complete_through(m.key, known.index[-1]))
+    calendar = data.calendar()
+    calendar = calendar[calendar <= end]
+    return calendar[-1:] if last is None else calendar[calendar > pd.Timestamp(last)]
 
 
 def _alternatives(
@@ -441,40 +458,29 @@ class PaperAccount:
         """
         Move both accounts to ``day``, fill what was waiting and queue the orders of ``day``. Returns the trades.
 
-        While one market is still open the accounts stop at the last day all of them have closed, so that no close, no
-        dividend and no order of the later market is passed over.
+        While one market is still open the accounts stop at the last day all of them have closed.
         """
-        end = pd.Timestamp(day).normalize()
-        for m in data.markets:
-            known = m.close.loc[:end].dropna(how="all")
-            if len(known):
-                end = min(end, complete_through(m.key, known.index[-1]))
-        calendar = data.calendar()
-        calendar = calendar[calendar <= end]
-        if not len(calendar):
-            return []
-        end = pd.Timestamp(calendar[-1])
-        if self.last is not None and end <= pd.Timestamp(self.last):
+        days = _new_days(data, day, self.last)
+        if not len(days):
             return []                                   # a second run on the same day changes nothing
-        first = self.last is None
-        days = calendar[(calendar == end) if first else ((calendar > pd.Timestamp(self.last)) & (calendar <= end))]
+        end = pd.Timestamp(days[-1])
         trades: List[Dict[str, Any]] = []
-        if not first:
+        if self.last is not None:
             for t, ratio in _splits_since(self.prices, self.dates, self.last, data).items():
                 self.account.split(t, ratio)
                 self.reference.split(t, ratio)
-        if len(days):
-            prices = AccountPrices(data, days)
-            for d in days:
-                row, done = self.account.step(d, prices, data, fees)
-                ref, _ = self.reference.step(d, prices, data, fees)
-                trades += done
-                self.history.append(
-                    {
-                        "date": d.strftime("%Y-%m-%d"), "value": row["value"], "reference": ref["value"], "stocks": row["stocks"], "cash": row["cash"],
-                        "costs": row["commission"] + row["fx_cost"] + row["tax"] + row["spread"], "orders": len(done),
-                    }
-                )
+        prices = AccountPrices(data, days)
+        for d in days:
+            row, done = self.account.step(d, prices, data, fees)
+            ref, _ = self.reference.step(d, prices, data, fees)
+            trades += done
+            facts = day_facts(row)
+            self.history.append(
+                {
+                    "date": d.strftime("%Y-%m-%d"), "value": row["value"], "reference": ref["value"], "stocks": row["stocks"], "cash": row["cash"],
+                    "costs": facts["costs"], "orders": len(done), "facts": {"account": facts, "reference": day_facts(ref)},
+                }
+            )
         self.account.plan(data, fees, end, holding_days, True, funds, **rules)
         self.reference.plan(data, fees, end, holding_days, False, "core", **index_rules(rules))
         held = {*self.account.shares, *self.reference.shares, *(o["ticker"] for o in self.account.pending)}
@@ -484,6 +490,14 @@ class PaperAccount:
         self.dates = {**{t: d for t, d in self.dates.items() if t in held}, **dates_now}
         self.last = end.strftime("%Y-%m-%d")
         return trades
+
+    def paired_days(self) -> List[Dict[str, Any]]:
+        """
+        What every holding of both accounts gained on each day, for
+        :func:`~factorlab.portfolio.account.attribution.attribute_account`. The day it was opened, on which nothing was held,
+        and days written before the ledger kept this are left out.
+        """
+        return [{"date": h["date"], **h["facts"]} for h in self.history[1:] if "facts" in h]
 
     def holdings_table(self) -> pd.DataFrame:
         """What the account holds, at the last prices it saw, and the orders that wait for the next close."""

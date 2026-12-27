@@ -158,6 +158,7 @@ import pandas as pd
 from sklearn.ensemble import HistGradientBoostingRegressor
 from threadpoolctl import threadpool_limits
 
+from factorlab.analytics.performance_attribution import FactorDay, factor_day
 from factorlab.backtesting import BacktestEngine
 from factorlab.core.base_transform import BaseTransform
 from factorlab.core.pipeline import Pipeline
@@ -224,7 +225,9 @@ from factorlab.learning.ipca import IPCA
 from factorlab.learning.rff import RandomFourierFeaturesRidge
 from factorlab.portfolio.account import (
     FINECO_PLANS,
+    AccountAttribution,
     AccountData,
+    AccountDiary,
     BrokerFees,
     Holdings,
     MarketData,
@@ -232,6 +235,8 @@ from factorlab.portfolio.account import (
     PaperAccount,
     PurchaseTaxes,
     account_html,
+    attribute_account,
+    attribute_lists,
     blend_alpha,
     compare_accounts,
     fetch_account_prices,
@@ -242,6 +247,7 @@ from factorlab.portfolio.account import (
     last_completed_session,
     limit_price as broker_limit_price,
     orders_markdown,
+    pair_days,
     picks_record,
     plan_day,
     read_holdings,
@@ -310,6 +316,7 @@ EURO_LISTINGS = ("MI", "DE", "PA", "AS", "BR", "MC", "HE", "VI", "LS", "IR", "F"
 ACCOUNT_STATE_NAME = "account_state.json"            # what the last run saw: tells a share split from a crash
 ACCOUNT_SIMULATION_NAME = "account_simulation.json"  # --simulate: the rules in the past, shown until the next run of it
 PAPER_ACCOUNT_NAME = "paper_account.json"            # --paper with --account
+ACCOUNT_DIARY_NAME = "account_diary.json"            # the real account from one holdings file to the next
 FINECO_PLAN_ENV = "FACTORLAB_FINECO_PLAN"            # price list of the account when --fineco-plan is not given
 DEFAULT_HALF_SPREAD = 0.0002      # 2 bps fallback half-spread on liquid large caps
 ASSUMED_ERP_ANNUAL = 0.045        # 4.5% long-run annualized equity risk premium for total-return reference
@@ -9412,6 +9419,10 @@ def account_market_data(
         exposures, factor_cov, _ = model.factor_structure(on, on_missing="drop")
         return MarketFactors(exposures, factor_cov * float(ANN_FACTOR), model.factor_returns_.loc[:on])
 
+    def day_of_factors(day: pd.Timestamp) -> Optional[FactorDay]:
+        """What the model says about the returns of one day, to divide the result of the account."""
+        return factor_day(model, day)
+
     company = {**dict(panel.attrs.get("company_names", {})), **dict(mkt.names)}
     fixed = bool(research["ingested"]["universe"].is_survivor_only)      # today's list for every past day
     last = panel.groupby(level=1)[["sector", "country"]].last()
@@ -9426,6 +9437,7 @@ def account_market_data(
         alpha=alpha,
         covariance=covariance,
         factors=factors,
+        factor_day=day_of_factors,
         half_spread=wide(panel["half_spread"]),
         names={str(t): str(company.get(t, t)) for t in names},
         # "Unknown" marks companies that have left the index: as a sector of its own it would tell the past who was going to leave
@@ -9500,6 +9512,71 @@ def _account_figure(history: pd.DataFrame, title: str) -> plt.Figure:
             ax.spines[side].set_visible(False)
     fig.tight_layout()
     return fig
+
+
+def _sources_figure(result: AccountAttribution, title: str) -> plt.Figure:
+    """The cumulative parts of a result in four groups, and their sum."""
+    curves = result.curves() * 100.0
+    colours = ("#257de0", "#e8590c", "#7c4dd6", "#0f9d74")       # told apart by colour-blind readers too
+    fig, ax = plt.subplots(figsize=(10, 3.8))
+    ax.axhline(0.0, color="#444444", lw=0.8)
+    for name, colour in zip([c for c in curves.columns if c != "Difference"], colours):
+        ax.plot(curves.index, curves[name], color=colour, lw=1.5, label=name)
+    ax.plot(curves.index, curves["Difference"], color="#191919", lw=2.0, label="Difference to the index funds" if result.returns is not None else "Difference to the indices")
+    ax.set_ylabel("Since the start, %")
+    ax.set_title(title, loc="left", fontsize=11)
+    ax.grid(alpha=0.25)
+    for side in ("top", "right"):
+        ax.spines[side].set_visible(False)
+    fig.legend(frameon=False, loc="lower center", fontsize=9, ncol=3)      # below the lines, which can go anywhere
+    fig.tight_layout(rect=(0.0, 0.12, 1.0, 1.0))
+    return fig
+
+
+def account_sources(
+    data: AccountData,
+    past: Optional[Mapping[str, Any]] = None,
+    ledger: Optional[PaperAccount] = None,
+    diary: Optional[AccountDiary] = None,
+    simulation: Optional[Mapping[str, Any]] = None,
+) -> List[Dict[str, Any]]:
+    """
+    Where the results come from, for :func:`~factorlab.portfolio.account.account_html`: the real account, the paper
+    account, the lists of the past and the simulation, as far as they are there.
+    """
+    out: List[Dict[str, Any]] = []
+
+    def add(name: str, result: AccountAttribution, who: str, against: str, title: Optional[str], more: str = "", shares: bool = True) -> None:
+        out.append(
+            {
+                "name": name, "summary": result.summary(), "text": (result.describe(who, against) + more).strip(), "factors": result.factor_table(),
+                "shares": result.share_table() if shares else None,
+                "figure": (_sources_figure(result, title), "The parts add up to the black line.") if title and len(result.parts) >= 20 else None,
+            }
+        )
+
+    if diary is not None and diary.history:
+        note = (
+            " Orders are read from the changes in the holdings file and counted at the closing price of the first day after the run before, with the "
+            "estimated fees; money that they do not explain counts as paid in or out."
+        )
+        if diary.left_out:
+            note += f" Left out, because there are no prices for them: {', '.join(diary.left_out)}."
+        days = diary.paired_days()
+        if days:
+            add("Your account", attribute_account(days, data), "Your account", "the core index funds in the mix of your settings", "Your account", note)
+        else:
+            out.append({"name": "Your account", "summary": {"days": 0}, "text": f"Your account is followed from {diary.history[0]['date']} on; the first result comes with the next trading day.{note}"})
+    if ledger is not None and ledger.paired_days():
+        add(
+            "Paper account", attribute_account(ledger.paired_days(), data), "The paper account", "the core funds only",
+            None if diary is not None and diary.history else "Paper account",
+        )
+    if past is not None and len(past["daily"]):
+        add("Past lists", attribute_lists(past, data), "The lists of the past", "the indices of their markets, after costs", "The lists of the past", shares=False)
+    if simulation is not None and simulation.get("sources"):
+        out.append({"name": "Simulation", **simulation["sources"]})
+    return out
 
 
 def account_rules(
@@ -9793,7 +9870,8 @@ def _private_account_day(
     serious = [p for p in problems if COPY_IN_USE in p or p.startswith("No prices came back")]
     day.warnings[:0] = serious
     day.notes += [p for p in problems if p not in serious]
-    if as_of is not None and not simulated and pd.Timestamp(as_of) < last_completed_session("eurozone"):
+    past_page = as_of is not None and not simulated and pd.Timestamp(as_of) < last_completed_session("eurozone")
+    if past_page:
         day.blocking.append(f"this page is for {pd.Timestamp(as_of).date()}, a day in the past.")
     if ledger is not None and ledger.last is not None and holdings.empty and not holdings.cash:
         day.warnings.insert(0, "The orders on this page are for a new account with the capital given. What the paper account holds is in its own section below.")
@@ -9829,6 +9907,18 @@ def _private_account_day(
         if stored.get("settings") == json.loads(to_json(settings)):
             simulation = stored
 
+    # The real account since the last run: what the holdings file of today says about the days between
+    diary: Optional[AccountDiary] = None
+    diary_path = out_dir / (ACCOUNT_DIARY_NAME.replace(".json", "_offline.json") if simulated else ACCOUNT_DIARY_NAME)
+    if not (holdings.empty and not holdings.cash) and not past_page:
+        try:
+            diary = AccountDiary.load(diary_path)
+            if diary.advance(data, fees, holdings, latest, shares_checked):
+                write_text_atomic(diary_path, to_json(diary.to_dict()))
+        except Exception as exc:  # the orders of today do not depend on it
+            day.warnings.append(f"What the account has earned could not be worked out ({type(exc).__name__}: {exc}).")
+            diary = None
+
     figures: List[Tuple[Any, str]] = []
     sim_block: Optional[Dict[str, Any]] = None
     if past is not None and len(past["daily"]):
@@ -9862,6 +9952,12 @@ def _private_account_day(
             text += f" The difference is {card['difference'] * 100:+.2f}% (t statistic {card['t_stat']:+.1f}; it takes years to tell skill from luck)."
         paper_block = {"text": text, "table": ledger.holdings_table()}
 
+    sources: List[Dict[str, Any]] = []
+    try:
+        sources = account_sources(data, past, ledger, diary, simulation)
+    except Exception as exc:  # nor do they depend on this
+        day.warnings.append(f"The results could not be divided into their sources ({type(exc).__name__}: {exc}).")
+
     as_of_by_market = {m.key: str(pd.Timestamp(m.close.dropna(how="all").index[-1]).date()) for m in data_by_market}
     evidence = skill.set_index("Market")
     held = list(day.plan.positions.index[day.plan.positions["shares"] > 0])
@@ -9875,7 +9971,7 @@ def _private_account_day(
     html = account_html(
         day.plan, day.inputs, day.sheet, day.ideas, fees, as_of_by_market, mix, day.status, evidence=evidence, alternatives=day.alternatives,
         simulation=sim_block, unresearched=day.unresearched, my_ideas=[t.upper() for t in my_ideas], paper=paper_block, figures=figures,
-        title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own,
+        title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own, sources=sources,
     )
     orders_md = orders_markdown(day.sheet, day.plan, fees, as_of_by_market, day.blocking, day.warnings, day.inputs.spot)
     stamp = day.date.strftime("%Y-%m-%d")
@@ -9895,6 +9991,7 @@ def _private_account_day(
                     "as_of": stamp, "prices_of": as_of_by_market, "trade": not day.blocking, "blocking": day.blocking, "warnings": day.warnings,
                     "settings": settings, "summary": day.plan.summary, "orders": day.sheet, "picks": listed,
                     "record": past["summary"] if past is not None else None, "fund_basis": day.inputs.info["fund_basis"],
+                    "sources": [{"name": x["name"], "summary": x["summary"]} for x in sources],
                 }
             ),
         ),
@@ -9928,6 +10025,7 @@ def _private_account_day(
         print("=" * 100)
     return {
         "day": day, "data": data, "fees": fees, "evidence": evidence, "record": past, "simulation": simulation, "paper": ledger, "settings": settings,
+        "diary": diary, "sources": sources,
         "blocking": day.blocking, "paths": {k: str(v) for k, v in paths.items()}, "exit_code": 3 if day.blocking else 0,
     }
 
@@ -9968,6 +10066,7 @@ def simulate_private_account(
         "Orders a year": (f"{a['orders_per_year']:.0f}", f"{r['orders_per_year']:.0f}"),
         "Costs of trading a year": (f"{a['trading_cost_ann'] * 100:.2f}%", f"{r['trading_cost_ann'] * 100:.2f}%"),
     }
+    parts = attribute_account(pair_days(account.days, reference.days), data)
     curve = pd.DataFrame({"account": account.history["value"], "reference": reference.history["value"]})
     curve = (curve / curve.iloc[0] * 100.0).iloc[::5]
     curve.insert(0, "date", [d.strftime("%Y-%m-%d") for d in curve.index])
@@ -9991,6 +10090,7 @@ def simulate_private_account(
     return {
         "settings": dict(settings), "computed_for": end, "text": text, "comparison": gap, "account": a, "reference": r,
         "table": pd.DataFrame(rows, index=["Account", "Core funds only"]).T, "curve": curve.reset_index(drop=True),
+        "sources": {"summary": parts.summary(), "text": parts.describe("The same rules in the past", "the core funds only")},
     }
 
 

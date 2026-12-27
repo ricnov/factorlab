@@ -8,13 +8,17 @@ its data for any date, ``simulation`` runs the same rules over the past and ``da
 orders, ideas, paper account. ``picks`` ranks shares and funds of all markets by expected return after costs and
 turns the ranking into orders, ``switching`` says when a pick gives way to a better one, ``views`` adds what is expected
 of whole sectors. ``holdings`` reads what is held, ``prices`` gets funds and exchange rates, ``sessions`` knows when the
-exchanges trade, ``report`` writes the page and the order sheet.
+exchanges trade, ``report`` writes the page and the order sheet. ``attribution`` divides a result into markets, currency,
+industries, styles, the choice of the shares and costs, and ``diary`` follows the real account from one holdings file to
+the next.
 """
+from factorlab.portfolio.account.attribution import AccountAttribution, attribute_account, attribute_lists, pair_days
 from factorlab.portfolio.account.broker import FINECO_PLANS, BrokerFees, OrderFee, fee_group_of, fineco_fees
 from factorlab.portfolio.account.daily import AccountDay, PaperAccount, check_data, plan_day, run_state
+from factorlab.portfolio.account.diary import AccountDiary
 from factorlab.portfolio.account.funds import CORE_FUNDS, UCITS_FUNDS, IndexFund, fund_basis, fund_table, look_through
 from factorlab.portfolio.account.holdings import Holdings, read_holdings, split_suspects
-from factorlab.portfolio.account.inputs import AccountData, AccountInputs, MarketData, account_inputs, blend_alpha, market_forecast
+from factorlab.portfolio.account.inputs import AccountData, AccountInputs, MarketData, account_inputs, blend_alpha, index_weights, market_forecast
 from factorlab.portfolio.account.optimizer import AccountPlan, optimize_account, order_costs
 from factorlab.portfolio.account.picks import decide, index_rules, pick_table, picks_record, reasons, top_list
 from factorlab.portfolio.account.prices import fetch_account_prices, fetch_closes, simulated_account_prices
@@ -78,6 +82,7 @@ __all__ = [
     "reasons",
     "group_returns",
     "sector_view",
+    "index_weights",
     "market_forecast",
     "order_sheet",
     "orders_markdown",
@@ -90,4 +95,9 @@ __all__ = [
     "AccountBook",
     "SwitchRule",
     "forecast_half_life",
+    "AccountAttribution",
+    "AccountDiary",
+    "attribute_account",
+    "attribute_lists",
+    "pair_days",
 ]

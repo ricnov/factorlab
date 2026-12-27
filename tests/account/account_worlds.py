@@ -2,16 +2,20 @@
 import numpy as np
 import pandas as pd
 
+from factorlab.analytics import factor_day
 from factorlab.data.markets import EUROZONE_LARGE_CAP, US_SECTOR_LEADERS_50
 from factorlab.portfolio.account import (
     UCITS_FUNDS,
     AccountData,
+    IndexFund,
     MarketData,
     PurchaseTaxes,
     Sleeve,
     build_account_risk,
+    index_weights,
     look_through,
 )
+from factorlab.risk import FactorRiskModel, simulate_factor_panel
 
 
 def small_world(n_us, n_eu, seed=0, skill=0.01, price_range=(20.0, 400.0)):
@@ -95,3 +99,54 @@ def market_world(seed=0, days=520, ic=0.0, vol=0.014, start="2024-01-02"):
         markets, 100 * (1 + fund_ret).cumprod(), fund_ret, pd.DataFrame({"USD": fx}), {"us": 0.7, "eurozone": 0.3},
         taxes=PurchaseTaxes.of_market(EUROZONE_LARGE_CAP),
     )
+
+
+def factor_world(seed=0, days=420, names=40, ic=0.0, expense=0.0):
+    """
+    Two markets whose returns come from known factors, each with a fitted risk model, two core funds and a sector fund.
+
+    Returns the :class:`AccountData` and the truth: the specific returns of every share, by day. The core funds follow the
+    index of their market exactly, less ``expense`` a year; ``SECT.MI`` holds the first industry of the US.
+    """
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range("2024-01-02", periods=days)
+    fx = pd.Series(1.08 * np.exp(np.cumsum(rng.standard_normal(days) * 0.004)), dates)
+    markets, truth = [], []
+    for key, ccy in (("us", "USD"), ("eurozone", "EUR")):
+        panel, facts = simulate_factor_panel(
+            n_dates=days, n_assets=names, n_industries=3, n_countries=0 if key == "us" else 2, seed=10 * seed + len(markets), ic=ic, start=str(dates[0].date()),
+        )
+        label = {t: f"U{t[1:]}" if key == "us" else f"E{t[1:]}.DE" for t in panel.index.get_level_values(1).unique()}
+        panel = panel.rename(index=label, level=1)
+        model = FactorRiskModel(
+            style_factors=["style0", "style1", "style2"], industry_col="industry", country_col=None if key == "us" else "country", weight_col="mkt_cap", return_col="ret",
+        ).fit(panel)
+        ret, cols = panel["ret"].unstack(), list(label.values())
+        ret = ret[cols]
+        paid = pd.DataFrame(0.0, dates, cols)
+        paid.iloc[63::63, ::2] = 0.006                     # every other share pays a dividend four times a year
+        score, risk = panel["signal"].unstack()[cols], pd.Series(np.asarray(facts["specific_vol"]), cols)
+        markets.append(
+            MarketData(
+                key=key, currency=ccy, close=50.0 * (1.0 + (ret.fillna(0.0) - paid)).cumprod(), ret=ret, size=panel["mkt_cap"].unstack()[cols],
+                member=pd.DataFrame(True, dates, cols),
+                alpha=lambda day, s=score, v=risk: ic * v * s.loc[:day].iloc[-1] * 10.0,
+                covariance=lambda day, m=model: m.covariance(max(pd.Timestamp(day), m.first_date()), on_missing="drop") * 252.0,
+                half_spread=pd.DataFrame(0.0004, dates, cols), names={t: t for t in cols}, sectors=panel["industry"].groupby(level=1).last().to_dict(),
+                countries={t: "United States" if key == "us" else "Germany" for t in cols}, factor_day=lambda day, m=model: factor_day(m, day),
+            )
+        )
+        truth.append(pd.DataFrame(np.asarray(facts["specific_returns"]), dates, cols))
+    funds = {
+        "VUAA.MI": IndexFund("VUAA.MI", "US", "us", "all", expense, 0.15, True), "CSSX5E.MI": IndexFund("CSSX5E.MI", "Euro area", "eurozone", "all", expense, 0.1, True),
+        "SECT.MI": IndexFund("SECT.MI", "US sector", "us", "sector:IND00", expense, 0.15),
+    }
+    fund_ret = {}
+    for t, f in funds.items():
+        m = markets[0 if f.market == "us" else 1]
+        inside = pd.DataFrame({d: look_through(f, index_weights(m, d), m.sectors, m.countries) for d in dates}).T.reindex(columns=m.ret.columns).fillna(0.0)
+        r = (inside.shift(1) * m.ret).sum(axis=1)
+        fund_ret[t] = (r if f.market != "us" else (1.0 + r) * (fx.shift(1) / fx).fillna(1.0) - 1.0) - expense / 252.0
+    fund_ret = pd.DataFrame(fund_ret)
+    data = AccountData(markets, 100.0 * (1.0 + fund_ret).cumprod(), fund_ret, pd.DataFrame({"USD": fx}), {"us": 0.6, "eurozone": 0.4}, funds=funds)
+    return data, pd.concat(truth, axis=1)

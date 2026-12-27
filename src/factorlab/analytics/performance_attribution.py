@@ -43,6 +43,7 @@ References
 ----------
 - Paleologo, G. A. (2025). The Elements of Quantitative Investing. Wiley. Chapter 14.
 - Paleologo, G. A. (2021). Advanced Portfolio Management. Wiley. Chapter 8.
+- Frongello, A. S. B. (2002). Attribution Linking: Proofed and Clarified. Journal of Performance Measurement 7(1).
 - Grinold, R. C., & Kahn, R. N. (2000). Active Portfolio Management, 2nd ed. McGraw-Hill. Chapter 17.
 - Newey, W. K., & West, K. D. (1987). A Simple, Positive Semi-Definite, Heteroskedasticity and Autocorrelation
   Consistent Covariance Matrix. Econometrica 55(3).
@@ -51,14 +52,24 @@ from __future__ import annotations
 
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
 
-__all__ = ["PerformanceAttribution", "attribute_performance", "drifted_weights"]
+__all__ = [
+    "DaySplit",
+    "FactorDay",
+    "PerformanceAttribution",
+    "attribute_performance",
+    "drifted_weights",
+    "factor_day",
+    "link_parts",
+    "split_day",
+]
 
 _EIGEN_CUT = 1e-6     # eigenvalues of a block of the factor correlations below this share of the largest are left out
+_EMPTY_CUT = 1e-10    # the same for the errors of the factor returns, whose empty directions are exact up to rounding
 
 
 def drifted_weights(targets: pd.DataFrame, returns: pd.DataFrame, cash: Union[float, pd.Series] = 0.0) -> pd.DataFrame:
@@ -132,27 +143,254 @@ def _project(block: np.ndarray, cross: np.ndarray) -> np.ndarray:
     return out
 
 
-def _nested_coefficients(b: np.ndarray, F: np.ndarray, stages: Sequence[np.ndarray]) -> np.ndarray:
+def _possible(F: np.ndarray, noise: Optional[np.ndarray]) -> np.ndarray:
     """
-    One row per stage: the coefficients on the factor returns that the stage takes. The rows add up to ``b``.
+    The factor covariance ``F`` without the directions in which no factor return can come out of the regression of the day.
+
+    Industries and countries add up to the market, so the regression sets their weighted sum to zero. The weights move with
+    the market values, and a covariance estimated over months leaves a sliver of variance in the direction that is empty
+    today. Divided by it, a small covariance becomes a coefficient of ten or more. ``noise``, the error covariance of the
+    factor returns, is exactly zero in those directions, which is how they are found.
+    """
+    if noise is None:
+        return F
+    sd = np.sqrt(np.maximum(np.diag(noise), 0.0))
+    live = sd > 0.0
+    if not live.any():
+        return F
+    lam, vec = np.linalg.eigh(noise[np.ix_(live, live)] / np.outer(sd[live], sd[live]))
+    empty = np.zeros((len(F), int((lam <= _EMPTY_CUT * lam[-1]).sum())))
+    empty[live] = vec[:, lam <= _EMPTY_CUT * lam[-1]] / sd[live][:, None]
+    if not empty.shape[1]:
+        return F
+    q, _ = np.linalg.qr(empty)
+    keep = np.eye(len(F)) - q @ q.T
+    return keep @ F @ keep
+
+
+def _nested_stages(b: np.ndarray, F: np.ndarray, stages: Sequence[np.ndarray]) -> Tuple[List[Tuple[np.ndarray, np.ndarray]], np.ndarray]:
+    """
+    For each stage the coefficients on what is left of its own factors, and the map from the factor returns to that.
 
     ``T`` maps the factor returns to what is left of them after the stages so far; each stage takes the projection of
-    everything that is left on its own factors.
+    everything that is left on its own factors. The second result is what no stage takes, zero when they cover all factors.
     """
     T = np.eye(len(b))
-    rows = np.zeros((len(stages), len(b)))
-    for k, own in enumerate(stages):
+    out = []
+    for own in stages:
         if len(own) == 0:
+            out.append((np.zeros(0), np.zeros((0, len(b)))))
             continue
         left = T @ F @ T.T
         A = _project(left[np.ix_(own, own)], left[:, own])
         A[own] = np.eye(len(own))                      # a group always takes the whole of its own factors
-        rows[k] = (b @ A) @ T[own]
+        out.append((b @ A, T[own]))
         T = T - A @ T[own]
-    rest = b @ T
+    return out, b @ T
+
+
+def _nested_coefficients(b: np.ndarray, F: np.ndarray, stages: Sequence[np.ndarray]) -> np.ndarray:
+    """One row per stage: the coefficients on the factor returns that the stage takes. The rows add up to ``b``."""
+    taken, rest = _nested_stages(b, F, stages)
+    rows = np.zeros((len(stages), len(b)))
+    for k, (c, left) in enumerate(taken):
+        if len(c):
+            rows[k] = c @ left
     last = max((k for k, own in enumerate(stages) if len(own)), default=0)
     rows[last] += rest
     return rows
+
+
+@dataclass
+class FactorDay:
+    """
+    What a factor risk model says about the returns of one bar; everything but the returns was known at the close before.
+
+    Attributes
+    ----------
+    date, before : Timestamp
+        The bar the returns belong to and the one before it.
+    exposures : DataFrame
+        Shares x factors, at the close before.
+    returns : Series
+        Estimated return of each factor on the bar.
+    covariance : DataFrame
+        Factor covariance matrix for the bar, as of the close before.
+    specific_variance : Series
+        Variance of the specific return of each share, as of the close before.
+    error : DataFrame, optional
+        Covariance matrix of the errors of ``returns``: the factor returns are those of portfolios of shares, which carry
+        specific risk. Missing when the shares of the day before were too few for a regression.
+    groups : mapping
+        Group of factors (``market``, ``industry``, ``country``, ``style``) -> its factors.
+    """
+
+    date: pd.Timestamp
+    before: pd.Timestamp
+    exposures: pd.DataFrame
+    returns: pd.Series
+    covariance: pd.DataFrame
+    specific_variance: pd.Series
+    error: Optional[pd.DataFrame] = None
+    groups: Mapping[str, Sequence[str]] = field(default_factory=dict)
+
+
+def factor_day(model: Any, date: Any) -> Optional[FactorDay]:
+    """
+    The :class:`FactorDay` of ``date`` from a fitted :class:`~factorlab.risk.FactorRiskModel`.
+
+    None when ``date`` is not a bar of the model, when no covariance matrix was known at the close before, and when too few
+    shares traded to estimate a factor return.
+    """
+    dates = model.dates_
+    at = int(dates.get_indexer([pd.Timestamp(date)])[0])
+    if at < 1 or dates[at - 1] < model.first_date():
+        return None
+    before = dates[at - 1]
+    returns = model.factor_returns_.loc[dates[at]].reindex(list(model.factors_))
+    if returns.isna().all():
+        return None
+    exposures, covariance, specific = model.factor_structure(before, on_missing="drop")
+    return FactorDay(
+        date=dates[at], before=before, exposures=exposures, returns=returns.fillna(0.0).astype(float), covariance=covariance,
+        specific_variance=specific, error=_return_error(model, before), groups=dict(model.factor_groups_),
+    )
+
+
+def _return_error(model: Any, before: Any) -> Optional[pd.DataFrame]:
+    """Covariance of the errors of the factor returns of the bar after ``before``: ``P D P'``."""
+    try:
+        P = model.pure_factor_portfolios(before)
+    except ValueError:                                  # too few shares on that day for the portfolios of the regression
+        return None
+    d = model.specific_variance(before, list(P.columns), on_missing="drop").reindex(P.columns).fillna(0.0).to_numpy()
+    p = P.to_numpy()
+    return pd.DataFrame((p * d) @ p.T, index=P.index, columns=P.index)
+
+
+def _group_stages(order: Sequence[Union[str, Sequence[str]]], groups: Mapping[str, Sequence[str]], factors: Sequence[str]) -> Dict[str, List[int]]:
+    """Positions of the factors of each group in ``order``; what no group names comes last as ``other``."""
+    factors = list(factors)
+    stages: Dict[str, List[int]] = {}
+    taken: set = set()
+    for item in order:
+        if isinstance(item, str):
+            if item in groups:
+                label, members = item, list(groups[item])
+            elif item in factors:
+                label, members = item, [item]
+            else:
+                continue
+        else:
+            members = list(item)
+            label = "+".join(str(m) for m in members)
+            unknown = [m for m in members if m not in factors]
+            if unknown:
+                raise ValueError(f"order names factors the model does not have: {unknown[:8]}.")
+        pos = [factors.index(m) for m in members if m not in taken]
+        if pos:
+            stages[label] = pos
+            taken.update(members)
+    rest = [i for i, f in enumerate(factors) if f not in taken]
+    if rest:
+        stages["other"] = rest
+    return stages
+
+
+@dataclass
+class DaySplit:
+    """
+    The return of some positions on one bar, divided by a factor risk model (:func:`split_day`).
+
+    Attributes
+    ----------
+    parts : Series
+        Part of each group of factors in the nested order, ``specific`` and ``uncovered`` (shares the model does not know).
+        They add up to the return of the positions.
+    factors : Series
+        The parts of the groups divided once more among their own factors, each after what the groups before it explain.
+    specific : Series
+        Specific return of each share the model knows.
+    error : float
+        Standard error of the sum of the factor parts, and with the other sign of ``specific``; NaN when it is not known.
+    """
+
+    parts: pd.Series
+    factors: pd.Series
+    specific: pd.Series
+    error: float
+
+
+def split_day(
+    day: FactorDay, weights: pd.Series, returns: pd.Series, order: Sequence[Union[str, Sequence[str]]] = ("market", "industry", "country", "style")
+) -> DaySplit:
+    """
+    Divide the return of ``weights`` on one bar, as :func:`attribute_performance` does for every bar.
+
+    For positions whose returns are booked elsewhere, such as those of an account with funds and costs. ``weights`` were
+    held at the close before; ``returns`` needs a number for each of them.
+    """
+    w = weights[weights != 0.0].astype(float)
+    r = returns.reindex(w.index).to_numpy(dtype=float)
+    if not np.isfinite(r).all():
+        raise ValueError(f"No return for {list(w.index[~np.isfinite(r)])[:8]}.")
+    factors = list(day.returns.index)
+    stages = _group_stages(order, day.groups, factors)
+    at = day.exposures.index.get_indexer(w.index)
+    known = at >= 0
+    B = day.exposures.to_numpy(dtype=float)[at[known]]
+    f = day.returns.to_numpy(dtype=float)
+    hold = w.to_numpy()
+    own = r[known] - B @ f
+    x = B.T @ hold[known]
+    noise = None if day.error is None else day.error.reindex(index=factors, columns=factors).to_numpy(dtype=float)
+    F = _possible(day.covariance.reindex(index=factors, columns=factors).to_numpy(dtype=float), noise)
+    taken, rest = _nested_stages(x, F, [np.asarray(v, dtype=int) for v in stages.values()])
+    detail = np.zeros(len(factors))
+    parts = {}
+    for (label, pos), (c, left) in zip(stages.items(), taken):
+        detail[pos] = c * (left @ f)
+        parts[label] = float(detail[pos].sum())
+    parts[list(stages)[-1]] += float(rest @ f)
+    parts["specific"] = float(hold[known] @ own)
+    parts["uncovered"] = float(hold[~known] @ r[~known])
+    error = np.nan if noise is None else float(np.sqrt(max(float(x @ noise @ x), 0.0)))
+    return DaySplit(pd.Series(parts, dtype=float), pd.Series(detail, index=factors), pd.Series(own, index=w.index[known]), error)
+
+
+def link_parts(parts: pd.DataFrame, portfolio: pd.Series, reference: Optional[pd.Series] = None) -> pd.DataFrame:
+    """
+    Add up the parts of daily returns so that they give the return over the whole time, on every day.
+
+    The parts of a day add up to its return (or to the difference to a reference), but the sum over many days is not the
+    return over those days, because gains are earned on gains. Here what a part has brought stays invested in the portfolio
+    and earns its return from then on (Frongello 2002)::
+
+        total of a part today  =  total yesterday x (1 + return of the portfolio)  +  part of today x value of the reference yesterday
+
+    with values that start at 1. The totals of all parts add up to the difference of the two values without a rest.
+    Without ``reference`` the parts are those of the portfolio's own return, and the value yesterday is that of a reference
+    that never moves.
+
+    Parameters
+    ----------
+    parts : DataFrame, days x parts
+        Parts of the return of each day.
+    portfolio, reference : Series
+        Returns of the portfolio and the reference on the same days.
+    """
+    r = portfolio.reindex(parts.index).to_numpy(dtype=float)
+    b = np.zeros(len(r)) if reference is None else reference.reindex(parts.index).to_numpy(dtype=float)
+    x = parts.to_numpy(dtype=float)
+    if not (np.isfinite(r).all() and np.isfinite(b).all() and np.isfinite(x).all()):
+        raise ValueError("link_parts needs a number for every day.")
+    out = np.empty_like(x)
+    total, value = np.zeros(x.shape[1]), 1.0
+    for t in range(len(x)):
+        total = total * (1.0 + r[t]) + x[t] * value
+        value *= 1.0 + b[t]
+        out[t] = total
+    return pd.DataFrame(out, index=parts.index, columns=parts.columns)
 
 
 @dataclass
@@ -394,31 +632,7 @@ def attribute_performance(
     ret = returns.reindex(index=earned, columns=names).astype(float).to_numpy()
 
     factors: List[str] = list(model.factors_)
-    groups: Mapping[str, Sequence[str]] = model.factor_groups_
-    stages: Dict[str, List[int]] = {}
-    taken: set = set()
-    for item in order:
-        if isinstance(item, str):
-            if item not in groups:
-                if item in factors:
-                    label, members = item, [item]
-                else:
-                    continue
-            else:
-                label, members = item, list(groups[item])
-        else:
-            members = list(item)
-            label = "+".join(str(m) for m in members)
-            unknown = [m for m in members if m not in factors]
-            if unknown:
-                raise ValueError(f"order names factors the model does not have: {unknown[:8]}.")
-        pos = [factors.index(m) for m in members if m not in taken]
-        if pos:
-            stages[label] = pos
-            taken.update(members)
-    rest = [i for i, f in enumerate(factors) if f not in taken]
-    if rest:
-        stages["other"] = rest
+    stages = _group_stages(order, model.factor_groups_, factors)
     stage_pos = [np.asarray(v, dtype=int) for v in stages.values()]
 
     T, K = len(at), len(factors)
@@ -475,15 +689,13 @@ def attribute_performance(
         pnl[i, 1], pnl[i, 2] = f_pnl[i].sum(), part.sum()
         mine = w_all[i, inside] != 0.0 if benchmark is not None else np.ones(len(inside), dtype=bool)
         pnl[i, 3], pnl[i, 4] = part[mine].sum(), part[~mine].sum()
-        coef = _nested_coefficients(x_live, Fm, stage_pos)
+        wrong = _return_error(model, day)
+        noise = None if wrong is None else wrong.to_numpy()
+        coef = _nested_coefficients(x_live, _possible(Fm, noise), stage_pos)
         n_pnl[i] = coef @ f
-        try:
-            P = model.pure_factor_portfolios(day)
-        except ValueError:                              # too few stocks on the day before for the portfolios of the regression
+        if noise is None:                               # too few stocks on the day before for the portfolios of the regression
             err[i], n_err[i] = np.nan, np.nan
         else:
-            dp = model.specific_variance(day, list(P.columns), on_missing="drop").reindex(P.columns).fillna(0.0).to_numpy()
-            noise = (P.to_numpy() * dp) @ P.to_numpy().T
             err[i] = float(np.sqrt(max(x_live @ noise @ x_live, 0.0)))
             n_err[i] = np.sqrt(np.maximum(np.einsum("ij,jk,ik->i", coef, noise, coef), 0.0))
         pvol[i] = [np.sqrt(max(float(x @ Fm @ x), 0.0)), np.sqrt(float(np.sum(hk ** 2 * dv)))]

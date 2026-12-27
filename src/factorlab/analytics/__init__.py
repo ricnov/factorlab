@@ -8,7 +8,16 @@ from factorlab.analytics.capital import (
 )
 from factorlab.analytics.metrics import Metrics
 from factorlab.analytics.performance import Performance
-from factorlab.analytics.performance_attribution import PerformanceAttribution, attribute_performance, drifted_weights
+from factorlab.analytics.performance_attribution import (
+    DaySplit,
+    FactorDay,
+    PerformanceAttribution,
+    attribute_performance,
+    drifted_weights,
+    factor_day,
+    link_parts,
+    split_day,
+)
 
 __all__ = [
     "Metrics",
@@ -17,6 +26,11 @@ __all__ = [
     "PerformanceAttribution",
     "attribute_performance",
     "drifted_weights",
+    "DaySplit",
+    "FactorDay",
+    "factor_day",
+    "link_parts",
+    "split_day",
     "growth_rate",
     "growth_optimal_volatility",
     "drawdown_odds",

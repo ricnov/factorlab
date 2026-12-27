@@ -12,11 +12,12 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Seque
 import numpy as np
 import pandas as pd
 
+from factorlab.analytics.performance_attribution import FactorDay
 from factorlab.portfolio.account.funds import CORE_FUNDS, UCITS_FUNDS, IndexFund, fund_basis, look_through
 from factorlab.portfolio.account.risk import AccountRisk, MarketFactors, Sleeve, build_account_risk
 from factorlab.portfolio.account.taxes import ITALIAN_RATE, PurchaseTaxes, dividend_drag
 
-__all__ = ["MarketData", "AccountData", "AccountInputs", "SAME_ISSUER", "account_inputs", "market_forecast", "dividends_per_share", "blend_alpha"]
+__all__ = ["MarketData", "AccountData", "AccountInputs", "SAME_ISSUER", "account_inputs", "index_weights", "market_forecast", "dividends_per_share", "blend_alpha"]
 
 #: Share classes and second listings of one company: the first is not bought when the second is in the table.
 SAME_ISSUER: Mapping[str, str] = {
@@ -74,6 +75,10 @@ class MarketData:
         Date -> the factors behind the covariance matrix of that date (:class:`~factorlab.portfolio.account.risk.MarketFactors`,
         or a list with one per model when the matrix is an average of several).
         When every market has them the account's risk knows that industries and styles of two markets move together.
+    factor_day : callable, optional
+        Date -> what the risk model says about the returns of that day (:func:`~factorlab.analytics.factor_day`), None when
+        it says nothing. With it the result of an account can be divided into industries, styles and the shares' own return
+        (:func:`~factorlab.portfolio.account.attribution.attribute_account`).
     """
 
     key: str
@@ -95,14 +100,28 @@ class MarketData:
     fixed_members: bool = False
     expected: Sequence[str] = ()
     factors: Optional[Callable[[pd.Timestamp], Union[MarketFactors, Sequence[MarketFactors], None]]] = None
+    factor_day: Optional[Callable[[pd.Timestamp], Optional[FactorDay]]] = None
 
     def __post_init__(self) -> None:
         self.dividends = dividends_per_share(self.close, self.ret)
-        prior = self.size.where(self.member.reindex_like(self.size).fillna(False).astype(bool)).shift(1)
-        weights = prior.where(self.ret.reindex_like(prior).notna())
+        weights = self._index_size(self.size, self.member)
         total = weights.sum(axis=1)
-        index = (weights * self.ret.reindex_like(prior)).sum(axis=1) / total.where(total > 0.0)
+        index = (weights * self.ret.reindex_like(weights)).sum(axis=1) / total.where(total > 0.0)
         self.index_ret = index.rename(self.key)
+
+    def _index_size(self, size: pd.DataFrame, member: pd.DataFrame) -> pd.DataFrame:
+        """Size at the close before of the members that have a return, by day."""
+        prior = size.where(member.reindex_like(size).fillna(False).astype(bool)).shift(1)
+        return prior.where(self.ret.reindex_like(prior).notna())
+
+    def index_ret_weights(self, day: Any) -> pd.Series:
+        """The weights behind ``index_ret`` on ``day``: they give it when multiplied by the returns of the day."""
+        at = int(self.size.index.get_indexer([pd.Timestamp(day)])[0])
+        if at < 1:
+            return pd.Series(dtype=float)
+        rows = self.size.index[at - 1 : at + 1]
+        w = self._index_size(self.size.loc[rows], self.member.reindex(rows)).iloc[-1]
+        return w.fillna(0.0) / float(w.sum()) if float(w.sum()) > 0.0 else pd.Series(dtype=float)
 
 
 @dataclass
@@ -262,15 +281,13 @@ def dividend_costs(
     return yields, index_yield, pd.Series(drag, dtype=float).reindex(names)
 
 
-def market_forecast(
-    m: MarketData, day: pd.Timestamp, style: str = "core", tilt: float = 0.0, names: Optional[Sequence[str]] = None, max_stale: int = 5
-) -> pd.DataFrame:
+def index_weights(
+    m: MarketData, day: pd.Timestamp, names: Optional[Sequence[str]] = None, max_stale: int = 5
+) -> pd.Series:
     """
-    Forecasts of the shares of one market on ``day``: ``alpha`` above the index and its parts.
+    Weights of the shares in the index of a market on ``day``, by market value; zero for those outside it.
 
-    Columns: ``member``, ``bench`` (weight in the index), ``alpha`` and its parts ``market`` (``tilt``), ``sector`` and
-    ``share``. The index itself has a forecast of ``tilt``. ``names`` limits the table; without it every share with a
-    price and a size is in it.
+    ``names`` limits the table; without it every share with a price and a size is in it.
     """
     px, _ = _last(m.close, day, max_stale)
     size, _ = _last(m.size, day, max_stale)
@@ -284,7 +301,22 @@ def market_forecast(
     if len(in_index) < 2:
         raise ValueError(f"Fewer than two shares of {m.key} have a price, a size and a risk estimate on {day.date()}.")
     bench = size.reindex(in_index).astype(float)
-    bench = (bench / float(bench.sum())).reindex(names).fillna(0.0)
+    return (bench / float(bench.sum())).reindex(names).fillna(0.0)
+
+
+def market_forecast(
+    m: MarketData, day: pd.Timestamp, style: str = "core", tilt: float = 0.0, names: Optional[Sequence[str]] = None, max_stale: int = 5
+) -> pd.DataFrame:
+    """
+    Forecasts of the shares of one market on ``day``: ``alpha`` above the index and its parts.
+
+    Columns: ``member``, ``bench`` (weight in the index), ``alpha`` and its parts ``market`` (``tilt``), ``sector`` and
+    ``share``. The index itself has a forecast of ``tilt``. ``names`` limits the table; without it every share with a
+    price and a size is in it.
+    """
+    bench = index_weights(m, day, names, max_stale)
+    names = list(bench.index)
+    member = m.member.loc[:day].iloc[-1].reindex(names).fillna(False).astype(bool)
     alpha = m.alpha(day).reindex(names).astype(float).fillna(0.0)
     alpha = alpha - float((bench * alpha).sum())          # the index fund has no expected excess return
     sector, share = pd.Series(0.0, index=names), alpha
@@ -292,7 +324,7 @@ def market_forecast(
         view = m.sector_view(day) if m.sector_view is not None else None
         alpha, sector, share = _split_forecast(alpha, bench, m.sectors, view)
     return pd.DataFrame(
-        {"member": member.reindex(names), "bench": bench, "alpha": alpha + float(tilt), "market": float(tilt), "sector": sector, "share": share}
+        {"member": member, "bench": bench, "alpha": alpha + float(tilt), "market": float(tilt), "sector": sector, "share": share}
     )
 
 

@@ -24,7 +24,7 @@ from factorlab.portfolio.account.picks import decide
 from factorlab.portfolio.account.switching import forecast_half_life
 from factorlab.portfolio.account.taxes import ITALIAN_RATE, STAMP_DUTY, GainsTax, dividend_tax
 
-__all__ = ["AccountBook", "AccountPrices", "AccountSimulation", "simulate_account", "compare_accounts"]
+__all__ = ["AccountBook", "AccountPrices", "AccountSimulation", "day_facts", "simulate_account", "compare_accounts"]
 
 ANN = 252.0
 
@@ -35,14 +35,16 @@ class AccountSimulation:
     Result of :func:`simulate_account`.
 
     ``history`` has one row per day: ``value``, ``cash``, ``stocks``, ``funds``, ``commission``, ``fx_cost``,
-    ``tax``, ``spread``, ``gains_tax``, ``dividends``, ``stamp``. ``trades`` lists every order filled, ``plans`` the
-    summary of every rebalance.
+    ``tax``, ``spread``, ``gains_tax``, ``dividends``, ``dividend_tax``, ``stamp``. ``trades`` lists every order filled,
+    ``plans`` the summary of every rebalance. ``days`` has what every holding gained on each day (:func:`day_facts`), for
+    :func:`~factorlab.portfolio.account.attribution.attribute_account`.
     """
 
     history: pd.DataFrame
     trades: pd.DataFrame
     plans: pd.DataFrame
     settings: Dict[str, Any] = field(default_factory=dict)
+    days: List[Dict[str, Any]] = field(default_factory=list)
 
     @property
     def returns(self) -> pd.Series:
@@ -114,6 +116,23 @@ class AccountPrices:
         }
 
 
+def day_facts(row: Mapping[str, Any]) -> Dict[str, Any]:
+    """
+    What the attribution of an account needs to keep of a day (a row of :meth:`AccountBook.step`), as plain data.
+
+    ``before`` is the value at the close before and ``held`` the holdings of that close: ticker -> value then and gain
+    since, both in the account's currency, the gain with dividends before tax. ``cash:USD`` is foreign cash. ``costs`` are
+    those of the orders, ``taxes`` the tax on gains and dividends and the stamp duty. The value of the day is
+    ``before`` plus the gains less costs and taxes.
+    """
+    return {
+        "before": float(row["before"]),
+        "held": {str(t): [round(float(v), 6), round(float(g), 6)] for t, (v, g) in row["held"].items()},
+        "costs": float(row["commission"] + row["fx_cost"] + row["tax"] + row["spread"]),
+        "taxes": float(row["gains_tax"] + row["dividend_tax"] + row["stamp"]),
+    }
+
+
 class AccountBook:
     """
     Cash, shares, purchase costs and waiting orders of an account, moved forward one trading day at a time.
@@ -130,6 +149,7 @@ class AccountBook:
         self.stamp_duty = float(stamp_duty)
         self.costs = GainsTax(rate=float(gains_rate))
         self.marks: Dict[str, Tuple[float, str]] = {}  # last price seen of each holding, and its day
+        self.worth: Dict[str, float] = {}             # value of each holding and of foreign cash at the last close
 
     def queue(self, assets: pd.DataFrame, target: pd.Series, date: Any) -> None:
         """Replace the waiting orders by those that lead from the shares held to ``target``."""
@@ -144,10 +164,14 @@ class AccountBook:
         ]
 
     def step(self, day: pd.Timestamp, prices: AccountPrices, data: AccountData, fees: BrokerFees) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
-        """One trading day: dividends, orders filled at the close (sales first), stamp duty. Returns the day and its trades."""
+        """One trading day: dividends, orders filled at the close (sales first), stamp duty. Returns the day and its trades.
+
+        The day has the amounts of every kind, the value ``before`` (at the last close) and in ``held`` the value of each
+        holding then and its gain since (:func:`day_facts`).
+        """
         d = pd.Timestamp(day)
         home = data.currency.upper()
-        row: Dict[str, Any] = dict.fromkeys(("commission", "fx_cost", "tax", "spread", "gains_tax", "dividends", "stamp"), 0.0)
+        row: Dict[str, Any] = dict.fromkeys(("commission", "fx_cost", "tax", "spread", "gains_tax", "dividends", "dividend_tax", "stamp"), 0.0)
         px = prices.px.loc[d]
         trades: List[Dict[str, Any]] = []
 
@@ -164,6 +188,25 @@ class AccountBook:
                 self.marks[t] = (float(self.costs.average_cost(t) or 0.0), d.strftime("%Y-%m-%d"))
             return self.marks[t][0]
 
+        rates: Dict[str, float] = {}
+
+        def spot(currency: str) -> float:
+            if currency == home:
+                return 1.0
+            if currency not in rates:
+                rates[currency] = float(data.fx[currency].loc[:d].dropna().iloc[-1])
+            return rates[currency]
+
+        # What the holdings of the last close have gained, before anything is paid or traded
+        held: Dict[str, Tuple[float, float]] = {}
+        for t, n in self.shares.items():
+            old = self.worth.get(t, n * self.marks[t][0] if t in self.marks else n * mark(t))
+            held[t] = (old, n * mark(t) - old)
+        for c, amount in self.pockets.items():
+            old = self.worth.get(f"cash:{c}", amount / spot(c))
+            held[f"cash:{c}"] = (old, amount / spot(c) - old)
+        row["before"] = self.cash + sum(v for v, _ in held.values())
+
         # Dividends of the shares held overnight, after both taxes
         for t, n in self.shares.items():
             amount = float(prices.dividends.at[d, t]) * n if t in prices.dividends.columns else 0.0
@@ -171,6 +214,8 @@ class AccountBook:
                 net = amount * prices.kept[t]
                 self.cash += net
                 row["dividends"] += net
+                row["dividend_tax"] += amount - net
+                held[t] = (held[t][0], held[t][1] + amount)
         # A share that stopped trading for good (take-over, bankruptcy) is paid out at its last price
         for t in list(self.shares):
             price, seen = mark(t), pd.Timestamp(self.marks[t][1])
@@ -184,14 +229,6 @@ class AccountBook:
                 self.cash += got - tax
                 row["gains_tax"] += tax
         left = []
-        rates: Dict[str, float] = {}
-
-        def spot(currency: str) -> float:
-            if currency == home:
-                return 1.0
-            if currency not in rates:
-                rates[currency] = float(data.fx[currency].loc[:d].dropna().iloc[-1])
-            return rates[currency]
 
         # Sales first, then what is paid in the currency those sales brought in, then the rest
         for o in sorted(self.pending, key=lambda x: (x["shares"] > 0.0, x["currency"] == home, x["shares"])):
@@ -229,7 +266,7 @@ class AccountBook:
                 fx = exchange(q)[1] if fees.multicurrency else v * fx_rate
                 return float(fees.commission(t, v, spot=fs, is_etf=fund, buy=q > 0.0)) + v * rate + fx
 
-            if n > 0.0:
+            if n > 0.0 and not o.get("made"):               # an order known to have been filled needs no check of the money
                 while n > 0.0 and n * p + cost(n) > wealth + 1e-9:
                     n = max(min(n - 1.0, math.floor(n * wealth / (n * p + cost(n)))), 0.0)
             if n == 0.0:
@@ -272,8 +309,10 @@ class AccountBook:
         row["stamp"] = stamp
         stocks = sum(v for t, v in value.items() if not is_fund(t))
         in_funds = sum(v for t, v in value.items() if is_fund(t))
-        cash = self.cash + sum(amount / spot(c) for c, amount in self.pockets.items())
-        return {"date": d, "value": cash + stocks + in_funds, "cash": cash, "stocks": stocks, "funds": in_funds, **row}, trades
+        foreign = {f"cash:{c}": amount / spot(c) for c, amount in self.pockets.items()}
+        cash = self.cash + sum(foreign.values())
+        self.worth = {**value, **foreign}
+        return {"date": d, "value": cash + stocks + in_funds, "cash": cash, "stocks": stocks, "funds": in_funds, **row, "held": held}, trades
 
     def plan(self, data: AccountData, fees: BrokerFees, day: Any, holding_days: float, stocks: bool, funds: str, **rules: Any) -> Tuple[AccountPlan, Any]:
         """The orders of the live rules for this account on the evening of ``day``; they wait for the next trading day."""
@@ -299,6 +338,7 @@ class AccountBook:
             "pending": [{**o, "date": pd.Timestamp(o["date"]).strftime("%Y-%m-%d")} for o in self.pending],
             "stamp_duty": self.stamp_duty,
             "marks": {t: list(m) for t, m in self.marks.items()},
+            "worth": dict(self.worth),
             "costs": self.costs.to_dict(),
         }
 
@@ -310,6 +350,7 @@ class AccountBook:
         book.shares = {str(t): float(n) for t, n in data["shares"].items()}
         book.pending = [{**o, "date": pd.Timestamp(o["date"])} for o in data["pending"]]
         book.marks = {str(t): (float(m[0]), str(m[1])) for t, m in dict(data.get("marks") or {}).items()}
+        book.worth = {str(t): float(v) for t, v in dict(data.get("worth") or {}).items()}
         return book
 
     def split(self, ticker: str, ratio: float) -> None:
@@ -352,13 +393,14 @@ def simulate_account(
         raise ValueError("The simulation needs at least two trading days.")
     prices = AccountPrices(data, days, withholding, gains_rate)
     book = AccountBook(capital, gains_rate, stamp_duty)
-    rows, trades, plans = [], [], []
+    rows, trades, plans, facts = [], [], [], []
     rebalance = set(days[:-1][:: int(step)])
     if rules.get("hurdle") == "auto":
         rules.setdefault("look_every", float(step))
     for d in days:
         row, done = book.step(d, prices, data, fees)
-        rows.append(row)
+        facts.append({"date": d.strftime("%Y-%m-%d"), **day_facts(row)})
+        rows.append({k: v for k, v in row.items() if k not in ("held", "before")})
         trades += done
         if d in rebalance:
             plan, _ = book.plan(data, fees, d, holding_days, stocks, funds, **rules)
@@ -375,6 +417,7 @@ def simulate_account(
             "capital": float(capital), "plan": fees.key, "step": int(step), "holding_days": float(holding_days),
             "stocks": bool(stocks), "funds": funds, **rules,
         },
+        days=facts,
     )
 
 
