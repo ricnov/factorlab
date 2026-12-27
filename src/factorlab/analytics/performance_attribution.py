@@ -150,7 +150,8 @@ def _possible(F: np.ndarray, noise: Optional[np.ndarray]) -> np.ndarray:
     Industries and countries add up to the market, so the regression sets their weighted sum to zero. The weights move with
     the market values, and a covariance estimated over months leaves a sliver of variance in the direction that is empty
     today. Divided by it, a small covariance becomes a coefficient of ten or more. ``noise``, the error covariance of the
-    factor returns, is exactly zero in those directions, which is how they are found.
+    factor returns, is exactly zero in those directions, which is how they are found. It is also zero for a group that no
+    share belongs to any more.
     """
     if noise is None:
         return F
@@ -158,6 +159,7 @@ def _possible(F: np.ndarray, noise: Optional[np.ndarray]) -> np.ndarray:
     live = sd > 0.0
     if not live.any():
         return F
+    F = np.where(np.outer(live, live), F, 0.0)
     lam, vec = np.linalg.eigh(noise[np.ix_(live, live)] / np.outer(sd[live], sd[live]))
     empty = np.zeros((len(F), int((lam <= _EMPTY_CUT * lam[-1]).sum())))
     empty[live] = vec[:, lam <= _EMPTY_CUT * lam[-1]] / sd[live][:, None]
@@ -174,15 +176,19 @@ def _nested_stages(b: np.ndarray, F: np.ndarray, stages: Sequence[np.ndarray]) -
 
     ``T`` maps the factor returns to what is left of them after the stages so far; each stage takes the projection of
     everything that is left on its own factors. The second result is what no stage takes, zero when they cover all factors.
+    A factor that the stages before explain in full keeps a variance made of rounding, by which nothing may be divided.
     """
     T = np.eye(len(b))
+    whole = np.diag(F)
     out = []
     for own in stages:
         if len(own) == 0:
             out.append((np.zeros(0), np.zeros((0, len(b)))))
             continue
         left = T @ F @ T.T
-        A = _project(left[np.ix_(own, own)], left[:, own])
+        some = np.diag(left)[own] > _EMPTY_CUT * whole[own]
+        A = np.zeros((len(b), len(own)))
+        A[:, some] = _project(left[np.ix_(own[some], own[some])], left[:, own[some]])
         A[own] = np.eye(len(own))                      # a group always takes the whole of its own factors
         out.append((b @ A, T[own]))
         T = T - A @ T[own]
@@ -364,11 +370,13 @@ def link_parts(parts: pd.DataFrame, portfolio: pd.Series, reference: Optional[pd
 
     The parts of a day add up to its return (or to the difference to a reference), but the sum over many days is not the
     return over those days, because gains are earned on gains. Here what a part has brought stays invested in the portfolio
-    and earns its return from then on (Frongello 2002)::
+    and earns its return from then on::
 
         total of a part today  =  total yesterday x (1 + return of the portfolio)  +  part of today x value of the reference yesterday
 
-    with values that start at 1. The totals of all parts add up to the difference of the two values without a rest.
+    with values that start at 1. The totals of all parts add up to the difference of the two values without a rest. This is
+    the linking of Frongello (2002) with the roles exchanged: he scales the part of today by the past growth of the
+    portfolio and carries the totals at the return of the reference. Both add up; the totals of single parts differ.
     Without ``reference`` the parts are those of the portfolio's own return, and the value yesterday is that of a reference
     that never moves.
 

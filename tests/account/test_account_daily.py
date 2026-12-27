@@ -66,6 +66,23 @@ def test_a_split_blocks_every_run_until_the_file_is_corrected(world):
     assert plan_day(now, FEES, old, now=evening(d), last_run=run_state(told, now, old, state), **QUICK).blocking == []
 
 
+def test_free_shares_warn_and_do_not_stop_the_orders(world):
+    """One new share for ten held: small enough to trade on, and asked about until the file or a word settles it."""
+    days = world.calendar()[-4:]
+    old = Holdings(pd.Series({"SAP.DE": 20.0, "VUAA.MI": 30.0}), pd.Series({"SAP.DE": 90.0, "VUAA.MI": 95.0}), {"EUR": 2000.0})
+    first = cut(world, days[0])
+    state = run_state(plan_day(first, FEES, old, now=evening(days[0]), **QUICK), first, old)
+    split = after_split(world, "SAP.DE", 1.1)
+    for d in days[1:3]:
+        now = cut(split, d)
+        day = plan_day(now, FEES, old, now=evening(d), last_run=state, **QUICK)
+        assert day.blocking == [] and any("SAP.DE seems to have given out free shares (1.1 " in w for w in day.warnings), d
+        state = json.loads(json.dumps(run_state(day, now, old, state)))
+    right = Holdings(pd.Series({"SAP.DE": 22.0, "VUAA.MI": 30.0}), old.avg_cost, old.cash)
+    fixed = plan_day(now, FEES, right, now=evening(d), last_run=state, **QUICK)
+    assert fixed.blocking == [] and not any("free shares" in w for w in fixed.warnings)
+
+
 def test_only_whole_shares_are_sold(world):
     d = world.calendar()[-1]
     held = Holdings(pd.Series({"AAPL": 7.6, "SAP.DE": 0.4, "QDVE.DE": 11.5}), pd.Series({"AAPL": 90.0, "SAP.DE": 9e6, "QDVE.DE": 0.1}), {"EUR": 9000.0})

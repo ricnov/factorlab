@@ -163,11 +163,14 @@ class AccountBook:
             for t, n in delta.items() if n != 0.0
         ]
 
-    def step(self, day: pd.Timestamp, prices: AccountPrices, data: AccountData, fees: BrokerFees) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
+    def step(
+        self, day: pd.Timestamp, prices: AccountPrices, data: AccountData, fees: BrokerFees, pay_out: bool = True
+    ) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
         """One trading day: dividends, orders filled at the close (sales first), stamp duty. Returns the day and its trades.
 
         The day has the amounts of every kind, the value ``before`` (at the last close) and in ``held`` the value of each
-        holding then and its gain since (:func:`day_facts`).
+        holding then and its gain since (:func:`day_facts`). A share that has not traded for ten days is paid out at its last
+        price; ``pay_out=False`` keeps it, for an account whose holdings are known from elsewhere.
         """
         d = pd.Timestamp(day)
         home = data.currency.upper()
@@ -217,7 +220,7 @@ class AccountBook:
                 row["dividend_tax"] += amount - net
                 held[t] = (held[t][0], held[t][1] + amount)
         # A share that stopped trading for good (take-over, bankruptcy) is paid out at its last price
-        for t in list(self.shares):
+        for t in list(self.shares) if pay_out else []:
             price, seen = mark(t), pd.Timestamp(self.marks[t][1])
             last = prices.last_trade.get(t)
             trades_again = last is not None and last > d

@@ -23,6 +23,9 @@ from factorlab.portfolio.account.switching import forecast_half_life
 
 __all__ = ["AccountDay", "check_data", "plan_day", "run_state", "PaperAccount"]
 
+#: From which change of an old price on it is taken for a split, and from which on a wrong number of shares stops the orders.
+SMALL_SPLIT, LARGE_SPLIT = 0.025, 0.15
+
 
 @dataclass
 class AccountDay:
@@ -141,15 +144,20 @@ def _old_prices(data: AccountData, inputs: AccountInputs, tickers: Sequence[str]
     return out
 
 
-def _splits_since(prices: Mapping[str, float], dates: Mapping[str, str], default: Any, data: AccountData) -> Dict[str, float]:
-    """Share splits since an earlier run that saw ``prices`` on ``dates``: what today's data give for the same days."""
+def _splits_since(
+    prices: Mapping[str, float], dates: Mapping[str, str], default: Any, data: AccountData, tolerance: float = SMALL_SPLIT
+) -> Dict[str, float]:
+    """
+    Share splits since an earlier run that saw ``prices`` on ``dates``: what today's data give for the same days. Free shares,
+    one for ten or one for twenty held, are small splits.
+    """
     now: Dict[str, float] = {}
     for t in prices:
         then = pd.Timestamp(dates.get(t, default))
         for frame in [*(m.close for m in data.markets), data.fund_close]:
             if t in frame.columns and then in frame.index and pd.notna(frame.at[then, t]):
                 now[str(t)] = float(frame.at[then, t])
-    return split_suspects(prices, now)
+    return split_suspects(prices, now, tolerance)
 
 
 def _new_days(data: AccountData, day: Any, last: Optional[str]) -> pd.DatetimeIndex:
@@ -327,6 +335,12 @@ def plan_day(
             since, count = pd.Timestamp(seen.get(t, last_run["as_of"])).date(), float(holdings.shares[t])
             if abs(float(last_run.get("shares", {}).get(t, 0.0)) - count) < 1e-9:
                 splits[t] = ratio
+                if abs(np.log(ratio)) <= np.log(1.0 + LARGE_SPLIT):
+                    warnings.append(
+                        f"{t} seems to have given out free shares ({ratio:.4g} for each old one) since {since}, but the holdings file still shows "
+                        f"{count:g} shares. Correct the file, or if the number is right run once with --shares-checked {t}."
+                    )
+                    continue
                 blocking.append(
                     f"{t} seems to have had a share split ({ratio:.4g} new shares for each old one) since {since}, but the holdings file "
                     f"still shows {count:g} shares. Correct the file and run again. If the number is right (a spin-off also changes old "

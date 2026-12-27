@@ -245,6 +245,7 @@ from factorlab.portfolio.account import (
     group_returns,
     index_rules,
     last_completed_session,
+    last_started_session,
     limit_price as broker_limit_price,
     orders_markdown,
     pair_days,
@@ -9542,11 +9543,17 @@ def account_sources(
 ) -> List[Dict[str, Any]]:
     """
     Where the results come from, for :func:`~factorlab.portfolio.account.account_html`: the real account, the paper
-    account, the lists of the past and the simulation, as far as they are there.
+    account, the lists of the past and the simulation, as far as they are there. A record that cannot be divided says so.
     """
     out: List[Dict[str, Any]] = []
+    end = data.calendar()[-1]
 
-    def add(name: str, result: AccountAttribution, who: str, against: str, title: Optional[str], more: str = "", shares: bool = True) -> None:
+    def add(name: str, divide: Callable[[], AccountAttribution], who: str, against: str, title: Optional[str], more: str = "", shares: bool = True) -> None:
+        try:
+            result = divide()
+        except Exception as exc:  # the other records can still be shown
+            out.append({"name": name, "summary": {"days": 0}, "text": f"{who} could not be divided ({type(exc).__name__}: {exc})."})
+            return
         out.append(
             {
                 "name": name, "summary": result.summary(), "text": (result.describe(who, against) + more).strip(), "factors": result.factor_table(),
@@ -9555,25 +9562,32 @@ def account_sources(
             }
         )
 
-    if diary is not None and diary.history:
+    def until_now(days: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return [d for d in days if pd.Timestamp(d["date"]) <= end]      # the page of a past day does not know the later ones
+
+    own = until_now(diary.paired_days()) if diary is not None else []
+    if diary is not None and (diary.history or diary.waiting):
         note = (
-            " Orders are read from the changes in the holdings file and counted at the closing price of the first day after the run before, with the "
-            "estimated fees; money that they do not explain counts as paid in or out."
+            " Orders are read from the changes in the holdings file and counted at the closing price of the first trading day after the file before, with "
+            "the estimated fees; money that they do not explain counts as paid in or out."
         )
+        if diary.waiting:
+            note += f" The file of {diary.waiting[-1]['day']} counts with the next run, once New York has closed on that day and its prices are there."
         if diary.left_out:
             note += f" Left out, because there are no prices for them: {', '.join(diary.left_out)}."
-        days = diary.paired_days()
-        if days:
-            add("Your account", attribute_account(days, data), "Your account", "the core index funds in the mix of your settings", "Your account", note)
+        if own:
+            add("Your account", lambda: attribute_account(own, data), "Your account", "the core index funds in the mix of your settings", "Your account", note)
         else:
-            out.append({"name": "Your account", "summary": {"days": 0}, "text": f"Your account is followed from {diary.history[0]['date']} on; the first result comes with the next trading day.{note}"})
-    if ledger is not None and ledger.paired_days():
-        add(
-            "Paper account", attribute_account(ledger.paired_days(), data), "The paper account", "the core funds only",
-            None if diary is not None and diary.history else "Paper account",
-        )
+            start = diary.history[0]["date"] if diary.history else diary.waiting[0]["day"]
+            out.append({"name": "Your account", "summary": {"days": 0}, "text": f"Your account is followed from {start} on; the first result comes with the next trading day.{note}"})
+    paper = until_now(ledger.paired_days()) if ledger is not None else []
+    if paper:
+        add("Paper account", lambda: attribute_account(paper, data), "The paper account", "the core funds only", None if own else "Paper account")
     if past is not None and len(past["daily"]):
-        add("Past lists", attribute_lists(past, data), "The lists of the past", "the indices of their markets, after costs", "The lists of the past", shares=False)
+        add(
+            "Past lists", lambda: attribute_lists(past, data), "The lists of the past", "the indices of their markets, after costs", "The lists of the past",
+            shares=False,
+        )
     if simulation is not None and simulation.get("sources"):
         out.append({"name": "Simulation", **simulation["sources"]})
     return out
@@ -9913,7 +9927,8 @@ def _private_account_day(
     if not (holdings.empty and not holdings.cash) and not past_page:
         try:
             diary = AccountDiary.load(diary_path)
-            if diary.advance(data, fees, holdings, latest, shares_checked):
+            opened = None if simulated else max(last_started_session(m.key) for m in data.markets)      # the last day the file can hold an order of
+            if diary.advance(data, fees, holdings, latest, shares_checked, opened):
                 write_text_atomic(diary_path, to_json(diary.to_dict()))
         except Exception as exc:  # the orders of today do not depend on it
             day.warnings.append(f"What the account has earned could not be worked out ({type(exc).__name__}: {exc}).")
@@ -9968,11 +9983,21 @@ def _private_account_day(
         if picks else None
     )
     title = ("Top picks and account orders" if picks else "Daily account report") + (" (SIMULATED DATA)" if simulated else "")
-    html = account_html(
-        day.plan, day.inputs, day.sheet, day.ideas, fees, as_of_by_market, mix, day.status, evidence=evidence, alternatives=day.alternatives,
-        simulation=sim_block, unresearched=day.unresearched, my_ideas=[t.upper() for t in my_ideas], paper=paper_block, figures=figures,
-        title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own, sources=sources,
-    )
+
+    def page_with(parts: Sequence[Mapping[str, Any]]) -> str:
+        return account_html(
+            day.plan, day.inputs, day.sheet, day.ideas, fees, as_of_by_market, mix, day.status, evidence=evidence, alternatives=day.alternatives,
+            simulation=sim_block, unresearched=day.unresearched, my_ideas=[t.upper() for t in my_ideas], paper=paper_block, figures=figures,
+            title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own, sources=parts,
+        )
+
+    try:
+        html = page_with(sources)
+    except Exception as exc:  # the orders are worth more than the section on the past
+        if not sources:
+            raise
+        day.warnings.append(f"The section on the sources of the results could not be written ({type(exc).__name__}: {exc}).")
+        html, sources = page_with(()), []
     orders_md = orders_markdown(day.sheet, day.plan, fees, as_of_by_market, day.blocking, day.warnings, day.inputs.spot)
     stamp = day.date.strftime("%Y-%m-%d")
     listed = day.ideas.loc[day.listed].assign(place=[int(day.ideas.index.get_loc(t)) + 1 for t in day.listed], why=[(why if why is not None else {}).get(t, "") for t in day.listed])
@@ -10066,7 +10091,11 @@ def simulate_private_account(
         "Orders a year": (f"{a['orders_per_year']:.0f}", f"{r['orders_per_year']:.0f}"),
         "Costs of trading a year": (f"{a['trading_cost_ann'] * 100:.2f}%", f"{r['trading_cost_ann'] * 100:.2f}%"),
     }
-    parts = attribute_account(pair_days(account.days, reference.days), data)
+    try:
+        parts = attribute_account(pair_days(account.days, reference.days), data)
+        sources = {"summary": parts.summary(), "text": parts.describe("The same rules in the past", "the core funds only")}
+    except Exception as exc:  # the simulation itself does not depend on it
+        sources = {"summary": {"days": 0}, "text": f"The same rules in the past could not be divided ({type(exc).__name__}: {exc})."}
     curve = pd.DataFrame({"account": account.history["value"], "reference": reference.history["value"]})
     curve = (curve / curve.iloc[0] * 100.0).iloc[::5]
     curve.insert(0, "date", [d.strftime("%Y-%m-%d") for d in curve.index])
@@ -10090,7 +10119,7 @@ def simulate_private_account(
     return {
         "settings": dict(settings), "computed_for": end, "text": text, "comparison": gap, "account": a, "reference": r,
         "table": pd.DataFrame(rows, index=["Account", "Core funds only"]).T, "curve": curve.reset_index(drop=True),
-        "sources": {"summary": parts.summary(), "text": parts.describe("The same rules in the past", "the core funds only")},
+        "sources": sources,
     }
 
 

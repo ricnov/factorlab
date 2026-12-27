@@ -1098,7 +1098,7 @@ Located in `factorlab.analytics` and `factorlab.research.sota`:
   - `risk_return_attribution(factors_are_excess=True)`: Exact additive annualized return decomposition ($\sum_k \beta_k \bar{f}_k + \alpha \equiv \bar{r}_p$) and **Euler variance risk attribution** ($\sum_k \frac{\beta_k \text{Cov}(f_k, r_p)}{\text{Var}(r_p)} + \frac{\text{Cov}(\varepsilon, r_p)}{\text{Var}(r_p)} \equiv 1$).
 - **`attribute_performance` (Holdings-Based Attribution with Errors, `docs/performance_attribution.md`):**
   - Splits the return of a history of weights, day by day and without a rest, into the factors of a fitted `FactorRiskModel`, specific return and trading (**Paleologo 2025, ch. 14**), with the error of the split, the error over time, a nested split for factors that move together, and the specific return as selection, sizing and timing. `drifted_weights` gives the weights between two trades.
-  - `factor_day`, `split_day` and `link_parts` do the same for a single day and add the days up without a rest (**Frongello 2002**), for results that are booked elsewhere, such as an account with funds, currencies and fees.
+  - `factor_day`, `split_day` and `link_parts` do the same for a single day and add the days up without a rest (after **Frongello 2002**), for results that are booked elsewhere, such as an account with funds, currencies and fees.
 - **Capital (`growth_optimal_volatility`, `drawdown_odds`, `drawdown_control_exposure`, `smallest_account`):**
   - The volatility a measured Sharpe ratio deserves, the odds of a fall of each size for a strategy that works, the drawdown rule of **Grossman & Zhou (1993)** and the account at which fixed fees eat the gain.
 - **`FactorModel` (Panel & Cross-Sectional Econometrics):**

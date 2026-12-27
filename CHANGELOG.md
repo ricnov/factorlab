@@ -192,7 +192,7 @@
 - Performance attribution in the daily page of the private account (`--account fineco`): the section "Where the result comes from" divides the difference to the index funds, without a rest, into markets, exchange rates, industries, countries, styles, the choice of the shares, funds, costs and taxes, for the real account, the paper account, the lists of the past and `--simulate` (`docs/private_account.md`).
   - `factorlab.portfolio.account.attribution` (new): `attribute_account`, `attribute_lists`, `AccountAttribution`. Funds are looked through to their shares; every part has a t statistic; days and holdings without a model are shown as not divided.
   - `factorlab.portfolio.account.AccountDiary` (new): follows the real account from one holdings file to the next, finds the orders and the money paid in or out, and keeps what every holding gained (`account_diary.json`). `PaperAccount` and `simulate_account` keep the same facts; older ledgers go on.
-  - `factorlab.analytics`: `factor_day`, `split_day` and `link_parts` divide a result one day at a time and add the days up so that the parts give the growth (Frongello 2002).
+  - `factorlab.analytics`: `factor_day`, `split_day` and `link_parts` divide a result one day at a time and add the days up so that the parts give the growth (after Frongello 2002).
   - Fixed: the nested split of `attribute_performance` divided by a sliver of variance in the direction in which industries and countries add up to the market. On some days single groups had coefficients of 10 to 40. The direction is left out now; the sum of all factors and the specific return do not change.
 
 ## v0.1.0 (05/10/2022)

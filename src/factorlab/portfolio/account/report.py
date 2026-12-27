@@ -520,7 +520,7 @@ def _sources_section(page: Any, sources: Sequence[Mapping[str, Any]]) -> None:
         columns[f"value{i}"] = pd.Series({k: _number(r[value]) * 100.0 for k, r in rows.items()}, dtype=float)
         columns[f"t{i}"] = pd.Series({k: _number(r["t_stat"]) for k, r in rows.items()}, dtype=float)
         names[f"value{i}"], names[f"t{i}"] = f"{x['name']}, %" + (" a year" if s["annual"] else ""), "t"
-        periods.append(f"{x['name']}: {pd.Timestamp(s['start']).date()} to {pd.Timestamp(s['end']).date()}, " + ("a year" if s["annual"] else "in total"))
+        periods.append(f"{x['name']}: {pd.Timestamp(s['start']).date()} to {pd.Timestamp(s['end']).date()}, " + ("figures a year" if s["annual"] else "figures in total"))
     order = [k for k in (*PARTS, "difference") if any(k in c.index for c in columns.values())]
     table = pd.DataFrame(columns).reindex(order)
     table.index = pd.Index([PARTS[k][0] if k in PARTS else "Difference" for k in order], name="Part")
@@ -545,7 +545,7 @@ def _sources_section(page: Any, sources: Sequence[Mapping[str, Any]]) -> None:
             show = factors.head(12)
             show = pd.DataFrame(
                 {"Kind": [str(g).capitalize() for g, _ in show.index], "value": show["a_year" if annual else "total"].to_numpy() * 100.0, "t": show["t_stat"].to_numpy()},
-                index=pd.Index([str(f).replace("_", " ") for _, f in show.index], name="Factor"),
+                index=pd.Index([SECTOR_NAMES.get(str(f), str(f).replace("_", " ")) for _, f in show.index], name="Factor"),
             )
             page.table(
                 show, formats={"value": "{:+.2f}", "t": "{:+.1f}"}, rename={"value": "%" + (" a year" if annual else "")},
@@ -556,8 +556,8 @@ def _sources_section(page: Any, sources: Sequence[Mapping[str, Any]]) -> None:
         if isinstance(shares, pd.DataFrame) and len(shares):
             page.table(
                 shares.assign(total=shares["total"] * 100.0, weight=shares["weight"] * 100.0), formats={"total": "{:+.2f}", "days": "{:,.0f}", "weight": "{:.1f}"},
-                rename={"total": "Own return, % of the account", "days": "Days held", "weight": "Average weight, %"}, index_label="Ticker", max_rows=30,
-                caption="What each share brought after market, industry, country and style. A single share proves nothing.",
+                rename={"total": "Own return since the start, % of the account", "days": "Days held", "weight": "Average weight, %"}, index_label="Ticker", max_rows=30,
+                caption="What each share brought after market, industry, country and style, on its weight above the index. A single share proves nothing.",
                 collapsed=f"{x['name']}: the shares one by one",
             )
 

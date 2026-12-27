@@ -8,16 +8,18 @@ closed), not an official calendar: an extraordinary closure is not in them and m
 from __future__ import annotations
 
 import math
-from typing import Any, List, Optional, Set, Tuple
+from typing import Any, List, Mapping, Optional, Set, Tuple
 
 import pandas as pd
 
 from factorlab.data.sources.synthetic import _easter
 
-__all__ = ["exchange_holidays", "last_completed_session", "complete_through", "sessions_between", "price_tick", "limit_price"]
+__all__ = ["exchange_holidays", "last_completed_session", "last_started_session", "complete_through", "sessions_between", "price_tick", "limit_price"]
 
 #: Market -> time zone and the time after which the closing prices of the day are final.
 _CLOSE = {"us": ("America/New_York", 16, 15), "eurozone": ("Europe/Rome", 17, 50)}
+#: The same for the time from which orders are filled.
+_OPEN = {"us": ("America/New_York", 9, 30), "eurozone": ("Europe/Rome", 9, 0)}
 
 
 def _nth(year: int, month: int, weekday: int, n: int) -> pd.Timestamp:
@@ -60,7 +62,16 @@ def _is_session(market: str, day: pd.Timestamp) -> bool:
 
 def last_completed_session(market: str, now: Optional[Any] = None) -> pd.Timestamp:
     """The latest trading day of ``market`` whose closing prices are final at ``now`` (default: the clock)."""
-    zone, hour, minute = _CLOSE["us" if str(market).startswith("us") else "eurozone"]
+    return _last_session(market, now, _CLOSE)
+
+
+def last_started_session(market: str, now: Optional[Any] = None) -> pd.Timestamp:
+    """The latest trading day of ``market`` that has opened by ``now``: the last day on which an order can have been filled."""
+    return _last_session(market, now, _OPEN)
+
+
+def _last_session(market: str, now: Optional[Any], times: Mapping[str, Tuple[str, int, int]]) -> pd.Timestamp:
+    zone, hour, minute = times["us" if str(market).startswith("us") else "eurozone"]
     t = pd.Timestamp.now(tz=zone) if now is None else pd.Timestamp(now)
     t = t.tz_localize(zone) if t.tzinfo is None else t.tz_convert(zone)
     day = pd.Timestamp(year=t.year, month=t.month, day=t.day)

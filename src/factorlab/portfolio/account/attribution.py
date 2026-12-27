@@ -13,7 +13,8 @@ is worth the work and the costs.
 2. What the shares of a market gained splits into the move of its currency and the return in it.
 3. The risk model of the market divides that return: the market itself, then industries, countries and styles, in this
    order, each taking all that its factors explain of what is left (:func:`~factorlab.analytics.split_day`). What no factor
-   explains is the own return of the shares: of those held one by one, and of all others inside the funds.
+   explains is the own return of the shares: of those held one by one, as far as they weigh more than in the index, and of
+   all that is held less than in the index or inside funds.
 4. What is left of a fund's gain after its shares are its costs and the hours it closes before New York.
 5. Costs of the orders and taxes, as they were booked.
 
@@ -51,8 +52,8 @@ PARTS: Mapping[str, Tuple[str, str]] = {
     "countries": ("Countries", "countries that are larger or smaller than in the index"),
     "styles": ("Styles", "size, momentum, value, volatility and the like"),
     "other": ("Other factors", "further factors of the risk model"),
-    "picks": ("Choice of the shares", "what is left of the single shares: their own return, which no factor explains"),
-    "rest_of_index": ("Shares not chosen", "the own return of the other shares, held less than in the index"),
+    "picks": ("Choice of the shares", "the own return of the single shares, which no factor explains, on what is held of them above the index"),
+    "rest_of_index": ("Shares not chosen", "the own return of the shares that are held less than in the index, and of those inside funds"),
     "funds": ("Funds", "costs of the funds, and hours in which they are closed while their shares trade; these even out"),
     "costs": ("Costs of the orders", "commission, currency exchange, spread and purchase tax"),
     "taxes": ("Taxes", "on gains and dividends, and the stamp duty"),
@@ -86,7 +87,7 @@ class AccountAttribution:
     shares : DataFrame, days x tickers
         The part ``picks`` by share.
     weights : DataFrame, days x tickers
-        Weight of each single share at the close before.
+        Weight of each single share at the close before (all of it, not only what is above the index).
     split_error : Series
         Standard error, on each day, of the line between the factors and the own return of the shares. Factor returns are
         estimates, so a part of one can always sit in the other.
@@ -229,11 +230,15 @@ class _Tally:
             g = str(group.get(f, "other"))
             if g != "market" and value != 0.0:
                 self.factors[(g, str(f))] = self.factors.get((g, str(f)), 0.0) + float(value)
-        for t, w in direct.items():
-            if t in out.specific.index:
-                self.shares[str(t)] = float(w * out.specific[t])
-        self.add("picks", sum(self.shares[str(t)] for t in direct.index if t in out.specific.index))
-        self.add("rest_of_index", float((inner * out.specific.reindex(inner.index)).sum()))
+        own = out.specific.reindex(total.index)
+        less = inner.reindex(direct.index).fillna(0.0).clip(upper=0.0).abs().clip(upper=direct.clip(lower=0.0))     # held as much by the index
+        chosen = direct - less
+        for t, w in chosen.items():
+            if np.isfinite(own[t]):
+                self.shares[str(t)] = float(w * own[t])
+        picks = float((chosen * own.reindex(chosen.index)).sum())
+        self.add("picks", picks)
+        self.add("rest_of_index", float((total * own).sum()) - picks)
         self.variance += float(out.error) ** 2                         # NaN when the model does not know it
 
 
@@ -385,7 +390,8 @@ def attribute_lists(record: Mapping[str, Any], data: AccountData) -> AccountAttr
     tallies, weights = [], []
     for d in daily.index:
         tally, row = _Tally(), held.loc[d]
-        tally.add("costs", float(daily.at[d, "net"] - daily.at[d, "gross"]))
+        tally.add("costs", float(daily.at[d, "net"] - daily.at[d, "gross"] + record["dividend_tax"].at[d]))
+        tally.add("taxes", -float(record["dividend_tax"].at[d]))
         for m in data.markets:
             direct = row[tickers[m.key]]
             direct = direct[direct != 0.0].astype(float)

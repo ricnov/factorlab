@@ -9,8 +9,6 @@ from account_worlds import factor_world, market_world
 
 from factorlab.portfolio.account import (
     AccountBook,
-    AccountDiary,
-    Holdings,
     PaperAccount,
     attribute_account,
     attribute_lists,
@@ -196,6 +194,56 @@ def test_the_parts_of_the_lists_are_their_result_after_costs(world):
     true = (record["weights"] * truth.reindex(index=record["weights"].index, columns=record["weights"].columns)).sum(axis=1)
     assert np.corrcoef(true, out.parts["picks"])[0, 1] > 0.95
     assert "0 to" not in out.describe("The lists", "their indices") and "The lists from" in out.describe("The lists", "their indices")
+    # The tax on dividends is part of the costs of a list and has a line of its own here
+    dear = {**record, "dividend_tax": pd.Series(1e-5, record["daily"].index)}
+    np.testing.assert_allclose(attribute_lists(dear, data).parts["taxes"], -1e-5, atol=1e-18)
+    np.testing.assert_allclose(attribute_lists(dear, data).parts["costs"], out.parts["costs"] + out.parts["taxes"] + 1e-5, atol=1e-16)
+
+
+def test_a_share_counts_as_chosen_only_as_far_as_it_weighs_more_than_in_the_index(world):
+    data, _ = world
+    m, days = data.markets[1], data.calendar()[-40:]
+
+    def lists(weights):
+        gross = pd.Series([float((weights.loc[d] * m.ret.loc[d]).sum() - m.index_ret_weights(d) @ m.ret.loc[d]) for d in days], days)
+        record = {"daily": pd.DataFrame({"gross": gross, "net": gross}), "weights": weights, "dividend_tax": pd.Series(0.0, days)}
+        return attribute_lists(record, data)
+
+    index = pd.DataFrame([m.index_ret_weights(d) for d in days], days).reindex(columns=m.ret.columns).fillna(0.0)
+    assert lists(index).parts.abs().max().max() < 1e-12                          # all shares, each as in the index: nothing was chosen
+    largest = list(index.iloc[0].nlargest(6).index)
+    few = pd.DataFrame(0.0, days, m.ret.columns)
+    few[largest] = 1.0 / 6.0
+    out = lists(few)
+    own = pd.DataFrame([m.ret.loc[d] - m.factor_day(d).exposures.reindex(m.ret.columns) @ m.factor_day(d).returns for d in days], days)
+    np.testing.assert_allclose(out.parts["picks"], ((few - index)[largest] * own[largest]).sum(axis=1), atol=1e-12)
+    np.testing.assert_allclose(out.parts["rest_of_index"], -(index.drop(columns=largest) * own.drop(columns=largest)).sum(axis=1), atol=1e-12)
+    np.testing.assert_allclose(out.shares.sum(axis=1), out.parts["picks"], atol=1e-15)
+
+
+def test_a_little_of_a_share_does_not_make_a_choice_of_the_fund_that_holds_it():
+    data, _ = factor_world(seed=2, days=330, expense=0.0)
+    days = data.calendar()[-30:]
+    m, px = data.markets[0], data.fund_close
+    held = look_through(data.funds["SECT.MI"], index_weights(m, days[0]), m.sectors, m.countries, None).idxmax()
+
+    def divided_with(part):
+        rows = []
+        for old, d in zip(days[:-1], days[1:]):
+            gain = {t: float(px.at[d, t] / px.at[old, t] - 1.0) for t in px.columns}
+            share = float((1.0 + m.ret.at[d, held]) * data.fx.at[old, "USD"] / data.fx.at[d, "USD"] - 1.0)
+            account = {"SECT.MI": [0.5, 0.5 * gain["SECT.MI"]], "CSSX5E.MI": [0.5 - part, (0.5 - part) * gain["CSSX5E.MI"]], held: [part, part * share]}
+            rows.append(
+                {
+                    "date": str(d.date()), "account": {"before": 1.0, "held": account, "costs": 0.0, "taxes": 0.0},
+                    "reference": {"before": 1.0, "held": {"VUAA.MI": [0.5, 0.5 * gain["VUAA.MI"]], "CSSX5E.MI": [0.5, 0.5 * gain["CSSX5E.MI"]]}, "costs": 0.0, "taxes": 0.0},
+                }
+            )
+        return attribute_account(rows, data).parts
+
+    without, little = divided_with(0.0), divided_with(0.001)
+    assert little["picks"].abs().max() < 1e-4 and (little["rest_of_index"] - without["rest_of_index"]).abs().max() < 1e-4
+    assert without["rest_of_index"].abs().max() > 5e-4
 
 
 # -- the paper account
@@ -218,91 +266,6 @@ def test_the_paper_account_keeps_the_facts_and_an_older_ledger_goes_on(world, tm
     h = pd.DataFrame(paper.history).set_index("date")
     gap = (h["value"].pct_change() - h["reference"].pct_change()).iloc[-4:]
     np.testing.assert_allclose(out.parts.sum(axis=1), gap, atol=1e-7)
-
-
-# -- the real account
-def _file(shares, cash, cost=None):
-    return Holdings(pd.Series(shares, dtype=float), pd.Series(cost or {}, dtype=float), {"EUR": float(cash)})
-
-
-def test_the_diary_finds_the_orders_and_the_money_paid_in(world, tmp_path):
-    data, _ = world
-    d = data.calendar()[-7:]
-    us, eu = data.markets[0].close.columns[3], data.markets[1].close.columns[5]
-    diary = AccountDiary()
-    assert diary.advance(data, FEES, _file({us: 20, "CSSX5E.MI": 50}, 1_000.0), d[0]) and diary.paired_days() == []
-    path = tmp_path / "diary.json"
-
-    def again(book):
-        path.write_text(to_json(book.to_dict()))
-        return AccountDiary.load(path)
-
-    diary = again(diary)
-    start = diary.history[0]["value"]
-    # Two days later the euro share is there and paid for, and 700 euro more
-    price = float(data.markets[1].close.at[d[1], eu])
-    n = np.floor(500.0 / price)
-    later = _file({us: 20, "CSSX5E.MI": 50, eu: n}, 1_000.0 - n * price + 700.0, {eu: price})
-    assert diary.advance(data, FEES, later, d[2])
-    assert [h["orders"] for h in diary.history] == [0, 1, 0] and diary.history[1]["flow"] == 0.0
-    assert diary.history[2]["flow"] == pytest.approx(700.0, abs=5.0)         # what is off are the fees that the file does not show
-    facts = diary.paired_days()
-    assert facts[0]["account"]["before"] == pytest.approx(start, abs=1e-6) and set(facts[0]["account"]["held"]) == {us, "CSSX5E.MI"}
-    assert facts[0]["account"]["costs"] > 2.0 and set(facts[1]["account"]["held"]) == {us, "CSSX5E.MI", eu}
-    # The money paid in is there on the next day and is no gain
-    assert diary.advance(data, FEES, later, d[3])
-    assert diary.paired_days()[-1]["account"]["before"] == pytest.approx(diary.history[2]["value"], abs=1e-4)
-    out = attribute_account(again(diary).paired_days(), data)
-    assert len(out.parts) == 3 and out.returns["account"].abs().max() < 0.1
-    mix = data.fund_close.pct_change(fill_method=None).loc[d[1] : d[3], ["VUAA.MI", "CSSX5E.MI"]] @ [0.6, 0.4]
-    np.testing.assert_allclose(out.returns["reference"], mix - 0.002 / 252.0, atol=1e-7)
-    np.testing.assert_allclose(out.parts.sum(axis=1), out.returns["account"] - out.returns["reference"], atol=1e-7)
-
-
-def test_a_second_run_on_one_day_replaces_the_first_and_an_earlier_day_changes_nothing(world):
-    data, _ = world
-    d = data.calendar()[-6:]
-    eu = data.markets[1].close.columns[2]
-    diary = AccountDiary()
-    diary.advance(data, FEES, _file({eu: 10}, 100.0), d[0])
-    assert diary.advance(data, FEES, _file({eu: 12}, 100.0), d[0]) and diary.history == [{**diary.history[0]}] and diary.book.shares == {eu: 12.0}
-    diary.advance(data, FEES, _file({eu: 12}, 100.0), d[2])
-    held = json.loads(to_json(diary.to_dict()))
-    assert not diary.advance(data, FEES, _file({eu: 99}, 5.0), d[1]) and json.loads(to_json(diary.to_dict())) == held
-    assert diary.advance(data, FEES, _file({eu: 15}, 0.0), d[2])
-    assert len(diary.history) == 3 and diary.history[1]["orders"] == 1 and diary.book.shares == {eu: 15.0}
-    once = AccountDiary()
-    for file, day in ((_file({eu: 12}, 100.0), d[0]), (_file({eu: 15}, 0.0), d[2])):
-        once.advance(data, FEES, file, day)
-    assert to_json(once.history) == to_json(diary.history)
-    assert not AccountDiary().advance(data, FEES, _file({}, 0.0).__class__(pd.Series(dtype=float), pd.Series(dtype=float), {}), d[2])
-
-
-def test_the_diary_waits_for_a_split_and_leaves_out_what_has_no_price(world):
-    data, _ = world
-    d = data.calendar()[-6:]
-    us = data.markets[0].close.columns[1]
-    diary = AccountDiary()
-    diary.advance(data, FEES, _file({us: 10, "NOPE.L": 7}, 50.0), d[0])
-    assert diary.left_out == ["NOPE.L"]
-    m = data.markets[0]
-    split = replace(data, markets=[replace(m, close=m.close.assign(**{us: m.close[us] / 4.0})), data.markets[1]])
-    before = to_json(diary.to_dict())
-    assert not diary.advance(split, FEES, _file({us: 10}, 50.0), d[1]) and to_json(diary.to_dict()) == before
-    assert diary.advance(split, FEES, _file({us: 40}, 50.0), d[2])
-    plain = AccountDiary()
-    for day in (d[0], d[2]):
-        plain.advance(data, FEES, _file({us: 10}, 50.0), day)
-    np.testing.assert_allclose([h["value"] for h in diary.history], [h["value"] for h in plain.history], rtol=1e-9)
-    assert [h["orders"] for h in diary.history] == [0, 0, 0]
-    # A spin-off restates the old prices too, but the number of shares was right
-    spun = AccountDiary()
-    spun.advance(data, FEES, _file({us: 10}, 50.0), d[0])
-    assert spun.advance(split, FEES, _file({us: 10}, 50.0), d[2], [us.lower()])
-    moved = float(m.close.at[d[1], us] / m.close.at[d[0], us])
-    value, gain = spun.paired_days()[0]["account"]["held"][us]
-    rate = float(data.fx.at[d[0], "USD"] / data.fx.at[d[1], "USD"])
-    assert gain / value == pytest.approx(moved * rate - 1.0 + float(m.dividends.at[d[1], us] / m.close.at[d[0], us]), abs=1e-6)
 
 
 # -- the page

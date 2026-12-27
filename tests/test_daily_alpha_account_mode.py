@@ -5,13 +5,14 @@ import importlib.util
 import json
 import sys
 import warnings
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from factorlab.portfolio.account import FINECO_PLANS, UCITS_FUNDS, AccountDiary, account_inputs, attribute_account, fineco_fees, read_holdings
+from factorlab.portfolio.account import FINECO_PLANS, UCITS_FUNDS, AccountDiary, PaperAccount, account_inputs, attribute_account, fineco_fees, read_holdings
 from factorlab.portfolio.account.report import to_json
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
@@ -366,9 +367,29 @@ def test_a_division_that_fails_does_not_stop_the_orders(account, monkeypatch):
         raise RuntimeError("no such luck")
 
     monkeypatch.setattr(account.module, "attribute_lists", broken)
+    monkeypatch.setattr(account.module, "attribute_account", broken)
     monkeypatch.setattr(account.module.AccountDiary, "advance", broken)
     holdings = account.root / "small.csv"
     holdings.write_text("ticker,shares\nVUAA.MI,40\nCASH,900.00\n", encoding="utf-8")
-    out = account("no_division", holdings_path=str(holdings))
-    assert out["sources"] == [] and out["blocking"] == ["the prices are simulated, not real."]
-    assert any("could not be divided" in w for w in out["day"].warnings) and any("could not be worked out" in w for w in out["day"].warnings)
+    out = account("no_division", holdings_path=str(holdings), simulate=True, paper=True)
+    assert out["blocking"] == ["the prices are simulated, not real."] and out["simulation"]["comparison"] and len(out["paper"].history) == 1
+    assert any("could not be worked out (RuntimeError: no such luck)" in w for w in out["day"].warnings)
+    assert {x["name"] for x in out["sources"]} == {"Past lists", "Simulation"} and all("could not be divided" in x["text"] for x in out["sources"])
+    assert "could not be divided (RuntimeError: no such luck)" in Path(out["paths"]["html"]).read_text(encoding="utf-8")
+    # nor does a section that cannot be written
+    monkeypatch.setattr("factorlab.portfolio.account.report._sources_section", broken)
+    out = account("no_division", holdings_path=str(holdings), paper=True)
+    html = Path(out["paths"]["html"]).read_text(encoding="utf-8")
+    assert out["blocking"] == ["the prices are simulated, not real."] and "could not be written (RuntimeError: no such luck)" in html
+    assert "Where the result comes from" not in html and html.rstrip().endswith("</html>")
+
+
+def test_the_page_of_a_past_day_does_not_divide_later_days(account, first):
+    data, fees = first["data"], first["fees"]
+    days = data.calendar()[-6:]
+    ledger = PaperAccount(20_000.0, {})
+    for d in days:
+        ledger.advance(data, fees, d, 126.0, max_stocks=2, polish=False)
+    past = replace(data, markets=[replace(m, close=m.close.loc[: days[3]], ret=m.ret.loc[: days[3]]) for m in data.markets])
+    whole, early = (account.module.account_sources(x, None, ledger)[0]["summary"] for x in (data, past))
+    assert (whole["days"], early["days"]) == (5, 3) and str(pd.Timestamp(early["end"]).date()) == str(days[3].date())

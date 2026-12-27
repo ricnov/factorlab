@@ -1,6 +1,7 @@
 """Performance attribution of positions: sums, errors with the right size, the nested split and the parts of skill."""
 
 import warnings
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
@@ -338,7 +339,32 @@ def test_groups_that_add_up_to_the_market_do_not_blow_up_the_split():
     x, stages = np.array([0.1, -0.1, 0.5]), [np.array([0, 1]), np.array([2])]
     plain, used = (max(float(np.abs(c).max()) for c, _ in _nested_stages(x, m, stages)[0]) for m in (F, _possible(F, portfolios @ portfolios.T)))
     assert plain > 5.0 and used < 0.6
-    assert _possible(F, None) is F and _possible(F, np.eye(3)) is F and _possible(F, np.zeros((3, 3))) is F
+    assert all(np.array_equal(_possible(F, noise), F) for noise in (None, np.eye(3), np.zeros((3, 3))))
+
+
+def test_a_group_that_the_groups_before_explain_gets_nothing():
+    """Countries that are the industries, with a missing return: what is left of their variance is rounding, and nothing may be divided by it."""
+    panel, _ = simulate_factor_panel(n_dates=420, n_assets=80, n_industries=4, seed=5)
+    panel["country"] = panel["industry"].astype(str).radd("c")
+    panel.loc[np.random.default_rng(0).random(len(panel)) < 0.01, "ret"] = np.nan
+    model = FactorRiskModel(
+        style_factors=["style0", "style1", "style2"], industry_col="industry", country_col="country", weight_col="mkt_cap", return_col="ret"
+    ).fit(panel)
+    returns, size = panel["ret"].unstack(), panel["mkt_cap"].unstack()
+    for date in model.dates_[260::10]:
+        day = factor_day(model, date)
+        some = returns.loc[date].dropna()
+        weights = pd.Series(1.0 / 15.0, some.index[:15]).sub(size.loc[date, some.index] / size.loc[date, some.index].sum(), fill_value=0.0)
+        together = split_day(day, weights, some)
+        assert abs(together.parts["country"]) < 0.002 and together.parts.sum() == pytest.approx(float(weights @ some), abs=1e-14)
+        # the industries named one by one leave the same to the others as named together
+        single = {k: v for k, v in day.groups.items() if k != "industry"} | {f: [f] for f in day.groups["industry"]}
+        apart = split_day(replace(day, groups=single), weights, some, order=["market", *day.groups["industry"], "country", "style"])
+        assert apart.parts["country"] == pytest.approx(together.parts["country"], abs=5e-4) and apart.parts["style"] == pytest.approx(together.parts["style"], abs=5e-4)
+    # An industry that nobody belongs to any more has a covariance from the past and no error: it takes nothing
+    F, noise = np.eye(3) + 0.3, np.diag([1.0, 1.0, 0.0])
+    used = _possible(F, noise)
+    assert (used[2] == 0.0).all() and (used[:, 2] == 0.0).all() and np.array_equal(used[:2, :2], F[:2, :2])
 
 
 def test_linked_parts_add_up_to_the_growth():
