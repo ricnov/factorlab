@@ -20,6 +20,7 @@ short_selling_factors.md
 ownership_factors.md
 hedged_learning.md
 top_picks.md
+stock_picking_tests.md
 changelog.md
 contributing.md
 conduct.md

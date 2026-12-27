@@ -18,7 +18,7 @@ from factorlab.data.sources import (
     normalize_cik,
     point_in_time_fundamentals,
 )
-from factorlab.data.sources.edgar import _parse_master_index
+from factorlab.data.sources.edgar import _flatten_facts, _parse_master_index
 from tests.data.free_data_fixtures import ACME_CIK, DEAD_CIK, edgar_routes, filing_rows, make_http, master_index
 
 FIELDS = ["revenue", "operating_cash_flow", "total_assets", "book_equity", "shares_outstanding"]
@@ -36,6 +36,16 @@ def events(client) -> pd.DataFrame:
 
 def _timeline(events: pd.DataFrame, field: str) -> pd.DataFrame:
     return events[events["field"] == field].set_index("filed")[["period_end", "value", "available"]]
+
+
+def test_a_mistyped_year_in_a_filing_is_left_out():
+    """Filings of real companies carry periods such as "0202-12-31", which no nanosecond timestamp can hold."""
+    row = {"val": 5.0, "filed": "2021-02-01", "form": "10-K", "accn": "a", "fy": 2020, "fp": "FY"}
+    rows = [{**row, "end": "2020-12-31"}, {**row, "end": "0202-12-31", "val": 7.0}, {**row, "end": "202-12-31", "val": 8.0}]
+    facts = _flatten_facts({"facts": {"us-gaap": {"Assets": {"units": {"USD": rows}}}}})
+    assert facts["end"].isna().tolist() == [False, True, True]
+    known = point_in_time_fundamentals(facts.assign(cik=ACME_CIK), fields=["total_assets"])
+    assert known["value"].tolist() == [5.0]
 
 
 # ------------------------------------------------------------ identification

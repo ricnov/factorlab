@@ -56,9 +56,11 @@ def _ns_index(values: Any) -> pd.DatetimeIndex:
 
 
 def _ns_series(values: Any) -> pd.Series:
+    """Timezone-naive ``datetime64[ns]`` series; what is not a date, or lies outside 1678 to 2261, is missing."""
     out = pd.to_datetime(pd.Series(values), errors="coerce")
     if getattr(out.dt, "tz", None) is not None:
         out = out.dt.tz_localize(None)
+    out = out.where((out > pd.Timestamp.min.ceil("D")) & (out < pd.Timestamp.max.floor("D")))         # "0202-02-01" in a filing
     return out.dt.as_unit("ns").dt.normalize()
 
 
