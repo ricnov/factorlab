@@ -9511,7 +9511,7 @@ def account_rules(
     max_stocks: Optional[int] = None,
     stock_share: Optional[float] = None,
     cash_buffer: float = 0.01,
-    hurdle: Optional[float] = None,
+    hurdle: Optional[Union[str, float]] = None,
     max_etf_share: float = 0.30,
     max_market_weight: float = 0.70,
 ) -> Dict[str, Any]:
@@ -9520,11 +9520,17 @@ def account_rules(
 
     ``picks``: ``top`` places of about the same size, nearly all of the money in them, at most 30% in one sector, 30%
     in funds and 70% in one market. ``core``: index funds, and single shares only where they pay for themselves.
+    ``hurdle`` is how many times an order has to earn its costs. ``"auto"`` works out from the costs and the forecasts of
+    the day what the exchange of a pick has to bring (:class:`~factorlab.portfolio.account.SwitchRule`).
     """
+    if isinstance(hurdle, str) and hurdle != "auto":
+        raise ValueError(f"hurdle must be a number or 'auto', got {hurdle!r}.")
     def pick(value: Optional[float], default: float) -> float:
         return float(default if value is None else value)
 
     if style == "core":
+        if hurdle == "auto":
+            raise ValueError("hurdle='auto' is for the exchange of picks: give an account of index funds a number.")
         return {
             "style": "core", "risk_aversion": pick(risk_aversion, 3.0), "max_stock_weight": pick(max_stock_weight, 0.10), "max_stocks": max_stocks,
             "min_stock_share": pick(stock_share, 0.0), "cash_buffer": float(cash_buffer), "hurdle": pick(hurdle, ACCOUNT_HURDLE),
@@ -9537,7 +9543,8 @@ def account_rules(
     # A little more than an equal part: shares come in whole numbers
     return {
         "style": "picks", "risk_aversion": pick(risk_aversion, 0.1), "max_stock_weight": pick(max_stock_weight, min(1.1 / places, 1.0)),
-        "max_stocks": places, "min_stock_share": pick(stock_share, 0.9), "cash_buffer": float(cash_buffer), "hurdle": pick(hurdle, ACCOUNT_HURDLE),
+        "max_stocks": places, "min_stock_share": pick(stock_share, 0.9), "cash_buffer": float(cash_buffer),
+        "hurdle": "auto" if hurdle == "auto" else pick(hurdle, ACCOUNT_HURDLE),
         "max_sector_weight": pick(max_sector_weight, 0.30), "max_market_weight": float(max_market_weight), "max_fund_share": float(max_etf_share),
     }
 
@@ -9575,7 +9582,7 @@ def run_private_account(
     max_etf_share: float = 0.30,
     stock_share: Optional[float] = None,
     cash_buffer: float = 0.01,
-    hurdle: Optional[float] = None,
+    hurdle: Optional[Union[str, float]] = None,
     fund_menu: str = "all",
     free_etfs: Sequence[str] = (),
     multicurrency: bool = False,
@@ -9615,7 +9622,9 @@ def run_private_account(
 
     ``hurdle`` is how many times an order has to earn its costs before it is placed. At 1 an account that is looked at
     every day trades at the first small gain and again when the forecasts have moved on, and the fees eat what the
-    forecasts add; see ``docs/private_account.md`` for the measurement behind the default.
+    forecasts add. ``"auto"`` works out each day what the exchange of a pick has to bring, from its costs and the
+    forecasts; with about 10,000 euro it leaves a little more, with 25,000 the same. ``docs/private_account.md`` has the
+    measurements behind both.
 
     The account is what ``holdings_path`` says. Without a file it is a new one that starts with ``capital`` in cash.
 
@@ -9985,6 +9994,19 @@ def simulate_private_account(
     }
 
 
+def _hurdle_arg(text: str) -> Union[str, float]:
+    """``auto`` or a number of at least 1."""
+    if text.strip().lower() == "auto":
+        return "auto"
+    try:
+        value = float(text)
+    except ValueError:
+        value = float("nan")
+    if not (np.isfinite(value) and value >= 1.0):
+        raise argparse.ArgumentTypeError(f"'auto' or a number of at least 1, got {text!r}")
+    return value
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="FactorLab End-to-End Daily Alpha Forecasting & Portfolio Construction Runner (US & Eurozone)."
@@ -10222,7 +10244,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_acc.add_argument("--max-stocks", type=int, default=None, help="Largest number of single shares (core), or the same as --top.")
     g_acc.add_argument("--stock-share", type=float, default=None, help="Least part of the account in picks, whatever the fees (default 0.9 for picks, 0 for core).")
     g_acc.add_argument("--cash-buffer", type=float, default=0.01, help="Part of the account kept in cash (default 0.01).")
-    g_acc.add_argument("--hurdle", type=float, default=None, help=f"How many times an order has to earn its costs over the holding period before it is placed (default {ACCOUNT_HURDLE:g}; 1 trades more often and leaves less after fees, higher waits for clearer forecasts).")
+    g_acc.add_argument("--hurdle", type=_hurdle_arg, default=None, metavar="auto|N", help=f"How many times an order has to earn its costs over the holding period before it is placed (default {ACCOUNT_HURDLE:g}; 1 trades more often and leaves less after fees, higher waits for clearer forecasts). 'auto', for picks, works out every day what an exchange has to bring, from the costs of the share to buy and from how far apart and how lasting the forecasts are.")
     g_acc.add_argument("--fund-menu", choices=("all", "core"), default="all", help="'all': also Nasdaq-100, sector and country funds; 'core': one fund for each market.")
     g_acc.add_argument("--free-etfs", default=None, help="Comma-separated ETF tickers whose purchase is free this month (Fineco's list changes every month).")
     g_acc.add_argument("--multicurrency", action="store_true", help="The account keeps dollars (Fineco's Multicurrency service): the currency spread is paid only on the net amount changed. Put the dollars in a CASH.USD row of --holdings.")

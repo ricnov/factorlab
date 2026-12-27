@@ -19,6 +19,7 @@ from factorlab.portfolio.account.picks import decide, index_rules, pick_table
 from factorlab.portfolio.account.report import MARKET_NAMES, order_sheet, to_json
 from factorlab.portfolio.account.sessions import complete_through, last_completed_session, sessions_between
 from factorlab.portfolio.account.simulation import AccountBook, AccountPrices
+from factorlab.portfolio.account.switching import forecast_half_life
 
 __all__ = ["AccountDay", "check_data", "plan_day", "run_state", "PaperAccount"]
 
@@ -317,6 +318,8 @@ def plan_day(
             else:
                 warnings.append(f"{t} had a share split ({ratio:.4g} new shares for each old one) since {since}: check that the file's {count:g} shares count it.")
 
+    if rules.get("hurdle") == "auto" and style == "picks" and "half_life" not in rules:
+        rules["half_life"] = forecast_half_life(data, day)
     plan = decide(table, inputs, fees, cash, known, holding_days, pockets=pockets, **rules)
     if not plan.summary["min_share_met"]:
         warnings.append(

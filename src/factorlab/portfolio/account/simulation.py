@@ -21,6 +21,7 @@ from factorlab.portfolio.account.broker import BrokerFees
 from factorlab.portfolio.account.inputs import AccountData, account_inputs, dividends_per_share
 from factorlab.portfolio.account.optimizer import AccountPlan, conversions
 from factorlab.portfolio.account.picks import decide
+from factorlab.portfolio.account.switching import forecast_half_life
 from factorlab.portfolio.account.taxes import ITALIAN_RATE, STAMP_DUTY, GainsTax, dividend_tax
 
 __all__ = ["AccountBook", "AccountPrices", "AccountSimulation", "simulate_account", "compare_accounts"]
@@ -281,6 +282,8 @@ class AccountBook:
         table = inp.assets.copy()
         table["avg_cost"] = [self.costs.average_cost(t) or np.nan for t in table.index]
         pockets = {c: amount / inp.spot[c] for c, amount in self.pockets.items() if amount > 0.0}
+        if rules.get("hurdle") == "auto" and rules.get("style") == "picks" and "half_life" not in rules:
+            rules["half_life"] = forecast_half_life(data, day)
         plan = decide(
             table, inp, fees, max(self.cash, 0.0) + sum(pockets.values()), known, holding_days, gains_rate=self.costs.rate, pockets=pockets, **rules
         )
@@ -351,6 +354,8 @@ def simulate_account(
     book = AccountBook(capital, gains_rate, stamp_duty)
     rows, trades, plans = [], [], []
     rebalance = set(days[:-1][:: int(step)])
+    if rules.get("hurdle") == "auto":
+        rules.setdefault("look_every", float(step))
     for d in days:
         row, done = book.step(d, prices, data, fees)
         rows.append(row)
