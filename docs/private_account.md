@@ -146,13 +146,16 @@ more than twice as much as the middle share of their market stay out: a forecast
 this limit the list would fill with the wildest shares whatever the signals say.
 
 **The account** holds the list in places of about the same size, at least 90% invested, in whole shares. It maximises
-forecast, less dividend tax, less today's costs and the cost of selling later. The limits spread the risk; a very small
+forecast, less dividend tax, less today's costs and the cost of selling later. The limits spread the risk; a US
+and a euro-area share of the same industry or style count as related, as they are in the data
+([how](linked_and_residual_risk.md)); a very small
 charge for the distance from the index mix (`--risk-aversion 0.1`) only decides between forecasts that are nearly
 equal, because the aim is to beat the index and not to follow it. With `--risk-aversion 1` the account stays closer to
 the index and sometimes sells a good pick for that reason alone. ETFs are looked through to their shares, and the search
 is checked against full enumeration in small cases. What is held stays until a better pick **earns
 the cost of the switch three times** (`--hurdle 3`). That gives about four orders a year, not a new list every month: a
-place on yesterday's list is no reason to buy, and falling off it is no reason to sell.
+place on yesterday's list is no reason to buy, and falling off it is no reason to sell. A small account can let the
+script work out what a switch has to bring ([`--hurdle auto`](#working-out-what-a-switch-has-to-bring---hurdle-auto)).
 
 **An index fund you already hold** is sold to make room for the picks, and the bank then takes 26% of its gain. The page
 warns when that is more than 1% of the account. A gain that stays in the fund is taxed later or never, so with a large
@@ -189,6 +192,58 @@ that was believed to be twice as good as it is, and held mostly funds; at four t
   that looks every week then loses money by trading, and three times is the best row.
 - These markets are a test bench for the rules, not a promise. The skill measured on real data is lower and
   uncertain; see the page's own table.
+
+### Working out what a switch has to bring: `--hurdle auto`
+
+Three times the costs is a number that fits most accounts and no account exactly. With `--hurdle auto` the script asks
+every day how much more a better pick has to promise over the next 126 trading days. Four things decide:
+
+- **What it costs to buy the new share and to sell it again.** A switch that costs three times as much needs a larger
+  gain, but not three times as large.
+- **How far the forecasts of today's candidates lie apart.** Weak forecasts lie close together. A gain that no candidate
+  promises is never reached, and nothing is traded.
+- **How long a forecast lasts**, measured on the forecasts until that day.
+- **How often you look.** The page and the paper account take a week; the past simulation takes its own step.
+
+It plans with 60% of what the forecasts promise. In a model of this account that was the best compromise between forecasts
+that are worth all, half or none of what they say.
+
+On 24 December 2026, with €2,500 a place and the price list of €2.95 and $3.95, the forecasts lay 0.4% apart (one standard
+deviation), half of one was gone after 105 trading days, and the best was 0.9%:
+
+| A switch into a | Costs, buying and selling | Has to promise | Three times the costs would be |
+|---|---:|---:|---:|
+| share on Xetra | 0.3% | 0.7% more | 0.8% |
+| ETF | 0.3% | 0.8% more | 0.9% |
+| share in Milan | 0.5% | 1.0% more | 1.4% |
+| US share | 0.9% | 1.6% more | 2.8% |
+| share in Paris | 1.2% | 2.0% more | 3.7% |
+
+**It is an option and not the default, because it earns about the same.** The table compares both in the whole account, with
+all fees and limits, on real prices of both markets from December 2022 to December 2026 and a look a week. Random scores took
+the place of the forecasts, so that what each pick was worth is known (four draws for each line). "As today" claims a
+correlation of 0.01 with the returns of the next 21 days and loses half of it in 105 days, "twice as good" claims 0.02 and
+loses half in 63 days. The table shows the return a year above the index funds that is left after the fees, in percentage
+points:
+
+| Account | Forecasts | Worth what they say: 3 times | `auto` | Worth half: 3 times | `auto` | Orders a year: 3 times | `auto` |
+|---|---|---:|---:|---:|---:|---:|---:|
+| €5,000 | as today | 0.3 | 0.3 | 0.1 | 0.1 | 3 | 3 |
+| | twice as good | 0.6 | 1.0 | 0.2 | 0.4 | 3 | 7 |
+| €10,000 | as today | 0.3 | 0.5 | 0.1 | 0.2 | 3 | 5 |
+| | twice as good | 0.9 | 1.3 | 0.4 | 0.6 | 6 | 9 |
+| €25,000 | as today | 0.5 | 0.6 | 0.3 | 0.3 | 5 | 6 |
+| | twice as good | 1.5 | 1.4 | 0.7 | 0.6 | 11 | 13 |
+
+The difference between the two has a standard error of about 0.1 point (0.3 for €5,000 with the better forecasts). With
+€25,000 they cannot be told apart. With €10,000 `auto` leaves 0.2 to 0.4 points more, because three times the costs then
+asks for more than the forecasts usually promise. Forecasts that are worth nothing cost up to 0.3 points a year either way, and
+with the real forecasts of these four years the two accounts ended within luck of each other. What decides the result is the
+quality of the forecasts, not this rule.
+
+With places for half of the candidates, or forecasts that do not tell them apart, the rule has nothing to work with and
+three times the costs apply. The mathematics, and how close it comes to the best that any rule can do, are in
+[Replacing top picks](replacing_top_picks.md).
 
 ## What to expect
 
@@ -232,6 +287,9 @@ models in both markets; the page shows it beside the record every day.
   still be downloaded); the euro-area list is the one of today, which flatters its past.
 - **Which company is behind a new receipt.** Foreign companies quoted in New York through receipts for more or less than
   one share (PDD, JD, NetEase, Baidu) are in a table, `SHARES_PER_RECEIPT`; a new one has to be added by hand.
+- **What a very narrow industry shares.** The risk model knows broad industries. Three shares of the same small
+  industry move together more than it says, so the limit of three names a sector does work that the forecast of risk
+  does not.
 - **Your other accounts**, your tax credits from past losses, and stamp duty (0.2% a year whatever you hold).
 - **Execution.** Orders are assumed to fill near the close with half the usual spread. The 1% limits protect you from
   a jump overnight, not from a slow drift.
@@ -252,7 +310,7 @@ models in both markets; the page shows it beside the record every day.
 | `--max-etf-share` | 0.30 | The same for ETFs; 0 for no ETF at all |
 | `--us-share` | 0.70 | US part of the yardstick |
 | `--holding-days` | 126 | Trading days over which an order has to pay |
-| `--hurdle` | 3 | How many times an order has to earn its costs |
+| `--hurdle` | 3 | How many times an order has to earn its costs. `auto`, for picks: worked out every day |
 | `--risk-aversion` | 0.1 (core: 3) | Charge for the distance from the index mix |
 | `--max-stock-weight` | 1.1 / `--top` (core: 0.10) | Largest weight of a pick when it is bought |
 | `--max-stocks` | `--top` (core: none) | Largest number of picks |
@@ -270,7 +328,8 @@ models in both markets; the page shows it beside the record every day.
 ## In Python
 
 `factorlab.portfolio.account` has the parts on their own: `fineco_fees`, `pick_table`, `top_list`, `decide`,
-`picks_record`, `sector_view`, `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`.
+`picks_record`, `sector_view`, `account_inputs` (`link=False` for US and euro-area risk that is joined through the indices
+only), `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`.
 Another broker is one more `BrokerFees`; the group `phone` holds for every exchange that is not named:
 
 ```python

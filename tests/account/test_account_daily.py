@@ -7,9 +7,10 @@ import pandas as pd
 import pytest
 from account_worlds import market_world
 
-from factorlab.portfolio.account import AccountBook, Holdings, PaperAccount, account_inputs, check_data, complete_through, fineco_fees, plan_day, run_state
+from factorlab.portfolio.account import AccountBook, Holdings, MarketFactors, PaperAccount, account_inputs, check_data, complete_through, fineco_fees, plan_day, run_state
 from factorlab.portfolio.account.report import to_json
 from factorlab.portfolio.account.simulation import AccountPrices
+from factorlab.risk import AveragedRiskModel, StatisticalRiskModel
 
 FEES = fineco_fees("band4")
 QUICK = {"alternative_shares": (), "polish": False}
@@ -273,3 +274,31 @@ def test_a_large_tax_on_gains_is_a_warning(world):
     assert tax > 0.05 and len(words) == 1 and "--stock-share" in words[0] and f"({tax * 100:.0f}% of the account)" in words[0]
     assert told(0.5, min_stock_share=0.3)[0] < tax
     assert not told(0.99)[1]
+
+
+def test_an_account_on_an_average_of_two_risk_models(world):
+    day = world.markets[0].close.index[-1]
+    markets, whole = [], {}
+    for m in world.markets:
+        models = {str(k): StatisticalRiskModel(n_factors=k, n_first=2).fit(m.ret) for k in (4, 6)}
+        average = AveragedRiskModel(models, weights=[3.0, 1.0])
+        whole[m.key] = average.covariance(day) * 252
+
+        def factors(date, average=average):
+            return [
+                MarketFactors(b, f * 252, average.models[k].factor_returns(date), float(average.weights[k]))
+                for k, (b, f, _) in average.parts(date).items()
+            ]
+
+        markets.append(replace(m, covariance=lambda date, average=average: average.covariance(date) * 252, factors=factors))
+    out = account_inputs(replace(world, markets=markets), day)
+    assert out.info["linked"]
+    for m in markets:
+        own = [t for t in whole[m.key].index if t in out.risk.covariance.index]
+        cov = out.risk.covariance.loc[own, own]
+        if m.currency == "EUR":
+            assert len(own) > 30 and np.allclose(cov, whole[m.key].loc[own, own])
+    assert np.linalg.eigvalsh(out.risk.covariance).min() > -1e-10
+    # a model without the exposures of some share: the markets are joined through their indices
+    holes = [replace(m, factors=lambda date, f=m.factors: [f(date)[0], replace(f(date)[1], exposures=f(date)[1].exposures.iloc[1:])]) for m in markets]
+    assert not account_inputs(replace(world, markets=holes), day).info["linked"]

@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from factorlab.portfolio.account import FINECO_PLANS, UCITS_FUNDS, fineco_fees
+from factorlab.portfolio.account import FINECO_PLANS, UCITS_FUNDS, account_inputs, fineco_fees
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
 DAY = "2026-12-10"
@@ -152,6 +152,10 @@ def test_the_rules_of_both_styles(account):
     assert picks["risk_aversion"] == 0.1 and picks["hurdle"] == 3.0  # picks are for their forecasts, not for the index
     assert rules(top=8)["max_stock_weight"] == pytest.approx(1.1 / 8) and rules(top=1)["max_stock_weight"] == 1.0
     assert rules(top=10, max_stocks=6)["max_stocks"] == 6 and rules(risk_aversion=0.0)["risk_aversion"] == 0.0
+    assert rules(hurdle=2.0)["hurdle"] == 2.0 and rules(hurdle="auto")["hurdle"] == "auto" and rules("core")["hurdle"] == 3.0
+    for style, wrong in (("picks", "often"), ("core", "auto")):
+        with pytest.raises(ValueError, match="hurdle"):
+            rules(style, hurdle=wrong)
     core = rules("core")
     assert core["min_stock_share"] == 0.0 and core["max_stocks"] is None and "max_sector_weight" not in core
     with pytest.raises(ValueError, match="style"):
@@ -285,8 +289,32 @@ def test_the_command_line_reaches_the_account(account, monkeypatch, tmp_path):
     account.module.main(["--account", "fineco", "--style", "core", "--top", "8", "--max-sector-weight", "0.4", "--max-etf-share", "0.1"])
     assert (seen["style"], seen["top"], seen["max_sector_weight"], seen["max_etf_share"]) == ("core", 8, 0.4, 0.1)
     assert seen["fineco_plan"] == "band2" and seen["multicurrency"] is False
+    for text, value in (("auto", "auto"), ("2.5", 2.5)):
+        account.module.main(["--account", "fineco", "--hurdle", text])
+        assert seen["hurdle"] == value
+    for text in ("0.5", "often", "nan"):
+        with pytest.raises(SystemExit):
+            account.module.main(["--account", "fineco", "--hurdle", text])
 
 
 def test_the_menu_of_funds_is_what_an_investor_in_the_eu_can_buy(first):
     funds = [t for t in first["data"].fund_close.columns]
     assert set(funds) <= set(UCITS_FUNDS) and "SPY" not in funds and np.isfinite(first["data"].fund_close.iloc[-1]).all()
+
+
+def test_the_account_knows_the_risks_that_the_two_markets_share(first):
+    inputs, data, day = first["day"].inputs, first["data"], first["day"].date
+    assert inputs.info["linked"] and inputs.risk.linked
+    for m in data.markets:
+        behind = m.factors(day)
+        cov = m.covariance(day)
+        b = behind.exposures.loc[cov.index]
+        left = cov - b @ behind.covariance @ b.T                 # the specific variances, and nothing off the diagonal
+        assert np.allclose(left.to_numpy() - np.diag(np.diag(left)), 0.0, atol=1e-12) and (np.diag(left) > 0.0).all()
+        assert behind.returns.index.max() <= pd.Timestamp(day)
+    shares = inputs.assets.index[~inputs.assets["is_fund"]]
+    us, eu = (shares[inputs.assets.loc[shares, "market"] == k] for k in ("us", "eurozone"))
+    apart = account_inputs(data, day, keep=list(shares), style="picks", link=False)
+    assert not apart.info["linked"]
+    pd.testing.assert_frame_equal(inputs.risk.covariance.loc[eu, eu], apart.risk.covariance.loc[eu, eu], rtol=1e-8)
+    assert np.abs(inputs.risk.covariance.loc[us, eu] - apart.risk.covariance.loc[us, eu]).to_numpy().max() > 1e-4

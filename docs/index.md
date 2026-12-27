@@ -13,6 +13,8 @@ anytime_valid_evidence.md
 equity_factor_zoo.md
 selection_shrinkage_adaptive_risk.md
 portfolio_alignment_few_names.md
+linked_and_residual_risk.md
+performance_attribution.md
 replacing_top_picks.md
 short_selling_factors.md
 ownership_factors.md

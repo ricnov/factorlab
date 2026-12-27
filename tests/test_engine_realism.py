@@ -159,6 +159,85 @@ def test_min_trade_notional_skips_small_rebalancing_trades():
     assert np.isclose(lim["turnover"].iloc[0], 1.0)
 
 
+def test_purchases_wait_for_a_sale_that_is_cut_short():
+    eng = _engine(_panel().assign(adv=1e6), max_participation=0.10)
+    adv = np.array([1e6, 1e9, 1e9, 1e9])            # at most a tenth of the account of A a day
+    held = np.array([0.5, 0.5, 0.0, 0.0])
+    w, unfilled = eng._apply_trade_limits(np.array([0.0, 0.6, 0.3, 0.1]), held, adv, 1e6)
+    assert np.allclose(w, [0.4, 0.52, 0.06, 0.02]) and np.isclose(w.sum(), 1.0)       # 0.1 of money for purchases of 0.5: a fifth of each
+    assert np.isclose(unfilled, 0.4 + 0.4)
+    # money that is there already pays for purchases
+    w, _ = eng._apply_trade_limits(np.array([0.0, 0.6, 0.3, 0.1]), np.array([0.5, 0.2, 0.0, 0.0]), adv, 1e6)
+    assert np.allclose(w, [0.4, 0.4, 0.15, 0.05]) and np.isclose(w.sum(), 1.0)              # 0.4 for purchases of 0.8: half of each
+    # nothing is cut when the sales go through, nor for a portfolio that is meant to grow
+    for target, start in (([0.45, 0.35, 0.1, 0.1], held), ([0.6, 0.6, 0.3, 0.1], [0.5, 0.1, 0.0, 0.0])):
+        w, unfilled = eng._apply_trade_limits(np.array(target), np.array(start), adv, 1e6)
+        assert np.array_equal(w, np.array(start) + (np.array(target) - np.array(start))) and unfilled == 0.0
+    # with short positions a new short is a hedge, not something to pay for: each trade is limited by itself
+    w, unfilled = eng._apply_trade_limits(np.array([0.0, 0.5, -0.5, 0.0]), np.array([0.5, 0.0, 0.0, 0.0]), adv, 1e6)
+    assert np.allclose(w, [0.4, 0.5, -0.5, 0.0]) and np.isclose(unfilled, 0.4)
+    # the smallest purchases are left out until the others are worth an order: 0.1 for the 0.3 of C alone
+    eng = _engine(_panel().assign(adv=1e6), max_participation=0.10, min_trade_notional=30_000.0)
+    w, unfilled = eng._apply_trade_limits(np.array([0.0, 0.6, 0.3, 0.1]), held, adv, 1e6)
+    assert np.allclose(w, [0.4, 0.5, 0.1, 0.0]) and np.isclose(unfilled, 0.4 + 0.1 + 0.2 + 0.1)
+    # ... and two of three equal ones go through in full rather than none
+    eng = _engine(_panel(), min_trade_notional=30_000.0)
+    w, unfilled = eng._apply_trade_limits(np.array([0.895, 0.035, 0.035, 0.035]), np.array([0.92, 0.0, 0.0, 0.0]), None, 1e6)
+    assert np.allclose(w, [0.92, 0.035, 0.035, 0.0]) and np.isclose(unfilled, 0.025 + 0.035)
+    # money for exactly two smallest orders is enough for two, whatever the rounding
+    w, _ = eng._apply_trade_limits(np.array([0.12, 0.8, 0.04, 0.04]), np.array([0.18, 0.82, 0.0, 0.0]), None, 1e6)
+    assert np.allclose(w, [0.12, 0.82, 0.03, 0.03])
+
+
+@pytest.mark.parametrize("long_short", [False, True])
+@pytest.mark.parametrize("smallest", [0.0, 20_000.0, 60_000.0])
+@pytest.mark.parametrize("part", [None, 0.05, 0.3])
+def test_trade_limits_keep_their_promises_in_random_portfolios(part, smallest, long_short):
+    eng = _engine(_panel().assign(adv=1e6), max_participation=part, min_trade_notional=smallest)
+    rng = np.random.default_rng(7)
+    binding = 0
+    for _ in range(300):
+        n = rng.integers(2, 15)
+        target, held = (rng.random((2, n)) + 0.01) * (rng.random((2, n)) < 0.6) * (rng.choice([-1.0, 1.0], (2, n)) if long_short else 1.0)
+        target, held = (w / max(np.abs(w).sum(), 1e-3) * rng.choice([0.7, 1.0, 1.3]) for w in (target, held))
+        adv = np.exp(rng.normal(14.0, 1.5, n))
+        w, unfilled = eng._apply_trade_limits(target, held, adv, 1e6)
+        alone = target - held                                          # each trade under the two limits, taken by itself
+        if part is not None:
+            alone = np.clip(alone, -part * adv / 1e6, part * adv / 1e6)
+        alone = np.where(np.abs(alone) * 1e6 < smallest, 0.0, alone)
+        trade = w - held
+        assert np.isclose(unfilled, np.abs(target - w).sum())
+        most = max(target.sum(), held.sum())
+        if (target < 0.0).any() or (held < 0.0).any() or (held + alone).sum() <= most + 1e-9:
+            assert np.allclose(trade, alone, atol=1e-12)
+            continue
+        binding += 1
+        assert w.sum() <= most + 1e-9 and np.allclose(trade[alone <= 0.0], alone[alone <= 0.0], atol=1e-12)
+        assert (trade[alone > 0.0] >= -1e-12).all() and (trade <= alone + 1e-12).all()
+        assert ((np.abs(trade) < 1e-12) | (np.abs(trade) * 1e6 >= smallest - 1e-3)).all()
+        left = most - w.sum()                                          # idle money buys nothing more that is worth an order
+        assert left <= 1e-9 or left * 1e6 < smallest
+    if not long_short:
+        assert (binding >= 10) if part is not None or smallest > 0.0 else binding == 0     # the rule had something to do
+
+
+@pytest.mark.parametrize("limit", [{"max_participation": 0.05}, {"min_trade_notional": 40_000.0}, {}])
+def test_long_only_portfolio_never_holds_more_than_its_money_under_trade_limits(limit):
+    names = tuple("ABCDEFGHIJKL")
+    df = _panel(n=150, tickers=names, seed=3)
+    rng = np.random.default_rng(4)
+    df["adv"] = np.exp(rng.normal(np.log(1.5e6), 1.0, len(df)))
+    score = pd.Series(rng.standard_normal(len(df)), df.index).unstack().ewm(halflife=10).mean()
+    picks = (score.rank(axis=1) > 7) | (np.arange(150) < 6)[:, None]
+    df["signal"] = score.abs().where(picks).stack(future_stack=True).reindex(df.index)               # positive: no short positions
+    res = _engine(df, rebal_freq=5, **limit).run_backtest()
+    assert (res["target_weights"] >= 0.0).all(axis=None)
+    held = res["target_weights"].sum(axis=1)
+    assert held.max() <= 1.0 + 1e-9 and held.iloc[30:].mean() > 0.6
+    assert (res["unfilled_turnover"].sum() > 0.0) == bool(limit)
+
+
 def test_per_trade_commission_dominates_small_accounts():
     cur = pd.Series(0.0, index=list("ABCDEFGHIJ"))
     tgt = pd.Series(0.1, index=cur.index)

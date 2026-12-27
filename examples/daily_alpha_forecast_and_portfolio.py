@@ -228,6 +228,7 @@ from factorlab.portfolio.account import (
     BrokerFees,
     Holdings,
     MarketData,
+    MarketFactors,
     PaperAccount,
     PurchaseTaxes,
     account_html,
@@ -6256,15 +6257,15 @@ def run_walk_forward_backtest_validation(
     # Pre-attenuate the 3 multi-horizon sleeves by their exact Gârleanu-Pedersen persistence multipliers m(phi_k)
     gp_gamma = float(mandate_bt_kw["risk_aversion"])
     gp_kappa, gp_rho = 6.0, 0.99
-    gp_a = GarleanuPedersenOptimizer.compute_optimal_trade_rate(gp_gamma, gp_kappa, gp_rho)
+    # The decays, the discount and the cost aversion are per bar and this portfolio is rebuilt every 21 bars, so the
+    # policy is solved per step of 21 bars. The sleeves are average daily returns over 21 days already.
+    gp_step: Dict[str, float] = {"bars_per_step": 21.0, "signal_horizon": 21.0}
     bt_df_gp = bt_df.copy()
     if {"alpha_5d", "alpha_21d", "alpha_63d"} <= set(combs_hist.columns):
         gp_blend = pd.Series(0.0, index=bt_df.index, dtype=float)
         gp_has = pd.Series(False, index=bt_df.index, dtype=bool)
         for s_key in ("alpha_5d", "alpha_21d", "alpha_63d"):
-            m_k = GarleanuPedersenOptimizer.compute_persistence_multiplier(
-                HORIZON_DECAYS[s_key], gp_gamma, gp_kappa, gp_rho, gp_a
-            )
+            m_k = GarleanuPedersenOptimizer.step_multiplier(HORIZON_DECAYS[s_key], gp_gamma, gp_kappa, gp_rho, **gp_step)
             s_val = combs_hist[s_key].reindex(bt_df.index)
             gp_has = gp_has | s_val.notna()
             gp_blend = gp_blend + float(HORIZON_PRIORS[s_key] * m_k) * s_val.fillna(0.0)
@@ -6274,6 +6275,7 @@ def run_walk_forward_backtest_validation(
         tcost_aversion=gp_kappa,
         alpha_decay=0.0,
         discount_factor=gp_rho,
+        **gp_step,
         **common_bt_kw,
         **mandate_bt_kw,
     )
@@ -6440,6 +6442,7 @@ def run_walk_forward_backtest_validation(
                     tcost_aversion=gp_kappa,
                     alpha_decay=0.12,
                     discount_factor=gp_rho,
+                    **gp_step,
                     **common_bt_kw,
                     **mandate_bt_kw,
                 )
@@ -9385,20 +9388,30 @@ def account_market_data(
         extra = later.reindex(columns=names)
         close = pd.concat([close, extra.loc[extra.index > dates[-1]].dropna(how="all")])
 
-    def covariance(day: pd.Timestamp) -> pd.DataFrame:
-        """Annual covariance; a share without a bar on ``day`` is found in the matrix of one of the days before."""
+    def model_on(day: pd.Timestamp) -> Tuple[pd.Timestamp, pd.DataFrame]:
+        """Covariance per bar and its date; a share without a bar on ``day`` is found in the matrix of one of the days before."""
         pos = int(dates.searchsorted(pd.Timestamp(day), side="right")) - 1
         want = set(names[priced.iloc[max(pos - 4, 0) : pos + 1].any().to_numpy()])
-        best = pd.DataFrame()
+        best, on = pd.DataFrame(), dates[max(pos, 0)]
         for back in range(5):
             if pos - back < 0:
                 break
             cov = model.covariance(dates[pos - back], on_missing="drop")
             if len(cov) > len(best):
-                best = cov
+                best, on = cov, dates[pos - back]
             if len(want - set(best.index)) == 0:
                 break
-        return best * float(ANN_FACTOR)
+        return on, best
+
+    def covariance(day: pd.Timestamp) -> pd.DataFrame:
+        """Annual covariance matrix."""
+        return model_on(day)[1] * float(ANN_FACTOR)
+
+    def factors(day: pd.Timestamp) -> MarketFactors:
+        """What is behind that matrix, so that the account knows which risks two markets share."""
+        on, _ = model_on(day)
+        exposures, factor_cov, _ = model.factor_structure(on, on_missing="drop")
+        return MarketFactors(exposures, factor_cov * float(ANN_FACTOR), model.factor_returns_.loc[:on])
 
     company = {**dict(panel.attrs.get("company_names", {})), **dict(mkt.names)}
     fixed = bool(research["ingested"]["universe"].is_survivor_only)      # today's list for every past day
@@ -9413,6 +9426,7 @@ def account_market_data(
         member=wide(panel["in_universe"]).astype(float).ffill(limit=3).fillna(0.0) > 0.5,
         alpha=alpha,
         covariance=covariance,
+        factors=factors,
         half_spread=wide(panel["half_spread"]),
         names={str(t): str(company.get(t, t)) for t in names},
         # "Unknown" marks companies that have left the index: as a sector of its own it would tell the past who was going to leave
@@ -9498,7 +9512,7 @@ def account_rules(
     max_stocks: Optional[int] = None,
     stock_share: Optional[float] = None,
     cash_buffer: float = 0.01,
-    hurdle: Optional[float] = None,
+    hurdle: Optional[Union[str, float]] = None,
     max_etf_share: float = 0.30,
     max_market_weight: float = 0.70,
 ) -> Dict[str, Any]:
@@ -9507,11 +9521,17 @@ def account_rules(
 
     ``picks``: ``top`` places of about the same size, nearly all of the money in them, at most 30% in one sector, 30%
     in funds and 70% in one market. ``core``: index funds, and single shares only where they pay for themselves.
+    ``hurdle`` is how many times an order has to earn its costs. ``"auto"`` works out from the costs and the forecasts of
+    the day what the exchange of a pick has to bring (:class:`~factorlab.portfolio.account.SwitchRule`).
     """
+    if isinstance(hurdle, str) and hurdle != "auto":
+        raise ValueError(f"hurdle must be a number or 'auto', got {hurdle!r}.")
     def pick(value: Optional[float], default: float) -> float:
         return float(default if value is None else value)
 
     if style == "core":
+        if hurdle == "auto":
+            raise ValueError("hurdle='auto' is for the exchange of picks: give an account of index funds a number.")
         return {
             "style": "core", "risk_aversion": pick(risk_aversion, 3.0), "max_stock_weight": pick(max_stock_weight, 0.10), "max_stocks": max_stocks,
             "min_stock_share": pick(stock_share, 0.0), "cash_buffer": float(cash_buffer), "hurdle": pick(hurdle, ACCOUNT_HURDLE),
@@ -9524,7 +9544,8 @@ def account_rules(
     # A little more than an equal part: shares come in whole numbers
     return {
         "style": "picks", "risk_aversion": pick(risk_aversion, 0.1), "max_stock_weight": pick(max_stock_weight, min(1.1 / places, 1.0)),
-        "max_stocks": places, "min_stock_share": pick(stock_share, 0.9), "cash_buffer": float(cash_buffer), "hurdle": pick(hurdle, ACCOUNT_HURDLE),
+        "max_stocks": places, "min_stock_share": pick(stock_share, 0.9), "cash_buffer": float(cash_buffer),
+        "hurdle": "auto" if hurdle == "auto" else pick(hurdle, ACCOUNT_HURDLE),
         "max_sector_weight": pick(max_sector_weight, 0.30), "max_market_weight": float(max_market_weight), "max_fund_share": float(max_etf_share),
     }
 
@@ -9562,7 +9583,7 @@ def run_private_account(
     max_etf_share: float = 0.30,
     stock_share: Optional[float] = None,
     cash_buffer: float = 0.01,
-    hurdle: Optional[float] = None,
+    hurdle: Optional[Union[str, float]] = None,
     fund_menu: str = "all",
     free_etfs: Sequence[str] = (),
     multicurrency: bool = False,
@@ -9602,7 +9623,9 @@ def run_private_account(
 
     ``hurdle`` is how many times an order has to earn its costs before it is placed. At 1 an account that is looked at
     every day trades at the first small gain and again when the forecasts have moved on, and the fees eat what the
-    forecasts add; see ``docs/private_account.md`` for the measurement behind the default.
+    forecasts add. ``"auto"`` works out each day what the exchange of a pick has to bring, from its costs and the
+    forecasts; with about 10,000 euro it leaves a little more, with 25,000 the same. ``docs/private_account.md`` has the
+    measurements behind both.
 
     The account is what ``holdings_path`` says. Without a file it is a new one that starts with ``capital`` in cash.
 
@@ -9972,6 +9995,19 @@ def simulate_private_account(
     }
 
 
+def _hurdle_arg(text: str) -> Union[str, float]:
+    """``auto`` or a number of at least 1."""
+    if text.strip().lower() == "auto":
+        return "auto"
+    try:
+        value = float(text)
+    except ValueError:
+        value = float("nan")
+    if not (np.isfinite(value) and value >= 1.0):
+        raise argparse.ArgumentTypeError(f"'auto' or a number of at least 1, got {text!r}")
+    return value
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="FactorLab End-to-End Daily Alpha Forecasting & Portfolio Construction Runner (US & Eurozone)."
@@ -10209,7 +10245,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     g_acc.add_argument("--max-stocks", type=int, default=None, help="Largest number of single shares (core), or the same as --top.")
     g_acc.add_argument("--stock-share", type=float, default=None, help="Least part of the account in picks, whatever the fees (default 0.9 for picks, 0 for core).")
     g_acc.add_argument("--cash-buffer", type=float, default=0.01, help="Part of the account kept in cash (default 0.01).")
-    g_acc.add_argument("--hurdle", type=float, default=None, help=f"How many times an order has to earn its costs over the holding period before it is placed (default {ACCOUNT_HURDLE:g}; 1 trades more often and leaves less after fees, higher waits for clearer forecasts).")
+    g_acc.add_argument("--hurdle", type=_hurdle_arg, default=None, metavar="auto|N", help=f"How many times an order has to earn its costs over the holding period before it is placed (default {ACCOUNT_HURDLE:g}; 1 trades more often and leaves less after fees, higher waits for clearer forecasts). 'auto', for picks, works out every day what an exchange has to bring, from the costs of the share to buy and from how far apart and how lasting the forecasts are.")
     g_acc.add_argument("--fund-menu", choices=("all", "core"), default="all", help="'all': also Nasdaq-100, sector and country funds; 'core': one fund for each market.")
     g_acc.add_argument("--free-etfs", default=None, help="Comma-separated ETF tickers whose purchase is free this month (Fineco's list changes every month).")
     g_acc.add_argument("--multicurrency", action="store_true", help="The account keeps dollars (Fineco's Multicurrency service): the currency spread is paid only on the net amount changed. Put the dollars in a CASH.USD row of --holdings.")

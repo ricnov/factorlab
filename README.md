@@ -264,10 +264,11 @@ A characteristic-based cross-sectional risk model written inside FactorLab, with
 | **Factor covariance** | Exponentially weighted with separate half-lives for volatilities and correlations (`vol_half_life`, `corr_half_life`), optional Newey-West lags of their own (`nw_lags`, `corr_nw_lags`) and correlation shrinkage (`shrinkage`), corrected for the sampling error of the estimated factor returns, $\operatorname{Var}(\hat{\mathbf{f}}) = \mathbf{F} + \mathbb{E}[\mathbf{P}\mathbf{D}\mathbf{P}^{\top}]$ (**Paleologo 2025**). The correction is bounded in every direction: no factor and no combination of factors keeps less than 10% of the variance of its estimated returns. |
 | **Eigenfactor adjustment** | Sampling error spreads the eigenvalues of estimated correlations, so the combinations of factors that look safest are riskier than predicted, and an optimizer loads on those. The bias of each eigenvalue is measured by simulating the model's own estimator (**Menchero, Wang & Orr 2012**, USE4), the eigenvalues are rescaled and the eigenvectors kept. It acts on the correlations only, so the volatility forecast of every single factor is unchanged (`eigen_adjust`, on by default; `eigen_scale`, `eigen_simulations`, `eigen_refresh`, `random_state`). |
 | **Specific risk** | Exponentially weighted, corrected for the degrees of freedom the regression uses and shrunk towards the mean of the size decile. A short history is blended with the structural variance of the USE4 notes (`specific_structural`, on by default): what a regression of specific volatility on exposures and size says of stocks like it, plus the risk of the factors it has no exposure to yet. Measured in the subsection on short histories below. Optional Newey-West lags (`specific_nw_lags`) enter as a multiple of the variance of one bar, measured over a half-life of its own (`specific_nw_half_life`). |
-| **Regime adjustment** | Both parts are rescaled by the recent ratio of realised to predicted cross-sectional variance, the volatility regime adjustment of USE4 (`regime_half_life`, 21 bars by default; a shorter value reacts faster to a volatility shock and is noisier in calm markets). It compares the returns of one bar with the variances predicted for one bar, so Newey-West lags pass through it. For specific risk it is the capitalization-weighted mean of the squared standardized specific returns, read from the stocks whose forecast is all their own history when there are at least 30 of them (subsection on short histories below). |
+| **Regime adjustment** | Both parts are rescaled by the recent ratio of realised to predicted cross-sectional variance, the volatility regime adjustment of USE4 (`regime_half_life`, 21 bars by default; a shorter value reacts faster to a volatility shock and is noisier in calm markets). It compares the returns of one bar with the variances predicted for one bar, so Newey-West lags pass through it. For specific risk it is the capitalization-weighted mean of the squared standardized specific returns, read from the stocks whose forecast is all their own history when there are at least 30 of them (subsection on short histories below). `regime_persistence` (off by default) lets the multiplier return to normal over the `horizon` instead of staying at the level of today (`docs/linked_and_residual_risk.md`). |
 | **Market factor volatility** | The market factor has a GARCH(1,1) forecast of its own, and the factor covariance is scaled to it as in the **Barra Risk Model Handbook** (`market_vol="garch"`, the default for a model with a market factor since December 2026); `horizon` makes that forecast for several bars. `market_vol=None` leaves the market factor with the exponentially weighted variance of every other factor. Measured in the subsection on the market factor below. |
 | **Factors that start late** | A new industry label, or a style that needs a year of prices, has no history when it appears. From the day assets load on it, the factor has the median variance of the established factors of its group and no correlation with the others; its own estimates take over linearly over its first `min_history` returns (60 by default). Until then it stays out of the regime adjustment and of the eigenfactor adjustment. A factor that has had no return for more than `min_history` regressions (a label that was folded away, an industry that lost its stocks) is forgotten, and phased in again if it comes back. |
 | **Universe** | `universe_col` (for example the `in_universe` flag of the free data layer) restricts the regressions. Assets outside it still get exposures and forecasts; names that left the panel get none. |
+| **Extensions** | `link_factor_covariances` joins the models of several markets and leaves each as it is; `ResidualFactorOverlay` adds the principal components of the specific returns, for lists from one narrow industry; `StatisticalRiskModel` is a second model from returns alone and `AveragedRiskModel` the mean of several, for optimizers that look for low risk; `AlphaAlignedRiskModel` charges the part of a forecast the factors do not explain (section 5.17). Evidence and limits: `docs/linked_and_residual_risk.md`. |
 
 ```python
 from factorlab.risk import FactorRiskModel
@@ -961,7 +962,7 @@ All **16** registered optimizers inherit from `PortfolioOptimizerBase` (supporti
 | `ConstrainedMeanVarianceOptimizer` | `"constrained_mean_variance"` | `MeanVarianceOptimizer` plus `benchmark`, `tracking_error` or `max_volatility` second-order cone, `factor_bounds`, multi-hierarchy `groups` (`{"sector": ..., "country": ...}`) and `group_bounds` (absolute or benchmark-relative), `max_active_weight`, hard `max_turnover`, asymmetric per-asset `buy_cost` (e.g. French/Italian/Spanish FTT) and `sell_cost` amortized over `holding_period`, and `FactorRiskModel` conic risk ($\lVert\mathbf{F}^{1/2}\mathbf{B}^{\top}\mathbf{x}\rVert^2 + \lVert\mathbf{D}^{1/2}\mathbf{x}\rVert^2$). Portfolios with few names (`max_names`, `min_position`, with a bound on how far from the best choice the result can be), `min_effective_holdings`, `names_frontier` for accounts that pay a fee per order, and `attribution()` of the portfolio to forecasts, constraints and costs: section 5.17. |
 | `TopPicksOptimizer` | (class only) | A short long-only list whose picks are replaced only when a replacement earns more than it costs (section 5.20). |
 | `EnhancedPortfolioOptimizer` | `"epo"` | **Pedersen, Babu & Levine (2021, *FAJ*)** Enhanced Portfolio Optimization: `MeanVarianceOptimizer` with every correlation multiplied by `1 - shrinkage` (0 is plain mean-variance, 1 ignores correlations), optional anchor portfolio (`"equal_weight"`, `"inverse_volatility"`, `"inverse_variance"` or a Series). The default 0.75 is the authors' value: `select_epo_shrinkage(signals, returns)` chooses it at each date from past results only. `epo_covariance` and `epo_weights` give the closed forms (section 5.16). |
-| `GarleanuPedersenOptimizer` | `"garleanu_pedersen"` | **Gârleanu & Pedersen (2013, *JF*)** multi-period dynamic optimal trading policy under mean-reverting predictors and transaction costs: solves the exact scalar Riccati partial trade rate $a^* \in (0, 1]$ and attenuates multi-horizon alpha sleeves (`sleeve_decays`) by $m(\phi_k) = (1 + \phi_k \rho \kappa a^* / \gamma)^{-1}$ inside a constrained conic aim portfolio ($\mathbf{w}_t = (1 - a^*)\mathbf{w}_{t-1} + a^*\mathbf{w}_t^{\text{aim}}$). |
+| `GarleanuPedersenOptimizer` | `"garleanu_pedersen"` | **Gârleanu & Pedersen (2013, *JF*)** multi-period dynamic optimal trading policy under mean-reverting predictors and transaction costs: solves the exact scalar Riccati partial trade rate $a^* \in (0, 1]$ and attenuates multi-horizon alpha sleeves (`sleeve_decays`) by $m(\phi_k) = (1 + \phi_k \rho \kappa a^* / \gamma)^{-1}$ inside a constrained conic aim portfolio ($\mathbf{w}_t = (1 - a^*)\mathbf{w}_{t-1} + a^*\mathbf{w}_t^{\text{aim}}$). Decays, discount and risk are per bar: a portfolio that trades only every few bars needs `bars_per_step` (21 for a monthly rebalance; `step_multiplier` for sleeves outside the optimizer), or it trades about half as fast as it should. |
 
 #### Benchmark-Relative Optimization with a Factor Risk Model
 
@@ -1026,7 +1027,7 @@ All options default to the original behaviour; turn them on for results you inte
 | `holiday_hold_bars=3` | Holds existing positions across single-exchange closures on multi-exchange panels (e.g. Eurozone local holidays) instead of liquidating and re-buying (and paying purchase taxes twice). |
 | `tradable` column | Point-in-time universe membership. Assets flagged `False` get a zero target weight. |
 | `max_participation=0.05` + `adv` column | Caps each trade at 5% of dollar ADV; the remainder is retried at the next rebalance (`results["unfilled_turnover"]`). |
-| `min_trade_notional=50.0` | Skips trades below $50. Pair with `PerTradeCommissionModel(min_fee=1.0)` for small accounts. |
+| `min_trade_notional=50.0` | Skips trades below $50. Pair with `PerTradeCommissionModel(min_fee=1.0)` for small accounts. When this limit or `max_participation` holds back a sale of a long-only portfolio, its purchases are cut in proportion (the smallest are left out first), so that it never holds more than its money. |
 | `refit_every=21, fit_window=None` | Walk-forward refit of stateful pipelines every 21 bars on past data only. Custom learned transforms declare `is_stateful = True`. |
 | `strict=True` | Raises on any rebalance error. Otherwise errors are listed in `results["rebalance_failures"]` and a `RuntimeWarning` is emitted. |
 
@@ -1097,6 +1098,10 @@ Located in `factorlab.analytics` and `factorlab.research.sota`:
   - `get_table(metrics="all" | "key_metrics" | "ratios" | "risks", rank_on="Sharpe ratio")`: Formatted summary tear-sheet table.
   - `compute_factor_exposure(factors_are_excess=True)`: Multivariate OLS factor betas, annualized alpha, and $R^2$.
   - `risk_return_attribution(factors_are_excess=True)`: Exact additive annualized return decomposition ($\sum_k \beta_k \bar{f}_k + \alpha \equiv \bar{r}_p$) and **Euler variance risk attribution** ($\sum_k \frac{\beta_k \text{Cov}(f_k, r_p)}{\text{Var}(r_p)} + \frac{\text{Cov}(\varepsilon, r_p)}{\text{Var}(r_p)} \equiv 1$).
+- **`attribute_performance` (Holdings-Based Attribution with Errors, `docs/performance_attribution.md`):**
+  - Splits the return of a history of weights, day by day and without a rest, into the factors of a fitted `FactorRiskModel`, specific return and trading (**Paleologo 2025, ch. 14**), with the error of the split, the error over time, a nested split for factors that move together, and the specific return as selection, sizing and timing. `drifted_weights` gives the weights between two trades.
+- **Capital (`growth_optimal_volatility`, `drawdown_odds`, `drawdown_control_exposure`, `smallest_account`):**
+  - The volatility a measured Sharpe ratio deserves, the odds of a fall of each size for a strategy that works, the drawdown rule of **Grossman & Zhou (1993)** and the account at which fixed fees eat the gain.
 - **`FactorModel` (Panel & Cross-Sectional Econometrics):**
   - `pooled_regression(multivariate=True)`: Pooled OLS with date-clustered standard errors on `(date, ticker)` panels and HAC standard errors on single time series.
   - `fama_macbeth_regression(min_obs=12, multivariate=True, add_intercept=True)`: Two-pass **Fama & MacBeth (1973)** cross-sectional risk-premia estimation with **Newey-West Bartlett HAC** standard errors and $t$-statistics.
@@ -1113,6 +1118,7 @@ The best of many backtests looks good even when none has skill. `TrialRegistry` 
 | `effective_n_trials(returns_matrix, method="mc")` | Independent trials among correlated ones. Default `"mc"`: the number of independent trials with the same expected best Sharpe ratio, simulated from the correlation between trials. Also `"onc"` (cluster count, **López de Prado & Lewis 2019**), `"avg_corr"` (**Bailey & López de Prado 2014**) and `"raw"`. |
 | `deflated_sharpe_table`, `expected_max_sharpe` | Deflated Sharpe Ratio of every trial. The benchmark is the best Sharpe ratio expected from these trials if none had skill: simulated from their correlation by default, or the False Strategy Theorem formula with one of the trial counts above. `examples/trial_count_calibration.py` measures how close each choice is to the truth. |
 | `sharpe_difference_test(returns_a, returns_b, method="hac" \| "bootstrap")` | **Ledoit & Wolf (2008)** test of equal Sharpe ratios, robust to fat tails, serial correlation and correlation between the two strategies. |
+| `registry.simultaneous_bounds()` | Lower bounds on the true Sharpe ratio of every trial that hold for all of them at once, from the bootstrap distribution of the largest error: usable where the Rademacher bounds are far too wide (section 5.16). |
 | `registry.sharpe_inference()`, `registry.shrunk_sharpe()`, `registry.rademacher()` | The 2026 Sharpe ratio inference (standard error with skewness, kurtosis and serial correlation, minimum track record, power, false discovery rate), the empirical-Bayes shrunk Sharpe ratio of every trial and the Rademacher bounds on all trials at once (section 5.16). |
 
 ```python
@@ -1297,7 +1303,7 @@ Guide: `docs/selection_shrinkage_adaptive_risk.md`, with formulas, what each add
 | Module | What it adds | Reference |
 | :--- | :--- | :--- |
 | `factorlab.research.sharpe_statistics` | `sharpe_inference(returns)`: standard error of a Sharpe ratio with skewness, kurtosis and serial correlation, PSR, deflated PSR from the exact distribution of the best of `K` correlated trials, critical Sharpe ratio, minimum track record, power, planned and observed false discovery rate. `sharpe_inference_table` for a matrix of trials. | **López de Prado, Lipton & Zoonekynd (2026, *JPM*)** |
-| `factorlab.research.data_snooping` | `rademacher_antiserum` (lower bounds on every trial at once, selection haircut apart from estimation error), `empirical_bayes_sharpe` (expected true Sharpe ratio of each trial from the dispersion of all), `storey_qvalues`, `easy_fdr_bound`. | **Paleologo (2025)**; **Chen & Zimmermann (2020, *RAPS*)**; **Storey (2002)**; **Chen (2022)** |
+| `factorlab.research.data_snooping` | `rademacher_antiserum` (lower bounds on every trial at once, selection haircut apart from estimation error; `block` for overlapping periods), `simultaneous_bounds` (the same kind of bound at the size the errors have), `empirical_bayes_sharpe` (expected true Sharpe ratio of each trial from the dispersion of all), `storey_qvalues`, `easy_fdr_bound`. | **Paleologo (2025)**; **Chernozhukov, Chetverikov & Kato (2013, *AoS*; 2019, *REStud*)**; **Chen & Zimmermann (2020, *RAPS*)**; **Storey (2002)**; **Chen (2022)** |
 | `factorlab.risk.minimum_variance` | `minimum_variance_test(models, returns)`: realised risk of the minimum-variance portfolio of each covariance model, unconstrained, long-only, and long-only with a weight cap and trading costs, with a block-bootstrap test of equal variances that keeps its size when volatility clusters, corrected for the chain of comparisons. | **Dom, Howard, Jansen & Lohre (2025, *QF*)**; **Ledoit & Wolf (2011)** |
 | `factorlab.risk.dynamic` | `IteratedEWMA`, `CombinedIEWMA` (several half-lives weighted every day by recent likelihood), `FactorCovarianceOverlay` (the same forecast for the factor covariance of a fitted `FactorRiskModel`), `log_likelihood_regret`. | **Johansson, Ogut, Pelger, Schmelzer & Boyd (2023, *FnT Econometrics*)** |
 | `factorlab.portfolio.optimization.epo` | `EnhancedPortfolioOptimizer` (`"epo"`), `epo_weights`, `select_epo_shrinkage`. | **Pedersen, Babu & Levine (2021, *FAJ*)** |
@@ -1306,11 +1312,12 @@ Guide: `docs/selection_shrinkage_adaptive_risk.md`, with formulas, what each add
 | `factorlab.data.sources.sec_insiders`, `sec_13f`, `sec_fails`, `factorlab.factors.library.equity.ownership` | Insiders' trades and managers' holdings, point in time, and seven factors on them, one of them new. On the S&P 500 none passes; `abnormal_fund_ownership` comes closest (`docs/ownership_factors.md`). | **Cohen, Malloy & Pomorski (2012, *JF*)**; **Hong & Li (2019, *JFQA*)**; **Chen, Da & Huang (2019, *RFS*)**; **Antón, Cohen & Polk (2021)**; **Chen, Hong & Stein (2002, *JFE*)** |
 
 ```python
-from factorlab.research import sharpe_inference, rademacher_antiserum, empirical_bayes_sharpe, walk_forward_portfolios
+from factorlab.research import sharpe_inference, simultaneous_bounds, empirical_bayes_sharpe, walk_forward_portfolios
 from factorlab.risk import FactorCovarianceOverlay, RollingCovariance, minimum_variance_test
 
 sharpe_inference(strategy_returns, n_trials=120, avg_correlation=0.04)      # one Sharpe ratio, fully qualified
 empirical_bayes_sharpe(returns_matrix).attrs["shrinkage_factor"]            # share of a t-statistic expected to survive
+simultaneous_bounds(returns_matrix, ann_factor=252)["lower_bound"]           # valid for all trials at once
 models = {"ledoit_wolf": RollingCovariance(returns, "ledoit_wolf", window=504), "factor_model": model,
           "factor_model_adaptive": FactorCovarianceOverlay(model)}
 result = minimum_variance_test(models, returns, start="2016-01-01", step=21, costs=costs)
@@ -1402,6 +1409,7 @@ Guide: `docs/replacing_top_picks.md`, with the formula, its derivation in words,
 | `replacement_band(n_names, n_assets, round_trip_cost, payoff, half_life, look_every=...)` | How much more a year another stock has to promise before a pick is replaced, how far a pick may fall, what the list earns before and after costs, and a limit that no rule on the same scores can beat. Exact for scores that fade exponentially, with a correction for lists that are looked at only once in a while. | **Whittle (1988)**; **Dixit (1989, *JPE*)**; **Chernoff & Petkau (1986)** |
 | `plan_top_picks(...)` | By number of names, for an account of a given size and a fee per order: return, costs, tracking error, orders a year, the information coefficient at which the list only breaks even, the odds of being ahead after 1, 3 and 5 years. | **Ding & Martin (2017, *JEF*)** |
 | `TopPicksOptimizer` | The long-only list built with that rule: equal places, weights left to drift, risk measured against a benchmark, costs by stock or market, limits per group in one or several groupings. A missing score or a closed exchange is no reason to trade: the last score counts, faded, and `BacktestEngine` tells it which picks cannot be traded (`hold_fixed`). | |
+| `factorlab.portfolio.account.SwitchRule` | The rule for an account in whole shares at a broker with fixed fees: the gain that a switch has to bring, by what the share to buy costs (`--account fineco --hurdle auto`, [docs/private_account.md](docs/private_account.md)). | |
 | `factorlab.research.PlantedSignals`, `skill_kept` | Scores with a known information coefficient on real returns, and the same noise without skill, so that two portfolio rules can be told apart where a backtest of a real signal cannot; paired differences with errors over the draws and over time. | |
 
 ```python
@@ -1977,7 +1985,7 @@ factorlab/
 │   ├── ownership_factors_real_prices.py      # Factors from insiders' trades and fund holdings (SEC), net of costs, rules fixed first (or --offline)
 │   └── strategy_cpcv_calibration.py          # In-sample, walk-forward and CPCV Sharpe estimates vs the known truth
 ├── src/factorlab/
-│   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth)
+│   ├── analytics/                            # Metrics (PSR/DSR/Romano-Wolf), Performance (Euler), FactorModel (Fama-MacBeth), holdings attribution, capital and drawdowns
 │   ├── backtesting/                          # Event-driven causal BacktestEngine (with forward-target horizon purging & holiday_hold_bars), strategy-level CPCV
 │   ├── core/                                 # BaseTransform, Pipeline, Rolling/ExpandingTransform, R2PCA
 │   ├── data/markets.py                       # EquityMarket: US (20 & 50 leaders) and Eurozone (EURO STOXX 50) market definitions
@@ -2014,8 +2022,11 @@ factorlab/
 │   ├── test_no_lookahead_factor_library.py   # Generic future-data perturbation test across the whole factor library
 │   ├── test_net_of_cost_factor_analysis.py   # IC decay, net-of-cost factor portfolios, cost sensitivity
 │   ├── test_overfitting_controls.py          # Effective trials, Deflated Sharpe, Sharpe difference test, TrialRegistry
+│   ├── test_performance_attribution.py       # Attribution that adds up, its error against the truth, the nested split, selection, sizing and timing
+│   ├── test_capital.py                       # Growth under an uncertain Sharpe ratio, drawdown odds against simulation, the drawdown rule, the smallest account
+│   ├── test_beta_factor.py                   # The beta factor honours its window type
 │   ├── test_sharpe_statistics.py             # Sharpe variance with serial correlation against simulation, deflation, minimum track record, power, false discovery rates
-│   ├── test_data_snooping.py                 # Rademacher bounds, empirical-Bayes shrinkage and q-values on populations with a known truth
+│   ├── test_data_snooping.py                 # Rademacher and simultaneous bounds, empirical-Bayes shrinkage and q-values on populations with a known truth
 │   ├── test_minimum_variance.py              # Minimum-variance weights against closed forms and KKT conditions, variance test size and power, walk-forward accounting
 │   ├── test_risk_dynamic_covariance.py       # Iterated EWMA against explicit sums, combination weights against CVXPY, missing values, the factor covariance overlay, no later data
 │   ├── test_epo_optimizer.py                 # EPO closed forms, equality with mean-variance at zero shrinkage, causal choice of the shrinkage, engine run
@@ -2029,6 +2040,7 @@ factorlab/
 │   ├── test_constrained_mvo.py               # Tracking-error, factor, group and turnover constraints, relaxation, engine run
 │   ├── test_few_names.py                     # Few-names portfolios against every possible set, the bound, smallest positions, the fee frontier
 │   ├── test_top_picks_optimizer.py           # Replacement band against other bands and simulated lists, the plan, swaps worth what they say, costs by stock, engine run
+│   ├── test_garleanu_pedersen_step.py        # Trading every few bars: the best rate and sleeve sizes against the exact utility
 │   ├── test_planted_signals.py               # Scores with the information coefficient and memory asked for, the placebo, rules told apart
 │   ├── test_constraint_attribution.py        # Parts of a portfolio that add up, shadow prices against finite differences, transfer coefficient
 │   ├── test_risk_alignment.py                # Alignment test on markets with and without a missing factor, the corrected covariance, no later data
@@ -2052,6 +2064,10 @@ factorlab/
 │   ├── test_risk_model_paired_tests.py       # Paired tests of two risk models on forecasts wrong by a known factor: size and t-statistic, overlapping forecasts, scorecards compared later
 │   ├── test_factor_risk_short_history.py     # Fitted values for missing exposures and the structural specific risk of short histories on markets where both are known; what must not change; the regime adjustment read from full histories
 │   ├── test_factor_risk_events.py            # Specific risk around scheduled events on markets where the multiple of every event is known; what must not change; calendars that are wrong, silent or changed; the calendar helpers
+│   ├── test_factor_risk_regime.py            # The fading volatility multiplier: closed forms, the horizon, equality with today's rule at persistence one
+│   ├── test_risk_linking.py                  # Two markets joined: each block kept, a covariance matrix whatever the inputs, known correlation recovered, the account's risk
+│   ├── test_risk_residual_factors.py         # Principal components of specific returns: variances kept, a hidden industry found, no later data
+│   ├── test_statistical_risk_model.py        # A risk model from returns alone and averages of models, on data with a known covariance
 │   ├── test_factor_risk_stage_example.py     # The risk model stage of the equities example: factor budget, styles left out, thin data, a closed exchange
 │   ├── test_equities_example_offline.py      # The equities example on a simulated market: all stages, charts, daily runs on consecutive days
 │   ├── test_eurozone_example_offline.py      # The Eurozone run offline: calendar, ECB rate and fallbacks, currencies, taxes, daily run over a Milan holiday
@@ -2204,7 +2220,8 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Newey, W. K., & West, K. D. (1994).** *Automatic Lag Selection in Covariance Matrix Estimation (lags of the paired tests).* Review of Economic Studies, 61(4), 631–653.
 - **Novy-Marx, R., & Velikov, M. (2016).** *A Taxonomy of Anomalies and Their Trading Costs (`net_factor_returns`, `cost_sensitivity`).* Review of Financial Studies, 29(1), 104–147.
 - **Ohlson, J. A. (1980).** *Financial Ratios and the Probabilistic Prediction of Bankruptcy (`ohlson_o_score`).* Journal of Accounting Research, 18(1), 109–131.
-- **Paleologo, G. A. (2025).** *The Elements of Quantitative Investing (`FactorRiskModel`, `evaluate_risk_model`).* Wiley.
+- **Paleologo, G. A. (2021).** *Advanced Portfolio Management (`attribute_performance`, `factorlab.analytics.capital`).* Wiley.
+- **Paleologo, G. A. (2025).** *The Elements of Quantitative Investing (`FactorRiskModel`, `evaluate_risk_model`, `rademacher_antiserum`, `attribute_performance`, `link_factor_covariances`).* Wiley.
 - **Pástor, L., & Stambaugh, R. F. (2003).** *Liquidity Risk and Expected Stock Returns (`PastorStambaughLiquidity`).* Journal of Political Economy, 111(3), 642–685.
 - **Patton, A. J. (2011).** *Volatility Forecast Comparison Using Imperfect Volatility Proxies (`qlike`).* Journal of Econometrics, 160(1), 246–256.
 - **Patton, A. J., & Verardo, M. (2012).** *Does Beta Move with News? Firm-Specific Information Flows and Learning about Profitability (betas on announcement days, `event_col`).* Review of Financial Studies, 25(9), 2789–2839.
