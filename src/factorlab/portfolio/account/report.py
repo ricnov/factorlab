@@ -527,7 +527,7 @@ def _sources_section(page: Any, sources: Sequence[Mapping[str, Any]]) -> None:
     if told:
         page.table(
             table, formats={c: "{:+.2f}" if c.startswith("value") else "{:+.1f}" for c in table.columns}, rename=names,
-            caption="; ".join(periods) + ". t: the part against its own ups and downs; between -2 and 2 it cannot be told from luck, below 60 days it is left out.",
+            caption="; ".join(periods) + ". t: the part against its own ups and downs; between -2 and 2 it cannot be told from luck. Costs and taxes have none, and it is left out below 60 days.",
         )
     for x in sources:
         page.paragraph(str(x["text"]))

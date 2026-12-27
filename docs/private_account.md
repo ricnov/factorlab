@@ -86,7 +86,8 @@ CASH.USD;400
   commas, use semicolons between the columns, as above.
 - Tickers as on Yahoo Finance: `ENEL.MI` (Milan), `SAP.DE` (Xetra), `MC.PA` (Paris), `ASML.AS` (Amsterdam), `AAPL`.
 - `avg_cost` is the average purchase price **in euro**. It may be left out; a sale is then planned as if it had no
-  gain to tax.
+  gain to tax. After a share split it falls with the number of shares; it also tells the script which of the two numbers
+  a file has that was read on the day of the split.
 - `CASH` is the money not invested. A number that can be read two ways, such as `1.500` where no decimal comma shows
   what the point means, is an error.
 - Lines that start with `#` are notes. A share bought twice may have two lines.
@@ -159,7 +160,7 @@ There is one column for each record:
 How to read it:
 
 - `t` compares each part with its own ups and downs. Between -2 and 2 it cannot be told from luck, and most parts of most
-  years are in that range. It is left out for less than 60 trading days.
+  years are in that range. It is left out for less than 60 trading days, and costs and taxes have none.
 - Records of a year or more show returns a year, shorter ones the total.
 - The line between the industries and styles and the shares' own return is itself an estimate. A share is a part of its
   industry, so in a small universe (`--us-universe us_50`) some of its own return is counted there and the choice of the
