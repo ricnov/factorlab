@@ -9585,7 +9585,7 @@ def account_sources(
         add("Paper account", lambda: attribute_account(paper, data), "The paper account", "the core funds only", None if own else "Paper account")
     if past is not None and len(past["daily"]):
         add(
-            "Past lists", lambda: attribute_lists(past, data), "The lists of the past", "the indices of their markets, after costs", "The lists of the past",
+            "Past lists", lambda: attribute_lists(past, data), "The lists of the past", "the indices of their markets, after costs and the tax on dividends", "The lists of the past",
             shares=False,
         )
     if simulation is not None and simulation.get("sources"):
@@ -9913,10 +9913,12 @@ def _private_account_day(
     sim_path = out_dir / (ACCOUNT_SIMULATION_NAME.replace(".json", "_offline.json") if simulated else ACCOUNT_SIMULATION_NAME)
     simulation: Optional[Dict[str, Any]] = None
     if simulate:
-        simulation = simulate_private_account(data, fees, float(day.plan.summary["account_value"]), settings, verbose=verbose)
-        simulation = json.loads(to_json(simulation))
-        write_text_atomic(sim_path, to_json(simulation))
-    elif sim_path.exists():
+        try:
+            simulation = json.loads(to_json(simulate_private_account(data, fees, float(day.plan.summary["account_value"]), settings, verbose=verbose)))
+            write_text_atomic(sim_path, to_json(simulation))
+        except Exception as exc:  # the orders of today do not depend on it
+            day.warnings.append(f"The same rules in the past could not be computed ({type(exc).__name__}: {exc}).")
+    if simulation is None and sim_path.exists():
         stored = json.loads(sim_path.read_text(encoding="utf-8"))
         if stored.get("settings") == json.loads(to_json(settings)):
             simulation = stored

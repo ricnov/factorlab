@@ -95,6 +95,7 @@ CASH.USD;400
 - Exchanges trade whole shares: of 7.5 shares the script plans with 7 and says so.
 - **After a share split** correct the number of shares. The page notices the split and says `DO NOT TRADE` until you
   do. A spin-off changes old prices too but not your number of shares: run once with `--shares-checked GE`.
+  Free shares (one new share for ten held, say) are a small split: the page asks for the new number and lets you trade.
 
 Update the file after every order that was really filled. The script never sees your account.
 
@@ -131,8 +132,8 @@ the index funds of every day, so that the parts add up to it:
 | Markets | More or less money in shares, or in the US or the euro area, and shares that move more than their index |
 | Exchange rates | More or less in dollars |
 | Industries, Countries, Styles | Groups that are larger or smaller than in the index. Styles are size, momentum, value, volatility and the like |
-| **Choice of the shares** | What is left of the single shares: their own return, which no factor explains. This is what the forecasts of the companies are for |
-| Shares not chosen | The own return of the other shares of the index, of which the account holds less |
+| **Choice of the shares** | The own return of the single shares, which no factor explains, on what the account holds of them above their weight in the index. This is what the forecasts of the companies are for |
+| Shares not chosen | The own return of the shares of which the account holds less than the index, and of those inside its ETFs |
 | Funds | Their costs, and the hours in which they are closed while New York trades. Those even out |
 | Costs of the orders, Taxes | As booked |
 | Not divided | Holdings and days for which there is no risk model; usually empty |
@@ -141,13 +142,16 @@ There is one column for each record:
 
 - **Your account**, from the first run with a holdings file on (`account_diary.json` in the report folder). The script
   compares the file with the one of the run before: what is new has been bought, what is gone has been sold. It counts
-  each order at the closing price of the first day after the run before, with the fees of the price list, because it does
-  not know what you really paid. Money that the orders and dividends do not explain counts as paid in or out and changes
-  the size of the account, not its return. The yardstick is the two core funds in the mix of `--us-share`. Run it on the
-  evening of every day on which you trade, after correcting the file; a second run on the same day replaces the first.
+  each order at the closing price of the first trading day after the file before, with the fees of the price list, because
+  it does not know what you really paid. Money that the orders and dividends do not explain counts as paid in or out and
+  changes the size of the account, not its return. The yardstick is the two core funds in the mix of `--us-share`. Run it
+  on the evening of every day on which you trade, after correcting the file. The hour does not matter: before 22:15 New
+  York has no closing prices yet, so the file waits and counts with the next run. A second run on the same day replaces
+  the first. A share whose price is missing on one evening keeps its last one; it is sold when it is gone from the file.
 - **Paper account**, with `--paper`. A ledger from before this was added goes on, and is divided from the next run.
 - **Past lists**: the lists of every month since late 2022, after costs. Each share is compared with its own index in its
-  own currency, so there is no part for exchange rates.
+  own currency, so there is no part for exchange rates. Their taxes are those on dividends, as far as they are higher than
+  what the index fund pays and costs; a tax on gains is not counted.
 - **Simulation**, after a run with `--simulate`.
 
 How to read it:
