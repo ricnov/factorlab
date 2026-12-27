@@ -20,7 +20,7 @@ from factorlab.portfolio.account import (
     sessions_between,
     split_suspects,
 )
-from factorlab.portfolio.account.holdings import parse_number
+from factorlab.portfolio.account.holdings import parse_number, shares_after_split
 
 
 # -- the broker
@@ -241,6 +241,14 @@ def test_parse_number_refuses_what_reads_two_ways():
         parse_number("1,234")
     with pytest.raises(ValueError):
         parse_number("12.34", decimal_comma=True)
+
+
+@pytest.mark.parametrize("held, ratio, left", [
+    (100, 3.0 * (1.0 - 1e-7), 300), (100, 3.0002, 300), (50, 1.09999, 55), (19, 1.1, 20), (8, 1.1, 8), (8, 1.05, 8), (33, 0.3333333, 11), (7, 0.1, 0), (999, 0.05, 49),
+    (30, 1.253, 37), (2.5, 2.0, 5.0), (0.5, 3.0, 1.5),
+])
+def test_shares_after_a_split_are_whole_and_not_one_short_from_rounded_prices(held, ratio, left):
+    assert shares_after_split(held, ratio) == left
 
 
 def test_split_suspects():

@@ -95,6 +95,9 @@ CASH.USD;400
 - Exchanges trade whole shares: of 7.5 shares the script plans with 7 and says so.
 - **After a share split** correct the number of shares. The page notices the split and says `DO NOT TRADE` until you
   do. A spin-off changes old prices too but not your number of shares: run once with `--shares-checked GE`.
+  Free shares (one new share for ten held, say) are a small split: the page asks for the new number and lets you trade.
+  Until the file has the new number, the record of [your own account](#where-the-result-comes-from) stands still, and the
+  page says so.
 
 Update the file after every order that was really filled. The script never sees your account.
 
@@ -115,10 +118,53 @@ Update the file after every order that was really filled. The script never sees 
 | The same money in index funds | The account beside index funds only, and beside the same account with the Multicurrency service |
 | How much the forecasts can be trusted | The measured skill of the forecasts out of sample, with its t statistic |
 | Signals on trial, on paper only | Two signals that did well in the past, followed on new months only. They change no pick and no order ([guide](signals_on_trial.md)) |
+| Where the result comes from | Your account, the paper account and the lists of the past against the index funds, divided into markets, exchange rates, industries, styles, the choice of the shares, funds, costs and taxes. [More below](#where-the-result-comes-from) |
 | The same rules in the past | From `--simulate`: the account against the same money in the core funds, after all fees and taxes |
 
 The same content is in `latest_picks.csv`, `orders_<date>.md`, `latest_orders.csv`, `latest_ideas.csv`,
 `latest_positions.csv` and `latest.json`. The page of every day stays in the folder as `account_<date>.html`.
+
+## Where the result comes from
+
+An account that ends the year ahead of the index funds may have picked the right companies, or it may have held more
+technology shares in a year in which those rose. The second can be had with one ETF. The page divides the difference to
+the index funds of every day, so that the parts add up to it:
+
+| Part | What it stands for |
+|---|---|
+| Markets | More or less money in shares, or in the US or the euro area, and shares that move more than their index |
+| Exchange rates | More or less in dollars |
+| Industries, Countries, Styles | Groups that are larger or smaller than in the index. Styles are size, momentum, value, volatility and the like |
+| **Choice of the shares** | The own return of the single shares, which no factor explains, on what the account holds of them above their weight in the index. This is what the forecasts of the companies are for |
+| Shares not chosen | The own return of the shares of which the account holds less than the index, and of those inside its ETFs |
+| Funds | Their costs, and the hours in which they are closed while New York trades. Those even out |
+| Costs of the orders, Taxes | As booked |
+| Not divided | Holdings and days for which there is no risk model; usually empty |
+
+There is one column for each record:
+
+- **Your account**, from the first run with a holdings file on (`account_diary.json` in the report folder). The script
+  compares the file with the one of the run before: what is new has been bought, what is gone has been sold. It counts
+  each order at the closing price of the first trading day after the file before, with the fees of the price list, because
+  it does not know what you really paid. Money that the orders and dividends do not explain counts as paid in or out and
+  changes the size of the account, not its return. The yardstick is the two core funds in the mix of `--us-share`. Run it
+  on the evening of every day on which you trade, after correcting the file. The hour does not matter: before 22:15 New
+  York has no closing prices yet, so the file waits and counts with the next run. A second run on the same day replaces
+  the first. A share whose price is missing on one evening keeps its last one; it is sold when it is gone from the file.
+- **Paper account**, with `--paper`. A ledger from before this was added goes on, and is divided from the next run.
+- **Past lists**: the lists of every month since late 2022, after costs. Each share is compared with its own index in its
+  own currency, so there is no part for exchange rates. Their taxes are those on dividends, as far as they are higher than
+  what the index fund pays and costs; a tax on gains is not counted.
+- **Simulation**, after a run with `--simulate`.
+
+How to read it:
+
+- `t` compares each part with its own ups and downs. Between -2 and 2 it cannot be told from luck, and most parts of most
+  years are in that range. It is left out for less than 60 trading days.
+- Records of a year or more show returns a year, shorter ones the total.
+- The line between the industries and styles and the shares' own return is itself an estimate. A share is a part of its
+  industry, so in a small universe (`--us-universe us_50`) some of its own return is counted there and the choice of the
+  shares looks smaller than it was, for good and for bad.
 
 ## How the picks are chosen
 
@@ -268,6 +314,25 @@ who did well (the average share on it beat the index by 1.9% every six months). 
 day are known, and **there the lists fell behind the index**. A simple list of last year's winners did better than the
 models in both markets; the page shows it beside the record every day.
 
+**What was in these results** ([how to read it](#where-the-result-comes-from)). The same lists, December 2022 to
+December 2026, €2,000 a place, percentage points a year against the indices, t statistics in brackets:
+
+| | Both markets | US alone | Euro area alone |
+|---|---:|---:|---:|
+| Industries | +4.3 (1.4) | -3.7 (-1.0) | +6.1 (2.9) |
+| Countries | -2.2 (-1.1) | | -3.0 (-1.0) |
+| Styles | +3.2 (0.9) | -0.8 (-0.2) | +4.3 (1.2) |
+| Markets | +0.8 (0.8) | +0.6 (0.4) | +0.9 (1.2) |
+| **Choice of the shares** | **-0.4 (-0.2)** | **-0.1 (-0.0)** | **-1.0 (-0.6)** |
+| Shares not chosen | +0.3 (1.0) | +0.2 (0.4) | +0.0 (0.0) |
+| Costs and taxes | -1.2 | -1.9 | -1.0 |
+| Difference | +4.7 (1.1) | -5.7 (-1.1) | +6.4 (1.6) |
+
+In no market did the choice of the companies add anything that can be measured. What the lists won or lost came from the
+industries and styles they leaned to. The industries of the euro-area list look strong, but that list knows today's index
+members. The numbers move by about a point when the prices are downloaded again, because places near the end of a list change
+hands on small differences.
+
 - **Put into picks only what you can leave behind the market for years.** For today's numbers the usual rule for mixing
   picks with an index fund (Treynor and Black) puts nearly nothing into picks; the page shows the figure of the day.
 - **Ten names are a preference, not an optimum.** In tests with a planted signal, 10 and 20 names did equally well after
@@ -330,7 +395,7 @@ models in both markets; the page shows it beside the record every day.
 ## In Python
 
 `factorlab.portfolio.account` has the parts on their own: `fineco_fees`, `pick_table`, `top_list`, `decide`,
-`picks_record`, `sector_view`, `account_inputs` (`link=False` for US and euro-area risk that is joined through the indices
+`picks_record`, `attribute_account` and `attribute_lists`, `AccountDiary`, `sector_view`, `account_inputs` (`link=False` for US and euro-area risk that is joined through the indices
 only), `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`.
 Another broker is one more `BrokerFees`; the group `phone` holds for every exchange that is not named:
 

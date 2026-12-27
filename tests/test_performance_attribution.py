@@ -1,13 +1,14 @@
 """Performance attribution of positions: sums, errors with the right size, the nested split and the parts of skill."""
 
 import warnings
+from dataclasses import replace
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from factorlab.analytics import attribute_performance, drifted_weights
-from factorlab.analytics.performance_attribution import _nested_coefficients
+from factorlab.analytics import attribute_performance, drifted_weights, factor_day, link_parts, split_day
+from factorlab.analytics.performance_attribution import _nested_coefficients, _nested_stages, _possible
 from factorlab.risk import FactorRiskModel, simulate_factor_panel
 
 
@@ -284,3 +285,97 @@ def test_a_day_with_too_few_stocks_is_booked_as_uncovered():
         assert out.pnl.loc[bad, "specific"] == 0.0 and bad not in out.skill.index
         assert np.isfinite(out.summary().loc[["factor", "specific"], "split_error"]).all()
         assert out.notes["bars_without_factor_returns"] == n
+
+
+# -- one day at a time, for results that are booked elsewhere
+def test_the_split_of_one_day_is_that_of_the_whole_history(market):
+    model, when = market["model"], market["when"][:25]
+    active = (market["weights"] - market["benchmark"]).loc[when]
+    whole = attribute_performance(active, model, market["returns"])
+    for k, date in enumerate(whole.pnl.index):
+        day = factor_day(model, date)
+        assert day.date == date and day.before == when[k]
+        out = split_day(day, active.iloc[k], market["returns"].loc[date])
+        assert out.parts["specific"] == pytest.approx(whole.pnl["specific"].iloc[k], abs=1e-14) and out.parts["uncovered"] == 0.0
+        np.testing.assert_allclose(out.parts[list(whole.nested_pnl)], whole.nested_pnl.iloc[k], atol=1e-14)
+        assert out.error == pytest.approx(whole.split_error["factor"].iloc[k], rel=1e-9)
+        assert out.parts.sum() == pytest.approx(float(active.iloc[k] @ market["returns"].loc[date]), abs=1e-14)
+        assert out.factors.sum() == pytest.approx(whole.pnl["factor"].iloc[k], abs=1e-14)
+        for name, members in day.groups.items():
+            assert out.factors[list(members)].sum() == pytest.approx(out.parts[name], abs=1e-14)
+    # a share the model does not know, a missing return, dates without a bar behind them
+    more = pd.concat([active.iloc[0], pd.Series({"NEW": 0.5})])
+    first = factor_day(model, whole.pnl.index[0])
+    out = split_day(first, more, pd.concat([market["returns"].loc[first.date], pd.Series({"NEW": 0.02})]))
+    assert out.parts["uncovered"] == pytest.approx(0.01) and "NEW" not in out.specific.index
+    with pytest.raises(ValueError, match="No return for"):
+        split_day(first, more, market["returns"].loc[first.date])
+    assert factor_day(model, model.dates_[0]) is None and factor_day(model, model.first_date()) is None and factor_day(model, "2001-01-01") is None
+
+
+def test_groups_that_add_up_to_the_market_do_not_blow_up_the_split():
+    """The regression sets the weighted sum of the industries to zero, with weights that move; the covariance does not know that."""
+    panel, _ = simulate_factor_panel(n_dates=420, n_assets=90, n_industries=4, n_countries=3, seed=11)
+    size = panel["mkt_cap"].unstack()
+    drift = np.exp(np.linspace(0.0, 1.0, len(size))[:, None] * np.random.default_rng(1).normal(size=size.shape[1]))      # the largest companies change
+    panel["mkt_cap"] = (size * drift).stack().reindex(panel.index)
+    model = FactorRiskModel(
+        style_factors=["style0", "style1", "style2"], industry_col="industry", country_col="country", weight_col="mkt_cap", return_col="ret"
+    ).fit(panel)
+    for date in model.dates_[200::20]:
+        day = factor_day(model, date)
+        F = day.covariance.to_numpy()
+        used = _possible(F, day.error.to_numpy())
+        # what is taken out is a direction in which the factor returns of the day are zero, one for each group
+        lam, gone = np.linalg.eigh(used)
+        assert (np.abs(lam[:2]) < 1e-12 * lam[-1]).all() and lam[2] > 1e-4 * lam[-1]
+        assert np.abs(gone[:, :2].T @ day.returns.to_numpy()).max() < 1e-12 and np.abs(used - F).max() < 0.05 * F.max()
+
+    # Two industries with the weights 0.6 and 0.4 today and other weights in the months behind the covariance: the sliver
+    # of variance along their sum happens to move with a style
+    draws = np.random.default_rng(2).normal(size=(4000, 3)) * [0.005, 0.0001, 0.004]
+    past = np.column_stack([draws[:, 0], -1.5 * draws[:, 0] + draws[:, 1], draws[:, 2] + 12.0 * draws[:, 1]])
+    F, portfolios = np.cov(past.T), np.array([[0.4, -0.2, 0.0], [-0.6, 0.3, 0.0], [0.1, 0.0, 0.5]])
+    x, stages = np.array([0.1, -0.1, 0.5]), [np.array([0, 1]), np.array([2])]
+    plain, used = (max(float(np.abs(c).max()) for c, _ in _nested_stages(x, m, stages)[0]) for m in (F, _possible(F, portfolios @ portfolios.T)))
+    assert plain > 5.0 and used < 0.6
+    assert all(np.array_equal(_possible(F, noise), F) for noise in (None, np.eye(3), np.zeros((3, 3))))
+
+
+def test_a_group_that_the_groups_before_explain_gets_nothing():
+    """Countries that are the industries, with a missing return: what is left of their variance is rounding, and nothing may be divided by it."""
+    panel, _ = simulate_factor_panel(n_dates=420, n_assets=80, n_industries=4, seed=5)
+    panel["country"] = panel["industry"].astype(str).radd("c")
+    panel.loc[np.random.default_rng(0).random(len(panel)) < 0.01, "ret"] = np.nan
+    model = FactorRiskModel(
+        style_factors=["style0", "style1", "style2"], industry_col="industry", country_col="country", weight_col="mkt_cap", return_col="ret"
+    ).fit(panel)
+    returns, size = panel["ret"].unstack(), panel["mkt_cap"].unstack()
+    for date in model.dates_[260::10]:
+        day = factor_day(model, date)
+        some = returns.loc[date].dropna()
+        weights = pd.Series(1.0 / 15.0, some.index[:15]).sub(size.loc[date, some.index] / size.loc[date, some.index].sum(), fill_value=0.0)
+        together = split_day(day, weights, some)
+        assert abs(together.parts["country"]) < 0.002 and together.parts.sum() == pytest.approx(float(weights @ some), abs=1e-14)
+        # the industries named one by one leave the same to the others as named together
+        single = {k: v for k, v in day.groups.items() if k != "industry"} | {f: [f] for f in day.groups["industry"]}
+        apart = split_day(replace(day, groups=single), weights, some, order=["market", *day.groups["industry"], "country", "style"])
+        assert apart.parts["country"] == pytest.approx(together.parts["country"], abs=5e-4) and apart.parts["style"] == pytest.approx(together.parts["style"], abs=5e-4)
+    # An industry that nobody belongs to any more has a covariance from the past and no error: it takes nothing
+    F, noise = np.eye(3) + 0.3, np.diag([1.0, 1.0, 0.0])
+    used = _possible(F, noise)
+    assert (used[2] == 0.0).all() and (used[:, 2] == 0.0).all() and np.array_equal(used[:2, :2], F[:2, :2])
+
+
+def test_linked_parts_add_up_to_the_growth():
+    rng = np.random.default_rng(4)
+    days = pd.bdate_range("2024-01-01", periods=300)
+    parts = pd.DataFrame(rng.normal(size=(300, 4)) * 0.01, days, list("abcd"))
+    reference = pd.Series(rng.normal(size=300) * 0.01, days)
+    portfolio = reference + parts.sum(axis=1)
+    out = link_parts(parts, portfolio, reference)
+    np.testing.assert_allclose(out.sum(axis=1), (1.0 + portfolio).cumprod() - (1.0 + reference).cumprod(), atol=1e-13)
+    own = link_parts(parts, parts.sum(axis=1))
+    np.testing.assert_allclose(own.sum(axis=1), (1.0 + parts.sum(axis=1)).cumprod() - 1.0, atol=1e-13)
+    with pytest.raises(ValueError, match="every day"):
+        link_parts(parts, portfolio.iloc[1:], reference)
