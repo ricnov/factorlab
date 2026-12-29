@@ -15,7 +15,13 @@ from factorlab.portfolio.optimization.herc import HERC
 from factorlab.portfolio.optimization.nco import NCO
 from factorlab.portfolio.optimization.cvar import CVaROptimizer
 from factorlab.portfolio.optimization.cdar import CDaROptimizer
-from factorlab.portfolio.optimization.black_litterman import BlackLittermanOptimizer
+from factorlab.portfolio.optimization.black_litterman import (
+    AdmissibilityGate,
+    BlackLittermanOptimizer,
+    CalibratedViewUncertainty,
+    GateDecision,
+    calibrate_bl_view_uncertainty,
+)
 from factorlab.portfolio.optimization.garleanu_pedersen import GarleanuPedersenOptimizer
 from factorlab.portfolio.optimization.epo import (
     EnhancedPortfolioOptimizer, EPOSelection, epo_covariance, epo_weights, select_epo_shrinkage,
@@ -28,6 +34,7 @@ __all__ = [
     'PortfolioOptimizerBase', 'PortfolioOptimizer', 'EqualWeighted', 'InverseVolatility', 'InverseVariance',
     'SignalWeighted', 'MinVolOptimizer', 'RiskParity', 'MaxDiversification', 'MeanVarianceOptimizer',
     'ConstrainedMeanVarianceOptimizer', 'ConstraintAttribution', 'GarleanuPedersenOptimizer', 'BlackLittermanOptimizer',
+    'AdmissibilityGate', 'GateDecision', 'CalibratedViewUncertainty', 'calibrate_bl_view_uncertainty',
     'HRP', 'HERC', 'NCO', 'CVaROptimizer', 'CDaROptimizer',
     'EnhancedPortfolioOptimizer', 'EPOSelection', 'epo_covariance', 'epo_weights', 'select_epo_shrinkage',
     'TopPicksOptimizer', 'ReplacementBand', 'replacement_band', 'plan_top_picks', 'ic_per_bar',

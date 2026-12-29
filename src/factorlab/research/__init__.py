@@ -118,6 +118,15 @@ from factorlab.research.sota import (
     tail_dependence_matrix,
 )
 from factorlab.research.top_picks import BuyOnlyList, PickComparison, buy_only_list, compare_picks, multi_horizon_scores
+from factorlab.research.forecast_evaluation import (
+    MCSResult,
+    campbell_thompson_oos_r2,
+    clark_west_nested_test,
+    diebold_mariano_test,
+    grs_spanning_test,
+    hansen_jagannathan_distance,
+    model_confidence_set,
+)
 
 __all__ = [
     "AnytimeTest",
@@ -229,4 +238,11 @@ __all__ = [
     "SLassoRegressor",
     "slasso_interaction_combination",
     "supervised_pca_combination",
+    "MCSResult",
+    "model_confidence_set",
+    "campbell_thompson_oos_r2",
+    "diebold_mariano_test",
+    "clark_west_nested_test",
+    "grs_spanning_test",
+    "hansen_jagannathan_distance",
 ]

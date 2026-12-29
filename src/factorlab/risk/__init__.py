@@ -2,16 +2,23 @@ from factorlab.risk.estimators import RiskMetrics
 from factorlab.risk.factor_model import FactorRiskModel
 from factorlab.risk.evaluation import (
     RollingCovariance,
+    acerbi_szekely_es_test,
     bias_statistic,
     calibrated_bias,
+    christoffersen_var_backtest,
     compare_risk_models,
+    crps_score,
     evaluate_factor_forecasts,
     evaluate_predicted_beta,
     evaluate_risk_model,
     evaluate_specific_risk,
+    fissler_ziegel_var_es_loss,
+    parametric_var_es,
     qlike,
+    quantile_pinball_loss,
     rolling_bias_statistics,
     tilt_portfolios,
+    winkler_interval_score,
 )
 from factorlab.risk.alignment import ALIGNMENT_FACTOR, AlphaAlignedRiskModel, alignment_test, unspanned_signal
 from factorlab.risk.dynamic import (
@@ -64,9 +71,15 @@ from factorlab.risk.hcgl import (
 from factorlab.risk.volatility import (
     GarchParameters,
     GarchVolatility,
+    HarParameters,
+    HarVolatility,
     fit_garch,
+    fit_har,
     garch_horizon_variance,
     garch_variance,
+    har_variance,
+    realized_variance_proxy,
+    shrunk_log_variance_forecast,
 )
 
 __all__ = [
@@ -83,6 +96,13 @@ __all__ = [
     "calibrated_bias",
     "bias_statistic",
     "qlike",
+    "parametric_var_es",
+    "christoffersen_var_backtest",
+    "fissler_ziegel_var_es_loss",
+    "acerbi_szekely_es_test",
+    "quantile_pinball_loss",
+    "winkler_interval_score",
+    "crps_score",
     "fold_thin_groups",
     "link_factor_covariances",
     "size_factor_structure",
@@ -101,6 +121,12 @@ __all__ = [
     "fit_garch",
     "garch_variance",
     "garch_horizon_variance",
+    "HarVolatility",
+    "HarParameters",
+    "fit_har",
+    "har_variance",
+    "realized_variance_proxy",
+    "shrunk_log_variance_forecast",
     "minimum_variance_weights",
     "minimum_variance_test",
     "variance_difference_test",

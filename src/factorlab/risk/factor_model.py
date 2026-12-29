@@ -99,7 +99,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import numpy as np
 import pandas as pd
 
-from factorlab.risk.volatility import GarchVolatility
+from factorlab.risk.volatility import GarchVolatility, HarVolatility
 
 __all__ = ["FactorRiskModel"]
 
@@ -992,11 +992,11 @@ class FactorRiskModel:
         if isinstance(market_vol, str) and market_vol == "auto":
             market_vol = "garch" if market_factor else None
         if isinstance(market_vol, str):
-            if market_vol not in {"garch", "gjr"}:
-                raise ValueError("market_vol must be 'auto', 'garch', 'gjr', a forecaster with fit() and forecast(), or None.")
+            if market_vol not in {"garch", "gjr", "har", "log_har"}:
+                raise ValueError("market_vol must be 'auto', 'garch', 'gjr', 'har', 'log_har', a forecaster with fit() and forecast(), or None.")
         elif market_vol is not None and not (callable(getattr(market_vol, "fit", None))
                                              and callable(getattr(market_vol, "forecast", None))):
-            raise ValueError("market_vol must be 'auto', 'garch', 'gjr', a forecaster with fit() and forecast(), or None.")
+            raise ValueError("market_vol must be 'auto', 'garch', 'gjr', 'har', 'log_har', a forecaster with fit() and forecast(), or None.")
         if market_vol is not None and not market_factor:
             raise ValueError("market_vol needs market_factor=True: it is the market factor's volatility forecast.")
         if missing_exposures not in {"zero", "fit"}:
@@ -2238,8 +2238,13 @@ class FactorRiskModel:
         forecaster, market_var = None, None
         if self.market_vol is not None:
             # a copy, so that the caller's object is not fitted and the model can be fitted again
-            forecaster = (GarchVolatility(asymmetric=self.market_vol == "gjr") if isinstance(self.market_vol, str)
-                          else copy.deepcopy(self.market_vol))
+            if isinstance(self.market_vol, str):
+                if self.market_vol in {"har", "log_har"}:
+                    forecaster = HarVolatility(log_space=(self.market_vol == "log_har"))
+                else:
+                    forecaster = GarchVolatility(asymmetric=self.market_vol == "gjr")
+            else:
+                forecaster = copy.deepcopy(self.market_vol)
             forecaster.fit(pd.Series(res["F"][:, 0], index=d.dates, name="market"))
             forecast = forecaster.forecast(self.horizon)
             if isinstance(forecast, pd.Series):
