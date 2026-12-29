@@ -42,7 +42,14 @@ from typing import Optional, Sequence, Union
 import numpy as np
 import pandas as pd
 
-__all__ = ["growth_rate", "growth_optimal_volatility", "drawdown_odds", "drawdown_control_exposure", "smallest_account"]
+__all__ = [
+    "growth_rate",
+    "growth_optimal_volatility",
+    "drawdown_odds",
+    "drawdown_control_exposure",
+    "smallest_account",
+    "horizon_compounded_metrics",
+]
 
 # Wealth that is looked at once a step misses a part of the peak and of the fall, each 0.5826 steps of volatility on
 # average (Broadie, Glasserman & Kou 1999, Finance and Stochastics 3(1)).
@@ -69,6 +76,7 @@ def growth_optimal_volatility(
     prior_mean: float = 0.0,
     prior_sd: float = 0.3,
     periods_per_year: float = 252.0,
+    alpha_decay: float = 1.0,
 ) -> pd.Series:
     """
     The annual volatility with the highest expected growth, for a Sharpe ratio measured over ``years``.
@@ -77,7 +85,7 @@ def growth_optimal_volatility(
     ----------
     sharpe : float
         Annual Sharpe ratio of the record, net of costs. If it is the best of several, correct it first
-        (:mod:`factorlab.research.data_snooping`).
+        (:mod:`factorlab.research.data_snooping` or :func:`~factorlab.research.sharpe_statistics.bayesian_selected_sharpe`).
     years : float
         Length of the record. The variance of the measured ratio is ``(1 + S^2 / (2 p)) / years`` with ``p`` returns a
         year: more frequent returns measure the volatility better, not the mean.
@@ -86,21 +94,27 @@ def growth_optimal_volatility(
         range of long-only strategies against their index.
     periods_per_year : float
         How often the record was measured: 252 for daily returns, 12 for monthly ones.
+    alpha_decay : float, default 1.0
+        Post-selection out-of-sample retention factor ``delta in (0, 2]`` (Jacquier et al. 2026; McLean & Pontiff 2016).
+        ``1.0`` assumes no structural decay beyond Bayesian shrinkage.
 
     Returns
     -------
     Series
-        ``volatility`` (the posterior mean, not below zero), ``plug_in`` (the measured ratio taken at its word), ``low`` and
-        ``high`` (90% range of the true ratio), ``growth`` (expected a year at ``volatility``) and ``growth_plug_in``
-        (expected at ``plug_in``: often negative).
+        ``volatility`` (the posterior mean scaled by ``alpha_decay``, not below zero), ``plug_in`` (the measured ratio
+        taken at its word), ``low`` and ``high`` (90% range of the true forward ratio), ``growth`` (expected a year at
+        ``volatility``) and ``growth_plug_in`` (expected at ``plug_in``: often negative).
     """
     s, n, sd = float(sharpe), _positive(years, "years"), _positive(prior_sd, "prior_sd")
+    delta = _positive(alpha_decay, "alpha_decay")
+    if delta > 2.0:
+        raise ValueError("alpha_decay must not exceed 2.0.")
     if not np.isfinite(s):
         raise ValueError("sharpe must be finite.")
     noise = (1.0 + 0.5 * s ** 2 / _positive(periods_per_year, "periods_per_year")) / n
     weight = sd ** 2 / (sd ** 2 + noise)
-    mean = float(prior_mean) + weight * (s - float(prior_mean))
-    spread = np.sqrt(weight * noise)
+    mean = delta * (float(prior_mean) + weight * (s - float(prior_mean)))
+    spread = delta * np.sqrt(weight * noise)
     best = max(mean, 0.0)
     plug = max(s, 0.0)
     return pd.Series(
@@ -241,3 +255,87 @@ def smallest_account(
         raise ValueError("kept must be at least 0 and below 1.")
     gain = float(information_ratio) * te - 0.5 * te ** 2
     return n * f / ((1.0 - kept) * gain) if gain > 0.0 else float("inf")
+
+
+def horizon_compounded_metrics(
+    sharpe: float,
+    volatility: float,
+    horizons: Sequence[float] = (1.0, 3.0, 5.0, 10.0, 20.0, 30.0),
+    excess_kurtosis: float = 0.0,
+) -> pd.DataFrame:
+    """
+    Multi-horizon compounded wealth risk-reward tradeoffs vs naive ``sqrt(T)`` Sharpe scaling
+    (Ivo Welch 2025, "Long-Term Risk-Reward Tradeoffs and Sharpe Ratios").
+
+    The ``sqrt(H) * SR`` rule treats multi-year returns as additive sums. Compounding makes terminal
+    excess wealth ``W_H = exp(sum r_t)`` right-skewed: as the horizon ``H`` grows, the variance of
+    ``W_H`` grows exponentially faster than ``(E[W_H])^2`` at high volatility, so the true compounded
+    wealth Sharpe ratio ``(E[W_H] - 1) / SD[W_H]`` peaks and eventually asymptotes toward zero, while
+    long-run investor outcomes are governed by the geometric log growth rate ``g = S v - v^2 / 2``.
+
+    Parameters
+    ----------
+    sharpe : float
+        Annualized arithmetic Sharpe ratio (excess over cash or benchmark).
+    volatility : float
+        Annualized return volatility (must be > 0).
+    horizons : sequence of float
+        Holding horizons in years (each > 0).
+    excess_kurtosis : float, default 0.0
+        Annual excess kurtosis ``>= 0`` used for a fourth-cumulant tail drag ``-kurt * v^4 / 24`` on
+        annual log growth (0.0 = lognormal diffusion).
+
+    Returns
+    -------
+    pd.DataFrame indexed by ``horizon_years`` with columns:
+    * ``sqrt_h_sharpe``: naive ``sqrt(H) * sharpe`` scaling;
+    * ``compounded_wealth_sharpe``: exact ``(E[W_H] - 1) / SD[W_H]``;
+    * ``sharpe_inflation_ratio``: ``sqrt_h_sharpe / compounded_wealth_sharpe`` (when positive);
+    * ``log_growth_rate``: annual geometric excess growth rate ``g``;
+    * ``median_wealth``: ``exp(g * H)``;
+    * ``mean_wealth``: ``exp((g + 0.5 * v^2) * H)``;
+    * ``p10_wealth``, ``p90_wealth``: 10th and 90th percentile terminal wealth multiples;
+    * ``prob_underperform_cash``: ``Phi(-g * sqrt(H) / v)``.
+    """
+    from scipy.stats import norm
+
+    s = float(sharpe)
+    vol = _positive(volatility, "volatility")
+    ek = float(excess_kurtosis)
+    if not np.isfinite(s):
+        raise ValueError("sharpe must be finite.")
+    if not (np.isfinite(ek) and ek >= 0.0):
+        raise ValueError("excess_kurtosis must be finite and >= 0.")
+    h_arr = np.asarray(list(horizons), dtype=float)
+    if h_arr.size == 0 or not (np.isfinite(h_arr).all() and (h_arr > 0.0).all()):
+        raise ValueError("horizons must contain positive finite numbers of years.")
+
+    g = s * vol - 0.5 * (vol ** 2) - (ek / 24.0) * (vol ** 4)
+    z90 = float(norm.ppf(0.90))
+
+    rows = []
+    for h in h_arr:
+        sqrt_h_sr = s * np.sqrt(h)
+        log_mean = g * h
+        log_sd = vol * np.sqrt(h)
+        mean_w = float(np.exp(min(log_mean + 0.5 * (vol ** 2) * h, 700.0)))
+        var_factor = float(np.expm1(min((vol ** 2) * h, 700.0)))
+        sd_w = mean_w * np.sqrt(max(var_factor, 1e-300))
+        comp_sr = (mean_w - 1.0) / sd_w if sd_w > 0.0 else 0.0
+        infl = sqrt_h_sr / comp_sr if comp_sr > 1e-12 and sqrt_h_sr > 0.0 else float("nan")
+        rows.append(
+            {
+                "horizon_years": float(h),
+                "sqrt_h_sharpe": float(sqrt_h_sr),
+                "compounded_wealth_sharpe": float(comp_sr),
+                "sharpe_inflation_ratio": float(infl),
+                "log_growth_rate": float(g),
+                "median_wealth": float(np.exp(min(log_mean, 700.0))),
+                "mean_wealth": mean_w,
+                "p10_wealth": float(np.exp(min(log_mean - z90 * log_sd, 700.0))),
+                "p90_wealth": float(np.exp(min(log_mean + z90 * log_sd, 700.0))),
+                "prob_underperform_cash": float(norm.cdf(-g * np.sqrt(h) / vol)),
+            }
+        )
+    return pd.DataFrame(rows).set_index("horizon_years")
+

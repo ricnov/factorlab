@@ -696,13 +696,23 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
 
         buy_vec = self._cost_vector(self.buy_cost, assets, as_of, "buy_cost")
         sell_vec = self._cost_vector(self.sell_cost, assets, as_of, "sell_cost")
+        impact_vec = self._cost_vector(getattr(self, "market_impact", None), assets, as_of, "market_impact")
+        borrow_vec = self._cost_vector(getattr(self, "short_borrow_cost", None), assets, as_of, "short_borrow_cost")
+        est_impact_cost = 0.0
+        if current_weights is not None and impact_vec is not None:
+            est_impact_cost = float((impact_vec * (np.abs(weights - prev) ** 1.5)).sum())
+        est_holding_cost = 0.0
+        if borrow_vec is not None:
+            est_holding_cost = float((borrow_vec * np.clip(-weights, 0.0, None)).sum())
         est_trade_cost = None
-        if current_weights is not None and (buy_vec is not None or sell_vec is not None or self.turnover_penalty > 0.0):
+        if current_weights is not None and (
+            buy_vec is not None or sell_vec is not None or impact_vec is not None or self.turnover_penalty > 0.0
+        ):
             dw = weights - prev
             c_buy = float((buy_vec * np.clip(dw, 0.0, None)).sum()) if buy_vec is not None else 0.0
             c_sell = float((sell_vec * np.clip(-dw, 0.0, None)).sum()) if sell_vec is not None else 0.0
             c_sym = float(self.turnover_penalty * np.abs(dw).sum())
-            est_trade_cost = c_buy + c_sell + c_sym
+            est_trade_cost = c_buy + c_sell + c_sym + est_impact_cost
 
         rem_viol = self._portfolio_constraint_violations(estimators, weights) if self.vol_target is None else {}
         if rem_viol and self.on_infeasible == "raise":
@@ -742,6 +752,20 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                         x_val = x_val - float((se2 @ x_val) / se2_sum)
                     alpha_unc_pen = float(self.alpha_uncertainty * np.linalg.norm(se_vec * x_val, ord=2))
 
+        cov_unc_pen = 0.0
+        if getattr(self, "cov_uncertainty", 0.0) > 0.0 and n > 0:
+            x_cov = active if self.active_risk else weights
+            if estimators.get("factor_form") is not None:
+                cov_raw_t = estimators["factor_form"][0].T
+            else:
+                reg_cov = self._regularize_cov_matrix(cov)
+                evals_c, evecs_c = np.linalg.eigh(0.5 * (reg_cov + reg_cov.T))
+                cov_raw_t = (evecs_c * np.sqrt(np.maximum(evals_c, 0.0))).T
+            if cov_raw_t.shape[0] > 0:
+                cov_unc_pen = float(
+                    self.risk_aversion * float(self.cov_uncertainty) * (float(np.sum(np.abs(cov_raw_t @ x_cov))) ** 2)
+                )
+
         self.diagnostics_ = {
             "status": status,
             "as_of": pd.Timestamp(as_of),
@@ -755,7 +779,10 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             ),
             "turnover": float(0.5 * np.abs(weights - prev).sum() + dropped_turnover) if has_prev else None,
             "expected_trade_cost": est_trade_cost,
+            "expected_impact_cost": est_impact_cost,
+            "expected_holding_cost": est_holding_cost,
             "alpha_uncertainty_penalty": alpha_unc_pen,
+            "cov_uncertainty_penalty": cov_unc_pen,
             "factor_exposures": fac_exp_diag,
             "group_weights": grp_diag,
             "benchmark_coverage": None if self.benchmark is None else coverage,
@@ -784,7 +811,12 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         orig_max_to = self.max_turnover
         aim_prev = (
             current_weights
-            if (self.buy_cost is not None or self.sell_cost is not None or (a_rate >= 1.0 - 1e-14 and orig_max_to is not None))
+            if (
+                self.buy_cost is not None
+                or self.sell_cost is not None
+                or getattr(self, "market_impact", None) is not None
+                or (a_rate >= 1.0 - 1e-14 and orig_max_to is not None)
+            )
             else None
         )
         use_inner_max_to = orig_max_to if a_rate >= 1.0 - 1e-14 else None
@@ -860,7 +892,12 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         orig_max_to = self.max_turnover
         aim_prev = (
             current_weights
-            if (self.buy_cost is not None or self.sell_cost is not None or (a_rate >= 1.0 - 1e-14 and orig_max_to is not None))
+            if (
+                self.buy_cost is not None
+                or self.sell_cost is not None
+                or getattr(self, "market_impact", None) is not None
+                or (a_rate >= 1.0 - 1e-14 and orig_max_to is not None)
+            )
             else None
         )
         use_inner_max_to = orig_max_to if a_rate >= 1.0 - 1e-14 else None

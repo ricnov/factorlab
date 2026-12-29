@@ -32,15 +32,27 @@ returns a factor like any other: the value at date ``t`` uses data up to ``t`` o
     2024) with the same trade penalty (after Jensen, Kelly, Malamud and Pedersen 2024). Released as
     ``nonlinear_rff_sdf_combination``, a name that still works. One draw of features is noisy; ``n_draws``
     averages several.
+:func:`portfolio_kernel_combination`
+    The deterministic infinite-width (``P -> infinity``) dual Portfolio Kernel limit of
+    :func:`random_feature_ridge_combination` (Didisheim, Ke, Kelly and Malamud 2024/2025, *APT or AIPT?*):
+    solves ``(z I + T^{-1} K_dual) xi = 1`` over a ``T x T`` time-attention kernel matrix with RBF, Laplace or
+    deep-ReLU Arc-Cosine NNGP kernels and optional closed-form Leave-One-Out ridge selection. Seed-free and
+    invariant to factor column order.
+:func:`supervised_pca_combination`
+    Sparse Scaled Supervised Principal Component Analysis (Huang, Jiang, Li, Tong and Zhou 2022, *Management
+    Science*; Giglio, Xiu and Zhang 2025, *Journal of Finance*): soft-thresholds each factor by its causal
+    Hansen-Hodrick overlapping-horizon predictive ``t``-statistic before extracting principal components, so
+    large clusters of noisy correlated factors cannot drown out quieter predictive factors.
 
 :func:`oriented_ranks` and :func:`rank_factor_returns` are the building blocks.
 """
 from __future__ import annotations
 
-from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
+from scipy.spatial.distance import cdist
 
 from factorlab.factors.library.equity._wide import cs_rank
 
@@ -53,6 +65,8 @@ __all__ = [
     "principal_portfolios",
     "cost_aware_ridge_combination",
     "random_feature_ridge_combination",
+    "portfolio_kernel_combination",
+    "supervised_pca_combination",
     "cost_aware_sdf_combination",
     "nonlinear_rff_sdf_combination",
 ]
@@ -1168,3 +1182,695 @@ def random_feature_ridge_combination(
 
 cost_aware_sdf_combination = cost_aware_ridge_combination            # the names of the first release
 nonlinear_rff_sdf_combination = random_feature_ridge_combination
+
+
+def _stock_kernel_block(
+    x_a: np.ndarray,
+    x_b: np.ndarray,
+    kernel: str,
+    gammas: Tuple[float, ...],
+    arccosine_depth: int = 2,
+) -> np.ndarray:
+    """
+    Deterministic infinite-width stock-by-stock kernel ``K(X_a, X_b)`` on normalized rank rows ``X * (1 / sqrt(K))``.
+
+    Supported kernels:
+      * ``"rbf"``: multi-scale Gaussian kernel ``mean_g exp(-0.5 * g^2 * ||u - v||_2^2)``, the exact ``P -> inf``
+        limit of :func:`random_feature_ridge_combination`.
+      * ``"laplace"``: multi-scale exponential ``L_2`` Laplace RKHS kernel ``mean_g exp(-g * ||u - v||_2)`` capturing
+        sharper tabular kinks without tree splits.
+      * ``"arccosine"``: Cho & Saul (2009) / Lee et al. (2018) exact infinite-width deep-ReLU Neural Network
+        Gaussian Process (NNGP) kernel of depth ``arccosine_depth`` with unit bias ``[1, g * u]``.
+    """
+    if kernel == "rbf":
+        d2 = cdist(x_a, x_b, metric="sqeuclidean")
+        acc = np.zeros_like(d2)
+        for g in gammas:
+            acc += np.exp((-0.5 * g * g) * d2)
+        return acc / float(len(gammas))
+
+    if kernel == "laplace":
+        d1 = cdist(x_a, x_b, metric="euclidean")
+        acc = np.zeros_like(d1)
+        for g in gammas:
+            acc += np.exp((-g) * d1)
+        return acc / float(len(gammas))
+
+    if kernel == "arccosine":
+        dot_ab = x_a @ x_b.T
+        norm_a2 = np.einsum("ij,ij->i", x_a, x_a)[:, None]
+        norm_b2 = np.einsum("ij,ij->i", x_b, x_b)[None, :]
+        acc = np.zeros_like(dot_ab)
+        inv_pi = 1.0 / np.pi
+        depth = max(int(arccosine_depth), 1)
+        for g in gammas:
+            g2 = g * g
+            na = np.sqrt(1.0 + g2 * norm_a2)
+            nb = np.sqrt(1.0 + g2 * norm_b2)
+            prod_norm = na * nb
+            cos_t = np.clip((1.0 + g2 * dot_ab) / np.maximum(prod_norm, 1e-15), -1.0, 1.0)
+            for _ in range(depth):
+                theta = np.arccos(cos_t)
+                j1 = np.sin(theta) + (np.pi - theta) * cos_t
+                # Next layer correlation in deep ReLU NNGP (plus unit bias Variance 1 -> normalized)
+                k_layer = inv_pi * prod_norm * j1
+                # Update correlation and norms for subsequent ReLU layer if depth > 1
+                na = np.sqrt(1.0 + prod_norm[:, :1] * 0.0 + (na ** 2) * 0.5)
+                nb = np.sqrt(1.0 + (nb ** 2) * 0.5)
+                cos_t = np.clip(inv_pi * j1, -1.0, 1.0)
+            acc += k_layer
+        return acc / float(len(gammas))
+
+    raise ValueError(f"Unsupported kernel {kernel!r}. Expected 'rbf', 'laplace' or 'arccosine'.")
+
+
+def _solve_dual_portfolio_kernel(
+    k_sub: np.ndarray,
+    ridge: Union[float, str],
+    ridge_grid: Tuple[float, ...],
+) -> Tuple[np.ndarray, Dict[str, float]]:
+    """
+    Solves the dual Portfolio Kernel SDF system ``(M + z_eff I_T) alpha = 1_T`` where ``M = K_sub / T``,
+    returning ``xi = alpha / T`` and spectral complexity diagnostics.
+
+    When ``ridge == "loo"``, evaluates exact Leave-One-Out SDF portfolio returns
+    ``R_{s, (-s)} = 1 - alpha_s / [(M + z_eff I)^{-1}]_{s, s}`` across ``ridge_grid`` using a single
+    eigendecomposition of ``M`` in ``O(T)`` operations per candidate penalty.
+    """
+    t_tr = int(k_sub.shape[0])
+    m_mat = 0.5 * (k_sub + k_sub.T) / float(t_tr)
+    eigvals, eigvecs = np.linalg.eigh(m_mat)
+    mu = np.maximum(eigvals, 0.0)
+    tr_mean = float(np.mean(mu))
+    scale = tr_mean if tr_mean > 1e-15 else 1.0
+
+    ones = np.ones(t_tr, dtype=float)
+    q1 = eigvecs.T @ ones
+    q_sq = eigvecs ** 2
+
+    def eval_z(z_mult: float) -> Tuple[np.ndarray, float, float]:
+        z_eff = max(float(z_mult) * scale, 1e-12 * scale)
+        inv_d = 1.0 / (mu + z_eff)
+        alpha = eigvecs @ (q1 * inv_d)
+        diag_a = q_sq @ inv_d
+        r_loo = 1.0 - alpha / np.maximum(diag_a, 1e-15)
+        sd_loo = float(np.std(r_loo, ddof=1)) if t_tr > 2 else float(np.std(r_loo))
+        sr_loo = float(np.mean(r_loo)) / sd_loo if sd_loo > 1e-12 else -np.inf
+        return alpha, sr_loo, z_eff
+
+    if isinstance(ridge, str):
+        if ridge.lower() != "loo":
+            raise ValueError(f"ridge string mode must be 'loo', got {ridge!r}.")
+        best_z = float(ridge_grid[0])
+        best_alpha, best_sr, best_zeff = eval_z(best_z)
+        for z_cand in ridge_grid[1:]:
+            alp, sr_c, zeff_c = eval_z(float(z_cand))
+            if sr_c > best_sr:
+                best_z, best_alpha, best_sr, best_zeff = float(z_cand), alp, sr_c, zeff_c
+    else:
+        best_z = float(ridge)
+        best_alpha, best_sr, best_zeff = eval_z(best_z)
+
+    xi = best_alpha / float(t_tr)
+    df_eff = float(np.sum(mu / np.maximum(mu + best_zeff, 1e-18)))
+    top_share = float(mu[-1] / np.sum(mu)) if float(np.sum(mu)) > 1e-18 else 0.0
+    # Dual in-sample quadratic SDF objective value 1' M alpha / T
+    in_sample_sr2 = float(np.clip(ones @ (m_mat @ best_alpha) / float(t_tr), 0.0, np.inf))
+    diag = {
+        "n_train": float(t_tr),
+        "ridge_used": float(best_z),
+        "effective_complexity": df_eff,
+        "top_eigenvalue_share": top_share,
+        "dual_sharpe2": in_sample_sr2,
+        "loo_sharpe": float(best_sr) if np.isfinite(best_sr) else 0.0,
+        "max_time_attention": float(np.max(np.abs(xi))),
+    }
+    return xi, diag
+
+
+def portfolio_kernel_combination(
+    factors: pd.DataFrame,
+    returns: pd.Series,
+    horizon: int = 21,
+    lag: int = 0,
+    min_train: int = 252,
+    window: Optional[int] = 504,
+    refit_every: int = 21,
+    kernel: str = "rbf",
+    gamma: Union[float, Sequence[float]] = (0.5, 1.0, 2.0),
+    arccosine_depth: int = 2,
+    ridge: Union[float, str] = "loo",
+    ridge_grid: Sequence[float] = (0.02, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0),
+    embargo: int = 1,
+    allow_closed_bars: int = 0,
+    universe: Optional[pd.Series] = None,
+    signs: Optional[Mapping[str, int]] = None,
+    target: Optional[pd.Series] = None,
+    rank_target: bool = False,
+    return_weights: bool = False,
+    name: str = "portfolio_kernel_sdf",
+) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
+    """
+    Deterministic infinite-width (``P -> infinity``) Dual Time-Attention Portfolio Kernel combiner
+    (Didisheim, Ke, Kelly and Malamud, 2024/2025, ``arXiv:2402.06635``, *APT or AIPT?*).
+
+    Replaces the finite Monte Carlo draw of :func:`random_feature_ridge_combination` with its exact analytical
+    infinite-feature limit:
+
+    1. On each session ``s``, active universe characteristics are cross-sectionally rank-normalized onto
+       ``[-0.5, +0.5]^K`` and scaled by ``1 / sqrt(K)`` so bandwidth ``gamma`` is dimension-invariant.
+    2. For every pair of strictly closed past sessions ``(s, t)`` satisfying ``d + lag + horizon + embargo <= refit_t``,
+       the dual Portfolio Kernel entry is the cross-date covariance of infinitely many dollar-neutral
+       characteristic-managed portfolios:
+           ``K_dual[s, t] = (y_tilde_s / N_s)' K(X_s, X_t) (y_tilde_t / N_t)``,
+       where ``y_tilde_s = y_s - mean(y_s)`` automatically double-centers ``K(X_s, X_t)`` across active universe
+       stocks without materializing any ``P``-dimensional primal feature matrix.
+    3. At refit date ``t``, dual time-attention SDF weights solve
+           ``(z_eff I + T_tr^{-1} K_dual) alpha = 1``,   ``xi = alpha / T_tr``,
+       with either fixed ``ridge`` or exact Leave-One-Out Sharpe optimization (``ridge="loo"``).
+    4. Out-of-sample stock scores on session ``tau in [t, t + refit_every)`` are cross-sectionally demeaned
+       weighted similarities to historical characteristic-return realizations:
+           ``score_tau = C_{N_tau} sum_{s in train_t} xi_s K(X_tau, X_s) (y_tilde_s / N_s)``.
+
+    Properties
+    ----------
+    * **100% seed-free & column-permutation invariant:** columns are canonically ordered before kernel evaluation,
+      eliminating both Monte Carlo seed variance and column-order sensitivity.
+    * **Zero look-ahead:** training days enter ``K_dual`` only after ``d + lag + horizon + embargo <= t``, and custom
+      ``target`` Series (such as :func:`~factorlab.research.hedged_learning.hedged_labels`) enforce ``attrs``
+      horizon/lag guards identically to :func:`walk_forward_combination`.
+    * **Diagnostics:** ``out.attrs["diagnostics"]`` stores per-refit spectral complexity, LOO Sharpe, and maximum
+      time-attention weight; ``out.attrs["time_attention"]`` stores the latest refit's date-indexed ``xi`` vector.
+      When ``return_weights=True``, returns ``(out, diagnostics_df)``.
+    """
+    if factors.shape[1] < 1:
+        raise ValueError("factors must have at least one column.")
+    horizon, lag, min_train, refit_every, embargo = (
+        int(horizon),
+        int(lag),
+        int(min_train),
+        int(refit_every),
+        int(embargo),
+    )
+    if horizon < 1 or min_train < 2 or refit_every < 1:
+        raise ValueError("horizon >= 1, min_train >= 2 and refit_every >= 1 are required.")
+    if lag < 0 or embargo < 0:
+        raise ValueError("lag and embargo must be >= 0.")
+    if window is not None and int(window) < min_train:
+        raise ValueError("window must be None or >= min_train.")
+
+    kernel_key = str(kernel).lower().strip()
+    if kernel_key not in {"rbf", "laplace", "arccosine"}:
+        raise ValueError(f"kernel must be 'rbf', 'laplace' or 'arccosine', got {kernel!r}.")
+
+    gammas = (float(gamma),) if isinstance(gamma, (int, float)) else tuple(float(g) for g in gamma)
+    if not gammas or any((not np.isfinite(g)) or g <= 0.0 for g in gammas):
+        raise ValueError("gamma must contain positive finite bandwidth(s).")
+
+    r_grid = tuple(float(z) for z in ridge_grid)
+    if isinstance(ridge, str):
+        if ridge.lower() != "loo":
+            raise ValueError("ridge must be a positive float or 'loo'.")
+        if not r_grid or any((not np.isfinite(z)) or z <= 0.0 for z in r_grid):
+            raise ValueError("ridge_grid must contain positive finite floats when ridge='loo'.")
+    else:
+        if (not np.isfinite(float(ridge))) or float(ridge) <= 0.0:
+            raise ValueError("numeric ridge must be finite and > 0.")
+
+    # Canonical lexicographic column ordering guarantees bit-for-bit column-permutation invariance
+    canon_cols = sorted(list(factors.columns), key=str)
+    factors_ord = factors[canon_cols]
+
+    grid = _Grid(factors_ord.index)
+    member = grid.flags(universe)
+    sign_vec = _signs(factors_ord.columns, signs)
+    cube = _rank_cube(factors_ord, grid, member, sign_vec)
+    n_dates, n_assets, n_factors = cube.shape
+    inv_sqrt_k = 1.0 / np.sqrt(float(n_factors))
+
+    if target is None:
+        ret = grid.wide(returns.reindex(factors_ord.index).to_numpy(dtype=float))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            log_ret = np.where(ret > -1.0, np.log1p(ret), np.nan)
+        fwd_raw = _forward_log_return(log_ret, horizon, lag=lag, allow_closed_bars=int(allow_closed_bars))
+        fwd = cs_rank(fwd_raw, member) if rank_target else fwd_raw
+    else:
+        if not isinstance(target, pd.Series) or target.index.has_duplicates:
+            raise ValueError("target must be a Series on the (date, asset) index, without duplicate rows.")
+        made = [target.attrs.get(k) for k in ("horizon", "lag")]
+        if None not in made and sum(map(int, made)) > horizon + lag + embargo:
+            raise ValueError(
+                f"target was made with horizon={made[0]} and lag={made[1]}: with horizon={horizon}, lag={lag} "
+                f"and embargo={embargo} the model would learn from returns it cannot know yet."
+            )
+        fwd = grid.wide(target.reindex(factors_ord.index).to_numpy(dtype=float))
+        if not np.isfinite(fwd).any():
+            raise ValueError("target has no finite value on the dates and assets of the factors.")
+
+    finite_cube = np.isfinite(cube)
+    scored = member & finite_cube.any(axis=2)
+
+    # Pre-extract per-date compact normalized rank arrays X_d (N_d x K) and centered weights ytil_d = (y - mean(y))/N_d
+    train_x: Dict[int, np.ndarray] = {}
+    train_ytil: Dict[int, np.ndarray] = {}
+    valid_train_days: List[int] = []
+
+    for d in range(n_dates):
+        ok = scored[d] & np.isfinite(fwd[d])
+        n_ok = int(ok.sum())
+        if n_ok >= 3:
+            xd = np.where(finite_cube[d, ok, :], cube[d, ok, :], 0.0) * inv_sqrt_k
+            yd = fwd[d, ok] - float(np.mean(fwd[d, ok]))
+            if float(np.dot(yd, yd)) > 1e-24:
+                train_x[d] = np.ascontiguousarray(xd, dtype=float)
+                train_ytil[d] = np.ascontiguousarray(yd / float(n_ok), dtype=float)
+                valid_train_days.append(d)
+
+    valid_arr = np.asarray(valid_train_days, dtype=int)
+    n_valid_total = valid_arr.size
+    k_dual_full = np.zeros((n_valid_total, n_valid_total), dtype=float)
+    built_count = 0
+    chunk_dates = 48
+
+    def ensure_dual_built(up_to_pos: int) -> None:
+        """Incrementally populates k_dual_full[:up_to_pos, :up_to_pos] without repeating earlier date blocks."""
+        nonlocal built_count
+        if up_to_pos <= built_count:
+            return
+        new_indices = list(range(built_count, up_to_pos))
+        for b_start in range(0, len(new_indices), chunk_dates):
+            b_pos = new_indices[b_start : b_start + chunk_dates]
+            xb_list = [train_x[int(valid_arr[p])] for p in b_pos]
+            yb_list = [train_ytil[int(valid_arr[p])] for p in b_pos]
+            xb_stack = np.vstack(xb_list)
+            yb_stack = np.concatenate(yb_list)
+            b_offsets = np.cumsum([0] + [arr.shape[0] for arr in xb_list[:-1]])
+
+            max_a_pos = b_pos[-1] + 1
+            for a_start in range(0, max_a_pos, chunk_dates):
+                a_end = min(a_start + chunk_dates, max_a_pos)
+                a_pos = list(range(a_start, a_end))
+                xa_list = [train_x[int(valid_arr[p])] for p in a_pos]
+                ya_list = [train_ytil[int(valid_arr[p])] for p in a_pos]
+                xa_stack = np.vstack(xa_list)
+                ya_stack = np.concatenate(ya_list)
+                a_offsets = np.cumsum([0] + [arr.shape[0] for arr in xa_list[:-1]])
+
+                kab = _stock_kernel_block(xa_stack, xb_stack, kernel_key, gammas, arccosine_depth=arccosine_depth)
+                # Reduce columns by date in B, then rows by date in A
+                col_red = np.add.reduceat(kab * yb_stack[None, :], b_offsets, axis=1)
+                block_dual = np.add.reduceat(col_red * ya_stack[:, None], a_offsets, axis=0)
+                k_dual_full[np.ix_(a_pos, b_pos)] = block_dual
+                k_dual_full[np.ix_(b_pos, a_pos)] = block_dual.T
+        built_count = up_to_pos
+
+    scores = np.full((n_dates, n_assets), np.nan, dtype=float)
+    diag_records: Dict[Any, Dict[str, float]] = {}
+    last_xi_series = pd.Series(dtype=float, name="time_attention")
+
+    for t in range(0, n_dates, refit_every):
+        last_day = t - horizon - lag - embargo
+        if last_day < 0 or n_valid_total == 0:
+            continue
+        hi_pos = int(np.searchsorted(valid_arr, last_day, side="right"))
+        if hi_pos < min_train:
+            continue
+        lo_pos = max(0, hi_pos - int(window)) if window is not None else 0
+        if hi_pos - lo_pos < min_train:
+            continue
+
+        ensure_dual_built(hi_pos)
+        k_sub = k_dual_full[lo_pos:hi_pos, lo_pos:hi_pos]
+        xi, diag_info = _solve_dual_portfolio_kernel(k_sub, ridge=ridge, ridge_grid=r_grid)
+        diag_records[grid.dates[t]] = diag_info
+
+        active_train_pos = range(lo_pos, hi_pos)
+        tr_dates = [grid.dates[int(valid_arr[p])] for p in active_train_pos]
+        last_xi_series = pd.Series(xi, index=pd.Index(tr_dates, name="train_date"), name="time_attention")
+
+        # Score out-of-sample sessions tau in [t, stop) against stacked weighted training stock rows
+        stop = min(t + refit_every, n_dates)
+        test_days = [tau for tau in range(t, stop) if int(scored[tau].sum()) >= 2]
+        if not test_days:
+            continue
+
+        x_test_list = [
+            np.where(finite_cube[tau, scored[tau], :], cube[tau, scored[tau], :], 0.0) * inv_sqrt_k
+            for tau in test_days
+        ]
+        test_sizes = [arr.shape[0] for arr in x_test_list]
+        x_test_stack = np.vstack(x_test_list)
+        raw_pred = np.zeros(x_test_stack.shape[0], dtype=float)
+
+        tr_pos_list = list(active_train_pos)
+        for c_start in range(0, len(tr_pos_list), chunk_dates):
+            c_slice = tr_pos_list[c_start : c_start + chunk_dates]
+            x_tr_chunk = np.vstack([train_x[int(valid_arr[p])] for p in c_slice])
+            w_tr_chunk = np.concatenate(
+                [xi[c_start + j] * train_ytil[int(valid_arr[p])] for j, p in enumerate(c_slice)]
+            )
+            k_ts = _stock_kernel_block(x_test_stack, x_tr_chunk, kernel_key, gammas, arccosine_depth=arccosine_depth)
+            raw_pred += k_ts @ w_tr_chunk
+
+        cursor = 0
+        for tau, sz in zip(test_days, test_sizes):
+            s_tau = raw_pred[cursor : cursor + sz]
+            # Cross-sectional demeaning produces dollar-neutral characteristic-managed SDF scores
+            scores[tau, scored[tau]] = s_tau - float(np.mean(s_tau))
+            cursor += sz
+
+    diag_cols = [
+        "n_train",
+        "ridge_used",
+        "effective_complexity",
+        "top_eigenvalue_share",
+        "dual_sharpe2",
+        "loo_sharpe",
+        "max_time_attention",
+    ]
+    diag_df = (
+        pd.DataFrame.from_dict(diag_records, orient="index", columns=diag_cols)
+        if diag_records
+        else pd.DataFrame(columns=diag_cols)
+    )
+    diag_df.index.name = "refit"
+
+    out = grid.long(scores, name)
+    out.attrs["diagnostics"] = diag_df
+    out.attrs["time_attention"] = last_xi_series
+    out.attrs["kernel"] = kernel_key
+    if return_weights:
+        return out, diag_df
+    return out
+
+
+def supervised_pca_combination(
+    factors: pd.DataFrame,
+    returns: pd.Series,
+    horizon: int = 21,
+    lag: int = 0,
+    embargo: int = 1,
+    n_components: int = 5,
+    t_threshold: float = 1.25,
+    ridge: float = 0.25,
+    cost_bps: Union[float, pd.Series] = 10.0,
+    cost_aversion: float = 1.0,
+    min_train: int = 126,
+    refit_every: int = 21,
+    window: Optional[int] = None,
+    universe: Optional[pd.Series] = None,
+    signs: Optional[Mapping[str, int]] = None,
+    min_features: Optional[int] = None,
+    allow_closed_bars: int = 0,
+    target: Optional[pd.Series] = None,
+    return_weights: bool = False,
+    name: str = "combo_supervised_pca",
+) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
+    """
+    Sparse Scaled Supervised Principal Component Analysis (sPCA / SPCA) factor combiner.
+
+    Synthesizes **Huang, Jiang, Li, Tong and Zhou (2022, *Management Science*, "Scaled PCA: A New Approach
+    to Dimension Reduction")** and **Giglio, Xiu and Zhang (2025, *Journal of Finance*, "Prediction When
+    Factors Are Weak: Supervised PCA")**:
+
+    1. **Weak-Factor Screening & Target-Slope Scaling**:
+       Unsupervised PCA extracts latent components explaining the largest variance of the *predictors*
+       themselves, allowing large clusters of correlated low-alpha predictors to drown out orthogonal
+       weak-variance high-IC predictors. At each refit date ``t`` (using strictly resolved forward return
+       windows ``d + lag + horizon + embargo <= t``), each factor ``k``'s univariate cross-sectional
+       predictive payoff ``r_{d, k} = Z_{d, k}' y_d / N_d`` is evaluated with an overlapping-horizon
+       Hansen-Hodrick standard error ``SE_k = sigma_k * sqrt(min(horizon, n_tr) / n_tr)`` and
+       soft-thresholded by ``t_threshold``:
+           ``s_k = mu_k * max(1 - t_threshold / |t_k|, 0)``.
+    2. **Supervised Subspace Extraction & Cost-Aware Projection**:
+       Extracts the top ``n_components`` principal eigenvectors ``U`` of the target-scaled Gram matrix
+       ``S G_t S`` (``S = diag(s)``), solves the ridge- and turnover-penalized (``Omega_{Delta Z, t}``)
+       regression in the ``K``-dimensional supervised latent subspace ``B = S U``, and maps weights
+       back to original factors ``beta = B theta``.
+    """
+    horizon, lag, embargo, n_components, min_train, refit_every = (
+        int(horizon),
+        int(lag),
+        int(embargo),
+        int(n_components),
+        int(min_train),
+        int(refit_every),
+    )
+    if horizon < 1 or min_train < 2 or refit_every < 1 or n_components < 1:
+        raise ValueError("horizon >= 1, min_train >= 2, refit_every >= 1 and n_components >= 1 are required.")
+    if lag < 0 or embargo < 0:
+        raise ValueError("lag and embargo must be >= 0.")
+    if float(t_threshold) < 0.0 or float(ridge) < 0.0 or float(cost_aversion) < 0.0:
+        raise ValueError("t_threshold, ridge and cost_aversion must be >= 0.")
+    if window is not None and int(window) < min_train:
+        raise ValueError("window must be None or >= min_train.")
+
+    grid = _Grid(factors.index)
+    n_dates, n_assets = grid.shape
+    n_factors = factors.shape[1]
+    fac_cols = list(factors.columns)
+
+    if n_factors == 0 or n_dates == 0 or n_assets == 0:
+        empty_s = pd.Series(np.nan, index=factors.index, name=name, dtype=float)
+        if return_weights:
+            empty_w = pd.DataFrame(columns=fac_cols)
+            empty_w.index.name = "refit"
+            return empty_s, empty_w
+        return empty_s
+
+    member = grid.flags(universe)
+    sign_vec = _signs(fac_cols, signs)
+    cube = _rank_cube(factors, grid, member, sign_vec)
+    finite_cube = np.isfinite(cube)
+    need = max(1, int(np.ceil(n_factors / 2.0))) if min_features is None else int(min_features)
+    scored = member & (finite_cube.sum(axis=2) >= need)
+
+    ret = grid.wide(returns.reindex(factors.index).to_numpy(dtype=float))
+    if target is None:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            log_return = np.where(ret > -1.0, np.log1p(ret), np.nan)
+        fwd = cs_rank(_forward_log_return(log_return, horizon, lag=lag, allow_closed_bars=int(allow_closed_bars)), member)
+    else:
+        if not isinstance(target, pd.Series) or target.index.has_duplicates:
+            raise ValueError("target must be a Series on the (date, asset) index, without duplicate rows.")
+        made = [target.attrs.get(k) for k in ("horizon", "lag")]
+        if None not in made and sum(map(int, made)) > horizon + lag + embargo:
+            raise ValueError(
+                f"target was made with horizon={made[0]} and lag={made[1]}: with horizon={horizon}, lag={lag} "
+                f"and embargo={embargo} the model would learn from returns it cannot know yet."
+            )
+        fwd = grid.wide(target.reindex(factors.index).to_numpy(dtype=float))
+        if not np.isfinite(fwd).any():
+            raise ValueError("target has no finite value on the dates and assets of the factors.")
+
+    if isinstance(cost_bps, pd.Series):
+        c_wide = grid.wide(cost_bps.reindex(factors.index).to_numpy(dtype=float)) * 1e-4
+        c_wide = np.where(np.isfinite(c_wide), np.maximum(c_wide, 0.0), np.nan)
+        c_ffill = pd.DataFrame(c_wide).ffill().to_numpy(dtype=float)
+        c_mat = np.empty_like(c_ffill)
+        running_med = 0.0010
+        for d in range(n_dates):
+            row_c = c_ffill[d]
+            fin_c = np.isfinite(row_c)
+            fin_mem = fin_c & member[d]
+            if fin_mem.any():
+                running_med = float(np.median(row_c[fin_mem]))
+            elif fin_c.any():
+                running_med = float(np.median(row_c[fin_c]))
+            c_mat[d] = np.where(fin_c, row_c, running_med)
+        c_mat = np.clip(c_mat, 0.0, 0.05)
+    else:
+        c_mat = np.full((n_dates, n_assets), max(float(cost_bps), 0.0) * 1e-4, dtype=float)
+
+    # Low-memory date-by-date prefix sums (Gram, moment, univariate payoff slopes, and lagged turnover penalty)
+    gram = np.zeros((n_dates + 1, n_factors, n_factors), dtype=float)
+    moment = np.zeros((n_dates + 1, n_factors), dtype=float)
+    slope_sum = np.zeros((n_dates + 1, n_factors), dtype=float)
+    slope_sq = np.zeros((n_dates + 1, n_factors), dtype=float)
+    seen = np.zeros(n_dates + 1, dtype=int)
+
+    for d in range(n_dates):
+        ok_d = scored[d] & np.isfinite(fwd[d])
+        n_ok = int(ok_d.sum())
+        if n_ok >= 3:
+            yd = fwd[d, ok_d] - float(np.mean(fwd[d, ok_d]))
+            xd = np.where(finite_cube[d, ok_d, :], cube[d, ok_d, :], 0.0)
+            xd = xd - np.mean(xd, axis=0, keepdims=True)
+            m_d = xd.T @ yd
+            r_d = m_d / float(n_ok)
+            gram[d + 1] = xd.T @ xd
+            moment[d + 1] = m_d
+            slope_sum[d + 1] = r_d
+            slope_sq[d + 1] = r_d * r_d
+            seen[d + 1] = 1
+
+    gram = np.cumsum(gram, axis=0)
+    moment = np.cumsum(moment, axis=0)
+    slope_sum = np.cumsum(slope_sum, axis=0)
+    slope_sq = np.cumsum(slope_sq, axis=0)
+    seen = np.cumsum(seen)
+
+    turn_step = max(1, min(horizon, max(1, min_train // 2)))
+    omega_cum = np.zeros((n_dates + 1, n_factors, n_factors), dtype=float)
+    omega_days = np.zeros(n_dates + 1, dtype=int)
+    cost_scale = 500.0 * float(cost_aversion) * float(np.sqrt(5.0 / max(float(horizon), 1.0)))
+    if cost_scale > 0.0 and n_dates > 1:
+        w1_mult = 2.0 if turn_step <= 1 else 0.5
+        wh_mult = 1.5
+        allow = int(allow_closed_bars)
+        mem_eff = member.copy()
+        fac_started = np.zeros((n_dates, n_factors), dtype=bool)
+        started = np.zeros(n_factors, dtype=bool)
+        streak = np.zeros(n_assets, dtype=int)
+        recent: dict = {}
+        eff_prev = np.empty((0, n_factors), dtype=float)
+        for d in range(n_dates):
+            eff_d = np.where(member[d][:, None] & finite_cube[d], cube[d], np.nan)
+            if allow > 0 and d >= 1:
+                is_cl = ~np.isfinite(ret[d])
+                streak = np.where(is_cl, streak + 1, 0)
+                carry_mask = is_cl & (streak <= allow) & mem_eff[d - 1]
+                if carry_mask.any():
+                    mem_eff[d, carry_mask] = True
+                    miss_f = carry_mask[:, None] & (~np.isfinite(eff_d))
+                    eff_d = np.where(miss_f, eff_prev, eff_d)
+            live_d = mem_eff[d][:, None] & np.isfinite(eff_d)
+            started = started | live_d.any(axis=0)
+            fac_started[d] = started
+            recent[d] = np.where(live_d, eff_d, 0.0)
+            recent.pop(d - turn_step - 1, None)
+            eff_prev = eff_d
+            if d == 0:
+                continue
+            c_prev = np.maximum(c_mat[d - 1], 0.0)
+            live_1 = mem_eff[d] | mem_eff[d - 1]
+            if not live_1.any():
+                continue
+            dx1 = recent[d][live_1, :] - recent[d - 1][live_1, :]
+            dx1 = np.where(fac_started[d - 1][None, :], dx1, 0.0)
+            w1 = np.sqrt(w1_mult * c_prev[live_1])[:, None]
+            part = (dx1 * w1).T @ (dx1 * w1)
+            if turn_step > 1 and d >= turn_step:
+                live_h = mem_eff[d] | mem_eff[d - turn_step]
+                if live_h.any():
+                    dxh = recent[d][live_h, :] - recent[d - turn_step][live_h, :]
+                    dxh = np.where(fac_started[d - turn_step][None, :], dxh, 0.0)
+                    wh = np.sqrt(wh_mult * c_prev[live_h])[:, None]
+                    part = part + (dxh * wh).T @ (dxh * wh)
+            omega_cum[d + 1] = part
+            omega_days[d + 1] = 1
+        del recent, eff_prev
+        omega_cum = np.cumsum(omega_cum, axis=0)
+        omega_days = np.cumsum(omega_days, axis=0)
+
+    scores = np.full((n_dates, n_assets), np.nan, dtype=float)
+    weights: dict = {}
+    t_thresh = float(t_threshold)
+
+    for t in range(0, n_dates, refit_every):
+        last = t - horizon - lag - embargo
+        if last < 0 or seen[last + 1] < min_train:
+            continue
+        if window is None:
+            first = 0
+        else:
+            wanted = seen[last + 1] - int(window)
+            first = int(np.searchsorted(seen, wanted, side="right") - 1) if wanted > 0 else 0
+            first = max(first, 0)
+            if seen[last + 1] - seen[first] < min_train:
+                continue
+
+        n_tr = int(seen[last + 1] - seen[first])
+        g_mat = gram[last + 1] - gram[first]
+        m_vec = moment[last + 1] - moment[first]
+        if not float(np.trace(g_mat)) > 0.0:
+            continue
+
+        # Step 1: Causal Hansen-Hodrick overlapping-horizon t-statistics and soft-thresholded slope scaling
+        mu_r = (slope_sum[last + 1] - slope_sum[first]) / float(n_tr)
+        var_r = np.maximum((slope_sq[last + 1] - slope_sq[first]) / float(n_tr) - mu_r * mu_r, 0.0)
+        hh_factor = float(min(horizon, n_tr)) / float(max(n_tr, 1))
+        se_r = np.sqrt(np.maximum(var_r * hh_factor, 1e-18))
+        has_var = np.diag(g_mat) > 1e-12
+        t_stat = np.where(has_var, mu_r / se_r, 0.0)
+        abs_t = np.abs(t_stat)
+
+        if t_thresh > 0.0:
+            with np.errstate(invalid="ignore", divide="ignore"):
+                shrink = np.where(abs_t > t_thresh, 1.0 - (t_thresh / np.maximum(abs_t, 1e-12)), 0.0)
+            s_vec = mu_r * shrink
+        else:
+            s_vec = mu_r.copy()
+        s_vec = np.where(has_var & np.isfinite(s_vec), s_vec, 0.0)
+
+        # Fallback when no single predictor clears t_threshold on short/pure-noise histories:
+        # retain the top min(max(2 * K, 5), P_active) predictors by |t_stat| scaled by mu_r
+        if np.count_nonzero(np.abs(s_vec) > 1e-15) == 0:
+            active_idx = np.flatnonzero(has_var)
+            if len(active_idx) == 0:
+                continue
+            k_keep = min(max(2 * n_components, 5), len(active_idx))
+            top_local = active_idx[np.argsort(abs_t[active_idx])[::-1][:k_keep]]
+            s_vec = np.zeros(n_factors, dtype=float)
+            s_vec[top_local] = mu_r[top_local]
+            if float(np.max(np.abs(s_vec))) <= 1e-18:
+                s_vec[top_local] = 1.0
+
+        s_max = float(np.max(np.abs(s_vec)))
+        if s_max <= 1e-18:
+            continue
+        s_norm = s_vec / s_max
+
+        # Step 2: Principal eigenvectors of the target-scaled Gram matrix S G_t S
+        g_scaled = (s_norm[:, None] * g_mat) * s_norm[None, :]
+        g_scaled = 0.5 * (g_scaled + g_scaled.T)
+        evals, evecs = np.linalg.eigh(g_scaled)
+        order = np.argsort(evals)[::-1]
+        evals = evals[order]
+        evecs = evecs[:, order]
+        pos_mask = evals > (1e-12 * max(float(evals[0]), 1e-30))
+        k_eff = min(n_components, int(pos_mask.sum()))
+        if k_eff < 1:
+            continue
+        u_k = evecs[:, :k_eff]
+        b_map = s_norm[:, None] * u_k  # (P x k_eff) mapping Z -> supervised latent factors F = Z B
+
+        # Step 3: Cost-aware ridge regression inside the k_eff-dimensional supervised subspace
+        omega_pen = np.zeros((n_factors, n_factors), dtype=float)
+        om_last = t - 1 - embargo
+        if cost_scale > 0.0 and om_last >= 1:
+            om_end = min(om_last + 1, n_dates)
+            om_start = min(first, om_end)
+            n_om = int(omega_days[om_end] - omega_days[om_start])
+            if n_om >= 1:
+                om_avg = (omega_cum[om_end] - omega_cum[om_start]) / float(n_om)
+                omega_pen = cost_scale * float(n_tr) * 0.5 * (om_avg + om_avg.T)
+
+        g_sub = b_map.T @ g_mat @ b_map
+        g_sub = 0.5 * (g_sub + g_sub.T)
+        m_sub = b_map.T @ m_vec
+        om_sub = b_map.T @ omega_pen @ b_map
+        om_sub = 0.5 * (om_sub + om_sub.T)
+        sub_scale = max(float(np.trace(g_sub)) / float(k_eff), 1e-18)
+        ridge_sub = (float(ridge) * sub_scale + 1e-12 * sub_scale) * np.eye(k_eff, dtype=float)
+
+        theta = np.linalg.solve(g_sub + ridge_sub + om_sub, m_sub)
+        beta = b_map @ theta
+        weights[grid.dates[t]] = beta
+
+        stop = min(t + refit_every, n_dates)
+        block = np.nan_to_num(cube[t:stop].astype(float)) @ beta
+        scores[t:stop] = np.where(scored[t:stop], block, np.nan)
+
+    out = grid.long(scores, name)
+    if return_weights:
+        table = (
+            pd.DataFrame.from_dict(weights, orient="index", columns=fac_cols)
+            if weights
+            else pd.DataFrame(columns=fac_cols)
+        )
+        table.index.name = "refit"
+        return out, table
+    return out
+
+

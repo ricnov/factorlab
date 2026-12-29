@@ -4,6 +4,7 @@ from factorlab.analytics.capital import (
     drawdown_odds,
     growth_optimal_volatility,
     growth_rate,
+    horizon_compounded_metrics,
     smallest_account,
 )
 from factorlab.analytics.metrics import Metrics
@@ -36,4 +37,5 @@ __all__ = [
     "drawdown_odds",
     "drawdown_control_exposure",
     "smallest_account",
+    "horizon_compounded_metrics",
 ]

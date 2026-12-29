@@ -661,3 +661,107 @@ def test_standard_errors_in_another_unit_are_reported():
         warnings.simplefilter("error")
         fine = ConstrainedMeanVarianceOptimizer(alpha_se=in_bps / 1e4, **kw).fit(rets).transform(mu, None)
     assert float(np.abs(fine - 1.0 / 6.0).sum()) > 0.05
+
+
+def test_markowitz_plus_cov_uncertainty_market_impact_and_short_borrow():
+    rng = np.random.default_rng(314)
+    dates = pd.bdate_range("2024-01-02", periods=160)
+    assets = ["ILLIQ", "LIQ", "SHORT_CAND", "NEUT"]
+    # Factor 1 loads on ILLIQ + LIQ (multi-factor risk exposure), orthogonal to SHORT_CAND & NEUT
+    f1 = rng.normal(0.0, 0.015, size=(160, 1))
+    f2 = rng.normal(0.0, 0.012, size=(160, 1))
+    idio = rng.normal(0.0, 0.008, size=(160, 4))
+    b_true = np.array([[1.1, 0.9], [1.0, -0.8], [-0.4, -0.6], [0.0, 0.2]])
+    r = np.hstack([f1, f2]) @ b_true.T + idio
+    rets = pd.DataFrame(r, index=dates, columns=assets)
+
+    # 1. Exact Markowitz++ cov_uncertainty dual: penalty equals gamma * rho * ||V_tilde' x||_1^2
+    opt_no_cov = ConstrainedMeanVarianceOptimizer(
+        risk_aversion=4.0, min_weight=0.0, max_weight=0.70, budget=1.0, ic=None, cov_uncertainty=0.0
+    ).fit(rets)
+    opt_cov = ConstrainedMeanVarianceOptimizer(
+        risk_aversion=4.0, min_weight=0.0, max_weight=0.70, budget=1.0, ic=None, cov_uncertainty=0.25
+    ).fit(rets)
+    mu = pd.Series({"ILLIQ": 0.0007, "LIQ": 0.0006, "SHORT_CAND": 0.0001, "NEUT": 0.0002})
+    w_no = opt_no_cov.transform(mu)
+    w_cu = opt_cov.transform(mu)
+    assert opt_cov.diagnostics_["cov_uncertainty_penalty"] > 0.0
+    # Concentrating in high-beta ILLIQ+LIQ is penalized under worst-case factor-correlation breakdown
+    assert float(w_cu["NEUT"]) > float(w_no["NEUT"]) + 0.01
+    # And the principal-factor uncertainty penalty is strictly invariant to asset column permutation
+    perm = ["NEUT", "SHORT_CAND", "LIQ", "ILLIQ"]
+    w_cu_perm = (
+        ConstrainedMeanVarianceOptimizer(
+            risk_aversion=4.0, min_weight=0.0, max_weight=0.70, budget=1.0, ic=None, cov_uncertainty=0.25
+        )
+        .fit(rets[perm])
+        .transform(mu.reindex(perm))
+    )
+    np.testing.assert_allclose(w_cu_perm.reindex(assets).to_numpy(), w_cu.to_numpy(), atol=1e-6)
+
+    # 2. 3/2-power Almgren square-root market impact throttles large trade in ILLIQ vs LIQ, works with attribution & max_names
+    prev = pd.Series(0.25, index=assets)
+    mu_eq = pd.Series({"ILLIQ": 0.0008, "LIQ": 0.0008, "SHORT_CAND": 0.0001, "NEUT": 0.0001})
+    imp = pd.Series({"ILLIQ": 0.040, "LIQ": 0.0005, "SHORT_CAND": 0.001, "NEUT": 0.001})
+    opt_imp = ConstrainedMeanVarianceOptimizer(
+        risk_aversion=2.0,
+        min_weight=0.0,
+        max_weight=0.80,
+        budget=1.0,
+        ic=None,
+        holding_period=10,
+        market_impact=imp,
+    ).fit(rets)
+    w_imp = opt_imp.transform(mu_eq, current_weights=prev)
+    assert float(w_imp["LIQ"] - prev["LIQ"]) > float(w_imp["ILLIQ"] - prev["ILLIQ"]) + 0.05
+    expected_imp = float((imp * (np.abs(w_imp - prev) ** 1.5)).sum())
+    assert opt_imp.diagnostics_["expected_impact_cost"] == pytest.approx(expected_imp, rel=1e-5, abs=1e-9)
+    attr_imp = opt_imp.attribution()
+    assert attr_imp.residual < 1e-3
+    assert "market_impact" in attr_imp.parts.columns
+
+    # Works cleanly with max_names (FewNamesProblem) as well
+    opt_imp_few = ConstrainedMeanVarianceOptimizer(
+        risk_aversion=2.0,
+        min_weight=0.0,
+        max_weight=0.80,
+        budget=1.0,
+        ic=None,
+        holding_period=10,
+        market_impact=imp,
+        max_names=3,
+    ).fit(rets)
+    w_imp_few = opt_imp_few.transform(mu_eq, current_weights=prev)
+    assert int((w_imp_few > 1e-7).sum()) <= 3
+
+    # 3. Per-bar short-borrow holding cost shrinks expensive-to-borrow short leg in dollar-neutral book
+    mu_ls = pd.Series({"ILLIQ": 0.0020, "LIQ": 0.0020, "SHORT_CAND": -0.0030, "NEUT": -0.0025})
+    opt_free = ConstrainedMeanVarianceOptimizer(
+        risk_aversion=2.0, min_weight=-0.40, max_weight=0.40, budget=1.0, dollar_neutral=True, fully_invested=False, ic=None
+    ).fit(rets)
+    opt_borrow = ConstrainedMeanVarianceOptimizer(
+        risk_aversion=2.0,
+        min_weight=-0.40,
+        max_weight=0.40,
+        budget=1.0,
+        dollar_neutral=True,
+        fully_invested=False,
+        ic=None,
+        short_borrow_cost=pd.Series({"ILLIQ": 0.0, "LIQ": 0.0, "SHORT_CAND": 0.0025, "NEUT": 0.00001}),
+    ).fit(rets)
+    w_free = opt_free.transform(mu_ls)
+    w_bor = opt_borrow.transform(mu_ls)
+    assert float(-w_free["SHORT_CAND"]) > 0.10
+    assert float(-w_bor["SHORT_CAND"]) < float(-w_free["SHORT_CAND"]) - 0.05
+    assert opt_borrow.diagnostics_["expected_holding_cost"] >= 0.0
+
+    # 4. Validation errors on negative/non-finite parameters
+    with pytest.raises(ValueError, match="cov_uncertainty"):
+        ConstrainedMeanVarianceOptimizer(cov_uncertainty=-0.01)
+    with pytest.raises(ValueError, match="cov_uncertainty"):
+        ConstrainedMeanVarianceOptimizer(cov_uncertainty=float("nan"))
+    with pytest.raises(ValueError, match="market_impact"):
+        ConstrainedMeanVarianceOptimizer(market_impact=-0.01).fit(rets).transform(mu, current_weights=prev)
+    with pytest.raises(ValueError, match="short_borrow_cost"):
+        ConstrainedMeanVarianceOptimizer(short_borrow_cost=-0.001).fit(rets).transform(mu)
+

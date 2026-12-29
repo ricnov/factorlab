@@ -213,13 +213,31 @@ def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
         else:                                                    # it holds the portfolio at the benchmark
             ball = (kappa, se, net_zero)
 
-    # Costs, the turnover limit and the gross limit have a kink where nothing is traded or held, the doubt about the forecasts
-    # where the portfolio is the benchmark. Elsewhere their pull is known; at the kink it is what the first-order condition
-    # leaves, within the range they allow: first a range per name for trades and gross, then a joint one for the doubt.
+    if solution.get("market_impact") is not None and solution["previous"] is not None:
+        imp = np.asarray(solution["market_impact"], dtype=float)
+        move = x - solution["previous"]
+        pull["market_impact"] = -1.5 * imp * np.sqrt(np.abs(move)) * np.sign(move)
+    if solution.get("cov_uncertainty") is not None:
+        gamma_rho, v_raw_t = solution["cov_uncertainty"]
+        held_c = active if solution["active_risk"] else x
+        z_fac = v_raw_t @ held_c
+        s1 = float(np.sum(np.abs(z_fac)))
+        if s1 > _KINK:
+            pull["cov_uncertainty"] = -2.0 * float(gamma_rho) * s1 * (v_raw_t.T @ np.sign(z_fac))
+
+    # Costs, the turnover limit, short-borrow fee and the gross limit have a kink where nothing is traded or held,
+    # the doubt about the forecasts where the portfolio is the benchmark. Elsewhere their pull is known; at the kink
+    # it is what the first-order condition leaves, within the range they allow.
     left = risk_slope - sum(pull.values()) + (budget if solution["equality"] else 0.0)
     known = -gross_dual * np.sign(x)
     gross_low = np.where(np.abs(x) > _KINK, known, -gross_dual)
     gross_high = np.where(np.abs(x) > _KINK, known, gross_dual)
+    bor_vec = np.asarray(solution["short_borrow"], dtype=float) if solution.get("short_borrow") is not None else np.zeros(n)
+    bor_known = np.where(x < -_KINK, bor_vec, 0.0)
+    bor_low = np.where(np.abs(x) > _KINK, bor_known, 0.0)
+    bor_high = np.where(np.abs(x) > _KINK, bor_known, bor_vec)
+    hold_low, hold_high = gross_low + bor_low, gross_high + bor_high
+
     trade_low = trade_high = buy = sell = np.zeros(n)
     if solution["previous"] is not None:
         buy, sell = solution["costs"] if solution["costs"] is not None else (buy, sell)
@@ -227,16 +245,22 @@ def attribute_constraints(solution: Dict[str, Any]) -> ConstraintAttribution:
         known = np.where(move > 0.0, -(buy + turnover_dual), sell + turnover_dual)
         trade_low = np.where(np.abs(move) > _KINK, known, -(buy + turnover_dual))
         trade_high = np.where(np.abs(move) > _KINK, known, sell + turnover_dual)
-    low, high = trade_low + gross_low, trade_high + gross_high
+    low, high = trade_low + hold_low, trade_high + hold_high
     lean = _balance(left, low, high, ball[1]) if ball is not None and ball[2] else 0.0
     both = np.clip(left - lean, low, high)
-    trade = np.clip(both, np.maximum(trade_low, both - gross_high), np.minimum(trade_high, both - gross_low))
+    trade = np.clip(both, np.maximum(trade_low, both - hold_high), np.minimum(trade_high, both - hold_low))
     if solution["previous"] is not None:
         whole = np.where(trade < 0.0, buy, sell) + turnover_dual
         of_costs = np.where(trade < 0.0, buy, sell) / np.where(whole > 0.0, whole, 1.0)
         pull["costs"] = trade * of_costs
         pull["max_turnover"] = trade * np.where(whole > 0.0, 1.0 - of_costs, 0.0)
-    pull["gross"] = both - trade
+    hold_pull = both - trade
+    if np.any(bor_vec > 0.0):
+        bor_part = np.clip(hold_pull, np.maximum(bor_low, hold_pull - gross_high), np.minimum(bor_high, hold_pull - gross_low))
+        pull["short_borrow"] = bor_part
+        pull["gross"] = hold_pull - bor_part
+    else:
+        pull["gross"] = hold_pull
     left = left - both
     if ball is not None:
         kappa, se, _ = ball

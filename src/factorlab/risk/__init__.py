@@ -36,6 +36,31 @@ from factorlab.risk.residual_factors import ResidualFactorOverlay
 from factorlab.risk.simulation import simulate_factor_panel
 from factorlab.risk.statistical import AveragedRiskModel, StatisticalRiskModel, spiked_eigenvalues
 from factorlab.risk.structure import STYLE_PRIORITY, FactorStructure, size_factor_structure, style_stability
+from factorlab.risk.asset_embeddings import (
+    AssetEmbeddingsResult,
+    asset_embedding_panel,
+    embedding_implied_valuation,
+    embedding_peer_similarity,
+    holdings_asset_embeddings,
+)
+from factorlab.risk.contagion import (
+    ContagionSnapshot,
+    ricci_contagion_diagnostics,
+    rolling_ricci_contagion,
+    wasserstein_distance_matrix,
+)
+from factorlab.risk.covol import (
+    CovolSpecificRiskOverlay,
+    CovolTestResult,
+    covol_equicorrelation_test,
+    estimate_global_covol,
+)
+from factorlab.risk.hcgl import (
+    HCGLCovarianceResult,
+    cluster_tradable_factors,
+    fit_hcgl_loadings,
+    hcgl_multi_asset_covariance,
+)
 from factorlab.risk.volatility import (
     GarchParameters,
     GarchVolatility,
@@ -93,4 +118,21 @@ __all__ = [
     "alignment_test",
     "AlphaAlignedRiskModel",
     "ALIGNMENT_FACTOR",
+    "AssetEmbeddingsResult",
+    "holdings_asset_embeddings",
+    "asset_embedding_panel",
+    "embedding_peer_similarity",
+    "embedding_implied_valuation",
+    "CovolTestResult",
+    "covol_equicorrelation_test",
+    "estimate_global_covol",
+    "CovolSpecificRiskOverlay",
+    "HCGLCovarianceResult",
+    "cluster_tradable_factors",
+    "fit_hcgl_loadings",
+    "hcgl_multi_asset_covariance",
+    "ContagionSnapshot",
+    "wasserstein_distance_matrix",
+    "ricci_contagion_diagnostics",
+    "rolling_ricci_contagion",
 ]

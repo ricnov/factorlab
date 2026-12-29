@@ -6,6 +6,9 @@ from factorlab.research.anytime import (
     betting_test,
     mixture_log_wealth,
     observations_to_decision,
+    online_ebh_discoveries,
+    prewhiten_causal_ar1,
+    retirement_betting_test,
     variance_forecast_test,
 )
 from factorlab.research.factor_combination import (
@@ -14,11 +17,19 @@ from factorlab.research.factor_combination import (
     equal_weight_composite,
     factor_momentum_composite,
     nonlinear_rff_sdf_combination,
-    random_feature_ridge_combination,
     oriented_ranks,
+    portfolio_kernel_combination,
     principal_portfolios,
+    random_feature_ridge_combination,
     rank_factor_returns,
+    supervised_pca_combination,
     walk_forward_combination,
+)
+from factorlab.research.interactions import (
+    SLassoRegressor,
+    SpecificationLasso,
+    rank_interaction_persistence,
+    slasso_interaction_combination,
 )
 from factorlab.research.data_snooping import (
     easy_fdr_bound,
@@ -43,6 +54,7 @@ from factorlab.research.overfitting import (
     describe_backtest,
     effective_n_trials,
     expected_max_sharpe,
+    residual_attribution_overfitting,
     sharpe_difference_test,
 )
 from factorlab.research.planted_signals import PlantedSignals, skill_kept
@@ -57,9 +69,12 @@ from factorlab.research.portfolio_shrinkage import (
     upsa_weights,
     walk_forward_portfolios,
 )
-from factorlab.research.regime import StatisticalJumpModel
+from factorlab.research.regime import AllocationRegimeForecaster, StatisticalJumpModel
 from factorlab.research.sharpe_statistics import (
+    bayesian_selected_sharpe,
+    bayesian_selected_sharpe_table,
     fdr_critical_sharpe,
+    linear_signal_oos_sharpe_decay,
     max_normal_cdf,
     max_normal_moments,
     max_normal_quantile,
@@ -200,4 +215,18 @@ __all__ = [
     "walk_forward_portfolios",
     "PlantedSignals",
     "skill_kept",
+    "prewhiten_causal_ar1",
+    "retirement_betting_test",
+    "online_ebh_discoveries",
+    "linear_signal_oos_sharpe_decay",
+    "bayesian_selected_sharpe",
+    "bayesian_selected_sharpe_table",
+    "residual_attribution_overfitting",
+    "AllocationRegimeForecaster",
+    "portfolio_kernel_combination",
+    "rank_interaction_persistence",
+    "SpecificationLasso",
+    "SLassoRegressor",
+    "slasso_interaction_combination",
+    "supervised_pca_combination",
 ]

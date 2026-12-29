@@ -2260,4 +2260,4 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 
 ## 10. License
 
-FactorLab was originally created by Systamental and is distributed under the **Apache License 2.0**.
+FactorLab is distributed under the **Apache License 2.0**.

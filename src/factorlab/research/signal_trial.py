@@ -66,7 +66,12 @@ import numpy as np
 import pandas as pd
 
 from factorlab.data.sources.weights import SHARE_CLASSES
-from factorlab.research.anytime import betting_test, observations_to_decision
+from factorlab.research.anytime import (
+    betting_test,
+    observations_to_decision,
+    online_ebh_discoveries,
+    retirement_betting_test,
+)
 from factorlab.research.paper_portfolio import EVIDENCE_CLIP_SIGMAS, EVIDENCE_VOL_MIN, EVIDENCE_VOL_WINDOW, score_portfolio_weights
 
 __all__ = [
@@ -580,16 +585,46 @@ class SignalTrial:
         signal = self.signals[key]
         x = self.days(key, settled=True)["x"].dropna() / EVIDENCE_CLIP_SIGMAS
         claimed = signal.past_sharpe / _ANNUAL / EVIDENCE_CLIP_SIGMAS
+        viability = max(0.25 * claimed, 1e-4) if claimed > 0.0 else 0.0
         years = float(observations_to_decision(signal.past_sharpe, 1.0, LEVEL))
-        out: Dict[str, Any] = {"days": int(len(x)), "odds": 1.0, "best_odds": 1.0, "best_odds_weaker": 1.0, "verdict": "open",
-                               "sharpe": float("nan"), "years": len(x) / 252.0, "years_needed": years, "years_if_half": 4.0 * years}
+        out: Dict[str, Any] = {
+            "days": int(len(x)),
+            "odds": 1.0,
+            "best_odds": 1.0,
+            "best_odds_weaker": 1.0,
+            "retirement_odds": 1.0,
+            "best_odds_retirement": 1.0,
+            "retired": False,
+            "verdict": "open",
+            "sharpe": float("nan"),
+            "years": len(x) / 252.0,
+            "years_needed": years,
+            "years_if_half": 4.0 * years,
+        }
         if len(x):
             works = betting_test(x, 0.0, -1.0, 1.0, alternative="greater", alpha=LEVEL)
             weaker = betting_test(x, claimed, -1.0, 1.0, alternative="less", alpha=LEVEL)
+            retire = retirement_betting_test(x, viability, -1.0, 1.0, alpha=LEVEL)
             words = [w for w, yes in (("works", works.rejected), ("weaker", weaker.rejected)) if yes]
-            out.update(odds=float(works.e_value), best_odds=float(works.max_e_value), best_odds_weaker=float(weaker.max_e_value),
-                       verdict=", but ".join(words) or "open", sharpe=float(x.mean() * EVIDENCE_CLIP_SIGMAS * _ANNUAL))
+            out.update(
+                odds=float(works.e_value),
+                best_odds=float(works.max_e_value),
+                best_odds_weaker=float(weaker.max_e_value),
+                retirement_odds=float(retire.e_value),
+                best_odds_retirement=float(retire.max_e_value),
+                retired=bool(retire.rejected),
+                verdict=", but ".join(words) or "open",
+                sharpe=float(x.mean() * EVIDENCE_CLIP_SIGMAS * _ANNUAL),
+            )
         return out
+
+    def discoveries(self, alpha: float = LEVEL, n_slots: Optional[int] = None) -> pd.DataFrame:
+        """
+        Anytime-valid e-BH false-discovery-rate table across all tracked signals in this trial
+        (:func:`~factorlab.research.anytime.online_ebh_discoveries`).
+        """
+        e_map = {key: float(self.evidence(key)["odds"]) for key in self.signals}
+        return online_ebh_discoveries(e_map, alpha=alpha, n_slots=n_slots)
 
     def places(self, key: str, tickers: Iterable[str]) -> pd.Series:
         """Place of each ticker in the list in use: 1 is the best of all candidates, 0 the worst, missing without a value."""

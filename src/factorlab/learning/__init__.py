@@ -11,7 +11,9 @@ from factorlab.learning.supervised_learning import (
     add_lags,
 )
 from factorlab.learning.ipca import IPCA
+from factorlab.learning.ranking import ListFoldRanker
 from factorlab.learning.rff import RandomFourierFeaturesRidge
+from factorlab.learning.rfm import RecursiveFeatureMachineRegressor
 from factorlab.learning.time_series_analysis import TimeSeriesAnalysis, expanding_window, rolling_window
 from factorlab.learning.unsupervised.unsupervised_learning import PCAWrapper, PPCA, R2PCA
 
@@ -28,7 +30,9 @@ __all__ = [
     "Forecast",
     "add_lags",
     "IPCA",
+    "ListFoldRanker",
     "RandomFourierFeaturesRidge",
+    "RecursiveFeatureMachineRegressor",
     "TimeSeriesAnalysis",
     "rolling_window",
     "expanding_window",
