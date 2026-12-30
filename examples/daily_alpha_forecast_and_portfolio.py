@@ -272,8 +272,11 @@ from factorlab.portfolio.cost_models import (
 from factorlab.portfolio.optimization import (
     ConstrainedMeanVarianceOptimizer,
     GarleanuPedersenOptimizer,
+    TaxAwarePortfolioOptimizer,
+    parse_tax_lots,
 )
 from factorlab.research import (
+    AdaptiveConformalAlpha,
     StatisticalJumpModel,
     TrialRegistry,
     cost_aware_sdf_combination,
@@ -282,6 +285,7 @@ from factorlab.research import (
     evaluate_factor_zoo,
     factor_evidence,
     factor_momentum_composite,
+    implementable_sdf_combination,
     load_signal_state,
     minimum_track_record_length,
     nonlinear_rff_sdf_combination,
@@ -3263,6 +3267,24 @@ def combine_multi_horizon_alphas(
         return_weights=True,
         name="wf_rff_sdf_21d",
     )
+    wf_imp_sdf_21d, imp_sdf_weights_21d = implementable_sdf_combination(
+        raw_factors,
+        train_ret,
+        horizon=21,
+        cost_bps=one_way_cost_bps,
+        l2_penalty=0.25,
+        cost_aversion=1.0,
+        signs=signs,
+        universe=in_univ,
+        min_train=min_train,
+        refit_every=21,
+        embargo=1,
+        lag=1,
+        min_features=min_fac_all,
+        allow_closed_bars=closed_bars,
+        return_weights=True,
+        name="wf_imp_sdf_21d",
+    )
 
     # 3. Walk-Forward Nonlinear Histogram Gradient Boosted Trees (shallow depth=2, heavy L2 regularization)
     gbdt_est = HistGradientBoostingRegressor(
@@ -3519,10 +3541,11 @@ def combine_multi_horizon_alphas(
         w_ew_21d = 0.15
 
     specs_21d: List[Tuple[pd.Series, Union[float, pd.Series]]] = [
-        (wf_cost_sdf_21d, 0.16),
-        (wf_rff_sdf_21d, 0.12),
-        (wf_ridge_21d, 0.11),
-        (wf_gbdt_21d, 0.11),
+        (wf_cost_sdf_21d, 0.12),
+        (wf_imp_sdf_21d, 0.08),
+        (wf_rff_sdf_21d, 0.10),
+        (wf_ridge_21d, 0.10),
+        (wf_gbdt_21d, 0.10),
         (wf_ipca_21d, 0.11),
         (wf_rff_21d, 0.10),
         (ew_all, w_ew_21d),
@@ -3583,6 +3606,7 @@ def combine_multi_horizon_alphas(
         "wf_cost_sdf_5d": wf_cost_sdf_5d,
         "wf_cost_sdf_21d": wf_cost_sdf_21d,
         "wf_cost_sdf_63d": wf_cost_sdf_63d,
+        "wf_imp_sdf_21d": wf_imp_sdf_21d,
         "wf_rff_sdf_21d": wf_rff_sdf_21d,
         "wf_ridge_5d": wf_ridge_5d,
         "wf_ridge_21d": wf_ridge_21d,
@@ -3606,6 +3630,7 @@ def combine_multi_horizon_alphas(
         "in_universe": in_univ,
         "ridge_weights_21d": ridge_weights_21d,
         "cost_sdf_weights_21d": cost_sdf_weights_21d,
+        "imp_sdf_weights_21d": imp_sdf_weights_21d,
         "rff_sdf_weights_21d": rff_sdf_weights_21d,
         "train_residual_returns": train_ret,
         "ml_frame": ml_df_out,
@@ -3976,6 +4001,7 @@ def calibrate_return_forecasts_and_evidence(
             "ew_all",
             "fmom_all",
             "wf_cost_sdf_21d",
+            "wf_imp_sdf_21d",
             "wf_rff_sdf_21d",
             "wf_ridge_21d",
             "wf_gbdt_21d",
@@ -4016,6 +4042,66 @@ def calibrate_return_forecasts_and_evidence(
         if len(sleeve_cols_gp) == 3
         else dict(HORIZON_DECAYS)
     )
+    empirical_decay_matrix = (
+        GarleanuPedersenOptimizer.estimate_sleeve_decay_matrix(
+            combs[sleeve_cols_gp],
+            as_of=latest_date,
+            universe=in_univ,
+            prior_decays=HORIZON_DECAYS,
+        )
+        if len(sleeve_cols_gp) == 3
+        else None
+    )
+
+    # Causal 20-day median dollar ADV for Stage 7 execution micro-scheduling
+    if "dollar_volume" in sub_panel.columns:
+        dv_wide = sub_panel["dollar_volume"].unstack(level=1).reindex(columns=active_tickers)
+        adv_20d = dv_wide.tail(20).median(axis=0).reindex(active_tickers).astype(float)
+    else:
+        adv_20d = pd.Series(np.nan, index=active_tickers, dtype=float)
+
+    # Causal 21-day online Adaptive Conformal Alpha (Gibbs & Candès 2021) 80% active return intervals
+    z_hist_wide = (
+        combs["alpha_composite"]
+        .loc[combs.index.get_level_values(0) <= latest_date]
+        .unstack(level=1)
+        .reindex(columns=active_tickers)
+        .tail(320)
+    )
+    if latest_date not in z_hist_wide.index:
+        z_hist_wide.loc[latest_date] = z_comp
+        z_hist_wide = z_hist_wide.sort_index()
+    ret_hist_wide = sub_panel["ret"].unstack(level=1).reindex(index=z_hist_wide.index, columns=active_tickers)
+    ret_act_1d = ret_hist_wide.sub(ret_hist_wide.mean(axis=1), axis=0)
+    vol_hist_21 = ret_act_1d.rolling(63, min_periods=15).std(ddof=1) * np.sqrt(21.0)
+    cs_med_v21 = vol_hist_21.median(axis=1).fillna(float((spec_vol_d * np.sqrt(21.0)).median()))
+    vol_hist_21 = vol_hist_21.T.fillna(cs_med_v21).T.fillna(0.05)
+    vol_hist_21.loc[latest_date] = (spec_vol_d * np.sqrt(21.0)).reindex(active_tickers)
+    f_hist_21 = z_hist_wide.fillna(0.0) * float(ic_comp) * vol_hist_21
+    f_hist_21.loc[latest_date] = exp_act_21d.reindex(active_tickers)
+
+    fwd_21_wide = fwd_21.unstack(level=1).reindex(columns=active_tickers)
+    fwd_21_act = fwd_21_wide.sub(fwd_21_wide.mean(axis=1), axis=0).reindex(index=f_hist_21.index)
+    aci_cal = AdaptiveConformalAlpha(target_alpha=0.20, gamma_aci=0.02, horizon=21)
+    aci_res = aci_cal.fit_predict(
+        f_hist_21,
+        realized_forward_returns=fwd_21_act,
+        volatility=vol_hist_21,
+        cost_hurdle=(rt_cost_bps / 1e4).reindex(active_tickers),
+    )
+    conf_low_21_pct = aci_res.lower.loc[latest_date].reindex(active_tickers) * 100.0
+    conf_high_21_pct = aci_res.upper.loc[latest_date].reindex(active_tickers) * 100.0
+    conf_hw_21_pct = aci_res.half_width.loc[latest_date].reindex(active_tickers) * 100.0
+    conformal_diagnostics = {
+        "target_coverage": 0.80,
+        "effective_alpha": float(aci_res.effective_alpha.loc[latest_date]),
+        "empirical_coverage": (
+            float(aci_res.empirical_coverage.loc[latest_date])
+            if np.isfinite(aci_res.empirical_coverage.loc[latest_date])
+            else None
+        ),
+        "quantile_multiplier": float(aci_res.quantile_multiplier.loc[latest_date]),
+    }
 
     company_names = dict(panel.attrs.get("company_names", {}))
     forecast_table = pd.DataFrame(
@@ -4045,6 +4131,10 @@ def calibrate_return_forecasts_and_evidence(
             "ftt_bps": ftt_rate * 1e4,
             "roundtrip_cost_bps": rt_cost_bps,
             "net_edge_21d_bps": net_edge_21d_bps,
+            "conformal_low_21d_pct": conf_low_21_pct,
+            "conformal_high_21d_pct": conf_high_21_pct,
+            "conformal_half_width_21d_pct": conf_hw_21_pct,
+            "adv_20d": adv_20d,
         },
         index=pd.Index(active_tickers, name="ticker"),
     ).sort_values(["exp_active_21d_pct", "alpha_composite"], ascending=False)
@@ -4057,6 +4147,7 @@ def calibrate_return_forecasts_and_evidence(
         "ew_all",
         "fmom_all",
         "wf_cost_sdf_21d",
+        "wf_imp_sdf_21d",
         "wf_rff_sdf_21d",
         "wf_ridge_21d",
         "wf_gbdt_21d",
@@ -4137,6 +4228,8 @@ def calibrate_return_forecasts_and_evidence(
         "effective_ic_21d": ic_comp,
         "effective_ic_by_horizon": {"5": ic5, "21": ic21, "63": ic63, "composite_21": ic_comp},
         "empirical_sleeve_decays": empirical_sleeve_decays,
+        "empirical_decay_matrix": empirical_decay_matrix,
+        "conformal_diagnostics": conformal_diagnostics,
         "zoo_result": zoo_result,
         "ic_evidence": ic_evidence,
         "history_evidence": history_evidence,
@@ -4488,6 +4581,7 @@ def construct_optimal_portfolios(
     fractional: bool = False,
     current_shares: Optional[pd.Series] = None,
     long_only_guard: str = "evidence",
+    tax_lots_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Construct optimal portfolios using BOTH ``ConstrainedMeanVarianceOptimizer`` and ``GarleanuPedersenOptimizer``.
@@ -4562,6 +4656,7 @@ def construct_optimal_portfolios(
     # Cross-model epistemic alpha standard error (1-day decimal units) for Ceria-Stubbs (2006) / Markowitz++ (2024)
     # net-zero ellipsoidal alpha-uncertainty SOCP regularization, plus causal Empirical-Bayes AR(1) sleeve decays.
     eff_sleeve_decays = dict(forecast_bundle.get("empirical_sleeve_decays") or HORIZON_DECAYS)
+    eff_decay_matrix = forecast_bundle.get("empirical_decay_matrix")
     alpha_se_s: Optional[pd.Series] = None
     if "alpha_se_1d_bps" in ftable.columns:
         cand_se = (pd.to_numeric(ftable["alpha_se_1d_bps"], errors="coerce").reindex(tickers) / 1e4).clip(lower=0.0)
@@ -4806,6 +4901,7 @@ def construct_optimal_portfolios(
         alpha_decay=float(eff_sleeve_decays.get("alpha_21d", 0.12)),
         discount_factor=0.99,
         sleeve_decays=eff_sleeve_decays,
+        decay_matrix=eff_decay_matrix,
         asset_bounds=init_bounds_arg,
         **common_kwargs,
         **mandate_kwargs,
@@ -4827,6 +4923,8 @@ def construct_optimal_portfolios(
         scores=alpha_scores,
         benchmark=bench_w if portfolio_mode == "benchmark_relative" else None,
     )
+    active_tax_bounds = init_bounds_arg
+    active_tax_mandate = dict(mandate_kwargs)
     if max_names_dropped:
         kept_set = set(w_cand[w_cand.abs() > 1e-8].index)
         n_kept = max(1, len(kept_set))
@@ -4859,6 +4957,8 @@ def construct_optimal_portfolios(
             if neg_under and cap_sum >= 1.02 * budget_val:
                 for t in neg_under:
                     cap_bounds[t] = (0.0, float(bench_w.loc[t]))
+        active_tax_bounds = cap_bounds
+        active_tax_mandate = dict(mandate_kwargs_cap)
         try:
             if primary_optimizer == "garleanu_pedersen":
                 gp_cap = GarleanuPedersenOptimizer(
@@ -4866,6 +4966,7 @@ def construct_optimal_portfolios(
                     alpha_decay=float(eff_sleeve_decays.get("alpha_21d", 0.12)),
                     discount_factor=0.99,
                     sleeve_decays=eff_sleeve_decays,
+                    decay_matrix=eff_decay_matrix,
                     asset_bounds=cap_bounds,
                     **common_kwargs,
                     **mandate_kwargs_cap,
@@ -4894,6 +4995,34 @@ def construct_optimal_portfolios(
             w_target = w_cand
     else:
         w_target = w_cand
+
+    # 3. Optional Two-Pass Convex Tax-Lot & 30-Day Wash-Sale Portfolio Optimization (--tax-lots)
+    w_tax: Optional[pd.Series] = None
+    tax_lot_trades = pd.DataFrame()
+    tax_summary: Optional[Dict[str, Any]] = None
+    if tax_lots_path is not None and portfolio_mode in ("long_only", "benchmark_relative"):
+        tax_opt = TaxAwarePortfolioOptimizer(
+            turnover_penalty=0.0005,
+            tax_aversion=1.0,
+            asset_bounds=active_tax_bounds,
+            **common_kwargs,
+            **active_tax_mandate,
+        )
+        tax_opt.fit(ret_wide)
+        w_tax = (
+            tax_opt.optimize_with_lots(
+                signals=mu_1d_comp,
+                tax_lots=tax_lots_path,
+                prices=ftable["price"].reindex(tickers),
+                as_of=latest_date,
+                capital=capital,
+            )
+            .reindex(tickers)
+            .fillna(0.0)
+        )
+        tax_lot_trades = tax_opt.lot_trades_.copy()
+        tax_summary = dict(tax_opt.tax_summary_)
+        w_target = w_tax
 
     # Exact ex-ante risk & expected return metrics under FactorRiskModel covariance
     cov_mat = risk_bundle["cov_latest"].reindex(index=tickers, columns=tickers).fillna(0.0).to_numpy(dtype=float)
@@ -5014,11 +5143,15 @@ def construct_optimal_portfolios(
         "gp_weights": w_gp.rename("gp_weight"),
         "gp_aim_weights": w_aim.rename("gp_aim_weight"),
         "cmvo_weights": w_cmvo.rename("cmvo_weight"),
+        "tax_weights": w_tax.rename("tax_weight") if w_tax is not None else None,
+        "tax_lot_trades": tax_lot_trades,
+        "tax_summary": tax_summary,
         "benchmark_weights": bench_w.rename("benchmark_weight"),
         "gp_trade_rate": float(gp_opt.trade_rate_),
         "gp_effective_trade_rate": float(getattr(gp_opt, "effective_trade_rate_", gp_opt.trade_rate_)),
         "gp_sleeve_multipliers": dict(gp_opt.sleeve_multipliers_),
         "gp_empirical_sleeve_decays": eff_sleeve_decays,
+        "gp_decay_matrix": eff_decay_matrix,
         "alpha_uncertainty_penalty": float(primary_diag.get("alpha_uncertainty_penalty", 0.0) or 0.0),
         "gp_diagnostics": dict(gp_opt.diagnostics_),
         "cmvo_diagnostics": dict(cmvo.diagnostics_),
@@ -5574,6 +5707,67 @@ def build_holdings_and_order_blotter(
     is_mn_book = pmode == "market_neutral" or bool((w_target < -1e-6).any())
     w_bench_ref = pd.Series(0.0, index=tickers, dtype=float) if is_mn_book else w_bench
 
+    adv_col = (
+        pd.to_numeric(forecast_table["adv_20d"], errors="coerce").reindex(tickers)
+        if "adv_20d" in forecast_table.columns
+        else pd.Series(np.nan, index=tickers, dtype=float)
+    )
+    with np.errstate(divide="ignore", invalid="ignore"):
+        adv_pos = adv_col.where(adv_col > 0.0)
+        pct_adv_col = pd.Series(
+            np.where(abs_trade_val <= 1e-9, 0.0, (abs_trade_val / adv_pos) * 100.0),
+            index=tickers,
+            dtype=float,
+        )
+        spec_vol_ann_s = (
+            pd.to_numeric(forecast_table["spec_vol_ann_pct"], errors="coerce").reindex(tickers)
+            if "spec_vol_ann_pct" in forecast_table.columns
+            else pd.Series(np.nan, index=tickers, dtype=float)
+        )
+        daily_vol_bps = ((spec_vol_ann_s / np.sqrt(float(ANN_FACTOR))) * 100.0).fillna(150.0)
+        pred_impact_col = pd.Series(
+            np.where(
+                abs_trade_val <= 1e-9,
+                0.0,
+                np.where(adv_pos.notna(), 0.5 * daily_vol_bps * np.sqrt(abs_trade_val / adv_pos), 0.0),
+            ),
+            index=tickers,
+            dtype=float,
+        )
+
+    a5_col = (
+        pd.to_numeric(forecast_table["alpha_5d"], errors="coerce").reindex(tickers).fillna(0.0)
+        if "alpha_5d" in forecast_table.columns
+        else pd.Series(0.0, index=tickers, dtype=float)
+    )
+    exited_set = set(exited_tickers)
+    urgencies: List[str] = []
+    exec_styles: List[str] = []
+    for idx_t, t in enumerate(tickers):
+        act_t = actions[idx_t]
+        a5_t = float(a5_col.loc[t])
+        padv_t = float(pct_adv_col.loc[t]) if np.isfinite(pct_adv_col.loc[t]) else 0.0
+        if act_t == "HOLD":
+            urg = "NONE"
+            sty = "HOLD"
+        else:
+            if (act_t == "BUY" and a5_t > 0.75) or (act_t == "SELL" and (a5_t < -0.75 or t in exited_set)):
+                urg = "HIGH"
+            elif (act_t == "BUY" and a5_t < 0.0) or (act_t == "SELL" and a5_t > 0.0):
+                urg = "LOW"
+            else:
+                urg = "MEDIUM"
+            if padv_t >= 5.0:
+                sty = "VWAP_MULTI_DAY"
+            elif padv_t >= 1.0:
+                sty = "TWAP_FULL_DAY"
+            elif urg == "HIGH":
+                sty = "IS_ADAPTIVE"
+            else:
+                sty = "PASSIVE_LIMIT"
+        urgencies.append(urg)
+        exec_styles.append(sty)
+
     blotter = pd.DataFrame(
         {
             "company": comp_col,
@@ -5601,6 +5795,11 @@ def build_holdings_and_order_blotter(
             "rank": rank_col,
             "reason": reasons,
             "frozen": [frozen_holdings.get(t, "") for t in tickers],
+            "adv_20d": adv_col,
+            "pct_adv": pct_adv_col,
+            "pred_impact_bps": pred_impact_col,
+            "urgency": urgencies,
+            "exec_style": exec_styles,
         },
         index=pd.Index(tickers, name="ticker"),
     )
@@ -7631,6 +7830,11 @@ def write_daily_alpha_dashboard_and_artifacts(
     write_text_atomic(dated_html_p, latest_html_p.read_text(encoding="utf-8"))
     write_text_atomic(forecasts_csv_p, ftable.to_csv())
     write_text_atomic(orders_csv_p, blotter.to_csv())
+    tax_lots_df = portfolio_bundle.get("tax_lot_trades")
+    tax_lots_csv_p = out_dir / "latest_tax_lot_disposals.csv"
+    has_tax_lots_csv = isinstance(tax_lots_df, pd.DataFrame) and not tax_lots_df.empty
+    if has_tax_lots_csv:
+        write_text_atomic(tax_lots_csv_p, tax_lots_df.to_csv(index=False))
     paper_history_p = out_dir / PAPER_HISTORY_NAME
     if paper_bundle is not None and isinstance(paper_bundle.get("history"), pd.DataFrame):
         write_text_atomic(paper_history_p, paper_bundle["history"].to_csv())
@@ -7825,6 +8029,7 @@ def write_daily_alpha_dashboard_and_artifacts(
             str(k): {sk: _clean_json_scalar(sv, 5) for sk, sv in v.items()}
             for k, v in forecast_bundle["ic_calibration"].items()
         },
+        "conformal_diagnostics": _jsonable(forecast_bundle.get("conformal_diagnostics")),
         "history_evidence": _jsonable(forecast_bundle.get("history_evidence")),
         "portfolio_metrics": {
             "predicted_vol_ann": _clean_json_scalar(portfolio_bundle["predicted_vol_ann"], 5),
@@ -7848,6 +8053,7 @@ def write_daily_alpha_dashboard_and_artifacts(
                 float(portfolio_bundle.get("alpha_uncertainty_penalty", 0.0)) * 1e4, 4
             ),
         },
+        "tax_summary": _jsonable(portfolio_bundle.get("tax_summary")) if portfolio_bundle.get("tax_summary") else None,
         # What the account holds after the orders: whole shares, smallest order, no-trade band (the figures above are the target's)
         "after_orders": (
             {k: _clean_json_scalar(v, 5) for k, v in portfolio_bundle["executed"].items() if k != "weights"}
@@ -7918,6 +8124,8 @@ def write_daily_alpha_dashboard_and_artifacts(
         "json": str(json_p),
         "state_json": str(state_path),
     }
+    if has_tax_lots_csv:
+        out_paths["tax_lots_csv"] = str(tax_lots_csv_p)
     if paper_bundle is not None:
         out_paths["paper_ledger"] = str(paper_bundle.get("path", out_dir / PAPER_LEDGER_NAME))
         out_paths["paper_history_csv"] = str(paper_history_p)
@@ -8781,6 +8989,7 @@ def run_daily_alpha_forecast_and_portfolio(
     min_commission: Optional[float] = None,
     paper: bool = False,
     long_only_guard: str = "evidence",
+    tax_lots_path: Optional[str] = None,
     tiingo_client: Any = None,
     massive_client: Any = None,
     finnhub_client: Any = None,
@@ -8813,8 +9022,8 @@ def run_daily_alpha_forecast_and_portfolio(
     the previous run's orders are filled at the next close, the account is marked to market against a
     benchmark account, and today's orders start from its positions (``capital`` only funds a new ledger).
     """
-    if paper and holdings_path:
-        raise ValueError("paper=True keeps its own positions in the ledger; do not combine it with a holdings file.")
+    if paper and (holdings_path or tax_lots_path):
+        raise ValueError("paper=True keeps its own positions in the ledger; do not combine it with a holdings or tax-lots file.")
     _validate_runner_controls(
         capital=capital,
         portfolio_mode=portfolio_mode,
@@ -8925,6 +9134,31 @@ def run_daily_alpha_forecast_and_portfolio(
                 fallback_prices=all_latest_px,
             )
         curr_shares.attrs["capital_source"] = f"paper portfolio ledger ({PAPER_LEDGER_NAME})"
+    elif holdings_path is None and tax_lots_path is not None:
+        lots_in = parse_tax_lots(tax_lots_path)
+        agg_sh: Dict[str, float] = {}
+        for lt in lots_in:
+            agg_sh[lt.asset] = agg_sh.get(lt.asset, 0.0) + float(lt.shares)
+        px_ref = forecast_bundle["forecast_table"]["price"]
+        lot_val = sum(
+            sh_v * float(px_ref.get(sym, all_latest_px.get(sym, 0.0)))
+            for sym, sh_v in agg_sh.items()
+            if np.isfinite(float(px_ref.get(sym, all_latest_px.get(sym, np.nan))))
+        )
+        cash_rem = max(0.0, float(capital) - float(lot_val))
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_lot_h = Path(tmp_dir) / "tax_lot_holdings.json"
+            tmp_lot_h.write_text(
+                json.dumps({"shares": agg_sh, "CASH": cash_rem}),
+                encoding="utf-8",
+            )
+            curr_shares, curr_weights, eff_capital = parse_current_holdings(
+                str(tmp_lot_h),
+                px_ref,
+                capital,
+                fallback_prices=all_latest_px,
+            )
+        curr_shares.attrs["capital_source"] = f"tax lots file ({Path(tax_lots_path).name})"
     else:
         curr_shares, curr_weights, eff_capital = parse_current_holdings(
             holdings_path,
@@ -8948,6 +9182,7 @@ def run_daily_alpha_forecast_and_portfolio(
         fractional=fractional,
         current_shares=curr_shares,
         long_only_guard=long_only_guard,
+        tax_lots_path=tax_lots_path,
     )
 
     # Stage 7: Whole-Share (or fractional) Order Execution Blotter
@@ -10252,6 +10487,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--tax-lots",
+        default=None,
+        help=(
+            "Optional path to taxable-account tax lots CSV (ticker,shares,cost_basis,acquired_date[,lot_id]) for "
+            "Moehle-Kochenderfer-Boyd-Ang (2021) two-pass convex tax-loss harvesting and 30-day wash-sale optimization."
+        ),
+    )
+    p.add_argument(
         "--fundamentals",
         choices=("auto", "edgar", "yfinance"),
         default="auto",
@@ -10567,6 +10810,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
         ic_prior=args.ic_prior,
         long_only_guard=args.long_only_guard,
         paper=args.paper,
+        tax_lots_path=args.tax_lots,
         use_jkp_prior=args.jkp_prior,
         use_openap_prior=args.openap_prior,
         market_vol=args.market_vol,

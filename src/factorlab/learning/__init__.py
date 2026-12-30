@@ -10,6 +10,11 @@ from factorlab.learning.supervised_learning import (
     SupervisedLearning,
     add_lags,
 )
+from factorlab.learning.decision_focused import (
+    DualGovernedPortfolioLearner,
+    compute_implementable_precision,
+    project_out_exposures,
+)
 from factorlab.learning.ipca import IPCA
 from factorlab.learning.ranking import ListFoldRanker
 from factorlab.learning.rff import RandomFourierFeaturesRidge
@@ -29,6 +34,9 @@ __all__ = [
     "Classification",
     "Forecast",
     "add_lags",
+    "DualGovernedPortfolioLearner",
+    "compute_implementable_precision",
+    "project_out_exposures",
     "IPCA",
     "ListFoldRanker",
     "RandomFourierFeaturesRidge",

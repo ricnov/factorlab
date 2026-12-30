@@ -65,7 +65,7 @@ def daily_runner():
 
 
 def test_yahoo_pit_fundamentals_rich_statements_and_positive_outflows():
-    assert len(EQUITY_FACTORS) == 145
+    assert len(EQUITY_FACTORS) == 156
     assert len(US_SECTOR_LEADERS_50.tickers) == 50
     assert get_market("us_50") is US_SECTOR_LEADERS_50
 

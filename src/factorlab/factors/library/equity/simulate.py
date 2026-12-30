@@ -166,4 +166,22 @@ def simulate_equity_panel(
     first_shown = np.arange(int(ended.max()) + 1) * period + wait                              # its row in `before`
     quarter_end = before.to_numpy()[np.minimum(first_shown, len(before) - 1)] - np.timedelta64(46, "D")
     panel["fund_holdings_period"] = np.repeat(quarter_end.astype("datetime64[ns]")[ended], n_assets)
+    # SEC 8-K catalyst/voluntary columns, SEC Fails-to-Deliver, and Form 13F asset embeddings on an isolated stream
+    w6_rng = np.random.default_rng(int(seed) + 40011)
+    panel["sec_catalyst_8k"] = (w6_rng.random(shape) > 0.96).astype(float).reshape(-1)
+    panel["sec_voluntary_8k_delta"] = w6_rng.integers(-3, 4, size=(n_reports, n_assets))[report, columns].astype(float).reshape(-1)
+    ftd_cycle, ftd_lag = 10, 11
+    ftd_known = (days[:, 0] - ftd_lag) // ftd_cycle
+    ftd_pub = ftd_known >= 0
+    ftd_rep = shares[None, :] * 0.0012 * np.exp(w6_rng.normal(0.0, 0.45, (n_dates, n_assets)))
+    ftd_settle = np.where(ftd_pub, dates.to_numpy()[np.clip(ftd_known, 0, None) * ftd_cycle], np.datetime64("NaT", "ns"))
+    panel["ftd_shares"] = np.where(ftd_pub[:, None], ftd_rep, np.nan).reshape(-1)
+    panel["ftd_settlement"] = np.repeat(ftd_settle, n_assets)
+    n_q_emb = int(ended.max()) + 1
+    emb_q = np.zeros((n_q_emb, n_assets, 4), dtype=float)
+    emb_q[0] = w6_rng.normal(0.0, 1.0, (n_assets, 4))
+    for q_i in range(1, n_q_emb):
+        emb_q[q_i] = 0.85 * emb_q[q_i - 1] + 0.52 * w6_rng.normal(0.0, 1.0, (n_assets, 4))
+    for k_e in range(4):
+        panel[f"asset_emb_{k_e + 1}"] = emb_q[ended, :, k_e].reshape(-1)
     return panel

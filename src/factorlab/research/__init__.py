@@ -16,6 +16,7 @@ from factorlab.research.factor_combination import (
     cost_aware_sdf_combination,
     equal_weight_composite,
     factor_momentum_composite,
+    implementable_sdf_combination,
     nonlinear_rff_sdf_combination,
     oriented_ranks,
     portfolio_kernel_combination,
@@ -118,6 +119,11 @@ from factorlab.research.sota import (
     tail_dependence_matrix,
 )
 from factorlab.research.top_picks import BuyOnlyList, PickComparison, buy_only_list, compare_picks, multi_horizon_scores
+from factorlab.research.conformal_alpha import (
+    AdaptiveConformalAlpha,
+    ConformalAlphaResult,
+    conformal_cost_gate,
+)
 from factorlab.research.forecast_evaluation import (
     MCSResult,
     campbell_thompson_oos_r2,
@@ -191,6 +197,7 @@ __all__ = [
     "cost_aware_ridge_combination",
     "random_feature_ridge_combination",
     "cost_aware_sdf_combination",
+    "implementable_sdf_combination",
     "nonlinear_rff_sdf_combination",
     "sharpe_variance",
     "max_normal_cdf",
@@ -245,4 +252,7 @@ __all__ = [
     "clark_west_nested_test",
     "grs_spanning_test",
     "hansen_jagannathan_distance",
+    "ConformalAlphaResult",
+    "conformal_cost_gate",
+    "AdaptiveConformalAlpha",
 ]

@@ -36,6 +36,10 @@ __all__ = [
     "mohanram_g_score", "expected_investment_growth", "chs_distress_risk", "equity_duration",
     "composite_debt_issuance", "working_capital_accruals",
     "clientele_confirmed_value", "margin_stability_moat", "self_funded_growth_efficiency",
+    # wave 5
+    "inventory_productivity", "gross_margin_growth", "retained_earnings_to_market", "elastic_inventory_momentum",
+    # wave 6 (Peters-Taylor intangibles & credit impulse diffusion)
+    "knowledge_capital_yield", "intangible_roe", "total_q_investment", "credit_impulse_lead",
 ]
 
 YEAR = 252
@@ -1436,5 +1440,157 @@ def elastic_inventory_momentum(v: PanelView) -> np.ndarray:
     pos = np.minimum(np.maximum(z_inv, 0.0), np.maximum(z_gm, 0.0))
     neg = np.minimum(np.maximum(-z_inv, 0.0), np.maximum(-z_gm, 0.0))
     return np.where(ok, 0.5 * (z_inv + z_gm) + 0.5 * (pos - neg), np.nan)
+
+
+# --------------------------------------------------------------------------------------------- wave 6: intangibles & credit impulse
+def _peters_taylor_intangibles(
+    v: PanelView,
+    delta_rd: float = 0.15,
+    delta_org: float = 0.20,
+    growth: float = 0.10,
+    years: int = 5,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Separate perpetual-inventory Knowledge Capital (100% of R&D depreciated at ``delta_rd=0.15``) and
+    Organization Capital (30% of SG&A depreciated at ``delta_org=0.20``), alongside physical PPE and
+    balance-sheet external intangibles, following Peters and Taylor (2017, *JFE*).
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    sga_raw = v.wide("sga_expense")
+    sga_flow = np.where(np.isfinite(ta) & (sga_raw >= 0.0), 0.30 * sga_raw, np.nan)
+    rd_opt = v.optional("rd_expense")
+    # Non-reporting industrial filers have zero R&D flow rather than missing knowledge capital
+    rd_flow = np.where(np.isfinite(ta), np.maximum(_zero(rd_opt), 0.0), np.nan)
+
+    k_know = _capitalized(rd_flow, delta_rd, growth, years)
+    k_org = _capitalized(sga_flow, delta_org, growth, years)
+
+    ppe_opt = v.optional("ppe_net")
+    ca_opt = v.optional("current_assets")
+    gw = np.maximum(_zero(v.optional("goodwill")), 0.0)
+    intang = np.maximum(_zero(v.optional("intangibles")), 0.0)
+    k_ext = gw + intang
+    ppe_proxy = np.where(
+        np.isfinite(ca_opt),
+        np.maximum(ta - np.maximum(ca_opt, 0.0) - k_ext, 0.10 * ta),
+        0.35 * ta,
+    )
+    k_phy = np.where(np.isfinite(ppe_opt) & (ppe_opt >= 0.0), ppe_opt, ppe_proxy)
+    return k_know, k_org, k_phy, k_ext, rd_flow, sga_flow
+
+
+def knowledge_capital_yield(v: PanelView) -> np.ndarray:
+    """
+    Internal intangible capital yield ``(K_know + K_org) / EV`` (Peters and Taylor 2017, *JFE*; Eisfeldt, Kim
+    and Papanikolaou 2022, *RFS*). Capitalizes 100% of R&D at 15% annual depreciation (Knowledge Capital) and
+    30% of SG&A at 20% annual depreciation (Organization Capital) separately via perpetual inventory and scales
+    by enterprise value (financial companies excluded; ``sign = +1``).
+    """
+    k_know, k_org, _, _, _, _ = _peters_taylor_intangibles(v)
+    net_debt = np.maximum(
+        _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt")) - _zero(v.optional("cash")),
+        0.0,
+    )
+    ev = np.where(v.cap > 0.0, v.cap + net_debt, np.nan)
+    ok = (~v.financial) & np.isfinite(k_know) & np.isfinite(k_org) & np.isfinite(ev)
+    return np.where(ok, np.clip(ratio(k_know + k_org, ev), 0.0, 10.0), np.nan)
+
+
+def intangible_roe(v: PanelView) -> np.ndarray:
+    """
+    Intangible-capitalized Return on Equity ``(NetIncome + RD + 0.30*SGA - Amort_int) / (BookEquity + K_int)``
+    (Lev and Srivastava 2019; Peters and Taylor 2017, *JFE*). Restores GAAP-expensed knowledge and organization
+    investments to earnings while deducting economic amortization ``0.15 * K_know_{t-1} + 0.20 * K_org_{t-1}``
+    and adding ``K_int = K_know + K_org`` to book equity, removing conservative accounting distortion across R&D
+    and brand franchises (financial companies excluded; ``sign = +1``).
+    """
+    k_know, k_org, _, _, rd_flow, sga_flow = _peters_taylor_intangibles(v)
+    ni = v.wide("net_income")
+    be = v.wide("book_equity")
+    k_know_lag = lagged(k_know, YEAR)
+    k_org_lag = lagged(k_org, YEAR)
+    k_know_prev = np.where(np.isfinite(k_know_lag), k_know_lag, k_know / 1.10)
+    k_org_prev = np.where(np.isfinite(k_org_lag), k_org_lag, k_org / 1.10)
+    amort = 0.15 * k_know_prev + 0.20 * k_org_prev
+    ni_adj = ni + rd_flow + sga_flow - amort
+    be_adj = np.where((be + k_know + k_org) > 0.0, be + k_know + k_org, np.nan)
+    ok = (~v.financial) & np.isfinite(ni_adj) & np.isfinite(be_adj)
+    return np.where(ok, np.clip(ratio(ni_adj, be_adj), -2.0, 3.0), np.nan)
+
+
+def total_q_investment(v: PanelView) -> np.ndarray:
+    """
+    Total physical plus intangible investment rate ``(CapEx + RD + 0.30*SGA) / K_tot`` of Peters and Taylor
+    (2017, *JFE*, "Intangible capital and the investment-q relation"), where replacement-cost total capital
+    ``K_tot = K_phy + K_know + K_org + K_ext`` combines physical PPE, capitalized knowledge and organization
+    stocks, and balance-sheet external intangibles. High total investment rates relative to replacement capital
+    predict lower subsequent stock returns under q-theory (financial companies excluded; ``sign = -1``).
+    """
+    k_know, k_org, k_phy, k_ext, rd_flow, sga_flow = _peters_taylor_intangibles(v)
+    cx = np.maximum(_zero(_outflow(v.optional("capex"))), 0.0)
+    k_tot = np.where((k_phy + k_know + k_org + k_ext) > 0.0, k_phy + k_know + k_org + k_ext, np.nan)
+    ok = (~v.financial) & np.isfinite(k_tot) & np.isfinite(rd_flow) & np.isfinite(sga_flow)
+    return np.where(ok, np.clip(ratio(cx + rd_flow + sga_flow, k_tot), 0.0, 3.0), np.nan)
+
+
+def credit_impulse_lead(v: PanelView, window: int = 21) -> np.ndarray:
+    """
+    NEW (factorlab). Equity-implied structural credit-impulse diffusion (after Friewald, Wagner and Zechner
+    2014, *JF*, and Merton 1974).
+
+    Constructs each non-financial firm's structural solvency score ``z_solv`` from 1-year market-leverage
+    reduction ``-Delta(TL / (ME + TL))`` and operating cash-flow debt coverage ``OCF / max(Debt, 0.05 * TA)``,
+    measures the causal daily cross-sectional credit-health factor return ``f_cred(t) = mean_i(z_solv(t-1, i) * r(t, i))``,
+    and interacts its trailing ``window``-session standardized impulse with firm-level solvency and market
+    leverage so delayed equity repricing of credit-spread compression and flight-to-quality regimes is captured
+    causally without look-ahead (``sign = +1``).
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    be = v.wide("book_equity")
+    ocf = v.wide("operating_cash_flow")
+    me = np.where(v.cap > 0.0, v.cap, np.nan)
+    tl_opt = v.optional("total_liabilities")
+    tl = np.maximum(np.where(np.isfinite(tl_opt), tl_opt, ta - be), 0.0)
+    debt = np.maximum(_zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt")), 0.0)
+
+    mkt_lev = np.where((~v.financial) & np.isfinite(me) & np.isfinite(tl), ratio(tl, me + tl), np.nan)
+    delev_1y = -(mkt_lev - lagged(mkt_lev, YEAR))
+    cf_cov = np.where(
+        (~v.financial) & np.isfinite(ocf) & np.isfinite(ta),
+        np.clip(ratio(ocf, np.maximum(debt, 0.05 * ta)), -2.0, 4.0),
+        np.nan,
+    )
+    z_delev = cs_zscore(delev_1y, v.member)
+    z_cov = cs_zscore(cf_cov, v.member)
+    solv_raw = np.where(np.isfinite(z_delev) & np.isfinite(z_cov), 0.5 * (z_delev + z_cov), z_cov)
+    z_solv = cs_zscore(solv_raw, v.member)
+
+    z_lag = lagged(z_solv, 1)
+    r_mat = v.ret
+    pair_ok = v.member & np.isfinite(z_lag) & np.isfinite(r_mat)
+    cnt = pair_ok.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        f_cred = np.where(
+            cnt >= 4,
+            np.where(pair_ok, z_lag * r_mat, 0.0).sum(axis=1) / np.maximum(cnt, 1),
+            np.nan,
+        )
+
+    w = max(int(window), 5)
+    f_col = f_cred[:, None]
+    f_sum, f_cnt = window_sum(f_col, w)
+    f_vol = rolling_std(f_col, max(3 * w, 42), min_periods=w)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        imp = np.where(
+            (f_cnt >= int(0.7 * w)) & (f_vol > 1e-10),
+            np.clip(f_sum / (np.sqrt(float(w)) * np.maximum(f_vol, 1e-10)), -2.5, 2.5),
+            0.0,
+        )
+
+    u_lev = cs_rank(mkt_lev, v.member)
+    ok = (~v.financial) & v.member & np.isfinite(z_solv) & np.isfinite(u_lev) & (f_cnt >= int(0.7 * w))
+    score = 0.55 * (1.0 + 0.5 * np.maximum(imp, 0.0)) * z_solv - 0.45 * imp * u_lev
+    return np.where(ok, score, np.nan)
+
 
 

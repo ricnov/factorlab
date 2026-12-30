@@ -26,7 +26,17 @@ import pandas as pd
 from factorlab.data.sources._http import DataSourceError, HttpClient
 from factorlab.data.sources.edgar import EdgarClient
 
-__all__ = ["FAILS_DATA_PAGE", "SecFailsClient", "parse_fails_file", "match_cusips"]
+__all__ = [
+    "FAILS_DATA_PAGE",
+    "FTD_PANEL_COLUMNS",
+    "DEFAULT_FTD_DISSEMINATION_LAG_DAYS",
+    "SecFailsClient",
+    "parse_fails_file",
+    "match_cusips",
+    "ftd_available_date",
+    "estimate_ftd_borrow_bps",
+    "sec_fails_panel",
+]
 
 FAILS_DATA_PAGE = "https://www.sec.gov/data-research/sec-markets-data/fails-deliver-data"
 _COLUMNS = ("date", "cusip", "symbol", "fails", "name", "price")
@@ -152,3 +162,185 @@ def match_cusips(
                      "symbols": "/".join(part["symbol"][hit].value_counts().index[:4])})
     out = pd.DataFrame(rows, columns=["cusip", "asset", "first", "last", "hits", "share", "symbols"])
     return out.sort_values(["asset", "first"], ignore_index=True)
+
+
+FTD_PANEL_COLUMNS = ("ftd_shares", "ftd_settlement")
+DEFAULT_FTD_DISSEMINATION_LAG_DAYS = 17
+
+
+def ftd_available_date(
+    settlement_dates: Union[pd.Series, pd.DatetimeIndex, np.ndarray],
+    dissemination_lag_days: int = DEFAULT_FTD_DISSEMINATION_LAG_DAYS,
+) -> pd.DatetimeIndex:
+    """
+    First trading calendar date on which an SEC Fails-to-Deliver settlement record is public.
+
+    The SEC releases ``cnsfailsYYYYMMa.zip`` (settlement days 1..15) near the end of month ``MM``
+    and ``cnsfailsYYYYMMb.zip`` (settlement days 16..MonthEnd) near the 15th of month ``MM + 1``.
+    Each record's availability date is therefore ``half_month_end(settlement_date) + dissemination_lag_days``
+    (default 17 calendar days after the half-month closes).
+    """
+    if int(dissemination_lag_days) < 1:
+        raise ValueError("dissemination_lag_days must be >= 1.")
+    dt = pd.DatetimeIndex(pd.to_datetime(settlement_dates))
+    first_half_end = pd.to_datetime({"year": dt.year, "month": dt.month, "day": 15})
+    month_end = dt + pd.offsets.MonthEnd(0)
+    batch_end = pd.DatetimeIndex(np.where(dt.day <= 15, first_half_end, month_end))
+    return batch_end + pd.Timedelta(days=int(dissemination_lag_days))
+
+
+def estimate_ftd_borrow_bps(
+    ftd_ratio: Union[pd.Series, np.ndarray],
+    gc_bps: float = 35.0,
+    special_scale_bps: float = 1800.0,
+    max_borrow_bps: float = 2500.0,
+) -> Union[pd.Series, np.ndarray]:
+    """
+    Offline historical backtest stock-borrow cost proxy (in basis points/year) calibrated from open
+    fails-to-deliver share of float/shares outstanding (Fotak, Raman & Yadav 2014 *JFE*;
+    Evans, Geczy, Musto & Reed 2009 *RFS*).
+
+    General-collateral stocks (``ftd_ratio == 0``) pay ``gc_bps`` (default 35 bps/yr); persistent
+    settlement fails scale concavely as ``gc_bps + special_scale_bps * sqrt(ftd_ratio / 0.005)``
+    capped at ``max_borrow_bps`` (25%/yr hard-to-borrow ceiling).
+
+    Warning
+    -------
+    SEC Fails-to-Deliver archives are released twice monthly with an ~17 calendar-day dissemination
+    lag (:func:`ftd_available_date`). Use this function strictly as a free *historical backtest*
+    funding-cost proxy when commercial securities-lending feeds (Markit / Astec) are unavailable—never
+    as a real-time short-squeeze borrow guard in live execution.
+    """
+    if float(gc_bps) < 0.0 or float(max_borrow_bps) < float(gc_bps):
+        raise ValueError("0 <= gc_bps <= max_borrow_bps is required.")
+    is_ser = isinstance(ftd_ratio, pd.Series)
+    r_arr = np.asarray(ftd_ratio, dtype=float)
+    r_pos = np.where(np.isfinite(r_arr) & (r_arr > 0.0), r_arr, 0.0)
+    bps = float(gc_bps) + float(special_scale_bps) * np.sqrt(r_pos / 0.005)
+    bps = np.clip(bps, float(gc_bps), float(max_borrow_bps))
+    out = np.where(np.isfinite(r_arr), bps, np.nan)
+    return pd.Series(out, index=ftd_ratio.index, name="ftd_implied_borrow_bps") if is_ser else out
+
+
+def sec_fails_panel(
+    panel_index: pd.MultiIndex,
+    fails: pd.DataFrame,
+    cusip_map: Optional[pd.DataFrame] = None,
+    dissemination_lag_days: int = DEFAULT_FTD_DISSEMINATION_LAG_DAYS,
+    max_age_days: int = 45,
+) -> pd.DataFrame:
+    """
+    Project SEC Fails-to-Deliver files point-in-time onto a ``(date, asset)`` equity panel.
+
+    Parameters
+    ----------
+    panel_index : pd.MultiIndex
+        Target ``(date, asset)`` MultiIndex.
+    fails : pd.DataFrame
+        Parsed SEC FTD records from :func:`parse_fails_file` or :meth:`SecFailsClient.fails`.
+    cusip_map : pd.DataFrame, optional
+        Output of :func:`match_cusips` with columns ``["cusip", "asset"]`` (and optional
+        ``["first", "last"]``). When ``None``, matches directly on ``symbol == asset``.
+    dissemination_lag_days : int, default 17
+        Calendar days after each half-month batch ends before its records become visible.
+    max_age_days : int, default 45
+        Maximum staleness in calendar days since the batch availability date.
+
+    Returns
+    -------
+    pd.DataFrame
+        Indexed by ``panel_index`` with ``ftd_shares`` (latest published open fails shares, 0.0 on
+        covered zero-fail settlement days within an active batch) and ``ftd_settlement`` (days since
+        1970-01-01 as float64, matching ``short_interest_settlement`` for split-basis alignment).
+    """
+    if not isinstance(panel_index, pd.MultiIndex) or panel_index.nlevels != 2:
+        raise TypeError("panel_index must be a 2-level (date, asset) MultiIndex.")
+    out = pd.DataFrame(np.nan, index=panel_index, columns=list(FTD_PANEL_COLUMNS), dtype=float)
+    if fails is None or fails.empty or len(panel_index) == 0:
+        return out
+
+    dates = pd.DatetimeIndex(panel_index.get_level_values(0))
+    sessions = dates.unique().sort_values()
+    panel_assets = pd.Index(panel_index.get_level_values(1).unique())
+
+    f_tbl = fails.dropna(subset=["date", "fails"]).copy()
+    f_tbl["date"] = pd.to_datetime(f_tbl["date"])
+    if cusip_map is not None and not cusip_map.empty:
+        cm = cusip_map[["cusip", "asset", *([c for c in ("first", "last") if c in cusip_map.columns])]].copy()
+        cm = cm[cm["asset"].isin(panel_assets)]
+        merged = f_tbl.merge(cm, on="cusip", how="inner")
+        if "first" in merged.columns:
+            merged = merged[merged["date"] >= pd.to_datetime(merged["first"])]
+        if "last" in merged.columns:
+            merged = merged[merged["date"] <= pd.to_datetime(merged["last"])]
+        tracked_assets = set(cm["asset"].unique())
+    else:
+        merged = f_tbl.rename(columns={"symbol": "asset"}).copy()
+        merged = merged[merged["asset"].isin(panel_assets)]
+        tracked_assets = set(merged["asset"].unique())
+
+    if merged.empty:
+        return out
+
+    # Aggregate multiple CUSIP lines on same (date, asset) if any
+    agg = merged.groupby(["date", "asset"], as_index=False)["fails"].sum()
+    agg["avail"] = ftd_available_date(agg["date"], dissemination_lag_days=dissemination_lag_days)
+
+    # Identify all published half-month batches and their latest settlement date
+    batches = (
+        pd.DataFrame({"date": f_tbl["date"].unique()})
+        .assign(avail=lambda d: ftd_available_date(d["date"], dissemination_lag_days=dissemination_lag_days))
+        .groupby("avail", as_index=False)["date"]
+        .max()
+        .sort_values("avail")
+    )
+    batch_avails = pd.DatetimeIndex(batches["avail"])
+    batch_max_settle = pd.DatetimeIndex(batches["date"])
+
+    # For each tracked asset and each published batch, take the latest open fail in that batch
+    # (or 0.0 on batch_max_settle if the asset had no open fail on the final settlement day of the batch!)
+    agg["batch_avail"] = agg["avail"]
+    last_in_batch = agg.sort_values("date").groupby(["batch_avail", "asset"], as_index=False).last()
+    # Note: if an asset had a fail on day 8 of the half-month and cleared by day 15 (batch_max_settle),
+    # SEC omits day 15 -> open fails at end of half-month is 0.0!
+    b_max_map = dict(zip(batch_avails, batch_max_settle))
+    b_end_dt = last_in_batch["batch_avail"].map(b_max_map)
+    cleared = last_in_batch["date"] < b_end_dt
+    last_in_batch.loc[cleared, "fails"] = 0.0
+    last_in_batch.loc[cleared, "date"] = b_end_dt[cleared]
+
+    # Map each trading session to the most recent batch available on or before that session
+    b_idx = batch_avails.searchsorted(sessions, side="right") - 1
+    fresh = (b_idx >= 0) & ((sessions - batch_avails[np.clip(b_idx, 0, None)]).days <= int(max_age_days))
+
+    wide_sh = last_in_batch.pivot(index="batch_avail", columns="asset", values="fails").reindex(
+        index=batch_avails, columns=sorted(tracked_assets)
+    )
+    wide_dt = last_in_batch.pivot(index="batch_avail", columns="asset", values="date").reindex(
+        index=batch_avails, columns=sorted(tracked_assets)
+    )
+    # Within tracked assets' active span, a published batch with no fail row means 0.0 open fails on batch_max_settle
+    asset_first_b = wide_sh.apply(lambda s: s.first_valid_index())
+    for col in wide_sh.columns:
+        fb = asset_first_b[col]
+        if fb is not None:
+            active_b = wide_sh.index >= fb
+            miss_b = active_b & wide_sh[col].isna()
+            wide_sh.loc[miss_b, col] = 0.0
+            wide_dt.loc[miss_b, col] = batch_max_settle[miss_b]
+
+    dt_days = wide_dt.apply(lambda s: pd.to_datetime(s).values.astype("datetime64[D]").astype("float64"))
+
+    sess_sh = pd.DataFrame(np.nan, index=sessions, columns=wide_sh.columns, dtype=float)
+    sess_dt = pd.DataFrame(np.nan, index=sessions, columns=wide_sh.columns, dtype=float)
+    valid_s = np.flatnonzero(fresh)
+    if len(valid_s):
+        chosen_b = b_idx[valid_s]
+        sess_sh.iloc[valid_s] = wide_sh.iloc[chosen_b].to_numpy(dtype=float)
+        sess_dt.iloc[valid_s] = dt_days.iloc[chosen_b].to_numpy(dtype=float)
+
+    stacked_sh = sess_sh.stack(future_stack=True)
+    stacked_dt = sess_dt.stack(future_stack=True)
+    out["ftd_shares"] = stacked_sh.reindex(panel_index).to_numpy(dtype=float)
+    out["ftd_settlement"] = stacked_dt.reindex(panel_index).to_numpy(dtype=float)
+    return out

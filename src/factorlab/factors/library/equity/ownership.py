@@ -35,12 +35,20 @@ from __future__ import annotations
 
 import numpy as np
 
-from factorlab.factors.library.equity._wide import PanelView, cs_rank, lagged, window_sum
+from factorlab.factors.library.equity._wide import PanelView, cs_rank, cs_zscore, lagged, ratio, rolling_mean, window_sum
+from factorlab.factors.library.equity.price import _day_night
 from factorlab.factors.library.equity.shorting import _positive_int, short_interest_ratio
 
 __all__ = [
-    "insider_opportunistic_trading", "insider_silence", "abnormal_fund_ownership", "fund_conviction",
-    "ownership_breadth_change", "net_arbitrage_trading", "informed_agreement",
+    "insider_opportunistic_trading",
+    "insider_silence",
+    "abnormal_fund_ownership",
+    "fund_conviction",
+    "ownership_breadth_change",
+    "net_arbitrage_trading",
+    "informed_agreement",
+    "emb_peer_intraday_lead",
+    "emb_implied_valuation_gap",
 ]
 
 QUARTER = 63
@@ -123,8 +131,8 @@ def ownership_breadth_change(v: PanelView) -> np.ndarray:
 def _abnormal_short_interest(v: PanelView) -> np.ndarray:
     """Short interest over shares outstanding, less its mean one, two, three and four quarters earlier."""
     def build() -> np.ndarray:
-        ratio = short_interest_ratio(v)
-        return ratio - sum(lagged(ratio, k * QUARTER) for k in range(1, 5)) / 4.0
+        r = short_interest_ratio(v)
+        return r - sum(lagged(r, k * QUARTER) for k in range(1, 5)) / 4.0
     return v._memo("__abnormal_short_interest", build)
 
 
@@ -154,3 +162,134 @@ def informed_agreement(v: PanelView, window: int = QUARTER) -> np.ndarray:
     parts = (abnormal_fund_ownership(v), -_abnormal_short_interest(v), insider_opportunistic_trading(v, window))
     known = v.member & np.all([np.isfinite(p) for p in parts], axis=0)
     return np.where(known, sum(cs_rank(p, known) for p in parts) / 3.0, np.nan)
+
+
+def _embedding_cube(v: PanelView) -> np.ndarray:
+    """Return ``(dates, assets, K)`` array of point-in-time 13F asset embeddings ``asset_emb_1 .. asset_emb_K``."""
+    def build() -> np.ndarray:
+        cols = []
+        k = 1
+        while k <= 16 and v.has(f"asset_emb_{k}"):
+            cols.append(v.wide(f"asset_emb_{k}"))
+            k += 1
+        if len(cols) < 2:
+            # Require at least asset_emb_1 and asset_emb_2 (raises KeyError if missing when called directly)
+            cols = [v.wide("asset_emb_1"), v.wide("asset_emb_2")]
+        return np.stack(cols, axis=2)
+    return v._memo("__13f_embedding_cube", build)
+
+
+def _embedding_peer_day_night(v: PanelView, top_k: int = 10) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Compute 13F-embedding cosine-similarity-weighted peer market-adjusted daytime and overnight returns
+    ``(peer_day, peer_night)`` on ``(dates x assets)``, caching similarity matrices across unchanged quarters.
+    """
+    key = f"__13f_peer_day_night_{int(top_k)}"
+
+    def build() -> tuple[np.ndarray, np.ndarray]:
+        emb = _embedding_cube(v)
+        day_log, night_log = _day_night(v)
+        r_day = np.expm1(day_log)
+        r_night = np.expm1(night_log)
+        mkt_day = v.weighted_mean(r_day)[:, None]
+        mkt_night = v.weighted_mean(r_night)[:, None]
+        abn_day = r_day - mkt_day
+        abn_night = r_night - mkt_night
+
+        n_dates, n_assets, _ = emb.shape
+        out_day = np.full((n_dates, n_assets), np.nan, dtype=float)
+        out_night = np.full((n_dates, n_assets), np.nan, dtype=float)
+
+        prev_emb: np.ndarray | None = None
+        sim_pos = np.zeros((n_assets, n_assets), dtype=float)
+        emb_valid = np.zeros(n_assets, dtype=bool)
+
+        for t in range(n_dates):
+            cur_e = emb[t]
+            if prev_emb is None or not np.array_equal(cur_e, prev_emb, equal_nan=True):
+                prev_emb = cur_e
+                emb_valid = np.isfinite(cur_e).all(axis=1)
+                sim_pos = np.zeros((n_assets, n_assets), dtype=float)
+                if int(emb_valid.sum()) >= 3:
+                    sub = cur_e[emb_valid]
+                    norms = np.linalg.norm(sub, axis=1, keepdims=True)
+                    ok_n = (norms[:, 0] > 1e-12)
+                    unit = np.where(norms > 1e-12, sub / np.maximum(norms, 1e-12), 0.0)
+                    raw_sim = unit @ unit.T
+                    np.fill_diagonal(raw_sim, -np.inf)
+                    raw_sim = np.where(ok_n[:, None] & ok_n[None, :], raw_sim, -np.inf)
+                    k_eff = min(max(int(top_k), 1), sub.shape[0] - 1)
+                    # Keep top_k positive cosine similarities squared per row
+                    w_sub = np.zeros_like(raw_sim)
+                    for i_row in range(sub.shape[0]):
+                        row_s = raw_sim[i_row]
+                        top_i = np.argpartition(-row_s, kth=k_eff - 1)[:k_eff]
+                        pos_s = np.maximum(row_s[top_i], 0.0)
+                        w_sub[i_row, top_i] = pos_s * pos_s
+                    idx_v = np.flatnonzero(emb_valid)
+                    sim_pos[np.ix_(idx_v, idx_v)] = w_sub
+
+            active_d = v.member[t] & emb_valid & np.isfinite(abn_day[t])
+            if int(active_d.sum()) >= 3:
+                w_d = sim_pos * active_d[None, :]
+                n_peers_d = (w_d > 0.0).sum(axis=1)
+                w_sum_d = w_d.sum(axis=1)
+                rd0 = np.where(active_d, abn_day[t], 0.0)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    val_d = np.where((n_peers_d >= 2) & (w_sum_d > 1e-12) & emb_valid, (w_d @ rd0) / np.maximum(w_sum_d, 1e-12), np.nan)
+                out_day[t] = val_d
+
+            active_n = v.member[t] & emb_valid & np.isfinite(abn_night[t])
+            if int(active_n.sum()) >= 3:
+                w_n = sim_pos * active_n[None, :]
+                n_peers_n = (w_n > 0.0).sum(axis=1)
+                w_sum_n = w_n.sum(axis=1)
+                rn0 = np.where(active_n, abn_night[t], 0.0)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    val_n = np.where((n_peers_n >= 2) & (w_sum_n > 1e-12) & emb_valid, (w_n @ rn0) / np.maximum(w_sum_n, 1e-12), np.nan)
+                out_night[t] = val_n
+
+        return out_day, out_night
+
+    return v._memo(key, build)
+
+
+def emb_peer_intraday_lead(v: PanelView, window: int = 15, top_k: int = 10) -> np.ndarray:
+    """
+    NEW (factorlab). Clientele-decomposed 13F institutional peer daytime return spillover
+    (after Gabaix, Koijen, Richmond and Yogo 2025; Lou, Polk and Skouras 2019; *JFQA* Nov 2025).
+
+    Trailing ``window``-session (default 15 trading days) mean of focused-13F-embedding
+    cosine-similarity-weighted peer market-adjusted open-to-close returns. Informed institutional
+    reallocations execute during daytime regular sessions and diffuse positively across revealed 13F
+    portfolio substitutes without subtracting peer overnight gaps (which contain after-hours corporate
+    earnings announcements with positive fundamental spillover; ``sign = +1``).
+    """
+    w_len = _positive_int(window, "window")
+    peer_day, _ = _embedding_peer_day_night(v, top_k=top_k)
+    return rolling_mean(peer_day, window=w_len, min_periods=max(w_len // 2 + 1, 2))
+
+
+def emb_implied_valuation_gap(v: PanelView, ridge: float = 1.0) -> np.ndarray:
+    """
+    13F-embedding relative-valuation mispricing residual (Gabaix, Koijen, Richmond and Yogo 2025,
+    *NBER w33651*, Section 4): cross-sectional ridge regression residual of standardized book-to-market
+    ``actual - embedding_implied`` across universe members. Positive when a stock trades cheaper than
+    institutional peers sharing the same 13F investor clientele (``sign = +1``).
+    """
+    emb = _embedding_cube(v)
+    bm_z = cs_zscore(ratio(v.wide("book_equity"), v.cap), v.member)
+    n_dates, n_assets, k_dim = emb.shape
+    out = np.full((n_dates, n_assets), np.nan, dtype=float)
+    reg = np.diag([0.0, *([max(float(ridge), 1e-6)] * k_dim)])
+    for t in range(n_dates):
+        ok = v.member[t] & np.isfinite(bm_z[t]) & np.isfinite(emb[t]).all(axis=1)
+        n_ok = int(ok.sum())
+        if n_ok < k_dim + 3:
+            continue
+        xo = np.column_stack([np.ones(n_ok, dtype=float), emb[t, ok, :]])
+        yo = bm_z[t, ok]
+        beta = np.linalg.solve((xo.T @ xo) / float(n_ok) + reg, (xo.T @ yo) / float(n_ok))
+        out[t, ok] = yo - (xo @ beta)
+    return out
+

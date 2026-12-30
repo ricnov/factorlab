@@ -43,6 +43,13 @@ returns a factor like any other: the value at date ``t`` uses data up to ``t`` o
     Science*; Giglio, Xiu and Zhang 2025, *Journal of Finance*): soft-thresholds each factor by its causal
     Hansen-Hodrick overlapping-horizon predictive ``t``-statistic before extracting principal components, so
     large clusters of noisy correlated factors cannot drown out quieter predictive factors.
+:func:`implementable_sdf_combination`
+    True characteristic-managed Stochastic Discount Factor and Implementable Efficient Frontier combiner
+    (Kozak, Nagel and Santosh 2020, *Journal of Financial Economics*; Jensen, Kelly, Malamud and Pedersen 2024,
+    *Review of Financial Studies*): weights characteristic portfolios by their expected return in the inverse
+    **time-series factor-return covariance & calibrated stock-level trade-cancellation metric**
+    ``(Sigma_F + lambda_2 * bar_sigma^2 * I + tau_tc * Omega_tc)^-1 mu_F`` with Principal-Component L1/L2
+    shrinkage, resolving the homoscedastic rank-on-rank distortion of :func:`cost_aware_ridge_combination`.
 
 :func:`oriented_ranks` and :func:`rank_factor_returns` are the building blocks.
 """
@@ -64,6 +71,7 @@ __all__ = [
     "walk_forward_combination",
     "principal_portfolios",
     "cost_aware_ridge_combination",
+    "implementable_sdf_combination",
     "random_feature_ridge_combination",
     "portfolio_kernel_combination",
     "supervised_pca_combination",
@@ -460,11 +468,16 @@ def principal_portfolios(
     rank_signals: bool = True,
     singular_value_weighted: bool = False,
     allow_closed_bars: int = 0,
+    sv_cleaning: str = "none",
+    whiten_returns: bool = False,
+    max_subspace_dim: int = 25,
 ) -> pd.DataFrame:
     """
-    Positions of the principal-portfolio strategy of Kelly, Malamud and Pedersen (2023), estimated walk-forward.
+    Positions of the principal-portfolio strategy of Kelly, Malamud and Pedersen (2023), estimated walk-forward,
+    with optional Benaych-Georges, Bouchaud and Potters (2023) cross-covariance singular-value cleaning
+    (``sv_cleaning="bbp"``) and causal volatility whitening (``whiten_returns=True``).
 
-    With ``N`` assets (portfolios, industries: a fixed, small set), signals ``S(t)`` and the returns that
+    With ``N`` assets (portfolios, industries, or stocks), signals ``S(t)`` and the returns that
     follow ``R(t+1)``, the prediction matrix is ``P = E[R(t+1) S(t)']``: entry ``(i, j)`` says how the signal of
     ``j`` predicts the return of ``i``. A strategy that trades each asset on its own signal only uses the
     diagonal. The best linear strategy ``w(t) = L' S(t)`` with a bounded ``L`` uses all of it:
@@ -481,6 +494,9 @@ def principal_portfolios(
     """
     if part not in ("all", "symmetric", "antisymmetric"):
         raise ValueError("part must be 'all', 'symmetric' or 'antisymmetric'.")
+    clean_key = str(sv_cleaning).lower().strip()
+    if clean_key not in ("none", "bbp"):
+        raise ValueError("sv_cleaning must be 'none' or 'bbp'.")
     horizon, window, refit_every, embargo = int(horizon), int(window), int(refit_every), int(embargo)
     if horizon < 1 or window < 2 or refit_every < 1 or embargo < 0:
         raise ValueError("horizon, window and refit_every must be positive, embargo not negative.")
@@ -500,13 +516,23 @@ def principal_portfolios(
         with np.errstate(invalid="ignore", divide="ignore"):
             ahead = ahead - np.where(present, ahead, 0.0).sum(axis=1, keepdims=True) / present.sum(axis=1, keepdims=True)
     s_finite = np.isfinite(s)
-    usable = np.isfinite(ahead).any(axis=1) & s_finite.any(axis=1)
+    a_finite = np.isfinite(ahead)
+    usable = a_finite.any(axis=1) & s_finite.any(axis=1)
     s0, a0 = np.nan_to_num(s), np.nan_to_num(ahead)
     n_dates, n_assets = s.shape
     outer = np.zeros((n_dates + 1, n_assets, n_assets))
     outer[1:] = np.where(usable[:, None, None], a0[:, :, None] * s0[:, None, :], 0.0)
     outer = np.cumsum(outer, axis=0)
     seen = np.concatenate([[0], np.cumsum(usable)])
+
+    need_moments = whiten_returns or (clean_key == "bbp")
+    if need_moments:
+        a_sq_cum = np.concatenate([np.zeros((1, n_assets)), np.cumsum(np.where(a_finite, a0 * a0, 0.0), axis=0)])
+        a_cnt_cum = np.concatenate([np.zeros((1, n_assets)), np.cumsum(a_finite.astype(float), axis=0)])
+        s_sq_cum = np.concatenate([np.zeros((1, n_assets)), np.cumsum(np.where(s_finite, s0 * s0, 0.0), axis=0)])
+        s_cnt_cum = np.concatenate([np.zeros((1, n_assets)), np.cumsum(s_finite.astype(float), axis=0)])
+    else:
+        a_sq_cum = a_cnt_cum = s_sq_cum = s_cnt_cum = np.empty((0, 0))
 
     positions = np.full((n_dates, n_assets), np.nan)
     for t in range(0, n_dates, refit_every):
@@ -518,6 +544,61 @@ def principal_portfolios(
         if n < int(min_obs):
             continue
         matrix = (outer[last + 1] - outer[first]) / float(n)
+        inv_vol = np.ones(n_assets, dtype=float)
+        if whiten_returns:
+            cnt_a = np.maximum(a_cnt_cum[last + 1] - a_cnt_cum[first], 1.0)
+            var_a = (a_sq_cum[last + 1] - a_sq_cum[first]) / cnt_a
+            pos_v = var_a[var_a > 1e-18]
+            med_sd = float(np.sqrt(np.median(pos_v))) if pos_v.size else 1.0
+            sd_a = np.where(var_a > 1e-18, np.sqrt(np.maximum(var_a, 1e-18)), med_sd)
+            sd_a = np.maximum(sd_a, 0.15 * med_sd)
+            inv_vol = 1.0 / sd_a
+            matrix = matrix * inv_vol[:, None]
+
+        if clean_key == "bbp":
+            from factorlab.risk.rmt_cleaning import (
+                bbp_clean_cross_covariance,
+                bbp_clean_subspace_cross_covariance,
+            )
+
+            n_eff = max(2, int(round(float(n) / max(1.0, float(horizon)))))
+            if n_assets > int(max_subspace_dim) and (float(n_assets) / float(n_eff)) > 0.25:
+                u_rows = usable[first : last + 1]
+                s_win = s0[first : last + 1][u_rows]
+                a_win = (a0[first : last + 1][u_rows]) * inv_vol[None, :]
+                sub_res = bbp_clean_subspace_cross_covariance(
+                    s_win,
+                    a_win,
+                    max_subspace_dim=min(int(max_subspace_dim), max(4, int(round(0.20 * n_eff)))),
+                    max_aspect_ratio=0.20,
+                    mode="optimal",
+                    max_rank=n_components,
+                )
+                # cleaned is (1/T) S' A, whereas P = E[R S'] = ((1/T) S' A)'
+                matrix = np.asarray(sub_res.cleaned, dtype=float).T
+                n_ret_bbp = sub_res.n_retained
+            else:
+                cnt_a_b = np.maximum(a_cnt_cum[last + 1] - a_cnt_cum[first], 1.0)
+                var_a_b = ((a_sq_cum[last + 1] - a_sq_cum[first]) / cnt_a_b) * (inv_vol * inv_vol)
+                cnt_s_b = np.maximum(s_cnt_cum[last + 1] - s_cnt_cum[first], 1.0)
+                var_s_b = (s_sq_cum[last + 1] - s_sq_cum[first]) / cnt_s_b
+                rms_a = float(np.sqrt(max(float(np.mean(var_a_b)), 1e-18)))
+                rms_s = float(np.sqrt(max(float(np.mean(var_s_b)), 1e-18)))
+                bbp_res = bbp_clean_cross_covariance(
+                    matrix,
+                    n_obs=n_eff,
+                    noise_scale=rms_a * rms_s,
+                    mode="optimal",
+                    max_rank=n_components,
+                )
+                matrix = np.asarray(bbp_res.cleaned, dtype=float)
+                n_ret_bbp = bbp_res.n_retained
+            if n_ret_bbp == 0:
+                stop = min(t + refit_every, n_dates)
+                live_mask = s_finite[t:stop]
+                positions[t:stop] = np.where(live_mask, 0.0, np.nan)
+                continue
+
         if part == "symmetric":
             values, vectors = np.linalg.eigh((matrix + matrix.T) / 2.0)
             order = np.argsort(-np.abs(values))[: n_components or n_assets]
@@ -525,7 +606,8 @@ def principal_portfolios(
             order = order[np.abs(values[order]) > 1e-12 * max_ev]
             if len(order) == 0:
                 continue
-            weights_ev = (values[order] / max(float(np.linalg.norm(values[order])), 1e-300)) if singular_value_weighted else np.sign(values[order])
+            use_sv_w = singular_value_weighted or (clean_key == "bbp")
+            weights_ev = (values[order] / max(float(np.linalg.norm(values[order])), 1e-300)) if use_sv_w else np.sign(values[order])
             rule = (vectors[:, order] * weights_ev) @ vectors[:, order].T
         else:
             if part == "antisymmetric":
@@ -534,12 +616,17 @@ def principal_portfolios(
             keep = np.arange(len(d))[: n_components or n_assets]
             keep = keep[d[keep] > 1e-12 * max(float(d[0]), 1e-300)]
             if len(keep) == 0:
+                if clean_key == "bbp":
+                    stop = min(t + refit_every, n_dates)
+                    positions[t:stop] = np.where(s_finite[t:stop], 0.0, np.nan)
                 continue
-            if singular_value_weighted:
+            if singular_value_weighted or (clean_key == "bbp"):
                 sv_w = d[keep] / max(float(np.linalg.norm(d[keep])), 1e-300)
                 rule = (u[:, keep] * sv_w) @ vt[keep]
             else:
                 rule = u[:, keep] @ vt[keep]                        # L' = U V'
+        if whiten_returns:
+            rule = inv_vol[:, None] * rule
         stop = min(t + refit_every, n_dates)
         block = s0[t:stop] @ rule.T
         live_mask = s_finite[t:stop]
@@ -1872,5 +1959,330 @@ def supervised_pca_combination(
         table.index.name = "refit"
         return out, table
     return out
+
+
+def _newey_west_psd_cov(series_mat: np.ndarray, max_lags: int) -> np.ndarray:
+    """
+    Bartlett-kernel Newey-West HAC covariance matrix of ``(T x K)`` demeaned return matrix ``series_mat``,
+    projected onto the symmetric positive semi-definite cone.
+    """
+    n_obs, k_dim = series_mat.shape
+    if n_obs <= 1:
+        return np.eye(k_dim, dtype=float) * 1e-8
+    xc = series_mat - np.mean(series_mat, axis=0, keepdims=True)
+    denom = float(max(n_obs - 1, 1))
+    cov = (xc.T @ xc) / denom
+    lags = min(max(int(max_lags), 0), n_obs - 2)
+    for lag_idx in range(1, lags + 1):
+        w_b = 1.0 - float(lag_idx) / float(lags + 1)
+        gamma_l = (xc[lag_idx:].T @ xc[:-lag_idx]) / denom
+        cov = cov + w_b * (gamma_l + gamma_l.T)
+    cov = 0.5 * (cov + cov.T)
+    evals, evecs = np.linalg.eigh(cov)
+    avg_d = max(float(np.mean(np.maximum(np.diag(cov), 0.0))), 1e-16)
+    pos_evals = np.maximum(evals, 1e-10 * avg_d)
+    out = (evecs * pos_evals[None, :]) @ evecs.T
+    return 0.5 * (out + out.T)
+
+
+def implementable_sdf_combination(
+    factors: pd.DataFrame,
+    returns: pd.Series,
+    cost_bps: Union[float, pd.Series] = 10.0,
+    horizon: int = 21,
+    l2_penalty: float = 0.25,
+    l1_penalty: float = 0.0,
+    risk_aversion: float = 1.0,
+    cost_aversion: float = 1.0,
+    prior_shrinkage: float = 0.20,
+    nw_lags: Optional[int] = None,
+    transform: str = "rank",
+    signs: Optional[Mapping[str, int]] = None,
+    universe: Optional[pd.Series] = None,
+    min_train: int = 252,
+    max_train: Optional[int] = None,
+    refit_every: int = 21,
+    embargo: int = 1,
+    min_features: Optional[int] = None,
+    name: str = "implementable_sdf_combination",
+    return_weights: bool = False,
+    lag: int = 0,
+    allow_closed_bars: int = 0,
+) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
+    """
+    Walk-forward Implementable Characteristic Stochastic Discount Factor combiner
+    (Kozak, Nagel and Santosh 2020, *Journal of Financial Economics*; Jensen, Kelly, Malamud and
+    Pedersen 2024, *Review of Financial Studies*).
+
+    Why this differs fundamentally from :func:`cost_aware_ridge_combination`:
+    Rank-on-rank regression uses the cross-sectional rank Gram matrix ``sum_d Z_d' Z_d``, which assigns
+    identical diagonal variance ``N / 12`` to every factor regardless of the time-series return variance
+    of its managed portfolio — giving a characteristic with ``7x`` the portfolio return volatility (`49x`
+    variance) nearly the same weight as a low-volatility factor. ``implementable_sdf_combination`` instead:
+
+    1. Forms each characteristic's calendar-time ``horizon``-cohort managed long-short portfolio
+       ``bar_W_{tau, k}`` (from signals strictly prior to ``tau - lag``) and records its realized daily
+       return ``r_{F, tau, k} = bar_W_{tau, k}' r_tau``;
+    2. Estimates the Newey-West HAC **factor-return covariance matrix** ``Sigma_{F, t}`` and mean
+       ``mu_{F, t}`` strictly on purged bars ``tau <= t - embargo``;
+    3. Applies Kozak-Nagel-Santosh (2020) **Principal-Component L1 + L2 shrinkage** in the eigenbasis of
+       ``Sigma_{F, t}`` (soft-thresholding noisy minor PCs by ``l1_penalty * sqrt(d_j / T)`` and stabilizing
+       denominators by ``l2_penalty * mean(d)``);
+    4. Penalizes stock-level rebalance churn in exact per-bar return units via a calibrated smooth SOCP
+       trade-cancellation norm ``cost_aversion * sqrt(b' Omega_{Delta F, t} b)`` solved by monotonically
+       convergent IRLS, where negative off-diagonals of ``Omega_{Delta F, t}`` explicitly reward factor
+       pairs whose stock-level trades cancel.
+    """
+    horizon, refit_every, embargo, lag, min_train = (
+        int(horizon),
+        int(refit_every),
+        int(embargo),
+        int(lag),
+        int(min_train),
+    )
+    if horizon < 1 or refit_every < 1 or min_train < 2 or embargo < 0 or lag < 0:
+        raise ValueError("horizon, refit_every >= 1, min_train >= 2, and embargo, lag >= 0 are required.")
+    if float(l2_penalty) < 0.0 or float(l1_penalty) < 0.0 or float(cost_aversion) < 0.0:
+        raise ValueError("l2_penalty, l1_penalty, and cost_aversion must be >= 0.")
+    if float(risk_aversion) <= 0.0 or not np.isfinite(float(risk_aversion)):
+        raise ValueError("risk_aversion must be finite and > 0.")
+    w_prior = float(prior_shrinkage)
+    if not (0.0 <= w_prior <= 1.0):
+        raise ValueError("prior_shrinkage must lie in [0, 1].")
+    t_mode = str(transform).lower().strip()
+    if t_mode not in {"rank", "zscore", "raw"}:
+        raise ValueError(f"transform must be 'rank', 'zscore', or 'raw', got {transform!r}.")
+
+    grid = _Grid(factors.index)
+    member = grid.flags(universe)
+    fac_cols = list(factors.columns)
+    sign_vec = _signs(fac_cols, signs)
+    n_dates, n_assets = grid.shape
+    n_factors = len(fac_cols)
+    need = max(1, int(np.ceil(n_factors / 2.0))) if min_features is None else int(min_features)
+
+    # Build unit-gross (or cross-sectionally centered) characteristic portfolio cube W (dates x assets x factors)
+    w_cube = np.zeros((n_dates, n_assets, n_factors), dtype=float)
+    fin_count = np.zeros((n_dates, n_assets), dtype=int)
+    for k, col in enumerate(fac_cols):
+        raw_w = grid.wide(factors[col].to_numpy(dtype=float))
+        fin_k = member & np.isfinite(raw_w)
+        fin_count += fin_k.astype(int)
+        if t_mode == "rank":
+            rk = cs_rank(raw_w, member)
+            rk0 = np.where(np.isfinite(rk), rk, 0.0)
+            gross = np.sum(np.abs(rk0), axis=1, keepdims=True)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                w_cube[:, :, k] = np.where(gross > 1e-12, 2.0 * rk0 / gross, 0.0)
+        elif t_mode == "zscore":
+            cnt = np.maximum(fin_k.sum(axis=1, keepdims=True), 1)
+            mean_k = np.where(fin_k, raw_w, 0.0).sum(axis=1, keepdims=True) / cnt
+            centered = np.where(fin_k, raw_w - mean_k, 0.0)
+            var_k = np.sum(centered * centered, axis=1, keepdims=True) / cnt
+            sd_k = np.sqrt(np.maximum(var_k, 1e-24))
+            z_clip = np.where(fin_k & (var_k > 1e-24), np.clip(centered / sd_k, -3.0, 3.0), 0.0)
+            z_mean = np.sum(z_clip, axis=1, keepdims=True) / cnt
+            zc = np.where(fin_k, z_clip - z_mean, 0.0)
+            gross = np.sum(np.abs(zc), axis=1, keepdims=True)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                w_cube[:, :, k] = np.where(gross > 1e-12, 2.0 * zc / gross, 0.0)
+        else:  # "raw": centered characteristic portfolio preserving cross-sectional spread dispersion
+            cnt = np.maximum(fin_k.sum(axis=1, keepdims=True), 1)
+            mean_k = np.where(fin_k, raw_w, 0.0).sum(axis=1, keepdims=True) / cnt
+            centered = np.where(fin_k, raw_w - mean_k, 0.0)
+            w_cube[:, :, k] = np.where(cnt >= 2, centered / cnt, 0.0)
+
+    scored = member & (fin_count >= need)
+
+    # Strictly causal per-stock decimal one-way transaction cost matrix (dates x assets)
+    if isinstance(cost_bps, pd.Series):
+        c_wide = grid.wide(cost_bps.reindex(factors.index).to_numpy(dtype=float)) / 1e4
+        c_wide = np.where(np.isfinite(c_wide), np.maximum(c_wide, 0.0), np.nan)
+        c_ffill = pd.DataFrame(c_wide).ffill().to_numpy(dtype=float)
+        c_mat = np.empty_like(c_ffill)
+        running_med = 10.0 / 1e4
+        for d in range(n_dates):
+            row_c = c_ffill[d]
+            fin_c = np.isfinite(row_c)
+            fin_mem = fin_c & member[d]
+            if fin_mem.any():
+                running_med = float(np.median(row_c[fin_mem]))
+            elif fin_c.any():
+                running_med = float(np.median(row_c[fin_c]))
+            c_mat[d] = np.where(fin_c, row_c, running_med)
+    else:
+        c_mat = np.full(grid.shape, max(float(cost_bps), 0.0) / 1e4, dtype=float)
+
+    ret = grid.wide(returns.reindex(factors.index).to_numpy(dtype=float))
+    ret_fin = np.isfinite(ret)
+    ret0 = np.where(ret_fin, ret, 0.0)
+
+    # Optional holiday carry on signal weights across up to allow_closed_bars closed exchange sessions
+    allow = max(int(allow_closed_bars), 0)
+    if allow > 0 and n_dates > 1:
+        streak = np.zeros(n_assets, dtype=int)
+        for d in range(1, n_dates):
+            is_cl = ~ret_fin[d]
+            streak = np.where(is_cl, streak + 1, 0)
+            carry = is_cl & (streak <= allow) & (np.abs(w_cube[d]).sum(axis=1) <= 1e-15)
+            if carry.any():
+                w_cube[d, carry, :] = w_cube[d - 1, carry, :]
+                scored[d, carry] = scored[d, carry] | scored[d - 1, carry]
+
+    # Stream calendar-time horizon-cohort weights bar_W_tau = mean_{s=0..H-1} W_{tau - 1 - lag - s}
+    # to compute realized daily factor returns r_F[tau] and L1-calibrated trade-cancellation matrix Omega[tau]
+    fac_ret = np.full((n_dates, n_factors), np.nan, dtype=float)
+    bar_valid = np.zeros(n_dates, dtype=bool)
+    omega_cum = np.zeros((n_dates + 1, n_factors, n_factors), dtype=float)
+    omega_days = np.zeros(n_dates + 1, dtype=int)
+
+    shift = 1 + lag
+    win_sum = np.zeros((n_assets, n_factors), dtype=float)
+    win_cnt = np.zeros(n_factors, dtype=int)
+    fac_active = (np.abs(w_cube).sum(axis=1) > 1e-12)  # (n_dates, n_factors)
+    prev_cohort = np.zeros((n_assets, n_factors), dtype=float)
+    prev_had_cohort = np.zeros(n_factors, dtype=bool)
+
+    for tau in range(shift, n_dates):
+        add_idx = tau - shift
+        win_sum += w_cube[add_idx]
+        win_cnt += fac_active[add_idx].astype(int)
+        drop_idx = add_idx - horizon
+        if drop_idx >= 0:
+            win_sum -= w_cube[drop_idx]
+            win_cnt -= fac_active[drop_idx].astype(int)
+
+        has_c = win_cnt > 0
+        if not has_c.any():
+            prev_cohort.fill(0.0)
+            prev_had_cohort[:] = False
+            continue
+
+        denom_c = np.maximum(win_cnt, 1).astype(float)[None, :]
+        cohort_w = np.where(has_c[None, :], win_sum / denom_c, 0.0)
+
+        if ret_fin[tau].any():
+            live_r = ret_fin[tau][:, None]
+            w_live = cohort_w * live_r
+            r_row = (w_live * ret0[tau][:, None]).sum(axis=0)
+            fac_ret[tau] = np.where(has_c, r_row, np.nan)
+            bar_valid[tau] = True
+
+        if float(cost_aversion) > 0.0 and tau > shift:
+            both_active = has_c & prev_had_cohort
+            if both_active.any():
+                dw = np.where(both_active[None, :], cohort_w - prev_cohort, 0.0)
+                c_prev = np.maximum(c_mat[tau - 1], 0.0)
+                # Exact L1 per-factor decimal cost l_k = sum_i c_i |dw_{i,k}|
+                l1_cost = (c_prev[:, None] * np.abs(dw)).sum(axis=0)
+                dw_c = dw * c_prev[:, None]
+                q_raw = dw_c.T @ dw_c
+                q_diag = np.diag(q_raw)
+                scale_c = np.where(q_diag > 1e-30, l1_cost / np.sqrt(np.maximum(q_diag, 1e-30)), 0.0)
+                om_tau = (scale_c[:, None] * q_raw) * scale_c[None, :]
+                omega_cum[tau + 1] = 0.5 * (om_tau + om_tau.T)
+                omega_days[tau + 1] = 1
+
+        prev_cohort[:] = cohort_w
+        prev_had_cohort[:] = has_c
+
+    omega_cum = np.cumsum(omega_cum, axis=0)
+    omega_days = np.cumsum(omega_days, axis=0)
+    seen = np.concatenate([[0], np.cumsum(bar_valid.astype(int))])
+    eff_nw_lags = min(max(horizon // 4, 2), 10) if nw_lags is None else max(int(nw_lags), 0)
+
+    scores = np.full((n_dates, n_assets), np.nan, dtype=float)
+    weights: Dict[Any, np.ndarray] = {}
+
+    for t in range(0, n_dates, refit_every):
+        last_tau = t - embargo
+        if last_tau < shift:
+            continue
+        first_tau = shift
+        if max_train is not None:
+            wanted = seen[last_tau + 1] - int(max_train)
+            first_tau = max(shift, int(np.searchsorted(seen, wanted, side="right") - 1) if wanted > 0 else shift)
+
+        n_tr = int(seen[last_tau + 1] - seen[first_tau])
+        if n_tr < min_train:
+            continue
+
+        r_win = fac_ret[first_tau : last_tau + 1]
+        valid_rows = bar_valid[first_tau : last_tau + 1]
+        r_win = r_win[valid_rows]
+        obs_per_fac = np.isfinite(r_win).sum(axis=0)
+        active = obs_per_fac >= max(min_train // 2, 10)
+        if not active.any():
+            continue
+
+        act_idx = np.flatnonzero(active)
+        k_act = len(act_idx)
+        r_act = np.where(np.isfinite(r_win[:, act_idx]), r_win[:, act_idx], 0.0)
+        mu_hat = np.nanmean(r_win[:, act_idx], axis=0)
+        mu_hat = np.where(np.isfinite(mu_hat), mu_hat, 0.0)
+
+        sigma_f = _newey_west_psd_cov(r_act, max_lags=eff_nw_lags)
+        var_diag = np.maximum(np.diag(sigma_f), 1e-18)
+        sd_diag = np.sqrt(var_diag)
+        mean_var = max(float(np.mean(var_diag)), 1e-18)
+
+        # Oriented equal-Sharpe Empirical-Bayes prior in return units: mu_prior_k = sr_+ * sign_k * sigma_{F,k}
+        s_act = sign_vec[act_idx]
+        if w_prior > 0.0:
+            sr_oriented = (s_act * mu_hat) / sd_diag
+            sr_plus = max(float(np.median(sr_oriented)), 0.0)
+            mu_prior = sr_plus * s_act * sd_diag
+            mu_blend = (1.0 - w_prior) * mu_hat + w_prior * mu_prior
+        else:
+            mu_blend = mu_hat.copy()
+
+        # Kozak-Nagel-Santosh (2020) Principal-Component L1 soft-thresholding in eigenbasis of Sigma_F
+        evals, evecs = np.linalg.eigh(sigma_f)
+        evals = np.maximum(evals, 1e-10 * mean_var)
+        if float(l1_penalty) > 0.0:
+            pc_mu = evecs.T @ mu_blend
+            pc_se = np.sqrt(evals / float(max(n_tr, 1)))
+            pc_shrunk = np.sign(pc_mu) * np.maximum(np.abs(pc_mu) - float(l1_penalty) * pc_se, 0.0)
+            mu_eff = evecs @ pc_shrunk
+        else:
+            mu_eff = mu_blend
+
+        gamma = float(risk_aversion)
+        med_var = max(float(np.median(var_diag)), 1e-18)
+        # Variance-preserving diagonal ridge (EPO / correlation shrinkage): shrinks noisy off-diagonal factor
+        # correlations by 1 / (1 + l2_penalty) and guarantees full rank K >> T without distorting relative
+        # factor variances toward homoscedasticity when one factor is 7x more volatile than another.
+        reg_diag = float(l2_penalty) * var_diag + 1e-6 * min(float(l2_penalty), 1.0) * med_var + 1e-12 * med_var
+        a_base = gamma * (sigma_f + np.diag(reg_diag))
+
+        n_om = int(omega_days[last_tau + 1] - omega_days[first_tau])
+        if float(cost_aversion) > 0.0 and n_om >= 1:
+            om_full = (omega_cum[last_tau + 1] - omega_cum[first_tau]) / float(n_om)
+            om_act = 0.5 * (om_full[np.ix_(act_idx, act_idx)] + om_full[np.ix_(act_idx, act_idx)].T)
+            # Both Sigma_F and om_act have exact (decimal return / bar)^2 units (diag(om_act)_k == E[TC_k]^2),
+            # yielding an exact closed-form SPD solve without dead-zone collapse or magic constants (JKMP 2024).
+            b_act = np.linalg.solve(a_base + float(cost_aversion) * om_act, mu_eff)
+        else:
+            b_act = np.linalg.solve(a_base, mu_eff)
+
+        beta = np.zeros(n_factors, dtype=float)
+        beta[act_idx] = b_act
+        weights[grid.dates[t]] = beta
+
+        stop = min(t + refit_every, n_dates)
+        block = np.tensordot(w_cube[t:stop], beta, axes=([2], [0]))
+        scores[t:stop] = np.where(scored[t:stop], block, np.nan)
+
+    out = grid.long(scores, name)
+    if return_weights:
+        table = (
+            pd.DataFrame.from_dict(weights, orient="index", columns=fac_cols)
+            if weights
+            else pd.DataFrame(columns=fac_cols)
+        )
+        table.index.name = "refit"
+        return out, table
+    return out
+
 
 

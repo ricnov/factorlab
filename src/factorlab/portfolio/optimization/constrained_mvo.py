@@ -209,12 +209,15 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         min_position: Optional[float] = None,
         names_search: int = 60,
         min_effective_holdings: Optional[float] = None,
+        eigen_exponent: float = 1.0,
         **kwargs: Any,
     ):
         if not _HAS_CVXPY:  # pragma: no cover
             raise ImportError("ConstrainedMeanVarianceOptimizer needs cvxpy.")
         if on_infeasible not in {"relax", "raise"}:
             raise ValueError("on_infeasible must be 'relax' or 'raise'.")
+        if isinstance(eigen_exponent, bool) or not np.isfinite(float(eigen_exponent)) or not (0.0 <= float(eigen_exponent) <= 1.0):
+            raise ValueError(f"eigen_exponent must lie in [0.0, 1.0], got {eigen_exponent!r}.")
         for name, value in (("tracking_error", tracking_error), ("max_volatility", max_volatility),
                             ("max_active_weight", max_active_weight), ("max_turnover", max_turnover)):
             if value is not None and not float(value) > 0.0:
@@ -282,6 +285,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         self.cov_uncertainty = float(cov_uncertainty)
         self.market_impact = market_impact
         self.short_borrow_cost = short_borrow_cost
+        self.eigen_exponent = float(eigen_exponent)
         self._require_alpha_se()
         self.max_names = None if max_names is None else int(max_names)
         self.min_position = None if min_position is None else float(min_position)
@@ -606,6 +610,14 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         mu = clean(signals)
         if self.ic is not None:
             mu = self.ic * self._score_volatility(estimators) * mu
+        psi_val = float(getattr(self, "eigen_exponent", 1.0))
+        if psi_val < 1.0 - 1e-14 and np.any(mu != 0.0) and n >= 2:
+            from factorlab.portfolio.optimization.agnostic_risk_parity import eigen_regularize_expected_returns
+
+            mu = np.asarray(
+                eigen_regularize_expected_returns(mu, self._regularize_cov_matrix(cov), psi=psi_val),
+                dtype=float,
+            )
         prev = clean(current_weights)
         dropped_turnover = 0.0
         if current_weights is not None:
@@ -677,6 +689,8 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             if getattr(self, "cov_uncertainty", 0.0) > 0.0
             else 0.0
         )
+        bellman_qp: Optional[Dict[str, Any]] = estimators.get("_bellman_qp")
+        bellman_scale = float(bellman_qp.get("scale", 0.0)) if bellman_qp is not None else 0.0
         max_cost = max(
             self.turnover_penalty * amort,
             float(np.max(buy_vec)) * amort if buy_vec is not None and n else 0.0,
@@ -685,6 +699,7 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
             float(np.max(borrow_vec)) if borrow_vec is not None and n else 0.0,
             max_unc,
             cov_unc_scale,
+            bellman_scale,
         )
         obj_scale = max(self.risk_aversion * v_scale, float(np.max(np.abs(mu))) if n else 0.0, max_cost, 1e-30)
 
@@ -825,6 +840,21 @@ class ConstrainedMeanVarianceOptimizer(MeanVarianceOptimizer):
         if borrow_vec is not None and np.any(borrow_vec > 0.0):
             # Boyd et al. (2024, Markowitz++ Eq. 4) per-bar short-position borrow holding cost
             extra_terms.append((borrow_vec / obj_scale) @ cp.pos(-w))
+        if bellman_qp is not None:
+            # Exact infinite-horizon Bellman continuation Hessian ((1 - rho) / 2) * ||G_cont^T (w - w_ref)||_2^2
+            # and physical quadratic market impact ||L_imp^T (w - w_{t-1})||_2^2, keeping physical Sigma on all cones.
+            c_root_t = bellman_qp.get("cont_root_t")
+            c_center = bellman_qp.get("cont_center")
+            if c_root_t is not None and c_root_t.size > 0:
+                w_cnt = w if c_center is None else (w - c_center)
+                extra_terms.append((1.0 / obj_scale) * cp.sum_squares(c_root_t @ w_cnt))
+            if current_weights is not None:
+                imp_d_sqrt = bellman_qp.get("imp_diag_sqrt")
+                imp_r_t = bellman_qp.get("imp_root_t")
+                if imp_d_sqrt is not None:
+                    extra_terms.append((1.0 / obj_scale) * cp.sum_squares(cp.multiply(imp_d_sqrt, w - prev)))
+                elif imp_r_t is not None:
+                    extra_terms.append((1.0 / obj_scale) * cp.sum_squares(imp_r_t @ (w - prev)))
         objective = risk_term - (mu / obj_scale) @ w
         for term in extra_terms:
             objective = objective + term

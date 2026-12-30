@@ -28,7 +28,12 @@ from factorlab.risk.dynamic import (
     IteratedEWMA,
     log_likelihood_regret,
 )
-from factorlab.risk.crowding import fund_crowding
+from factorlab.risk.crowding import (
+    CROWDING_FACTOR,
+    CrowdingConditionedRiskModel,
+    factor_comomentum,
+    fund_crowding,
+)
 from factorlab.risk.events import bars_to_next_event, reaction_dates
 from factorlab.risk.groups import fold_thin_groups
 from factorlab.risk.linking import link_factor_covariances
@@ -67,6 +72,15 @@ from factorlab.risk.hcgl import (
     cluster_tradable_factors,
     fit_hcgl_loadings,
     hcgl_multi_asset_covariance,
+)
+from factorlab.risk.rmt_cleaning import (
+    BBPCrossCleanResult,
+    bbp_clean_cross_covariance,
+    bbp_clean_subspace_cross_covariance,
+    bbp_singular_value_edge,
+    rie_correlation,
+    rie_covariance,
+    structured_characteristic_rie_covariance,
 )
 from factorlab.risk.volatility import (
     GarchParameters,
@@ -110,6 +124,9 @@ __all__ = [
     "style_stability",
     "STYLE_PRIORITY",
     "fund_crowding",
+    "CROWDING_FACTOR",
+    "factor_comomentum",
+    "CrowdingConditionedRiskModel",
     "reaction_dates",
     "bars_to_next_event",
     "mosaic_residuals",
@@ -138,6 +155,13 @@ __all__ = [
     "StatisticalRiskModel",
     "AveragedRiskModel",
     "spiked_eigenvalues",
+    "BBPCrossCleanResult",
+    "bbp_singular_value_edge",
+    "bbp_clean_cross_covariance",
+    "bbp_clean_subspace_cross_covariance",
+    "rie_correlation",
+    "rie_covariance",
+    "structured_characteristic_rie_covariance",
     "log_likelihood_regret",
     "PAPER_HALF_LIVES",
     "unspanned_signal",

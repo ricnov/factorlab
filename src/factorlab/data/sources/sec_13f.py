@@ -75,6 +75,8 @@ __all__ = [
     "focused_managers",
     "fund_ownership_table",
     "fund_ownership_panel",
+    "fund_asset_embeddings",
+    "fund_embedding_panel",
 ]
 
 FORM_13F_DATA_PAGE = "https://www.sec.gov/data-research/sec-markets-data/form-13f-data-sets"
@@ -563,3 +565,140 @@ def fund_ownership_panel(panel_index: pd.MultiIndex, table: pd.DataFrame, max_ag
     out = pd.DataFrame(values.to_numpy(dtype="float64"), index=panel_index, columns=columns)
     out["fund_holdings_period"] = pd.DatetimeIndex(period)
     return out[list(FUND_PANEL_COLUMNS)]
+
+
+def fund_asset_embeddings(
+    books: FundBooks,
+    n_components: int = 4,
+    min_holders: int = 2,
+    ridge_eps: float = 1e-4,
+    focused: Optional[pd.DataFrame] = None,
+    focused_only: bool = True,
+) -> pd.DataFrame:
+    """
+    Point-in-time institutional demand-system asset embeddings from quarterly Form 13F books
+    (Gabaix, Koijen, Richmond and Yogo 2025, *NBER w33651*, "Asset Embeddings").
+
+    On each quarter ``period``, filters to active focused managers (:func:`focused_managers`, excluding
+    cap-weighted passive giants such as Vanguard, BlackRock and State Street when ``focused_only=True``),
+    constructs the active manager-by-asset log excess portfolio weight matrix
+    ``M_{m, a} = log(w_{m, a} + eps) - log(w_{mkt, a} + eps)`` across managers who filed by the 45-day
+    deadline, extracts the rank-``K`` SVD ``M ~= U_K S_K V_K^T`` (with embedding coordinates
+    ``E_raw = V_K S_K^(1/2)``), and aligns ``E_raw`` causally to the preceding quarter's embedding via
+    Orthogonal Procrustes on overlapping assets so coordinate axes remain sign- and rotation-consistent
+    over time without look-ahead.
+
+    Returns
+    -------
+    pd.DataFrame
+        Indexed by ``(period, asset)`` with columns ``asset_emb_1 .. asset_emb_{n_components}``.
+    """
+    k_dim = int(n_components)
+    if k_dim < 2:
+        raise ValueError(f"n_components must be at least 2, got {n_components}.")
+    min_h = max(int(min_holders), 1)
+    eps = max(float(ridge_eps), 1e-8)
+    emb_cols = [f"asset_emb_{j + 1}" for j in range(k_dim)]
+
+    if focused_only:
+        foc_mask = (
+            focused_managers(books)
+            if focused is None
+            else focused.reindex(index=books.periods, columns=books.managers).fillna(False).astype(bool)
+        )
+    else:
+        foc_mask = None
+
+    tables: List[pd.DataFrame] = []
+    prev_emb: Optional[np.ndarray] = None
+    prev_valid = np.zeros(len(books.assets), dtype=bool)
+
+    for period in books.periods:
+        table = pd.DataFrame(np.nan, index=books.assets, columns=emb_cols, dtype="float64")
+        filed_row = books.filed.loc[period].to_numpy(dtype=bool)
+        if foc_mask is not None:
+            foc_mgr = np.flatnonzero(filed_row & foc_mask.loc[period].to_numpy(dtype=bool))
+            # Use focused active managers whenever at least k_dim qualify; fall back to filed managers
+            # only on small synthetic test books that lack 5 quarters of churn history.
+            mgr_ok = foc_mgr if len(foc_mgr) >= k_dim else np.flatnonzero(filed_row)
+        else:
+            mgr_ok = np.flatnonzero(filed_row)
+        caps = books.cap.loc[period].to_numpy(dtype="float64")
+        listed = np.isfinite(caps) & (caps > 0.0)
+
+        if len(mgr_ok) >= k_dim and int(listed.sum()) > k_dim:
+            w_mat = books.weight[period][mgr_ok].toarray()
+            # Fall back to value-implied portfolio weights from ownership * cap when reported book weights are zero
+            if not np.any(w_mat > 0.0):
+                own_mat = books.ownership[period][mgr_ok].toarray()
+                pos_val = own_mat * np.where(listed, caps, 0.0)[None, :]
+                book_sum = pos_val.sum(axis=1, keepdims=True)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    w_mat = np.where(book_sum > 0.0, pos_val / np.maximum(book_sum, 1e-12), 0.0)
+
+            holders = (w_mat > 0.0).sum(axis=0)
+            asset_ok = listed & (holders >= min_h)
+            n_act = int(asset_ok.sum())
+            if n_act > k_dim:
+                caps_act = caps[asset_ok]
+                w_mkt = caps_act / float(caps_act.sum())
+                w_act = np.maximum(w_mat[:, asset_ok], 0.0)
+                m_mat = np.log(w_act + eps) - np.log(w_mkt[None, :] + eps)
+                # Double-center across active managers and assets to remove manager size and market-level shifts
+                m_mat = m_mat - m_mat.mean(axis=1, keepdims=True)
+                m_mat = m_mat - m_mat.mean(axis=0, keepdims=True)
+
+                _, s_vals, vt = np.linalg.svd(m_mat, full_matrices=False)
+                r_avail = min(k_dim, vt.shape[0])
+                cur_act = np.zeros((n_act, k_dim), dtype="float64")
+                scale = np.sqrt(np.maximum(s_vals[:r_avail], 0.0)) / np.sqrt(max(float(len(mgr_ok)), 1.0))
+                cur_act[:, :r_avail] = vt[:r_avail, :].T * scale[None, :]
+
+                # Deterministic sign anchor before Procrustes alignment
+                for j in range(r_avail):
+                    col_j = cur_act[:, j]
+                    anchor = int(np.argmax(np.abs(col_j)))
+                    if col_j[anchor] < 0.0:
+                        cur_act[:, j] = -col_j
+
+                full_cur = np.full((len(books.assets), k_dim), np.nan, dtype="float64")
+                full_cur[asset_ok] = cur_act
+
+                if prev_emb is not None:
+                    overlap = asset_ok & prev_valid
+                    if int(overlap.sum()) >= k_dim:
+                        u_p, _, vt_p = np.linalg.svd(full_cur[overlap].T @ prev_emb[overlap], full_matrices=False)
+                        rot = u_p @ vt_p
+                        full_cur[asset_ok] = full_cur[asset_ok] @ rot
+
+                prev_emb = full_cur
+                prev_valid = asset_ok
+                table.iloc[:, :] = full_cur
+
+        tables.append(table)
+
+    return pd.concat(tables, keys=books.periods, names=["period", "asset"])
+
+
+def fund_embedding_panel(
+    panel_index: pd.MultiIndex,
+    embeddings: pd.DataFrame,
+    max_age_days: int = 150,
+) -> pd.DataFrame:
+    """
+    Align quarterly :func:`fund_asset_embeddings` onto a daily ``(date, asset)`` panel strictly after each
+    quarter's statutory 45-day Form 13F reporting deadline (:func:`filing_deadline_13f`).
+    """
+    dates, assets = panel_index.get_level_values(0), panel_index.get_level_values(1)
+    sessions = pd.DatetimeIndex(dates.unique()).sort_values()
+    periods = pd.DatetimeIndex(embeddings.index.get_level_values(0).unique()).sort_values()
+    deadlines = pd.DatetimeIndex([filing_deadline_13f(p) for p in periods])
+    latest = deadlines.searchsorted(sessions, side="left") - 1
+    fresh = (latest >= 0) & ((sessions - deadlines[np.clip(latest, 0, None)]).days <= int(max_age_days))
+    row = latest[sessions.get_indexer(dates)]
+    valid = fresh[sessions.get_indexer(dates)]
+    period = np.where(valid, periods.to_numpy()[np.clip(row, 0, None)], np.datetime64("NaT", "ns"))
+    cols = list(embeddings.columns)
+    values = embeddings[cols].reindex(pd.MultiIndex.from_arrays([pd.DatetimeIndex(period), assets]))
+    return pd.DataFrame(values.to_numpy(dtype="float64"), index=panel_index, columns=cols)
+

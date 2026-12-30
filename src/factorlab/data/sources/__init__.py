@@ -100,7 +100,20 @@ from factorlab.data.sources.finra_api import (
     FINRA_TOKEN_URL,
     FinraApiClient,
 )
-from factorlab.data.sources.fred import US_MACRO_SERIES, FredClient, yield_to_period_return
+from factorlab.data.sources.cftc import (
+    CFTC_TFF_URL_TEMPLATE,
+    DEFAULT_TFF_CONTRACTS,
+    CftcCotClient,
+    cftc_positioning_features,
+    parse_cftc_tff_table,
+)
+from factorlab.data.sources.fred import (
+    ALFRED_MACRO_SURPRISE_SERIES,
+    US_MACRO_SERIES,
+    FredClient,
+    parse_alfred_vintages,
+    yield_to_period_return,
+)
 from factorlab.data.sources.french import KenFrenchLibrary, parse_french_csv
 from factorlab.data.sources.industries import (
     FF12_DEFINITIONS,
@@ -167,12 +180,23 @@ from factorlab.data.sources.sec_13f import (
     Sec13FClient,
     filing_deadline_13f,
     focused_managers,
+    fund_asset_embeddings,
     fund_books,
+    fund_embedding_panel,
     fund_ownership_panel,
     fund_ownership_table,
     parse_13f_set,
 )
-from factorlab.data.sources.sec_fails import SecFailsClient, match_cusips, parse_fails_file
+from factorlab.data.sources.sec_fails import (
+    DEFAULT_FTD_DISSEMINATION_LAG_DAYS,
+    FTD_PANEL_COLUMNS,
+    SecFailsClient,
+    estimate_ftd_borrow_bps,
+    ftd_available_date,
+    match_cusips,
+    parse_fails_file,
+    sec_fails_panel,
+)
 from factorlab.data.sources.sec_insiders import (
     INSIDER_PANEL_COLUMNS,
     SecInsiderClient,
@@ -251,7 +275,14 @@ __all__ = [
     "market_cap",
     "FredClient",
     "US_MACRO_SERIES",
+    "ALFRED_MACRO_SURPRISE_SERIES",
+    "parse_alfred_vintages",
     "yield_to_period_return",
+    "CFTC_TFF_URL_TEMPLATE",
+    "DEFAULT_TFF_CONTRACTS",
+    "CftcCotClient",
+    "parse_cftc_tff_table",
+    "cftc_positioning_features",
     "KenFrenchLibrary",
     "parse_french_csv",
     "JkpClient",
@@ -293,17 +324,23 @@ __all__ = [
     "YAHOO_FUNDAMENTAL_FIELDS",
     "shares_on_current_split_basis",
     "fetch_yahoo_pit_fundamentals",
-    # SEC: insiders' trades, managers' holdings, CUSIPs
+    # SEC: insiders' trades, managers' holdings, CUSIPs, Fails-to-Deliver
     "FUND_PANEL_COLUMNS",
+    "FTD_PANEL_COLUMNS",
+    "DEFAULT_FTD_DISSEMINATION_LAG_DAYS",
     "FundBooks",
     "INSIDER_PANEL_COLUMNS",
     "Sec13FClient",
     "SecFailsClient",
     "SecInsiderClient",
     "classify_insider_trades",
+    "estimate_ftd_borrow_bps",
     "filing_deadline_13f",
     "focused_managers",
+    "ftd_available_date",
+    "fund_asset_embeddings",
     "fund_books",
+    "fund_embedding_panel",
     "fund_ownership_panel",
     "fund_ownership_table",
     "insider_panel",
@@ -313,6 +350,7 @@ __all__ = [
     "parse_13f_set",
     "parse_fails_file",
     "parse_insider_quarter",
+    "sec_fails_panel",
     # SEC: prices of all US companies, dead ones included
     "companies_of_cusips",
     "company_prices",

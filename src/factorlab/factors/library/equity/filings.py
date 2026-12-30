@@ -30,7 +30,8 @@ from typing import Any, Callable, Iterable, Mapping, Optional, Sequence
 import numpy as np
 import pandas as pd
 
-__all__ = ["STRUCTURE_COLUMNS", "RED_FLAG_ITEMS", "RED_FLAG_FORMS", "SEC_PANEL_COLUMNS", "filing_structure", "red_flag_filings",
+__all__ = ["STRUCTURE_COLUMNS", "RED_FLAG_ITEMS", "RED_FLAG_FORMS", "CATALYST_8K_ITEMS", "VOLUNTARY_8K_ITEMS",
+           "SEC_PANEL_COLUMNS", "filing_structure", "red_flag_filings", "catalyst_8k_flags", "voluntary_8k_delta",
            "as_of_filing", "sec_filing_panel"]
 
 STRUCTURE_COLUMNS = ("tag_change", "restatement_share", "filing_delay_change", "benford_deviation")
@@ -40,6 +41,11 @@ STRUCTURE_COLUMNS = ("tag_change", "restatement_share", "filing_delay_change", "
 RED_FLAG_ITEMS = ("2.05", "2.06", "3.01", "4.01", "4.02")
 #: Forms that report trouble: notices of a late annual or quarterly report.
 RED_FLAG_FORMS = ("NT 10-K", "NT 10-Q")
+#: Material non-earnings Form 8-K catalyst items (Lerman and Livnat 2010, *JAR*): material definitive agreements (1.01),
+#: asset acquisitions/dispositions (2.01), Regulation FD disclosures (7.01) and other material events (8.01).
+CATALYST_8K_ITEMS = ("1.01", "2.01", "7.01", "8.01")
+#: Voluntary Form 8-K disclosure items (Guay, Samuels and Taylor 2016, *JAE*; Noh, So and Verdi 2019, *JAE*).
+VOLUNTARY_8K_ITEMS = ("7.01", "8.01")
 
 _BENFORD = np.log10(1.0 + 1.0 / np.arange(1, 10))
 
@@ -212,9 +218,96 @@ def as_of_filing(
     return out
 
 
+def catalyst_8k_flags(
+    filings: pd.DataFrame,
+    sessions: pd.DatetimeIndex,
+    close_hour: float = 16.0,
+    items: Iterable[str] = CATALYST_8K_ITEMS,
+    exclude_items: Iterable[str] = ("2.02", *RED_FLAG_ITEMS),
+) -> pd.Series:
+    """
+    First tradable reaction session for standalone material non-earnings Form 8-K filings
+    (Lerman and Livnat 2010, *JAR*).
+
+    Returns 1.0 on sessions where a Form 8-K carrying any of ``items`` (and none of ``exclude_items``)
+    first became actionable (same session if accepted before ``close_hour``, next session otherwise), else 0.0.
+    """
+    sessions = pd.DatetimeIndex(sessions)
+    flags = pd.Series(0.0, index=sessions)
+    if filings is None or len(filings) == 0 or len(sessions) == 0:
+        return flags
+    wanted, excluded = set(items), set(exclude_items)
+    form = filings["form"].astype(str)
+    numbers = filings["items"].fillna("").astype(str).str.split(",").map(lambda parts: {p.strip() for p in parts if p.strip()})
+    chosen = filings[(form == "8-K") & numbers.map(lambda s: bool(s & wanted) and not bool(s & excluded))]
+    if chosen.empty:
+        return flags
+    stamp = pd.to_datetime(chosen["accepted"], errors="coerce") if "accepted" in chosen.columns else pd.Series(pd.NaT, index=chosen.index)
+    stamp = stamp.fillna(pd.to_datetime(chosen["filed"], errors="coerce") + pd.Timedelta(hours=close_hour))
+    stamp = stamp.dropna()
+    if stamp.empty:
+        return flags
+    day = stamp.dt.normalize()
+    late = (stamp - day) >= pd.Timedelta(hours=close_hour)
+    position = np.where(late, sessions.searchsorted(day.to_numpy(), side="right"),
+                        sessions.searchsorted(day.to_numpy(), side="left"))
+    position = position[(position >= 0) & (position < len(sessions))]
+    if len(position):
+        flags.iloc[np.unique(position)] = 1.0
+    return flags
+
+
+def voluntary_8k_delta(
+    filings: pd.DataFrame,
+    sessions: pd.DatetimeIndex,
+    window: int = 126,
+    close_hour: float = 16.0,
+    items: Iterable[str] = VOLUNTARY_8K_ITEMS,
+) -> pd.Series:
+    """
+    Point-in-time change in voluntary Form 8-K disclosure frequency (items 7.01 and 8.01): count of actionable
+    voluntary 8-Ks in the trailing ``window`` trading sessions minus the count in the preceding ``window``
+    sessions (Guay, Samuels and Taylor 2016, *JAE*; Noh, So and Verdi 2019, *JAE*).
+
+    Uses an extended pre-session business-day calendar so short ``sessions`` slices supplied alongside pre-session
+    ``filings`` history still evaluate full trailing and prior ``window`` counts cleanly.
+    """
+    sessions = pd.DatetimeIndex(sessions)
+    if len(sessions) == 0:
+        return pd.Series(dtype=float, index=sessions)
+    w = max(int(window), 1)
+    if filings is None or len(filings) == 0:
+        return pd.Series(0.0, index=sessions)
+
+    pre = pd.bdate_range(end=sessions[0], periods=2 * w + 5)[:-1]
+    ext_sessions = pre.append(sessions)
+    wanted = set(items)
+    form = filings["form"].astype(str)
+    numbers = filings["items"].fillna("").astype(str).str.split(",").map(lambda parts: {p.strip() for p in parts if p.strip()})
+    chosen = filings[(form == "8-K") & numbers.map(lambda s: bool(s & wanted))]
+    counts = np.zeros(len(ext_sessions), dtype=float)
+    if not chosen.empty:
+        stamp = pd.to_datetime(chosen["accepted"], errors="coerce") if "accepted" in chosen.columns else pd.Series(pd.NaT, index=chosen.index)
+        stamp = stamp.fillna(pd.to_datetime(chosen["filed"], errors="coerce") + pd.Timedelta(hours=close_hour))
+        stamp = stamp.dropna()
+        if not stamp.empty:
+            day = stamp.dt.normalize()
+            late = (stamp - day) >= pd.Timedelta(hours=close_hour)
+            pos = np.where(late, ext_sessions.searchsorted(day.to_numpy(), side="right"),
+                           ext_sessions.searchsorted(day.to_numpy(), side="left"))
+            pos = pos[(pos >= 0) & (pos < len(ext_sessions))]
+            if len(pos):
+                np.add.at(counts, pos, 1.0)
+    cum = np.concatenate([[0.0], np.cumsum(counts)])
+    rows = np.arange(len(pre), len(ext_sessions))
+    recent = cum[rows + 1] - cum[np.clip(rows + 1 - w, 0, None)]
+    prior = cum[np.clip(rows + 1 - w, 0, None)] - cum[np.clip(rows + 1 - 2 * w, 0, None)]
+    return pd.Series(recent - prior, index=sessions)
+
+
 #: The panel columns :func:`sec_filing_panel` builds, which the catalogue's filing and earnings factors read.
-SEC_PANEL_COLUMNS = ("earnings_announcement", "sec_red_flags", "filing_tag_change", "filing_restatement_share",
-                     "filing_delay_change", "filing_benford_deviation")
+SEC_PANEL_COLUMNS = ("earnings_announcement", "sec_red_flags", "sec_catalyst_8k", "sec_voluntary_8k_delta",
+                     "filing_tag_change", "filing_restatement_share", "filing_delay_change", "filing_benford_deviation")
 
 
 def sec_filing_panel(
@@ -254,6 +347,10 @@ def sec_filing_panel(
             1.0 on the first session an earnings release (8-K item 2.02) could be traded, else 0.0.
         ``sec_red_flags``
             trouble filings (:data:`RED_FLAG_ITEMS`, :data:`RED_FLAG_FORMS`) over ``red_flag_window`` sessions.
+        ``sec_catalyst_8k``
+            1.0 on the first session a standalone material non-earnings 8-K (:data:`CATALYST_8K_ITEMS`) could be traded, else 0.0.
+        ``sec_voluntary_8k_delta``
+            change in voluntary 8-K (:data:`VOLUNTARY_8K_ITEMS`) count over the last 126 sessions versus the 126 sessions before.
         ``filing_tag_change``, ``filing_restatement_share``, ``filing_delay_change``, ``filing_benford_deviation``
             the measures of :func:`filing_structure` of the latest 10-K or 10-Q, visible from the session
             after it was filed.
@@ -285,6 +382,8 @@ def sec_filing_panel(
             flags = red_flag_filings(filings)
             frame["sec_red_flags"] = as_of_filing(flags, sessions, date_col="available", lag=0,
                                                   count_window=red_flag_window)["count"].to_numpy()
+            frame["sec_catalyst_8k"] = catalyst_8k_flags(filings, sessions).to_numpy()
+            frame["sec_voluntary_8k_delta"] = voluntary_8k_delta(filings, sessions).to_numpy()
             structure = None
             if len(codes) == 1 and hasattr(client, "from_facts"):       # kept on disk until the company files again
                 structure = fetch(client.from_facts, codes[0], filing_structure)

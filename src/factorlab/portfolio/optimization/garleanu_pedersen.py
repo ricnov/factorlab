@@ -78,6 +78,9 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         discount_factor: float = 0.99,
         ic: Optional[float] = 0.05,
         sleeve_decays: Optional[Dict[str, float]] = None,
+        decay_matrix: Optional[Union[np.ndarray, pd.DataFrame]] = None,
+        asset_tcost_scale: Optional[Union[pd.Series, Dict[str, float]]] = None,
+        impact_matrix: Optional[Union[np.ndarray, pd.Series, pd.DataFrame, Dict[str, float]]] = None,
         max_weight: float = 1.0,
         min_weight: float = 0.0,
         budget: float = 1.0,
@@ -87,6 +90,7 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         solver: Optional[str] = None,
         bars_per_step: float = 1.0,
         signal_horizon: Optional[float] = None,
+        target_vol_mode: str = "gamma",
         **kwargs: Any,
     ):
         if float(tcost_aversion) < 0.0 or not np.isfinite(float(tcost_aversion)):
@@ -95,10 +99,44 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             raise ValueError(f"alpha_decay must lie in [0.0, 1.0], got {alpha_decay}.")
         if not (0.0 < float(discount_factor) <= 1.0):
             raise ValueError(f"discount_factor must lie in (0.0, 1.0], got {discount_factor}.")
+        v_mode_clean = str(target_vol_mode).strip().lower()
+        if v_mode_clean not in {"gamma", "alpha_scale"}:
+            raise ValueError(f"target_vol_mode must be 'gamma' or 'alpha_scale', got {target_vol_mode!r}.")
         if sleeve_decays is not None:
             for k_name, phi_k in sleeve_decays.items():
                 if not (0.0 <= float(phi_k) <= 1.0):
                     raise ValueError(f"sleeve_decays[{k_name!r}] must lie in [0.0, 1.0], got {phi_k}.")
+        if decay_matrix is not None:
+            dm_arr = np.asarray(decay_matrix, dtype=float)
+            if dm_arr.ndim != 2 or dm_arr.shape[0] != dm_arr.shape[1] or dm_arr.shape[0] == 0:
+                raise ValueError("decay_matrix must be a non-empty square 2-D matrix.")
+            if not np.all(np.isfinite(dm_arr)):
+                raise ValueError("decay_matrix must contain finite values.")
+        if asset_tcost_scale is not None:
+            scale_s = pd.Series(asset_tcost_scale, dtype=float)
+            if (scale_s <= 0.0).any() or not np.all(np.isfinite(scale_s.to_numpy(dtype=float))):
+                raise ValueError("asset_tcost_scale values must be strictly positive and finite.")
+
+        parsed_impact: Optional[Union[np.ndarray, pd.Series, pd.DataFrame]] = None
+        if impact_matrix is not None:
+            if isinstance(impact_matrix, dict):
+                parsed_impact = pd.Series(impact_matrix, dtype=float)
+            elif isinstance(impact_matrix, (pd.Series, pd.DataFrame)):
+                parsed_impact = impact_matrix.copy()
+            else:
+                parsed_impact = np.asarray(impact_matrix, dtype=float).copy()
+            imp_arr = np.asarray(parsed_impact, dtype=float)
+            if imp_arr.ndim == 1:
+                if imp_arr.size == 0 or np.any(~np.isfinite(imp_arr)) or np.any(imp_arr <= 0.0):
+                    raise ValueError("1-D impact_matrix must contain strictly positive finite entries.")
+            elif imp_arr.ndim == 2:
+                if imp_arr.shape[0] != imp_arr.shape[1] or imp_arr.shape[0] == 0 or not np.all(np.isfinite(imp_arr)):
+                    raise ValueError("2-D impact_matrix must be a non-empty finite square SPD matrix.")
+                sym_imp = 0.5 * (imp_arr + imp_arr.T)
+                if float(np.min(np.linalg.eigvalsh(sym_imp))) <= 0.0:
+                    raise ValueError("2-D impact_matrix must be strictly positive definite.")
+            else:
+                raise ValueError("impact_matrix must be 1-D diagonal or 2-D square SPD.")
 
         if not (float(bars_per_step) >= 1.0 and np.isfinite(float(bars_per_step))):
             raise ValueError(f"bars_per_step must be finite and >= 1, got {bars_per_step}.")
@@ -122,6 +160,16 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             ic=ic,
             **kwargs,
         )
+        if parsed_impact is not None and float(getattr(self, "eigen_exponent", 1.0)) < 1.0 - 1e-12:
+            from warnings import warn
+
+            warn(
+                "GarleanuPedersenOptimizer: stacking eigen_exponent < 1.0 (static ARP shrinkage) on top of a "
+                "non-proportional impact_matrix triggers the Double-Regularization Trap (inverting low-eigenvalue "
+                "relative-value holdings toward lambda^(+1/2)). Prefer eigen_exponent=1.0 when impact_matrix is set.",
+                RuntimeWarning,
+            )
+
         self.name = "GarleanuPedersenOptimizer"
         self.description = (
             "Garleanu & Pedersen (2013) closed-form dynamic aim-portfolio optimizer under transaction costs."
@@ -130,11 +178,21 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         self.alpha_decay = float(alpha_decay)
         self.discount_factor = float(discount_factor)
         self.sleeve_decays = dict(sleeve_decays) if sleeve_decays is not None else None
+        self.decay_matrix = decay_matrix.copy() if isinstance(decay_matrix, (np.ndarray, pd.DataFrame)) else None
+        self.asset_tcost_scale = pd.Series(asset_tcost_scale, dtype=float) if asset_tcost_scale is not None else None
+        self.impact_matrix = parsed_impact
         self.bars_per_step = float(bars_per_step)
         self.signal_horizon = float(signal_horizon) if signal_horizon is not None else None
+        self.target_vol_mode: str = v_mode_clean
 
         self.trade_rate_: float = self._step_trade_rate()
         self.aim_multiplier_: float = self._sleeve_multiplier(self.alpha_decay)
+        self.aim_multiplier_matrix_: Optional[pd.DataFrame] = None
+        self.asset_trade_rates_: Optional[pd.Series] = None
+        self.modal_trade_rates_: Optional[np.ndarray] = None
+        self.modal_horizons_: Optional[np.ndarray] = None
+        self.modal_eigenvalues_: Optional[np.ndarray] = None
+        self.trade_operator_: Optional[pd.DataFrame] = None
         self.aim_weights_: Optional[pd.Series] = None
         self.aim_diagnostics_: Dict[str, Any] = {}
         self.effective_trade_rate_: float = self.trade_rate_
@@ -296,6 +354,213 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             out[str(col)] = float(np.clip(phi_shrunk, lo_b, hi_b))
         return out
 
+    @staticmethod
+    def _matrix_step_average(phi_matrix: np.ndarray, bars: float) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Return ``(phi_step, avg_matrix)`` over ``bars >= 1`` for 1-bar transition ``T = I - Phi``:
+        ``phi_step = I - T^bars`` and ``avg_matrix = (1 / bars) * sum_{tau=0}^{bars-1} T^tau``.
+        """
+        k_dim = phi_matrix.shape[0]
+        eye = np.eye(k_dim, dtype=float)
+        if abs(float(bars) - 1.0) <= 1e-12:
+            return phi_matrix.copy(), eye
+        t_mat = eye - phi_matrix
+        m_int = int(round(float(bars)))
+        if abs(float(bars) - float(m_int)) <= 1e-9 and m_int >= 1:
+            acc = np.zeros((k_dim, k_dim), dtype=float)
+            p_cur = eye.copy()
+            for _ in range(m_int):
+                acc = acc + p_cur
+                p_cur = p_cur @ t_mat
+            return eye - p_cur, acc / float(m_int)
+        # Non-integer step fallback via diagonal / series interpolation
+        m_lo = max(1, int(np.floor(float(bars))))
+        w_frac = float(bars) - float(m_lo)
+        p_lo, a_lo = GarleanuPedersenOptimizer._matrix_step_average(phi_matrix, float(m_lo))
+        p_hi, a_hi = GarleanuPedersenOptimizer._matrix_step_average(phi_matrix, float(m_lo + 1))
+        return (1.0 - w_frac) * p_lo + w_frac * p_hi, (1.0 - w_frac) * a_lo + w_frac * a_hi
+
+    @classmethod
+    def compute_matrix_persistence_multiplier(
+        cls,
+        phi_matrix: Union[np.ndarray, pd.DataFrame],
+        gamma: float,
+        kappa: float,
+        rho: float,
+        bars_per_step: float = 1.0,
+        signal_horizon: Optional[float] = None,
+    ) -> np.ndarray:
+        """
+        Exact Gârleanu & Pedersen (2013, Proposition 2, eq. 14) ``K x K`` vector-AR(1) persistence
+        multiplier matrix ``M(Phi) = (I + (rho_step * kappa_step * a / gamma) * Phi_step)^(-1) A(n) A(h)^(-1)``
+        for coupled multi-horizon predictors ``E_t[f_{t+1}] = (I - Phi) f_t``.
+
+        When ``Phi`` is diagonal, ``M(Phi)`` equals ``diag(step_multiplier(phi_1), ..., step_multiplier(phi_K))``
+        to machine precision, and off-diagonal ``Phi_{j, k} < 0`` (predictor ``k`` migrating positively into
+        persistent predictor ``j``) boosts sleeve ``k``'s aim weight ``(1' M(Phi))_k``.
+        """
+        phi = np.asarray(phi_matrix, dtype=float)
+        if phi.ndim != 2 or phi.shape[0] != phi.shape[1] or phi.shape[0] == 0:
+            raise ValueError("phi_matrix must be a non-empty square 2-D matrix.")
+        k_dim = phi.shape[0]
+        eye = np.eye(k_dim, dtype=float)
+        n = float(bars_per_step)
+        kappa_step = float(kappa) / n
+        rho_step = float(rho) ** n
+        a_step = cls.compute_optimal_trade_rate(float(gamma), kappa_step, rho_step)
+        c_mult = (rho_step * kappa_step * a_step) / max(float(gamma), 1e-15) if kappa_step > 1e-15 else 0.0
+
+        phi_step, avg_n = cls._matrix_step_average(phi, n)
+        _, avg_h = cls._matrix_step_average(phi, 1.0 if signal_horizon is None else float(signal_horizon))
+
+        lhs = eye + c_mult * phi_step
+        # Regularize lightly if user passes a near-singular extreme negative Phi
+        inv_lhs = np.linalg.solve(lhs + 1e-12 * eye, eye)
+        step_scale = np.linalg.solve(avg_h.T + 1e-12 * eye, avg_n.T).T
+        return inv_lhs @ step_scale
+
+    @classmethod
+    def estimate_sleeve_decay_matrix(
+        cls,
+        sleeve_panel: pd.DataFrame,
+        as_of: Optional[Any] = None,
+        universe: Optional[pd.Series] = None,
+        prior_decays: Optional[Dict[str, float]] = None,
+        lookback: int = 252,
+        lag_step: int = 5,
+        ridge: float = 0.25,
+        prior_weight: float = 40.0,
+        off_diag_shrinkage: float = 0.50,
+        bounds: Tuple[float, float] = (0.01, 0.85),
+        structure: str = "lower_triangular",
+    ) -> pd.DataFrame:
+        """
+        Estimate causal ``K x K`` vector-AR(1) decay transition matrix ``Phi`` (where
+        ``E_t[z_{t+1}] = (I - Phi) z_t``) across standardized alpha sleeves strictly up to ``as_of``.
+
+        By default (``structure="lower_triangular"``), orders sleeves from fastest to slowest diagonal
+        decay ``phi_1 >= ... >= phi_K`` and restricts off-diagonal transitions to forward fast-to-slow
+        migration (zeroing reverse slow-to-fast feedback ``Phi_{fast, slow} = 0``), eliminating half of
+        the off-diagonal nuisance parameters and guaranteeing real positive eigenvalues in ``I - Phi``.
+        Also supports ``"diagonal"`` and ``"full"``.
+        """
+        struct_key = str(structure).lower().strip()
+        if struct_key not in {"lower_triangular", "diagonal", "full"}:
+            raise ValueError(f"structure must be 'lower_triangular', 'diagonal', or 'full', got {structure!r}.")
+        cols = [str(c) for c in sleeve_panel.columns] if isinstance(sleeve_panel, pd.DataFrame) else []
+        k_dim = len(cols)
+        if k_dim == 0:
+            return pd.DataFrame()
+        diag_map = cls.estimate_sleeve_decays(
+            sleeve_panel=sleeve_panel,
+            as_of=as_of,
+            universe=universe,
+            prior_decays=prior_decays,
+            lookback=lookback,
+            lag_step=lag_step,
+            prior_weight=prior_weight,
+            bounds=bounds,
+        )
+        phi_prior = np.diag([float(diag_map.get(c, 0.12)) for c in cols])
+        if k_dim == 1 or struct_key == "diagonal":
+            return pd.DataFrame(phi_prior, index=cols, columns=cols)
+
+        # Permute sleeves into descending speed order (fastest decay first -> slowest decay last)
+        speed_order = np.argsort([-float(diag_map.get(c, 0.12)) for c in cols], kind="mergesort")
+        inv_order = np.argsort(speed_order)
+        ord_cols = [cols[idx] for idx in speed_order]
+        phi_prior_ord = np.diag([float(diag_map.get(c, 0.12)) for c in ord_cols])
+
+        step = max(int(lag_step), 1)
+        df = sleeve_panel[[sleeve_panel.columns[idx] for idx in speed_order]]
+        if universe is not None:
+            u_mask = universe.reindex(df.index).where(lambda s: s.notna(), False).astype(bool)
+            df = df.where(u_mask)
+        if as_of is not None:
+            df = df.loc[df.index.get_level_values(0) <= pd.Timestamp(as_of)]
+
+        dates = df.index.get_level_values(0).unique().sort_values()
+        if lookback is not None and int(lookback) > step:
+            dates = dates[-int(lookback) :]
+        if len(dates) <= step + 10:
+            return pd.DataFrame(phi_prior, index=cols, columns=cols)
+
+        df_sub = df.loc[df.index.get_level_values(0).isin(dates)]
+        # Cross-sectional rank standardization to unit variance per date and sleeve
+        z_wide_list = []
+        assets = df_sub.index.get_level_values(1).unique().sort_values()
+        for c in df_sub.columns:
+            w_c = pd.to_numeric(df_sub[c], errors="coerce").unstack(level=1).reindex(index=dates, columns=assets)
+            rk = (w_c.rank(axis=1, pct=True) - 0.5) * np.sqrt(12.0)
+            z_wide_list.append(rk.to_numpy(dtype=float))
+        cube = np.stack(z_wide_list, axis=2)  # (T_w, N, K)
+
+        x_past = cube[:-step]  # (T_w - step, N, K)
+        y_now = cube[step:]
+        valid = np.isfinite(x_past).all(axis=2) & np.isfinite(y_now).all(axis=2)
+        n_pairs = int(valid.sum())
+        if n_pairs < max(30, 5 * k_dim):
+            return pd.DataFrame(phi_prior, index=cols, columns=cols)
+
+        x_mat = x_past[valid]  # (M, K)
+        y_mat = y_now[valid]   # (M, K)
+        x_mat = x_mat - x_mat.mean(axis=0, keepdims=True)
+        y_mat = y_mat - y_mat.mean(axis=0, keepdims=True)
+
+        eye = np.eye(k_dim, dtype=float)
+        t_prior_step = np.diag([(1.0 - float(diag_map.get(c, 0.12))) ** step for c in ord_cols])
+        gram = (x_mat.T @ x_mat) / float(n_pairs)
+        cross = (y_mat.T @ x_mat) / float(n_pairs)
+        reg = max(float(ridge), 1e-4)
+        # Ridge regression shrunk toward t_prior_step: E[y_now | x_past] = T_step x_past
+        t_emp_step = (cross + reg * t_prior_step) @ np.linalg.inv(gram + reg * eye)
+        if struct_key == "lower_triangular":
+            t_emp_step = np.tril(t_emp_step)
+
+        n_eff_dates = float(len(dates) - step) / float(step)
+        w_emp = n_eff_dates / (n_eff_dates + max(float(prior_weight), 0.0))
+        t_blend_step = w_emp * t_emp_step + (1.0 - w_emp) * t_prior_step
+
+        # Extract real 1-bar transition T_1 from T_step via damped matrix Newton power root starting at diagonal prior
+        t_one = np.diag([1.0 - float(diag_map.get(c, 0.12)) for c in ord_cols])
+        if step == 1:
+            t_one = t_blend_step
+        else:
+            for _ in range(12):
+                p_sm1 = np.linalg.matrix_power(t_one, step - 1)
+                t_pow = t_one @ p_sm1
+                rhs = (t_blend_step - t_pow) / float(step)
+                step_upd = np.linalg.solve(p_sm1.T @ p_sm1 + 1e-4 * eye, p_sm1.T @ rhs)
+                t_cand = t_one + 0.5 * step_upd
+                if struct_key == "lower_triangular":
+                    t_cand = np.tril(t_cand)
+                if not np.all(np.isfinite(t_cand)):
+                    break
+                t_one = t_cand
+
+        # Shrink off-diagonals and anchor diagonal within bounds
+        off_scale = float(np.clip(1.0 - float(off_diag_shrinkage), 0.0, 1.0))
+        diag_t = np.clip(np.diag(t_one), 1.0 - float(bounds[1]), 1.0 - float(bounds[0]))
+        off_raw = t_one - np.diag(np.diag(t_one))
+        if struct_key == "lower_triangular":
+            off_raw = np.tril(off_raw, k=-1)
+        t_clean = off_scale * off_raw + np.diag(diag_t)
+
+        # Enforce Schur spectral radius <= 0.99 so (I + c * Phi) is strictly invertible for all c >= 0
+        eigvals = np.linalg.eigvals(t_clean)
+        spec_rad = float(np.max(np.abs(eigvals))) if eigvals.size else 0.0
+        if spec_rad > 0.99:
+            off_part = t_clean - np.diag(diag_t)
+            for shrink_try in (0.7, 0.5, 0.25, 0.1, 0.0):
+                cand = np.diag(diag_t) + shrink_try * off_part
+                if float(np.max(np.abs(np.linalg.eigvals(cand)))) <= 0.99:
+                    t_clean = cand
+                    break
+
+        phi_ord = eye - t_clean
+        phi_out = phi_ord[np.ix_(inv_order, inv_order)]
+        return pd.DataFrame(phi_out, index=cols, columns=cols)
+
     def _project_prev_to_feasible(
         self,
         prev_w: np.ndarray,
@@ -360,15 +625,66 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
     ) -> Optional[pd.Series]:
         asset_names = list(estimators.get("input_assets", estimators["assets"]))
         n_assets = len(asset_names)
+        self.aim_multiplier_matrix_ = None
         if signals is None:
             self.aim_multiplier_ = self._sleeve_multiplier(self.alpha_decay)
             self.sleeve_multipliers_ = {}
             return None
         if isinstance(signals, pd.DataFrame):
+            cols = [str(c) for c in signals.columns]
+            s_cols = [
+                pd.to_numeric(signals[c], errors="coerce")
+                .reindex(asset_names)
+                .replace([np.inf, -np.inf], np.nan)
+                .fillna(0.0)
+                .to_numpy(dtype=float)
+                for c in signals.columns
+            ]
+            s_mat = np.column_stack(s_cols) if s_cols else np.zeros((n_assets, 0), dtype=float)
+
+            if self.decay_matrix is not None and len(cols) > 0:
+                if isinstance(self.decay_matrix, pd.DataFrame):
+                    if set(cols) <= set(map(str, self.decay_matrix.index)) and set(cols) <= set(
+                        map(str, self.decay_matrix.columns)
+                    ):
+                        dm_df = self.decay_matrix.copy()
+                        dm_df.index = dm_df.index.astype(str)
+                        dm_df.columns = dm_df.columns.astype(str)
+                        phi_mat = dm_df.loc[cols, cols].to_numpy(dtype=float)
+                    elif self.decay_matrix.shape == (len(cols), len(cols)):
+                        phi_mat = self.decay_matrix.to_numpy(dtype=float)
+                    else:
+                        raise ValueError(
+                            f"decay_matrix labels/shape {self.decay_matrix.shape} do not match signal columns {cols}."
+                        )
+                else:
+                    phi_arr = np.asarray(self.decay_matrix, dtype=float)
+                    if phi_arr.shape != (len(cols), len(cols)):
+                        raise ValueError(
+                            f"decay_matrix shape {phi_arr.shape} must match signal column count ({len(cols)}, {len(cols)})."
+                        )
+                    phi_mat = phi_arr
+
+                m_mat = self.compute_matrix_persistence_multiplier(
+                    phi_mat,
+                    self.risk_aversion,
+                    self.tcost_aversion,
+                    self.discount_factor,
+                    bars_per_step=self.bars_per_step,
+                    signal_horizon=self.signal_horizon,
+                )
+                self.aim_multiplier_matrix_ = pd.DataFrame(m_mat, index=cols, columns=cols)
+                # Total discounted aim contribution per sleeve k is (1' M(Phi))_k
+                eff_w = m_mat.sum(axis=0)
+                combined = s_mat @ eff_w
+                self.sleeve_multipliers_ = {c: float(eff_w[i]) for i, c in enumerate(cols)}
+                self.aim_multiplier_ = float(np.mean(eff_w)) if len(eff_w) else 1.0
+                return pd.Series(combined, index=asset_names, dtype=float)
+
             combined = np.zeros(n_assets, dtype=float)
             mults = []
             s_map: Dict[str, float] = {}
-            for col in signals.columns:
+            for idx_c, col in enumerate(signals.columns):
                 phi_c = (
                     float(self.sleeve_decays[col])
                     if (self.sleeve_decays is not None and col in self.sleeve_decays)
@@ -377,14 +693,7 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                 m_c = self._sleeve_multiplier(phi_c)
                 s_map[str(col)] = m_c
                 mults.append(m_c)
-                s_c = (
-                    pd.to_numeric(signals[col], errors="coerce")
-                    .reindex(asset_names)
-                    .replace([np.inf, -np.inf], np.nan)
-                    .fillna(0.0)
-                    .to_numpy(dtype=float)
-                )
-                combined = combined + m_c * s_c
+                combined = combined + m_c * s_cols[idx_c]
             self.sleeve_multipliers_ = s_map
             self.aim_multiplier_ = float(np.mean(mults)) if mults else 1.0
             return pd.Series(combined, index=asset_names, dtype=float)
@@ -793,6 +1102,385 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             "effective_trade_rate": float(a_eff),
         }
 
+    def _resolve_active_impact(
+        self,
+        estimators: Dict[str, Any],
+        active_assets: list,
+    ) -> np.ndarray:
+        """Align ``self.impact_matrix`` onto ``active_assets`` and scale by ``1 / bars_per_step``."""
+        assert self.impact_matrix is not None
+        n_act = len(active_assets)
+        input_assets = list(estimators.get("input_assets", active_assets))
+        n_step = float(self.bars_per_step)
+
+        if isinstance(self.impact_matrix, pd.Series):
+            s = pd.to_numeric(self.impact_matrix, errors="coerce")
+            pos_vals = s.to_numpy(dtype=float)
+            pos_vals = pos_vals[np.isfinite(pos_vals) & (pos_vals > 0.0)]
+            med = float(np.median(pos_vals)) if pos_vals.size else 1.0
+            arr = s.reindex(active_assets).fillna(med).clip(lower=1e-12).to_numpy(dtype=float)
+            return arr / n_step
+
+        if isinstance(self.impact_matrix, pd.DataFrame):
+            df = self.impact_matrix.copy()
+            diag_vals = np.diag(df.to_numpy(dtype=float))
+            diag_pos = diag_vals[np.isfinite(diag_vals) & (diag_vals > 0.0)]
+            med_d = float(np.median(diag_pos)) if diag_pos.size else 1.0
+            sub = df.reindex(index=active_assets, columns=active_assets)
+            mat = sub.to_numpy(dtype=float)
+            bad_row = ~np.isfinite(np.diag(mat)) | (np.diag(mat) <= 0.0)
+            mat = np.where(np.isfinite(mat), mat, 0.0)
+            if np.any(bad_row):
+                for idx_r in np.flatnonzero(bad_row):
+                    mat[idx_r, :] = 0.0
+                    mat[:, idx_r] = 0.0
+                    mat[idx_r, idx_r] = med_d
+            mat = 0.5 * (mat + mat.T)
+            return mat / n_step
+
+        raw = np.asarray(self.impact_matrix, dtype=float)
+        if raw.ndim == 1:
+            if raw.shape[0] == n_act:
+                return np.maximum(raw, 1e-12) / n_step
+            if raw.shape[0] == len(input_assets):
+                s = pd.Series(raw, index=input_assets)
+                return s.reindex(active_assets).fillna(float(np.median(raw))).clip(lower=1e-12).to_numpy(dtype=float) / n_step
+            raise ValueError(f"1-D impact_matrix length {raw.shape[0]} does not match active assets ({n_act}).")
+
+        if raw.shape == (n_act, n_act):
+            return 0.5 * (raw + raw.T) / n_step
+        if raw.shape == (len(input_assets), len(input_assets)):
+            df = pd.DataFrame(raw, index=input_assets, columns=input_assets)
+            sub = df.reindex(index=active_assets, columns=active_assets).to_numpy(dtype=float)
+            return 0.5 * (sub + sub.T) / n_step
+        raise ValueError(f"2-D impact_matrix shape {raw.shape} does not match active assets ({n_act}, {n_act}).")
+
+    def _prepare_noncommuting_impact(
+        self,
+        estimators: Dict[str, Any],
+        signals: Optional[Union[pd.Series, pd.DataFrame]],
+    ) -> Tuple[Optional[pd.Series], np.ndarray, np.ndarray]:
+        """
+        Compute Theorem 1's exact dual dynamic expected-return vector ``mu_dyn`` and matrix trading-speed
+        operator ``A = Lambda^(-1/2) V diag(a_k) V^T Lambda^(1/2)`` when ``self.impact_matrix`` is active.
+        """
+        from factorlab.portfolio.optimization.dynamic_geometric import (
+            DynamicGeometricStepResult,
+            _impact_sqrt_ops,
+            dynamic_geometric_gp_step,
+        )
+
+        active_assets = list(estimators["assets"])
+        input_assets = list(estimators.get("input_assets", active_assets))
+        n_act = len(active_assets)
+        cov_reg = self._regularize_cov_matrix(estimators["cov_matrix_np"])
+        lam_step = self._resolve_active_impact(estimators, active_assets)
+        n_step = float(self.bars_per_step)
+        rho_rate = float(np.clip(1.0 - (self.discount_factor ** n_step), 0.0, 1.0))
+
+        # Assemble (N_active, K) sleeves in expected-return units per bar and (K, K) 1-bar decay matrix
+        if signals is None:
+            f_mat = np.zeros((n_act, 1), dtype=float)
+            phi_1bar = np.array([[self.alpha_decay]], dtype=float)
+            cols = ["signal"]
+        elif isinstance(signals, pd.DataFrame):
+            cols = [str(c) for c in signals.columns]
+            if len(cols) == 0:
+                f_mat = np.zeros((n_act, 1), dtype=float)
+                phi_1bar = np.array([[self.alpha_decay]], dtype=float)
+                cols = ["signal"]
+            else:
+                s_cols = [
+                    pd.to_numeric(signals[c], errors="coerce")
+                    .reindex(active_assets)
+                    .replace([np.inf, -np.inf], np.nan)
+                    .fillna(0.0)
+                    .to_numpy(dtype=float)
+                    for c in signals.columns
+                ]
+                f_mat = np.column_stack(s_cols)
+                if self.decay_matrix is not None:
+                    if isinstance(self.decay_matrix, pd.DataFrame):
+                        dm_df = self.decay_matrix.copy()
+                        dm_df.index = dm_df.index.astype(str)
+                        dm_df.columns = dm_df.columns.astype(str)
+                        if set(cols) <= set(dm_df.index) and set(cols) <= set(dm_df.columns):
+                            phi_1bar = dm_df.loc[cols, cols].to_numpy(dtype=float)
+                        elif dm_df.shape == (len(cols), len(cols)):
+                            phi_1bar = dm_df.to_numpy(dtype=float)
+                        else:
+                            raise ValueError(
+                                f"decay_matrix labels/shape {self.decay_matrix.shape} do not match signal columns {cols}."
+                            )
+                    else:
+                        phi_arr = np.asarray(self.decay_matrix, dtype=float)
+                        if phi_arr.shape != (len(cols), len(cols)):
+                            raise ValueError(
+                                f"decay_matrix shape {phi_arr.shape} must match signal column count ({len(cols)}, {len(cols)})."
+                            )
+                        phi_1bar = phi_arr
+                else:
+                    phi_1bar = np.diag(
+                        [
+                            float(self.sleeve_decays[c])
+                            if (self.sleeve_decays is not None and c in self.sleeve_decays)
+                            else self.alpha_decay
+                            for c in signals.columns
+                        ]
+                    )
+        else:
+            cols = [str(signals.name or "signal")]
+            s_vec = (
+                pd.to_numeric(signals, errors="coerce")
+                .reindex(active_assets)
+                .replace([np.inf, -np.inf], np.nan)
+                .fillna(0.0)
+                .to_numpy(dtype=float)
+            )
+            f_mat = s_vec[:, None]
+            phi_1bar = np.array([[self.alpha_decay]], dtype=float)
+
+        if self.ic is not None:
+            vol_scale = float(self.ic) * self._score_volatility(estimators)
+            f_mat = f_mat * vol_scale[:, None]
+
+        k_dim = phi_1bar.shape[0]
+        eye_k = np.eye(k_dim, dtype=float)
+        phi_step, avg_n = self._matrix_step_average(phi_1bar, n_step)
+        _, avg_h = self._matrix_step_average(
+            phi_1bar, 1.0 if self.signal_horizon is None else float(self.signal_horizon)
+        )
+        step_scale = np.linalg.solve(avg_h.T + 1e-12 * eye_k, avg_n.T).T
+        f_mat_step = f_mat @ step_scale.T
+
+        psi_val = float(getattr(self, "eigen_exponent", 1.0))
+        if psi_val < 1.0 - 1e-14 and n_act >= 2 and np.any(f_mat_step != 0.0):
+            from factorlab.portfolio.optimization.agnostic_risk_parity import eigen_regularize_expected_returns
+
+            f_mat_step = np.column_stack(
+                [
+                    np.asarray(eigen_regularize_expected_returns(f_mat_step[:, j], cov_reg, psi=psi_val), dtype=float)
+                    for j in range(f_mat_step.shape[1])
+                ]
+            )
+
+        # Factor-of-2 bridge between CMVO (`w' mu - gamma_cmvo w' Sigma w - dw' Lambda_cmvo dw`)
+        # and Theorem 1 (`w' mu - (gamma/2) w' Sigma w - (1/2) dw' Lambda dw`)
+        gamma_th1 = 2.0 * float(self.risk_aversion)
+        lam_th1 = 2.0 * lam_step
+        eq_dn = bool(self.dollar_neutral)
+        eq_budget: Optional[float] = None if self.dollar_neutral else (float(self.budget) if self.fully_invested else None)
+        target_bar_vol: Optional[float] = (
+            float(self.vol_target) / float(np.sqrt(max(float(self.ann_factor), 1e-12)))
+            if self.vol_target is not None
+            else None
+        )
+
+        res = dynamic_geometric_gp_step(
+            w_prev=np.zeros(n_act, dtype=float),
+            F_t=f_mat_step,
+            Sigma=cov_reg,
+            Lambda_tc=lam_th1,
+            Phi=phi_step,
+            gamma=gamma_th1,
+            rho=rho_rate,
+            dollar_neutral=eq_dn,
+            budget=eq_budget,
+            target_vol=target_bar_vol,
+            target_vol_mode=self.target_vol_mode,
+            return_details=True,
+        )
+        assert isinstance(res, DynamicGeometricStepResult)
+        assert res.trade_operator is not None and res.continuation_factor is not None and res.reference_weights is not None
+
+        a_op = np.asarray(res.trade_operator, dtype=float)
+        g_cont = np.asarray(res.continuation_factor, dtype=float)
+        w_ref = np.asarray(res.reference_weights, dtype=float)
+        eff_gamma_th1 = float(res.effective_gamma)
+        eff_ra = 0.5 * eff_gamma_th1
+
+        self.modal_trade_rates_ = res.a.copy()
+        self.modal_horizons_ = res.tau.copy()
+        self.modal_eigenvalues_ = res.mu.copy()
+        self.trade_rate_ = float(np.mean(res.a)) if res.a.size else 1.0
+        self.trade_operator_ = pd.DataFrame(a_op, index=active_assets, columns=active_assets)
+        self.asset_trade_rates_ = pd.Series(np.diag(a_op), index=active_assets, name="asset_trade_rate")
+
+        # Modal-average sleeve persistence multipliers for diagnostic parity
+        tau_bar = float(np.median(res.tau)) if res.tau.size else 0.0
+        m_avg = np.linalg.solve(eye_k + tau_bar * phi_step + 1e-12 * eye_k, eye_k) @ step_scale
+        eff_w = m_avg.sum(axis=0)
+        self.sleeve_multipliers_ = {c: float(eff_w[i]) for i, c in enumerate(cols)}
+        self.aim_multiplier_ = float(np.mean(eff_w)) if eff_w.size else 1.0
+        self.aim_multiplier_matrix_ = pd.DataFrame(m_avg, index=cols, columns=cols) if isinstance(signals, pd.DataFrame) else None
+
+        # Exact Bellman 1-step QP operators:
+        #   min_{w in C} risk_aversion * ||R_Sigma(w - bench)||_2^2 + ((1 - rho)/2) * ||G_cont^T (w - w_ref)||_2^2
+        #                + (w - w_{t-1})^T Lambda_cmvo (w - w_{t-1}) - mu_bellman(w_aim_feas)^T w + costs(w - w_{t-1})
+        cont_root_t = float(np.sqrt(max(0.5 * (1.0 - rho_rate), 0.0))) * g_cont.T
+        is_diag_cmvo, l_cmvo_sqrt, _ = _impact_sqrt_ops(lam_step)
+        cont_col_norm = float(np.max(np.sum(cont_root_t * cont_root_t, axis=0))) if cont_root_t.size else 0.0
+        bellman_scale = max(float(np.max(np.abs(lam_step))), cont_col_norm)
+        bench_act, _ = self._benchmark_weights(active_assets, estimators["as_of"])
+        risk_offset = (eff_gamma_th1 * (cov_reg @ bench_act)) if self.active_risk else np.zeros(n_act, dtype=float)
+        bellman_qp: Dict[str, Any] = {
+            "cont_root_t": cont_root_t,
+            "cont_center": w_ref,
+            "imp_diag_sqrt": l_cmvo_sqrt if is_diag_cmvo else None,
+            "imp_root_t": None if is_diag_cmvo else l_cmvo_sqrt.T,
+            "scale": bellman_scale,
+            "_g_cont": g_cont,
+            "_w_ref": w_ref,
+            "_cov_reg": cov_reg,
+            "_eff_gamma_th1": eff_gamma_th1,
+            "_one_minus_rho": 1.0 - rho_rate,
+            "_risk_offset": risk_offset,
+            "_active_assets": active_assets,
+            "_input_assets": input_assets,
+        }
+
+        mu_aim_vec = eff_gamma_th1 * (cov_reg @ res.w_aim) - risk_offset
+        mu_aim_series = (
+            None
+            if signals is None
+            else pd.Series(mu_aim_vec, index=active_assets, dtype=float).reindex(input_assets, fill_value=0.0)
+        )
+        return mu_aim_series, bellman_qp, a_op, lam_step, eff_ra
+
+    @staticmethod
+    def _build_bellman_linear_target(bellman_qp: Dict[str, Any], aim_unlev_vec: np.ndarray) -> pd.Series:
+        """
+        Build ``mu_bellman = gamma_th1 * Sigma * w_aim_feas - risk_offset + (1 - rho) * P_w * (w_aim_feas - w_ref)``
+        anchored at the feasible stationary aim portfolio ``w_aim_feas in C``:
+        * When constraints are inactive, ``w_aim_feas == w_aim_unc`` and the QP recovers ``dynamic_geometric_gp_step``
+          at exact Bellman modal speeds ``a_k``.
+        * When box/long-only/cone constraints bind, centering at ``w_aim_feas`` prevents unattainable unconstrained
+          leverage from slamming weights to boundaries in 1 step and matches ``(1 - a) w_{t-1} + a w_aim_feas``
+          identically when ``Lambda = kappa * Sigma``.
+        """
+        g_cont = bellman_qp["_g_cont"]
+        w_ref = bellman_qp["_w_ref"]
+        cov_reg = bellman_qp["_cov_reg"]
+        eff_g = float(bellman_qp["_eff_gamma_th1"])
+        omr = float(bellman_qp["_one_minus_rho"])
+        r_off = bellman_qp["_risk_offset"]
+        act_assets = bellman_qp["_active_assets"]
+        inp_assets = bellman_qp["_input_assets"]
+        mu_vec = eff_g * (cov_reg @ aim_unlev_vec) - r_off + omr * (g_cont @ (g_cont.T @ (aim_unlev_vec - w_ref)))
+        return pd.Series(mu_vec, index=act_assets, dtype=float).reindex(inp_assets, fill_value=0.0)
+
+    def _noncommuting_partial_step(
+        self,
+        estimators: Dict[str, Any],
+        active_assets: list,
+        a_op: np.ndarray,
+        lam_step: np.ndarray,
+        prev_active: np.ndarray,
+        prev_feas: np.ndarray,
+        aim_active: np.ndarray,
+        lb: Union[float, np.ndarray],
+        ub: Union[float, np.ndarray],
+        dropped_to: float,
+        has_prev: bool,
+        orig_max_to: Optional[float],
+        leverage: float = 1.0,
+    ) -> Tuple[np.ndarray, float, Dict[str, float]]:
+        """
+        Execute Theorem 1's matrix partial-adjustment step ``w_raw = prev_feas + A @ (aim_active - prev_feas)``
+        with minimum-impact ``Lambda``-metric budget/dollar-neutral bridging and mandate constraint projection.
+        """
+        w_raw = prev_feas + a_op @ (aim_active - prev_feas)
+        lev = float(leverage) if float(leverage) > 0.0 else 1.0
+
+        if self.vol_target is None:
+            target_sum: Optional[float] = (
+                0.0 if self.dollar_neutral else (float(self.budget) * lev if self.fully_invested else None)
+            )
+            w_cand: Optional[np.ndarray] = None
+            if target_sum is not None and len(w_raw) >= 2:
+                # Minimum-impact Lambda-metric hyperplane bridge: min_{1'w = target_sum} (1/2)(w - w_raw)' Lambda (w - w_raw)
+                if lam_step.ndim == 1:
+                    lam_inv_one = 1.0 / np.maximum(lam_step, 1e-15)
+                else:
+                    lam_inv_one = np.linalg.solve(0.5 * (lam_step + lam_step.T), np.ones(len(w_raw), dtype=float))
+                denom_one = float(np.sum(lam_inv_one))
+                if denom_one > 1e-24:
+                    w_lam = w_raw - ((float(np.sum(w_raw)) - target_sum) / denom_one) * lam_inv_one
+                    lb_lev = lb * lev
+                    ub_lev = ub * lev
+                    if np.all(w_lam >= lb_lev - 1e-10) and np.all(w_lam <= ub_lev + 1e-10):
+                        w_cand = np.clip(w_lam, lb_lev, ub_lev)
+                        if self.dollar_neutral and float(np.sum(np.abs(w_cand))) > float(self.budget) * lev + 1e-9:
+                            w_cand = None
+            if w_cand is None:
+                proj_unlev = self._project_prev_to_feasible(w_raw / lev, lb, ub, aim_w=aim_active / lev)
+                w_cand = (proj_unlev * lev) if proj_unlev is not None else aim_active.copy()
+        else:
+            w_cand = w_raw
+
+        if self.vol_target is None and self._portfolio_constraint_violations(estimators, w_cand):
+            b_min = self._min_trade_rate_for_portfolio_constraints(estimators, 0.0, w_cand, aim_active)
+            w_cand = (1.0 - b_min) * w_cand + b_min * aim_active
+
+        seg_rate, extra_rel = self._cap_trade_rate_for_max_turnover(
+            1.0, prev_active, prev_feas, w_cand, dropped_to, has_prev, orig_max_to, estimators["as_of"]
+        )
+        w_out = (1.0 - seg_rate) * prev_feas + seg_rate * w_cand
+        gap_tot = float(np.sum(np.abs(aim_active - prev_feas)))
+        closed_tot = float(np.sum(np.abs(w_out - prev_feas)))
+        a_eff_avg = float(np.clip(closed_tot / gap_tot, 0.0, 1.0)) if gap_tot > 1e-12 else float(self.trade_rate_)
+        return w_out, a_eff_avg, extra_rel
+
+    def _heterogeneous_partial_step(
+        self,
+        estimators: Dict[str, Any],
+        active_assets: list,
+        prev_active: np.ndarray,
+        prev_feas: np.ndarray,
+        aim_active: np.ndarray,
+        lb: Union[float, np.ndarray],
+        ub: Union[float, np.ndarray],
+        dropped_to: float,
+        has_prev: bool,
+        orig_max_to: Optional[float],
+        leverage: float = 1.0,
+    ) -> Tuple[np.ndarray, float, Dict[str, float]]:
+        """Compute liquidity-scaled per-asset Riccati partial adjustment when ``asset_tcost_scale`` is set."""
+        n_step = self.bars_per_step
+        scales = self.asset_tcost_scale.reindex(active_assets).fillna(1.0).clip(lower=1e-4).to_numpy(dtype=float)
+        a_vec = np.array(
+            [
+                self.compute_optimal_trade_rate(
+                    self.risk_aversion, (self.tcost_aversion * float(sc)) / n_step, self.discount_factor ** n_step
+                )
+                for sc in scales
+            ],
+            dtype=float,
+        )
+        self.asset_trade_rates_ = pd.Series(a_vec, index=active_assets, name="asset_trade_rate")
+        w_raw = (1.0 - a_vec) * prev_feas + a_vec * aim_active
+        if self.vol_target is None:
+            lev = float(leverage) if float(leverage) > 0.0 else 1.0
+            proj_unlev = self._project_prev_to_feasible(w_raw / lev, lb, ub, aim_w=aim_active / lev)
+            w_cand = (proj_unlev * lev) if proj_unlev is not None else aim_active.copy()
+        else:
+            w_cand = w_raw
+
+        # Ensure mandate constraints hold by blending w_cand toward aim_active if needed
+        if self.vol_target is None and self._portfolio_constraint_violations(estimators, w_cand):
+            b_min = self._min_trade_rate_for_portfolio_constraints(estimators, 0.0, w_cand, aim_active)
+            w_cand = (1.0 - b_min) * w_cand + b_min * aim_active
+
+        # Enforce max_turnover along the segment from prev_feas to w_cand
+        seg_rate, extra_rel = self._cap_trade_rate_for_max_turnover(
+            1.0, prev_active, prev_feas, w_cand, dropped_to, has_prev, orig_max_to, estimators["as_of"]
+        )
+        w_out = (1.0 - seg_rate) * prev_feas + seg_rate * w_cand
+        gap_tot = float(np.sum(np.abs(aim_active - prev_feas)))
+        closed_tot = float(np.sum(np.abs(w_out - prev_feas)))
+        a_eff_avg = float(np.clip(closed_tot / gap_tot, 0.0, 1.0)) if gap_tot > 1e-12 else float(np.mean(a_vec))
+        return w_out, a_eff_avg, extra_rel
+
     def _compute_weights(
         self,
         estimators: Dict[str, Any],
@@ -804,32 +1492,64 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
 
         import copy
 
-        a_rate = self._step_trade_rate()
-        self.trade_rate_ = a_rate
-        attenuated_sig = self._attenuate_signals(estimators, signals)
+        self.asset_trade_rates_ = None
+        self.modal_trade_rates_ = None
+        self.modal_horizons_ = None
+        self.modal_eigenvalues_ = None
+        self.trade_operator_ = None
+        a_op_nc: Optional[np.ndarray] = None
+        lam_step_nc: Optional[np.ndarray] = None
+        bellman_qp_nc: Optional[Dict[str, Any]] = None
+        eff_ra_nc: float = float(self.risk_aversion)
+        has_noncomm = self.impact_matrix is not None
 
+        if has_noncomm:
+            attenuated_sig, bellman_qp_nc, a_op_nc, lam_step_nc, eff_ra_nc = (
+                self._prepare_noncommuting_impact(estimators, signals)
+            )
+            a_rate = self.trade_rate_
+        else:
+            a_rate = self._step_trade_rate()
+            self.trade_rate_ = a_rate
+            attenuated_sig = self._attenuate_signals(estimators, signals)
+
+        has_het = has_noncomm or (self.asset_tcost_scale is not None)
         orig_max_to = self.max_turnover
+        orig_ic = self.ic
+        orig_psi = float(getattr(self, "eigen_exponent", 1.0))
+        orig_ra = float(self.risk_aversion)
         aim_prev = (
             current_weights
             if (
-                self.buy_cost is not None
-                or self.sell_cost is not None
-                or getattr(self, "market_impact", None) is not None
-                or (a_rate >= 1.0 - 1e-14 and orig_max_to is not None)
+                not has_noncomm
+                and (
+                    self.buy_cost is not None
+                    or self.sell_cost is not None
+                    or getattr(self, "market_impact", None) is not None
+                    or (a_rate >= 1.0 - 1e-14 and orig_max_to is not None and not has_het)
+                )
             )
             else None
         )
-        use_inner_max_to = orig_max_to if a_rate >= 1.0 - 1e-14 else None
+        use_inner_max_to = orig_max_to if (a_rate >= 1.0 - 1e-14 and not has_het) else None
         self.max_turnover = use_inner_max_to
+        if has_noncomm:
+            self.ic = None
+            self.eigen_exponent = 1.0
+            self.risk_aversion = eff_ra_nc
         try:
             w_aim_series = super()._compute_weights(estimators, attenuated_sig, current_weights=aim_prev)
         finally:
             self.max_turnover = orig_max_to
+            self.ic = orig_ic
+            self.eigen_exponent = orig_psi
+            self.risk_aversion = orig_ra
 
         self.aim_weights_ = w_aim_series.copy()
         self.aim_diagnostics_ = copy.deepcopy(self.diagnostics_)
+        aim_solution = copy.deepcopy(self._solution)
 
-        if current_weights is None or a_rate >= 1.0 - 1e-14:
+        if current_weights is None or (a_rate >= 1.0 - 1e-14 and not has_het):
             self.effective_trade_rate_ = a_rate
             self._update_gp_diagnostics(estimators, w_aim_series, current_weights, a_eff=a_rate)
             return w_aim_series
@@ -864,6 +1584,40 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             self._update_gp_diagnostics(estimators, w_aim_series, current_weights, a_eff=1.0)
             return w_aim_series
 
+        if has_noncomm and bellman_qp_nc is not None:
+            # Exact 1-step Bellman dynamic programming SOCP/QP directly over traded weights w_t in C
+            mu_bellman_nc = self._build_bellman_linear_target(bellman_qp_nc, aim_active)
+            estimators["_bellman_qp"] = bellman_qp_nc
+            self.ic = None
+            self.eigen_exponent = 1.0
+            self.risk_aversion = eff_ra_nc
+            try:
+                w_bellman = super()._compute_weights(estimators, mu_bellman_nc, current_weights=current_weights)
+                bellman_relaxed = dict(self.diagnostics_.get("relaxed") or {})
+            finally:
+                estimators.pop("_bellman_qp", None)
+                self.ic = orig_ic
+                self.eigen_exponent = orig_psi
+                self.risk_aversion = orig_ra
+                self._solution = aim_solution
+            w_act = w_bellman.reindex(active_assets).fillna(0.0).to_numpy(dtype=float)
+            gap_tot = float(np.sum(np.abs(aim_active - prev_active)))
+            closed_tot = float(np.sum(np.abs(w_act - prev_active)))
+            a_eff = float(np.clip(closed_tot / gap_tot, 0.0, 1.0)) if gap_tot > 1e-12 else float(self.trade_rate_)
+            self.effective_trade_rate_ = a_eff
+            blended = w_bellman.reindex(out_assets, fill_value=0.0)
+            self._update_gp_diagnostics(estimators, blended, current_weights, a_eff=a_eff, extra_relaxed=bellman_relaxed)
+            return blended
+
+        if self.asset_tcost_scale is not None:
+            w_step, a_eff, extra_rel = self._heterogeneous_partial_step(
+                estimators, active_assets, prev_active, prev_feas, aim_active, lb, ub, dropped_to, has_prev, orig_max_to
+            )
+            self.effective_trade_rate_ = a_eff
+            blended = pd.Series(w_step, index=active_assets, dtype=float).reindex(out_assets, fill_value=0.0)
+            self._update_gp_diagnostics(estimators, blended, current_weights, a_eff=a_eff, extra_relaxed=extra_rel)
+            return blended
+
         a_target = self._min_trade_rate_for_portfolio_constraints(estimators, a_rate, prev_feas, aim_active)
         a_eff, extra_rel = self._cap_trade_rate_for_max_turnover(
             a_target, prev_active, prev_feas, aim_active, dropped_to, has_prev, orig_max_to, estimators["as_of"]
@@ -885,34 +1639,66 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
 
         import copy
 
-        a_rate = self._step_trade_rate()
-        self.trade_rate_ = a_rate
-        attenuated_sig = self._attenuate_signals(self.estimators, signals)
+        self.asset_trade_rates_ = None
+        self.modal_trade_rates_ = None
+        self.modal_horizons_ = None
+        self.modal_eigenvalues_ = None
+        self.trade_operator_ = None
+        a_op_nc: Optional[np.ndarray] = None
+        lam_step_nc: Optional[np.ndarray] = None
+        bellman_qp_nc: Optional[Dict[str, Any]] = None
+        eff_ra_nc: float = float(self.risk_aversion)
+        has_noncomm = self.impact_matrix is not None
 
+        if has_noncomm:
+            attenuated_sig, bellman_qp_nc, a_op_nc, lam_step_nc, eff_ra_nc = (
+                self._prepare_noncommuting_impact(self.estimators, signals)
+            )
+            a_rate = self.trade_rate_
+        else:
+            a_rate = self._step_trade_rate()
+            self.trade_rate_ = a_rate
+            attenuated_sig = self._attenuate_signals(self.estimators, signals)
+
+        has_het = has_noncomm or (self.asset_tcost_scale is not None)
         orig_max_to = self.max_turnover
+        orig_ic = self.ic
+        orig_psi = float(getattr(self, "eigen_exponent", 1.0))
+        orig_ra = float(self.risk_aversion)
         aim_prev = (
             current_weights
             if (
-                self.buy_cost is not None
-                or self.sell_cost is not None
-                or getattr(self, "market_impact", None) is not None
-                or (a_rate >= 1.0 - 1e-14 and orig_max_to is not None)
+                not has_noncomm
+                and (
+                    self.buy_cost is not None
+                    or self.sell_cost is not None
+                    or getattr(self, "market_impact", None) is not None
+                    or (a_rate >= 1.0 - 1e-14 and orig_max_to is not None and not has_het)
+                )
             )
             else None
         )
-        use_inner_max_to = orig_max_to if a_rate >= 1.0 - 1e-14 else None
+        use_inner_max_to = orig_max_to if (a_rate >= 1.0 - 1e-14 and not has_het) else None
         self.max_turnover = use_inner_max_to
+        if has_noncomm:
+            self.ic = None
+            self.eigen_exponent = 1.0
+            self.risk_aversion = eff_ra_nc
         self._computing_aim_only = True
         try:
             w_aim_final = super().transform(signals=attenuated_sig, current_weights=aim_prev)
         finally:
             self._computing_aim_only = False
             self.max_turnover = orig_max_to
+            self.ic = orig_ic
+            self.eigen_exponent = orig_psi
+            self.risk_aversion = orig_ra
 
         self.aim_weights_ = w_aim_final.copy()
         self.aim_diagnostics_ = copy.deepcopy(self.diagnostics_)
+        aim_solution = copy.deepcopy(self._solution)
 
-        if current_weights is None or a_rate >= 1.0 - 1e-14:
+        if current_weights is None or (a_rate >= 1.0 - 1e-14 and not has_het):
             self.effective_trade_rate_ = a_rate
             self._update_gp_diagnostics(self.estimators, w_aim_final, current_weights, a_eff=a_rate)
             self._refresh_post_transform_diagnostics(w_aim_final)
@@ -938,6 +1724,12 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         has_prev = (float(np.abs(prev_active).sum()) + 2.0 * dropped_to) > 1e-10
         aim_active = w_aim_final.reindex(active_assets).fillna(0.0).to_numpy(dtype=float)
 
+        lev = float(self.leverage) if float(self.leverage) > 0.0 else 1.0
+        lb, ub = (
+            self._asset_bound_vectors(active_assets)
+            if getattr(self, "asset_bounds", None)
+            else self._effective_bounds(n_active)
+        )
         if self.vol_target is not None:
             if float(np.sum(np.abs(prev_active))) <= 1e-8:
                 if not self.dollar_neutral and self.fully_invested and abs(self.budget) > 1e-12:
@@ -953,12 +1745,6 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
             else:
                 prev_feas_post = prev_active
         else:
-            lev = float(self.leverage) if float(self.leverage) > 0.0 else 1.0
-            lb, ub = (
-                self._asset_bound_vectors(active_assets)
-                if getattr(self, "asset_bounds", None)
-                else self._effective_bounds(n_active)
-            )
             prev_unlev = self._project_prev_to_feasible(prev_active / lev, lb, ub, aim_w=aim_active / lev)
             if prev_unlev is None:
                 self.effective_trade_rate_ = 1.0
@@ -966,6 +1752,77 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
                 self._refresh_post_transform_diagnostics(w_aim_final)
                 return w_aim_final
             prev_feas_post = prev_unlev * lev
+
+        if has_noncomm and self.vol_target is None and bellman_qp_nc is not None:
+            # Exact 1-step Bellman dynamic programming SOCP/QP directly over traded weights w_t in C
+            prev_unlev_ser = current_weights / lev if abs(lev - 1.0) > 1e-12 else current_weights
+            mu_bellman_nc = self._build_bellman_linear_target(bellman_qp_nc, aim_active / lev)
+            self.estimators["_bellman_qp"] = bellman_qp_nc
+            self.ic = None
+            self.eigen_exponent = 1.0
+            self.risk_aversion = eff_ra_nc
+            self._computing_aim_only = True
+            try:
+                w_new = super().transform(signals=mu_bellman_nc, current_weights=prev_unlev_ser)
+                bellman_relaxed = dict(self.diagnostics_.get("relaxed") or {})
+            finally:
+                self._computing_aim_only = False
+                self.estimators.pop("_bellman_qp", None)
+                self.ic = orig_ic
+                self.eigen_exponent = orig_psi
+                self.risk_aversion = orig_ra
+                self._solution = aim_solution
+            w_act = w_new.reindex(active_assets).fillna(0.0).to_numpy(dtype=float)
+            gap_tot = float(np.sum(np.abs(aim_active - prev_active)))
+            closed_tot = float(np.sum(np.abs(w_act - prev_active)))
+            a_eff = float(np.clip(closed_tot / gap_tot, 0.0, 1.0)) if gap_tot > 1e-12 else float(self.trade_rate_)
+            self.effective_trade_rate_ = a_eff
+            w_new = w_new.reindex(out_assets, fill_value=0.0)
+            self._update_gp_diagnostics(self.estimators, w_new, current_weights, a_eff=a_eff, extra_relaxed=bellman_relaxed)
+            self._refresh_post_transform_diagnostics(w_new)
+            return w_new
+
+        if has_noncomm and a_op_nc is not None and lam_step_nc is not None:
+            w_step, a_eff, extra_rel = self._noncommuting_partial_step(
+                self.estimators,
+                active_assets,
+                a_op_nc,
+                lam_step_nc,
+                prev_active,
+                prev_feas_post,
+                aim_active,
+                lb,
+                ub,
+                dropped_to,
+                has_prev,
+                orig_max_to,
+                leverage=lev,
+            )
+            self.effective_trade_rate_ = a_eff
+            w_new = pd.Series(w_step, index=active_assets, dtype=float).reindex(out_assets, fill_value=0.0)
+            self._update_gp_diagnostics(self.estimators, w_new, current_weights, a_eff=a_eff, extra_relaxed=extra_rel)
+            self._refresh_post_transform_diagnostics(w_new)
+            return w_new
+
+        if self.asset_tcost_scale is not None:
+            w_step, a_eff, extra_rel = self._heterogeneous_partial_step(
+                self.estimators,
+                active_assets,
+                prev_active,
+                prev_feas_post,
+                aim_active,
+                lb,
+                ub,
+                dropped_to,
+                has_prev,
+                orig_max_to,
+                leverage=lev,
+            )
+            self.effective_trade_rate_ = a_eff
+            w_new = pd.Series(w_step, index=active_assets, dtype=float).reindex(out_assets, fill_value=0.0)
+            self._update_gp_diagnostics(self.estimators, w_new, current_weights, a_eff=a_eff, extra_relaxed=extra_rel)
+            self._refresh_post_transform_diagnostics(w_new)
+            return w_new
 
         a_target = self._min_trade_rate_for_portfolio_constraints(self.estimators, a_rate, prev_feas_post, aim_active)
         a_eff, extra_rel = self._cap_trade_rate_for_max_turnover(
@@ -980,5 +1837,6 @@ class GarleanuPedersenOptimizer(ConstrainedMeanVarianceOptimizer):
         self._update_gp_diagnostics(self.estimators, w_new, current_weights, a_eff=a_eff, extra_relaxed=extra_rel)
         self._refresh_post_transform_diagnostics(w_new)
         return w_new
+
 
 

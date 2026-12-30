@@ -71,7 +71,11 @@ import numpy as np
 from factorlab.factors.library.equity._wide import PanelView, ratio, rolling_mean, rolling_std, window_sum
 
 __all__ = [
-    "short_volume_ratio", "abnormal_short_volume", "short_interest_ratio", "days_to_cover", "short_interest_change",
+    "short_volume_ratio",
+    "abnormal_short_volume",
+    "short_interest_ratio",
+    "days_to_cover",
+    "short_interest_change",
 ]
 
 WEEK, MONTH, QUARTER = 5, 21, 63
@@ -300,3 +304,60 @@ def short_interest_change(v: PanelView, max_gap_days: int = 20) -> np.ndarray:
         gap = settlement - old_settlement
         consecutive = has_previous & (gap > 0.0) & (gap <= float(max_gap_days))
     return np.where(consecutive, ratio(position - old_position, _shares_common(v), positive_den=True), np.nan)
+
+
+def _ftd_common(v: PanelView) -> np.ndarray:
+    """
+    Open SEC Fails-to-Deliver shares converted to the panel's common split basis using ``ftd_settlement``
+    (never visible when ``ftd_settlement`` lies after the panel date).
+    """
+    def build() -> np.ndarray:
+        fails = v.optional("ftd_shares")
+        with np.errstate(invalid="ignore"):
+            fails = np.where(fails >= 0.0, fails, np.nan)
+        settlement = v.optional("ftd_settlement")
+        dated = np.isfinite(settlement)
+        days = _day_numbers(v)
+        with np.errstate(invalid="ignore"):
+            fails = np.where(dated & (settlement > days[:, None]), np.nan, fails)
+        if not v.has("split_factor") and not v.has("share_factor"):
+            return fails
+        basis = v.share_basis
+        row = np.searchsorted(days, np.where(dated, settlement, days[0]), side="right") - 1
+        at_settlement = np.where(row >= 0, np.take_along_axis(basis, np.clip(row, 0, None), axis=0), np.nan)
+        return fails * np.where(dated, at_settlement, basis)
+
+    return v._memo("__ftd_common", build)
+
+
+def fails_to_deliver_ratio(v: PanelView) -> np.ndarray:
+    """
+    Open SEC Fails-to-Deliver shares over shares outstanding on a unified split basis
+    (Fotak, Raman and Yadav 2014, *JFE*; Evans, Geczy, Musto and Reed 2009, *RFS*).
+    Elevated settlement fails reflect locate exhaustion and informed short-sale pressure,
+    predicting negative abnormal returns (``sign = -1``).
+    """
+    return ratio(_ftd_common(v), _shares_common(v))
+
+
+def abnormal_fails_to_deliver(
+    v: PanelView,
+    window: int = WEEK,
+    baseline: int = QUARTER,
+    min_baseline: Optional[int] = None,
+) -> np.ndarray:
+    """
+    NEW (factorlab). Surge in open SEC Fails-to-Deliver share of shares outstanding over the last
+    ``window`` sessions relative to the stock's trailing ``baseline``-session level
+    (after Evans, Geczy, Musto and Reed 2009, *RFS*; Fotak, Raman and Yadav 2014, *JFE*).
+    Isolates acute hard-to-borrow locate exhaustion shocks from structural ETF/market-maker fails
+    (``sign = -1``).
+    """
+    w_len = _positive_int(window, "window")
+    b_len = _positive_int(baseline, "baseline")
+    need = _need(min_baseline, max(2, (2 * b_len) // 3), b_len, "min_baseline")
+    ftd_r = fails_to_deliver_ratio(v)
+    recent = rolling_mean(ftd_r, w_len, min_periods=max(1, w_len // 2 + 1))
+    usual = rolling_mean(ftd_r, b_len, min_periods=need, skip=w_len)
+    return recent - usual
+

@@ -78,6 +78,23 @@ def make_panel(n_dates: int = 700, n_assets: int = 40, seed: int = 0) -> pd.Data
     for name, centre, spread in (("fund_ownership", 0.05, 0.01), ("fund_ownership_usual", 0.05, 0.01), ("fund_conviction", 0.0, 0.5),
                                  ("ownership_breadth_change", 0.0, 0.01)):
         panel[name] = own_rng.normal(centre, spread, (quarter.max() + 1, n_assets))[quarter].reshape(-1)
+    w6_rng = np.random.default_rng(seed + 40011)
+    panel["sec_catalyst_8k"] = (w6_rng.random(shape) > 0.96).astype(float).reshape(-1)
+    panel["sec_voluntary_8k_delta"] = w6_rng.integers(-3, 4, size=(quarter.max() + 1, n_assets))[quarter].astype(float).reshape(-1)
+    ftd_known = (np.arange(n_dates) - 11) // 10
+    ftd_rep = w6_rng.uniform(2e5, 4e6, n_assets)[None, :] * np.exp(w6_rng.normal(0.0, 0.4, shape))
+    panel["ftd_shares"] = np.where((ftd_known >= 0)[:, None], ftd_rep, np.nan).reshape(-1)
+    panel["ftd_settlement"] = np.repeat(
+        np.where(ftd_known >= 0, dates.to_numpy()[np.clip(ftd_known, 0, None) * 10], np.datetime64("NaT", "ns")),
+        n_assets,
+    )
+    n_q_emb = int(quarter.max()) + 1
+    emb_q = np.zeros((n_q_emb, n_assets, 4), dtype=float)
+    emb_q[0] = w6_rng.normal(0.0, 1.0, (n_assets, 4))
+    for q_i in range(1, n_q_emb):
+        emb_q[q_i] = 0.85 * emb_q[q_i - 1] + 0.52 * w6_rng.normal(0.0, 1.0, (n_assets, 4))
+    for k_e in range(4):
+        panel[f"asset_emb_{k_e + 1}"] = emb_q[quarter, :, k_e].reshape(-1)
     return panel
 
 
@@ -146,9 +163,10 @@ def test_no_factor_uses_future_data(name):
     changed = base.copy()
     after = changed.index.get_level_values(0) > cutoff
     rng = np.random.default_rng(11)
-    numeric = [c for c in changed.columns if c not in ("industry", "in_universe", "net_income_fiscal_period", "revenue_fiscal_period", "short_interest_settlement", "fund_holdings_period")]
+    numeric = [c for c in changed.columns if c not in ("industry", "in_universe", "net_income_fiscal_period", "revenue_fiscal_period", "short_interest_settlement", "fund_holdings_period", "ftd_settlement")]
     changed.loc[after, numeric] = changed.loc[after, numeric].to_numpy() * rng.uniform(0.5, 1.5, size=(int(after.sum()), len(numeric)))
     changed.loc[after, "earnings_announcement"] = (rng.random(int(after.sum())) > 0.9).astype(float)
+    changed.loc[after, "sec_catalyst_8k"] = (rng.random(int(after.sum())) > 0.9).astype(float)
     changed.loc[after, "industry"] = "I0"
     changed.loc[after, "in_universe"] = rng.random(int(after.sum())) > 0.3
     a = compute_equity_factors(base, [name], universe_col="in_universe")[name]
