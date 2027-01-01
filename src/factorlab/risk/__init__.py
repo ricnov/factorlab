@@ -37,6 +37,7 @@ from factorlab.risk.crowding import (
 from factorlab.risk.events import bars_to_next_event, reaction_dates
 from factorlab.risk.groups import fold_thin_groups
 from factorlab.risk.linking import link_factor_covariances
+from factorlab.risk.macro_reading import MacroReading, backcast_returns, macro_reading
 from factorlab.risk.minimum_variance import (
     holm_adjust,
     minimum_variance_test,
@@ -119,6 +120,9 @@ __all__ = [
     "crps_score",
     "fold_thin_groups",
     "link_factor_covariances",
+    "MacroReading",
+    "backcast_returns",
+    "macro_reading",
     "size_factor_structure",
     "FactorStructure",
     "style_stability",
