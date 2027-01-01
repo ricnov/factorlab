@@ -114,6 +114,7 @@ Update the file after every order that was really filled. The script never sees 
 | Orders | Sales first, because they pay for the purchases. The limit is 1% beyond the last close, on the exchange's price step. The day of that close is shown |
 | Checks | What to look at before you place them, and what the data of the day lack |
 | What the account holds afterwards | Every position with its forecast, what it needs to pay for itself, and the difference |
+| What rates, oil and the dollar did to these holdings | What the holdings of today did in the past year, beyond the index mix, on a usual month's rise of the US 10-year yield, of the oil price and of the dollar: the return, its margin of error, how much of such a reading came back later and how often its direction held. It describes the holdings; no pick and no order depends on it ([guide](macro_reading.md)) |
 | Sectors, from the top down | Which sectors are slightly favoured, and how much of the account is in each, also through ETFs |
 | The whole ranking | Every researched share and ETF. `--ideas NVDA,ENEL.MI` puts your own ideas at the top; `--ticket 3000` sets the size of the order they are costed at |
 | The same money in index funds | The account beside index funds only, and beside the same account with the Multicurrency service |
@@ -402,7 +403,8 @@ hands on small differences.
 
 `factorlab.portfolio.account` has the parts on their own: `fineco_fees`, `pick_table`, `top_list`, `decide`,
 `picks_record`, `attribute_account` and `attribute_lists`, `AccountDiary`, `sector_view`, `account_inputs` (`link=False` for US and euro-area risk that is joined through the indices
-only), `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`.
+only), `optimize_account`, `simulate_account`, `plan_day`, `read_holdings`, `PaperAccount`, and in `factorlab.portfolio.account.macro`
+`account_macro_reading` and `macro_block` (what rates, oil and the currencies did to the holdings).
 Another broker is one more `BrokerFees`; the group `phone` holds for every exchange that is not named:
 
 ```python
