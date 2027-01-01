@@ -208,6 +208,11 @@
   - Changed: old prices that differ by 2.5% to 15% from those of the last run (small splits, free shares, spin-offs) now give a warning. It does not stop the orders.
   - `factorlab.analytics`: `factor_day`, `split_day` and `link_parts` divide a result one day at a time and add the days up so that the parts give the growth (after Frongello 2002).
   - Fixed: the nested split of `attribute_performance` divided by a sliver of variance in the direction in which industries and countries add up to the market. On some days single groups had coefficients of 10 to 40. The direction is left out now; the sum of all factors and the specific return do not change.
+- `examples/daily_alpha_forecast_and_portfolio.py`, after a review of what the commit of 30 December 2026 changed in it:
+  - Fixed: today's 80% forecast band (`conformal_low_21d_pct`, `conformal_high_21d_pct`) was scaled by the risk model's specific volatility while the multiplier was calibrated on each stock's 63-day active volatility, a larger number (the ratio was 0.76 at the median on the 50 Eurozone stocks of 30 December 2026, where the band would have held 67% of the past outcomes). Today's row now keeps the scale of the history.
+  - Changed: `--tax-lots` with `--account fineco` stops with an explanation; it was ignored before. The lot optimizer follows US tax rules, and the account mode plans an Italian account taxed on the average cost.
+  - `docs/daily_signal_report.md`, section 8: the 21-day composite and its new sleeve, the forecast bands, the execution columns of the order sheet, `--tax-lots` and whose tax rules it applies.
+  - `tests/test_daily_alpha_intervals_and_tax_lots.py` (new): one offline run from a file of tax lots checks the band, the lot list, the execution columns and the two refusals.
 
 ## v0.1.0 (05/10/2022)
 
