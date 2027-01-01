@@ -71,12 +71,21 @@ class EquityFactorSpec:
         return " ".join((function.__doc__ or "").split())
 
 
-def _column(name: str) -> Callable[[PanelView], np.ndarray]:
+def _column(name: str, note: str = "") -> Callable[[PanelView], np.ndarray]:
     def read(v: PanelView) -> np.ndarray:
         return v.wide(name)
-    read.__doc__ = f"The panel column ``{name}`` as it stands (see :mod:`factorlab.factors.library.equity.filings`)."
+    doc = f"The panel column ``{name}`` as it stands (see :mod:`factorlab.factors.library.equity.filings`)."
+    read.__doc__ = f"NEW (factorlab). {doc} {note}" if note else doc
     return read
 
+
+#: The hypothesis behind the sign of ``sec_voluntary_8k_delta``, which its papers do not give.
+_VOLUNTARY_8K_NOTE = (
+    "The change in the number of voluntary 8-Ks (items 7.01 and 8.01) between two half-years. Sign +1: a company that "
+    "tells more of its own accord is taken to have good news and to lower the uncertainty about itself. The sign came "
+    "with the factor, before any test of it in this library, and was not chosen from a result; no paper was found that "
+    "tests it, so its trial counts as one of a new idea."
+)
 
 _CAP = ("mkt_cap",)
 _IND = ("industry",)
@@ -341,7 +350,7 @@ def _specs() -> Dict[str, EquityFactorSpec]:
           ("revenue", "inventory"), "factorlab (2026), after Alan, Gao and Gaur (2014)"),
         s("asymmetric_residual_reversal", p.asymmetric_residual_reversal, "reversal", "published", -1, "fast",
           ("industry", "mkt_cap", "dollar_volume"), "Baldi-Lanfranchi, Collin-Dufresne and Daniel (2026)"),
-        # ---- financial statements & dated filings, published (wave 6)
+        # ---- financial statements & dated filings (wave 6): published, and two that are new after a published measure
         s("knowledge_capital_yield", f.knowledge_capital_yield, "intangibles", "published", +1, "slow",
           ("sga_expense", "total_assets", "mkt_cap"), "Peters and Taylor (2017); Eisfeldt, Kim and Papanikolaou (2022)"),
         s("intangible_roe", f.intangible_roe, "profitability", "published", +1, "slow",
@@ -352,7 +361,7 @@ def _specs() -> Dict[str, EquityFactorSpec]:
         s("sec_8k_catalyst_drift", e.sec_8k_catalyst_drift, "filings", "published", +1, "medium",
           ("sec_catalyst_8k",), "Lerman and Livnat (2010)"),
         # The two papers study why managers disclose voluntarily; neither tests the change as a predictor of returns.
-        s("sec_voluntary_8k_delta", _column("sec_voluntary_8k_delta"), "filings", "new", +1, "slow",
+        s("sec_voluntary_8k_delta", _column("sec_voluntary_8k_delta", _VOLUNTARY_8K_NOTE), "filings", "new", +1, "slow",
           ("sec_voluntary_8k_delta",), "factorlab (2026), after Guay, Samuels and Taylor (2016) and Noh, So and Weber (2019)", True),
         # ---- new in factorlab (wave 6: subspace RMT lead-lag and credit impulse)
         s("bbp_intraday_network_lead", p.bbp_intraday_network_lead, "peers", "new", +1, "fast",

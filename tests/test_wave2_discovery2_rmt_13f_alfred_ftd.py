@@ -224,13 +224,19 @@ def test_cftc_tff_parser_and_causal_dissemination_lag():
 
     parsed = parse_cftc_tff_table(buf.getvalue(), publication_lag_days=4)
     assert len(parsed) == 22
-    assert (parsed["available_date"] == parsed["report_date"] + pd.Timedelta(days=4)).all()
+    # An ordinary week: published on Friday, available the day after (Tuesday + 4 days). The report of 7 January 2025
+    # came out on Monday 13 January, because the government was closed on Thursday 9 January (day of mourning).
+    lag_days = (parsed["available_date"] - parsed["report_date"]).dt.days
+    assert lag_days.iloc[0] == 7
+    assert (lag_days.iloc[1:] == 4).all()
 
     cal = pd.bdate_range("2025-01-06", "2025-06-16")
     feats = cftc_positioning_features(parsed, contracts={"sp500": "E-MINI S&P 500"}, z_window=16, min_periods=6, calendar=cal)
-    # First Tuesday 2025-01-07 cannot appear on Wednesday..Friday 2025-01-08..10; first visible Monday 2025-01-13
+    # The report of Tuesday 2025-01-07 is published at 15:30 ET on Monday 2025-01-13: first visible on Tuesday 14
     assert feats.loc["2025-01-10", "sp500_asset_mgr_net"] != feats.loc["2025-01-10", "sp500_asset_mgr_net"]
-    assert feats.loc["2025-01-13", "sp500_asset_mgr_net"] > 0.20
+    assert feats.loc["2025-01-13", "sp500_asset_mgr_net"] != feats.loc["2025-01-13", "sp500_asset_mgr_net"]
+    assert feats.loc["2025-01-14", "sp500_asset_mgr_net"] > 0.20
+    assert feats.loc["2025-01-20", "sp500_asset_mgr_net"] > feats.loc["2025-01-17", "sp500_asset_mgr_net"]
     assert feats["sp500_asset_mgr_z"].dropna().iloc[-1] > 1.0
 
 

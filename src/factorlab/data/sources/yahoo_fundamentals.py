@@ -515,8 +515,14 @@ def _extract_earnings_announcements(
     # A release made before the panel starts has no session in it: only one made after the close of the last
     # business day before the first session reacts on that session. Without the extra day every earlier
     # release of the table landed on the first session.
-    before = pd.bdate_range(end=trading_dates[0].normalize() - pd.Timedelta(days=1), periods=1)
-    calendar = before.append(trading_dates)
+    # Only the dates of the sessions are read: with a panel stamped at the close, a release made after that close
+    # would otherwise stay on the same session.
+    session_days = pd.DatetimeIndex(trading_dates)
+    if session_days.tz is not None:
+        session_days = session_days.tz_localize(None)
+    session_days = session_days.normalize()
+    before = pd.bdate_range(end=session_days[0] - pd.Timedelta(days=1), periods=1)
+    calendar = before.append(session_days)
     pos = np.where(
         late,
         calendar.searchsorted(days.to_numpy(), side="right"),

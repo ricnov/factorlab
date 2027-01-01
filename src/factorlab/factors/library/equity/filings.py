@@ -22,6 +22,11 @@ same question to be asked of the numbers, without downloading a single document:
 (:meth:`factorlab.data.sources.EdgarClient.company_facts`). :func:`red_flag_filings` counts filings that
 signal trouble. :func:`as_of_filing` puts either on a daily panel on the day after the filing, and
 :func:`sec_filing_panel` does all of it, with the earnings dates, for a whole universe.
+
+Two more columns read the 8-K filings themselves. :func:`catalyst_8k_flags` marks the session that can first react to
+a material 8-K that is not an earnings release (the drift after it is published: Lerman and Livnat 2010).
+:func:`voluntary_8k_delta` is the change in how often a company files the items it is free to file; as a predictor
+of returns it is new, and its docstring gives the hypothesis behind its sign.
 """
 from __future__ import annotations
 
@@ -44,7 +49,9 @@ RED_FLAG_FORMS = ("NT 10-K", "NT 10-Q")
 #: Material non-earnings Form 8-K catalyst items (Lerman and Livnat 2010, *Review of Accounting Studies* 15(4)): material definitive agreements (1.01),
 #: asset acquisitions/dispositions (2.01), Regulation FD disclosures (7.01) and other material events (8.01).
 CATALYST_8K_ITEMS = ("1.01", "2.01", "7.01", "8.01")
-#: Voluntary Form 8-K disclosure items (Guay, Samuels and Taylor 2016, *JAE*; Noh, So and Weber 2019, *JAE* 68(1)).
+#: Form 8-K items a company files at its own discretion: Regulation FD disclosures (7.01) and other events (8.01).
+#: He and Plumlee (2020, *Review of Accounting Studies* 25(3)) class items 2.02, 7.01 and 8.01 as voluntary; 2.02, the
+#: earnings release, is left out here because it has its own factors.
 VOLUNTARY_8K_ITEMS = ("7.01", "8.01")
 
 _BENFORD = np.log10(1.0 + 1.0 / np.arange(1, 10))
@@ -149,8 +156,8 @@ def red_flag_filings(filings: pd.DataFrame, items: Iterable[str] = RED_FLAG_ITEM
     The filings of one company that report trouble: 8-Ks with one of ``items`` and any of ``forms``.
 
     Returns ``filed`` and ``available`` (the first day the filing can be acted on: the filing date, or the
-    next day when EDGAR accepted it after 16:00) for each, sorted. ``filings`` is the output of
-    ``EdgarClient.filings``.
+    next day when EDGAR accepted it at or after 16:00 or the time is not known) for each, sorted. ``filings`` is the
+    output of ``EdgarClient.filings``.
     """
     if filings is None or len(filings) == 0:
         return pd.DataFrame(columns=["filed", "available", "form", "items"])
@@ -160,9 +167,27 @@ def red_flag_filings(filings: pd.DataFrame, items: Iterable[str] = RED_FLAG_ITEM
     hit = ((form == "8-K") & numbers.map(lambda s: bool(s & wanted))) | form.isin(late_forms)
     out = filings.loc[hit, ["filed", "form", "items"]].copy()
     accepted = pd.to_datetime(filings.loc[hit, "accepted"], errors="coerce") if "accepted" in filings.columns else pd.Series(pd.NaT, index=out.index)
-    late = (accepted - accepted.dt.normalize()) >= pd.Timedelta(hours=16)
-    out["available"] = pd.to_datetime(out["filed"]) + pd.to_timedelta(late.fillna(True).astype(int), unit="D")
+    # A comparison with a missing time is False, so the missing case is named: it is the rule of ``reaction_sessions``.
+    late = accepted.isna() | ((accepted - accepted.dt.normalize()) >= pd.Timedelta(hours=16))
+    out["available"] = pd.to_datetime(out["filed"]) + pd.to_timedelta(late.astype(int), unit="D")
     return out.sort_values("available", kind="mergesort").reset_index(drop=True)[["filed", "available", "form", "items"]]
+
+
+def _sessions_per_business_day(sessions: pd.DatetimeIndex, min_sessions: int = 126) -> float:
+    """
+    Share of the business days inside the panel that are sessions: 1 on a calendar without holidays, about 0.965 on a
+    US or European exchange.
+
+    A panel shorter than ``min_sessions`` gives 1: exchange holidays are not spread evenly over the year (five of the
+    nine US ones fall between late November and February), so a few months say little about a year. The value is kept
+    between 0.9 and 1, so that a calendar with gaps or with weekend sessions cannot stretch or shrink the past.
+    """
+    if len(sessions) < int(min_sessions):
+        return 1.0
+    first = sessions[0].to_datetime64().astype("datetime64[D]")
+    last = sessions[-1].to_datetime64().astype("datetime64[D]")
+    days = int(np.busday_count(first, last + np.timedelta64(1, "D")))
+    return float(np.clip(len(sessions) / max(days, 1), 0.9, 1.0))
 
 
 def as_of_filing(
@@ -180,26 +205,42 @@ def as_of_filing(
     Each value becomes visible ``lag`` sessions after its ``date_col`` and stays until a newer filing brings
     a value for the same column, or until it is ``max_age_days`` calendar days old. With ``count_window``
     the result is instead one column ``count``: the number of events visible in the last ``count_window``
-    sessions.
+    sessions (at least 1).
+
+    An event dated before the first session is counted for as long as it is inside the window. On a calendar without
+    holidays the count of a session is then the same wherever the panel starts. On an exchange calendar the sessions
+    before the panel are estimated from the panel's own share of business days that are sessions, so such an event
+    can leave the window a few sessions early or late: four at most on the US holiday calendar and five on a
+    calendar with the German holidays, for a window of 252 sessions and panels that start on any day of four years
+    (up to eleven early when business days stood in for sessions). With fewer than 126 sessions the panel cannot
+    say how many business days are sessions, business days stand in, and the event leaves up to about ten sessions
+    early per year of distance, never late.
     """
     sessions = pd.DatetimeIndex(sessions)
     if count_window is not None:
-        # An event dated before the panel is counted while it is still inside the window and no longer: business days
-        # stand in for the sessions before the first one, which the panel's calendar does not hold. Placed on the first
-        # row instead, every event of the history read before the panel was counted for the first ``count_window``
-        # sessions.
-        window = max(int(count_window), 1)
-        before = (pd.bdate_range(end=sessions[0].normalize() - pd.Timedelta(days=1), periods=window + max(int(lag), 0))
-                  if len(sessions) else pd.DatetimeIndex([]))
-        calendar = before.append(sessions)
-        counts = np.zeros(len(calendar))
-        if events is not None and len(events):
-            position = calendar.searchsorted(pd.to_datetime(events[date_col]).to_numpy(), side="left") + lag
-            position = position[(position > 0) & (position < len(calendar))]
-            np.add.at(counts, position, 1.0)
-        total = np.concatenate([[0.0], np.cumsum(counts)])
-        rows = np.arange(len(before), len(calendar))
-        return pd.DataFrame({"count": total[rows + 1] - total[np.clip(rows + 1 - window, 0, None)]}, index=sessions)
+        window = int(count_window)
+        if window < 1:
+            raise ValueError(f"count_window must be at least 1, got {count_window!r}.")
+        n_rows = len(sessions)
+        change = np.zeros(n_rows + 1)
+        when = pd.to_datetime(events[date_col], errors="coerce").dropna() if events is not None and len(events) else []
+        if n_rows and len(when):
+            position = sessions.searchsorted(when.to_numpy(), side="left").astype(float)
+            # An event dated before the panel is counted while it is still inside the window and no longer. Placed on
+            # the first row instead, every event of the history read before the panel was counted for the first
+            # ``count_window`` sessions. The panel's calendar does not reach back, so the sessions between such an
+            # event and the first one are its business days times the panel's own share of business days that are
+            # sessions (:func:`_sessions_per_business_day`).
+            first_day = sessions[0].to_datetime64().astype("datetime64[D]")
+            gap = np.busday_count(when.to_numpy().astype("datetime64[D]"), first_day)
+            earlier = (position == 0) & (gap >= 1)
+            position[earlier] = -np.maximum(np.rint(gap[earlier] * _sessions_per_business_day(sessions)), 1.0)
+            # Visible from row ``position + lag`` for ``window`` rows: a running sum of +1 and -1 over the rows.
+            first = position + int(lag)
+            inside = (first < n_rows) & (first + window > 0)
+            np.add.at(change, np.clip(first[inside], 0, n_rows).astype(int), 1.0)
+            np.add.at(change, np.clip(first[inside] + window, 0, n_rows).astype(int), -1.0)
+        return pd.DataFrame({"count": np.cumsum(change)[:n_rows]}, index=sessions)
     columns = list(columns if columns is not None else [c for c in events.columns if c in STRUCTURE_COLUMNS])
     out = pd.DataFrame(np.nan, index=sessions, columns=columns)
     if events is None or len(events) == 0:
@@ -270,7 +311,14 @@ def voluntary_8k_delta(
     """
     Point-in-time change in voluntary Form 8-K disclosure frequency (items 7.01 and 8.01): count of actionable
     voluntary 8-Ks in the trailing ``window`` trading sessions minus the count in the preceding ``window``
-    sessions (Guay, Samuels and Taylor 2016, *JAE*; Noh, So and Weber 2019, *JAE* 68(1)).
+    sessions.
+
+    NEW (factorlab) as a predictor of returns, with sign +1: a company that tells more of its own accord is taken to
+    have good news and to lower the uncertainty about itself. The papers behind it study when managers disclose and
+    test no return: Guay, Samuels and Taylor (2016, *JAE*) find more voluntary disclosure where the statements are
+    complex, and Noh, So and Weber (2019, *JAE* 68(1)) find that guidance and 8-Ks substitute for each other (there
+    the 8-K as a whole is the mandatory disclosure). The items follow He and Plumlee (2020), see
+    :data:`VOLUNTARY_8K_ITEMS`.
 
     Uses an extended pre-session business-day calendar so short ``sessions`` slices supplied alongside pre-session
     ``filings`` history still evaluate full trailing and prior ``window`` counts cleanly.

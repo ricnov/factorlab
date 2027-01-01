@@ -1520,11 +1520,15 @@ def intangible_roe(v: PanelView) -> np.ndarray:
 
 def total_q_investment(v: PanelView) -> np.ndarray:
     """
-    Total physical plus intangible investment rate ``(CapEx + RD + 0.30*SGA) / K_tot`` of Peters and Taylor
-    (2017, *JFE*, "Intangible capital and the investment-q relation"), where replacement-cost total capital
-    ``K_tot = K_phy + K_know + K_org + K_ext`` combines physical PPE, capitalized knowledge and organization
-    stocks, and balance-sheet external intangibles. High total investment rates relative to replacement capital
-    predict lower subsequent stock returns under q-theory (financial companies excluded; ``sign = -1``).
+    NEW (factorlab). Total physical plus intangible investment rate ``(CapEx + RD + 0.30*SGA) / K_tot``, where
+    replacement-cost total capital ``K_tot = K_phy + K_know + K_org + K_ext`` combines physical PPE, capitalized
+    knowledge and organization stocks, and balance-sheet external intangibles. The rate and the capital stocks are
+    those of Peters and Taylor (2017, *JFE* 123(2), "Intangible capital and the investment-q relation"), who relate
+    investment to total q and do not test returns. The hypothesis is factorlab's: under q-theory a high total
+    investment rate relative to replacement capital is followed by lower stock returns, as a high rate of physical
+    investment is (financial companies excluded; ``sign = -1``). Gulen, Li, Peters and Zekhnini (2025, *Management
+    Science* 71(2)) test factor models whose investment characteristic is adjusted for intangible capital off the
+    balance sheet, a different construction.
     """
     k_know, k_org, k_phy, k_ext, rd_flow, sga_flow = _peters_taylor_intangibles(v)
     cx = np.maximum(_zero(_outflow(v.optional("capex"))), 0.0)

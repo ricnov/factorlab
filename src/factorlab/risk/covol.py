@@ -31,7 +31,7 @@ from typing import Any, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
+from scipy.stats import chi2
 
 __all__ = [
     "CovolTestResult",
@@ -47,9 +47,17 @@ class CovolTestResult:
     Result of :func:`covol_equicorrelation_test`.
 
     ``p_value`` belongs to ``z_statistic``, the one-sided test that the mean pair correlation of the squared residuals
-    is zero. ``lm_chi2`` with ``df`` degrees of freedom is reported beside it as a description: its own p-value is too
-    small when the residuals have fat tails (it rejects independent Student-t(5) residuals in a fifth of samples at
-    the 5% level), so it does not enter ``p_value``.
+    is zero. Under independence the statistic is a sum of squares over the days, so it is skewed to the right like a
+    chi-square with ``n_obs - 1`` degrees of freedom, and the p-value is read from that law: with normal residuals it
+    rejects in 5.0% to 5.6% of samples at the 5% level and in 0.08% to 0.13% at the 0.1% level, also on panels with
+    gaps. It is not a full cure for very fat tails with few assets (Student-t(3), 14 assets: 5.8% and 0.4%), and
+    volatility clustering of each series left in the residuals raises the size to 7% or 8%.
+
+    ``lm_chi2`` with ``df`` degrees of freedom is reported beside it as a description. Its own p-value is too small
+    when the residuals have fat tails, and also on normal residuals when the number of pairs is large against the
+    number of days (each term ``n * rho^2`` has mean ``n / (n - 1)``, so the statistic sits
+    ``sqrt(N (N - 1) / 4) / (T - 1)`` standard deviations too high: it rejects in 23% of samples with 100 assets
+    and 60 days). It does not enter ``p_value``.
     """
 
     n_obs: int
@@ -122,10 +130,15 @@ def covol_equicorrelation_test(
     lm_stat = float(np.sum(n_ij_valid * (valid_pairs ** 2)))
     df = int(valid_pairs.size)
     z_stat = float(np.sum(np.sqrt(n_ij_valid) * valid_pairs) / math.sqrt(df))
-    # The test is one-sided on the mean pair correlation, as a common shock can only make it positive. The smaller of
-    # this p-value and the chi-square one was reported before: at the 5% level that rejected independent normal
-    # residuals in 9% to 15% of samples and Student-t(5) ones in 21% to 23%, against 4% to 5% for the z statistic alone.
-    p_val = float(norm.sf(z_stat))
+    # The test is one-sided on the mean pair correlation, as a common shock can only make it positive. With columns of
+    # unit variance the sum of the pair correlations is half of (sum over days of the squared cross-sectional sum,
+    # divided by T, less N), so z is a chi-square with T - 1 degrees of freedom, centred and scaled: the normal law
+    # rejects 5.4% to 6.2% of independent samples at the 5% level and 1.4 to 5.7 times too many at 0.1%.
+    # The smaller of the normal p-value and the chi-square one of ``lm_chi2`` was reported before: at the 5% level it
+    # rejected independent normal residuals in 11% to 14% of samples and Student-t(5) ones in 19% to 27% with more
+    # days than assets, and in 26% to 39% and 32% to 42% with more assets than days.
+    dof = max(t_eff - 1.0, 1.0)
+    p_val = float(chi2.sf(dof + z_stat * math.sqrt(2.0 * dof), dof))
 
     cov_u = u.cov(min_periods=max(20, int(min_obs) // 2)).fillna(0.0).to_numpy(dtype=float)
     s_vec = _extract_positive_first_mode(cov_u)

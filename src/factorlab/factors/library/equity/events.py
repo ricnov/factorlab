@@ -38,6 +38,9 @@ def reaction_sessions(filings: pd.DataFrame, sessions: pd.DatetimeIndex, close_h
     calendar does not reach back, so that day is taken to be a session: where it was an exchange holiday, a filing made
     between the close before the holiday and that day's close is left out, which loses an event and never invents one.
 
+    ``sessions`` must be sorted. Only their dates are read: a time of day or a time zone on them (a panel stamped at
+    the close) is dropped, so that a filing made after the close of a session goes to the next one.
+
     Returns
     -------
     np.ndarray
@@ -46,12 +49,17 @@ def reaction_sessions(filings: pd.DataFrame, sessions: pd.DatetimeIndex, close_h
     sessions = pd.DatetimeIndex(sessions)
     if filings is None or len(filings) == 0 or len(sessions) == 0:
         return np.zeros(0, dtype=int)
+    if sessions.tz is not None:
+        sessions = sessions.tz_localize(None)
+    sessions = sessions.normalize()
+    if not sessions.is_monotonic_increasing:
+        raise ValueError("sessions must be sorted in time.")
     stamp = pd.to_datetime(filings["accepted"], errors="coerce") if "accepted" in filings.columns else pd.Series(pd.NaT, index=filings.index)
     stamp = stamp.fillna(pd.to_datetime(filings["filed"], errors="coerce") + pd.Timedelta(hours=close_hour))
     stamp = stamp.dropna()
     if stamp.empty:
         return np.zeros(0, dtype=int)
-    before = pd.bdate_range(end=sessions[0].normalize() - pd.Timedelta(days=1), periods=1)
+    before = pd.bdate_range(end=sessions[0] - pd.Timedelta(days=1), periods=1)
     calendar = before.append(sessions)
     day = stamp.dt.normalize()
     late = (stamp - day) >= pd.Timedelta(hours=close_hour)

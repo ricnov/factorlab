@@ -723,6 +723,13 @@ def finnhub_pit_panel(
         When unmatched (e.g. an ``--as-of`` evaluation date prior to the 8-K release),
         ``P + max(fallback_earnings_lag_days, 90)`` is required, ``P`` being Finnhub's label
         (or the true quarter end when ``fiscal_period_ends`` gives it).
+        The series may hold flags on dates before ``sessions``, and should when the vendor's history
+        reaches back past the first session: flags built on the panel's own calendar have none for a
+        quarter released before it, so that quarter waits for ``P + 90`` days and the surprise of the
+        quarter before stays in its place until then (40 sessions in a test, 58 at most). Build the
+        flags on a calendar that starts about 100 days before the panel to avoid it. A flag on the
+        first session for every earlier release, as the flag functions gave before January 2027, is
+        no remedy: it dated such a quarter to the first session, six weeks early in a test.
     insider_lag_bdays : int
         Business days after month-end before Form 4 monthly MSPR is usable (default ``10``).
     recommendation_lag_bdays : int
