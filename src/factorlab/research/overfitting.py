@@ -977,6 +977,21 @@ class TrialRegistry:
             kwargs["avg_correlation"] = float(np.clip(avg_rho, 0.0, 1.0)) if np.isfinite(avg_rho) else 0.0
         return sharpe_inference_table(mat, ann_factor=self.ann_factor, **kwargs)
 
+    def winner_inference(self, **kwargs: Any) -> pd.Series:
+        """
+        Estimate and confidence interval of the annual Sharpe ratio of the best trial, valid given that it
+        was picked as the best of the trials logged (on their common dates). It answers "what is the
+        winner worth", where `deflated_sharpe` and `multiple_testing` answer "does it beat zero". Read
+        the `hybrid_` values and `margin_se`. See `factorlab.research.selection_inference`.
+        """
+        from factorlab.research.selection_inference import sharpe_winner_inference
+
+        self._require(2)
+        out = sharpe_winner_inference(self.returns_matrix("inner"), ann_factor=self.ann_factor, **kwargs)
+        for key in ("winner", "runner_up"):
+            out[key + "_name"] = self._meta[out[key]]["name"] if out[key] in self._meta else None
+        return out
+
     def shrunk_sharpe(self, **kwargs: Any) -> pd.DataFrame:
         """
         Expected out-of-sample Sharpe ratio of every trial after removing selection luck (empirical-Bayes

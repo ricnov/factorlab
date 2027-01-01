@@ -49,6 +49,17 @@ from factorlab.research.portfolio_shrinkage import (
     walk_forward_portfolios,
 )
 from factorlab.research.regime import StatisticalJumpModel
+from factorlab.research.rebalance_timing import (
+    rebalance_schedules,
+    timing_luck,
+    timing_luck_sweep,
+    tranche_returns,
+)
+from factorlab.research.selection_inference import (
+    sharpe_vector_covariance,
+    sharpe_winner_inference,
+    winner_inference,
+)
 from factorlab.research.sharpe_statistics import (
     fdr_critical_sharpe,
     max_normal_cdf,
@@ -162,6 +173,13 @@ __all__ = [
     "fdr_critical_sharpe",
     "sharpe_inference",
     "sharpe_inference_table",
+    "winner_inference",
+    "sharpe_vector_covariance",
+    "sharpe_winner_inference",
+    "rebalance_schedules",
+    "tranche_returns",
+    "timing_luck",
+    "timing_luck_sweep",
     "rademacher_complexity",
     "rademacher_antiserum",
     "empirical_bayes_shrinkage",
