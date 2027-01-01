@@ -2117,6 +2117,7 @@ factorlab/
 │   ├── test_risk_model_paired_tests.py       # Paired tests of two risk models on forecasts wrong by a known factor: size and t-statistic, overlapping forecasts, scorecards compared later
 │   ├── test_factor_risk_short_history.py     # Fitted values for missing exposures and the structural specific risk of short histories on markets where both are known; what must not change; the regime adjustment read from full histories
 │   ├── test_factor_risk_events.py            # Specific risk around scheduled events on markets where the multiple of every event is known; what must not change; calendars that are wrong, silent or changed; the calendar helpers
+│   ├── test_factor_risk_event_weights.py     # Regression weights that know the event calendar: switched off the model of before to the last digit; factor returns closer to the truth, nothing of a reporting stock spread over the others, the sampling error of the weighted regressions, exposure lags
 │   ├── test_factor_risk_regime.py            # The fading volatility multiplier: closed forms, the horizon, equality with today's rule at persistence one
 │   ├── test_risk_linking.py                  # Two markets joined: each block kept, a covariance matrix whatever the inputs, known correlation recovered, the account's risk
 │   ├── test_risk_residual_factors.py         # Principal components of specific returns: variances kept, a hidden industry found, no later data
