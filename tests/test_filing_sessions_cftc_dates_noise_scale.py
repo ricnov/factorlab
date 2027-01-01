@@ -483,9 +483,17 @@ def test_a_report_is_not_available_before_the_day_after_it_was_published():
     assert ((table - same_day) == pd.Timedelta(days=1)).all()
     assert same_day[pd.Timestamp("2025-10-28")] == pd.Timestamp("2025-12-05")
     # a table of one's own: a day later than the rule is taken, an earlier one is not
-    own = parse_cftc_tff_table(_tff(lines), delayed_releases={"2025-09-23": "2025-10-31", "2025-10-28": "2025-10-29"})
-    own = own.set_index("report_date")["available_date"]
+    own_table = parse_cftc_tff_table(_tff(lines), delayed_releases={"2025-09-23": "2025-10-31", "2025-10-28": "2025-10-29"})
+    own = own_table.set_index("report_date")["available_date"]
     assert own[pd.Timestamp("2025-09-23")] == pd.Timestamp("2025-11-01") and own[pd.Timestamp("2025-10-28")] == pd.Timestamp("2025-11-01")
+    # that table dates the report of 23 September after the one of 30 September (4 October by the rule): the newer
+    # report waits for the older one, which is in the history of its z-score
+    assert own[pd.Timestamp("2025-09-30")] == pd.Timestamp("2025-10-04")
+    own_feats = cftc_positioning_features(own_table, contracts={"vix": ("VIX FUTURES",)}, z_window=4, min_periods=2)
+    assert own_feats.index.is_unique and own_feats.index.is_monotonic_increasing
+    assert own_feats.loc["2025-09-01":].index[0] == pd.Timestamp("2025-11-01")
+    assert own_feats.loc[pd.Timestamp("2025-11-01"), "vix_asset_mgr_net"] == pytest.approx(
+        (100000 + 1000 * days.index("2025-10-28") - 50000) / 400000)
 
     # two reports that become available on one day give one row, the later report
     feats = cftc_positioning_features(parse_cftc_tff_table(_tff(lines)), contracts={"vix": ("VIX FUTURES",)}, z_window=4, min_periods=2)
