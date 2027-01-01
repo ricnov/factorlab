@@ -37,7 +37,9 @@ when the winner is well separated. Its coverage is between ``1 - alpha`` and
     matrix of their estimation errors, robust to fat tails, skewness, correlation between trials and
     serial correlation of the returns (delta method on the influence functions; long-run covariance
     by Newey-West after an AR(1) filter per trial).
-  - `sharpe_winner_inference(returns_matrix)`: the two together, in annual Sharpe ratio units.
+  - `sharpe_winner_inference(returns_matrix)`: the two together, in annual Sharpe ratio units. How far
+    each rival's Sharpe ratio moves with the winner's is read from same-day returns, and from the
+    long-run covariance for the rivals where the lags demonstrably matter (``dependence``).
 
 Limits. The result is asymptotic (normal estimates with a known covariance; the covariance is
 estimated here). It is about selection by the highest value among exactly the trials given: a winner
@@ -47,8 +49,9 @@ are bounded and valid over repeated selections; only the conditional values are 
 trial won, so for a trial that was very unlikely to win the hybrid interval can cover less than stated.
 Serial correlation in volatility (clustering that lasts for months) is not covered by a handful of
 lags: at annual Sharpe ratios of 2 and more on daily data the standard error is then 10% to 20% too
-small. In samples of a year or less with serially correlated returns the intervals are a little too
-short (coverage 93% where 95% is stated, in simulation).
+small. Short samples cost too: with 50 trials without an edge and 250 days the test at 5% refuses the
+true value in 6% of samples with normal returns and 7% with fat tails (5% to 6% with the covariance
+known), and the hybrid interval covers in 92% to 95%.
 
 References
 ----------
@@ -86,6 +89,7 @@ _COPY_TOL = 1e-6      # a rival whose difference to the winner has a variance be
 _MIN_TAIL_DRAWS = 50  # simulated draws beyond the projection quantile that the critical value must rest on
 _MAX_SIMS = 5_000_000
 _MAX_AR = 0.97        # limit on the coefficient of the AR(1) filter (Andrews & Monahan 1992)
+_LAG_LEVEL = 0.05     # level, over all rivals together, of the test that lets a rival's long-run covariance with the winner in
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -267,6 +271,25 @@ def winner_inference(
     The values returned are then the limits of the method (conditional values infinite, hybrid values at
     a projection bound, p-value 1 or 0), with a warning that names the tied trial.
     """
+    return _winner_inference(estimates, covariance, None, alpha, beta, null_value, n_sims, random_state)
+
+
+def _winner_inference(
+    estimates: Union[pd.Series, np.ndarray],
+    covariance: Union[pd.DataFrame, np.ndarray],
+    winner_column: Optional[np.ndarray],
+    alpha: float = 0.05,
+    beta: Optional[float] = None,
+    null_value: float = 0.0,
+    n_sims: int = 200_000,
+    random_state: Optional[int] = 0,
+) -> pd.Series:
+    """
+    `winner_inference`, with the covariances of the estimates with the winner's optionally given apart
+    from the matrix (``winner_column``, in the order of the estimates; the winner's own entry is not
+    used). The truncation points then come from that column; the winner's variance, the copies and the
+    projection interval from the matrix.
+    """
     labels = estimates.index if isinstance(estimates, pd.Series) else None
     x = np.asarray(estimates, dtype=float).ravel()
     cov = np.asarray(covariance.reindex(index=labels, columns=labels) if isinstance(covariance, pd.DataFrame) and labels is not None
@@ -309,9 +332,15 @@ def winner_inference(
     sigma = float(np.sqrt(var_w))
     xw = float(x[w])
 
+    column = cov[:, w]
+    if winner_column is not None:
+        column = np.asarray(winner_column, dtype=float).ravel()
+        if column.shape != (k,) or not np.isfinite(column).all():
+            raise ValueError("winner_column must hold one finite covariance per estimate.")
+
     # Proposition 1: the range of the winner's estimate in which it stays the largest
-    z = x - cov[:, w] / var_w * xw
-    gap = var_w - cov[:, w]
+    z = x - column / var_w * xw
+    gap = var_w - column
     tol = 1e-12 * var_w
     others = np.arange(k) != w
     copies = others & (var_w + np.diag(cov) - 2.0 * cov[:, w] <= _COPY_TOL * var_w)
@@ -415,8 +444,8 @@ def sharpe_vector_covariance(
 
     Parameters
     ----------
-    returns_matrix : returns (dates x trials), in time order. Only dates on which every trial has a
-        return are used. A trial whose returns are all zero (a rule that never traded) has a Sharpe ratio
+    returns_matrix : returns (dates x trials), in time order (the order is not used, and not checked,
+        with ``lags=0``). Only dates on which every trial has a return are used. A trial whose returns are all zero (a rule that never traded) has a Sharpe ratio
         of exactly 0 with no estimation error; any other constant column is refused.
     lags : Newey-West lags. Default ``floor(4 (T / 100) ** (2 / 9))``; 0 ignores serial correlation
         (and the filter).
@@ -427,11 +456,17 @@ def sharpe_vector_covariance(
     -------
     (pd.Series of per-period Sharpe ratios, pd.DataFrame of their covariance).
     """
+    columns, sr, psi, _ = _sharpe_influence(returns_matrix, min_periods)
+    t_obs = psi.shape[0]
+    n_lags = _number_of_lags(returns_matrix, lags, t_obs)
+    cov = _long_run_covariance(psi, n_lags, prewhiten) / t_obs
+    return pd.Series(sr, index=columns, name="sharpe"), pd.DataFrame(cov, index=columns, columns=columns)
+
+
+def _sharpe_influence(returns_matrix: pd.DataFrame, min_periods: int) -> Tuple[pd.Index, np.ndarray, np.ndarray, np.ndarray]:
+    """Labels, per-period Sharpe ratios, centred influence functions (T x K) on the common dates, and which trials are idle."""
     if not isinstance(returns_matrix, pd.DataFrame):
         raise TypeError("returns_matrix must be a DataFrame (dates x trials).")
-    if not returns_matrix.index.is_monotonic_increasing:
-        raise ValueError("The index of returns_matrix must be in time order (sort_index()): the serial "
-                         "correlation is read from the order of the rows.")
     mat = returns_matrix.dropna(how="any")
     t_obs, k = mat.shape
     if k < 1:
@@ -455,10 +490,22 @@ def sharpe_vector_covariance(
     psi = zs - 0.5 * sr * (zs ** 2 - 1.0)
     psi = psi - psi.mean(axis=0)
     psi[:, idle] = 0.0
+    return mat.columns, sr, psi, idle
+
+
+def _number_of_lags(returns_matrix: pd.DataFrame, lags: Optional[int], t_obs: int) -> int:
     n_lags = int(lags) if lags is not None else int(np.floor(4.0 * (t_obs / 100.0) ** (2.0 / 9.0)))
     if n_lags < 0:
         raise ValueError("lags must be non-negative.")
     n_lags = min(n_lags, t_obs - 3)
+    if n_lags > 0 and not returns_matrix.index.is_monotonic_increasing:
+        raise ValueError("The index of returns_matrix must be in time order (sort_index()): the serial "
+                         "correlation is read from the order of the rows. (lags=0 does not use the order.)")
+    return n_lags
+
+
+def _long_run_covariance(psi: np.ndarray, n_lags: int, prewhiten: bool) -> np.ndarray:
+    """Newey-West long-run covariance of the columns of ``psi``, after an AR(1) filter per column when asked."""
     if n_lags > 0 and prewhiten:
         own = (psi[:-1] ** 2).sum(axis=0)
         phi = np.where(own > 0.0, (psi[1:] * psi[:-1]).sum(axis=0) / np.where(own > 0.0, own, 1.0), 0.0)
@@ -469,9 +516,7 @@ def sharpe_vector_covariance(
         lrv = _newey_west(resid, n_lags) * np.outer(back, back)
     else:
         lrv = _newey_west(psi, n_lags)
-    cov = lrv / t_obs
-    cov = (cov + cov.T) / 2.0
-    return pd.Series(sr, index=mat.columns, name="sharpe"), pd.DataFrame(cov, index=mat.columns, columns=mat.columns)
+    return (lrv + lrv.T) / 2.0
 
 
 def _newey_west(x: np.ndarray, n_lags: int) -> np.ndarray:
@@ -484,62 +529,133 @@ def _newey_west(x: np.ndarray, n_lags: int) -> np.ndarray:
     return out
 
 
+
+
+def _lag_part_statistics(psi: np.ndarray, w: int, n_lags: int) -> np.ndarray:
+    """
+    For each rival j of trial ``w``: how many standard errors from zero is the part that the lags add to
+    the long-run covariance between the winner's influence function and its difference to the rival's,
+    ``psi_w - psi_j``?
+
+    That covariance is ``Sigma_ww - Sigma_wj``, whose sign decides on which side the rival bounds the
+    winner. Its lag part is the weighted sum of the cross-autocovariances of ``psi_w`` and ``psi_w - psi_j``
+    at lags 1 to ``n_lags``, in both directions. If neither series is related to the other's past, each
+    term has variance ``(v_w v_d + c ** 2) / T`` (``v`` the variances, ``c`` the same-period covariance),
+    and the terms are uncorrelated. Returns the absolute ratios (zero for the winner itself, for an exact
+    copy of it, and for everyone without lags).
+    """
+    t_obs, k = psi.shape
+    own = psi[:, w]
+    diff = own[:, None] - psi
+    v_w = float((own ** 2).mean())
+    v_d = (diff ** 2).mean(axis=0)
+    c = (own[:, None] * diff).mean(axis=0)
+    lag_part = np.zeros(k)
+    weights_squared = 0.0
+    for j in range(1, n_lags + 1):
+        weight = 1.0 - j / (n_lags + 1.0)
+        lag_part += weight * ((own[j:, None] * diff[:-j]).sum(axis=0) + (diff[j:] * own[:-j, None]).sum(axis=0)) / t_obs
+        weights_squared += weight ** 2
+    se = np.sqrt(2.0 / t_obs * (v_w * v_d + c ** 2) * weights_squared)
+    out = np.divide(np.abs(lag_part), se, out=np.zeros(k), where=se > 0.0)
+    out[w] = 0.0
+    return out
+
+
 def sharpe_winner_inference(
     returns_matrix: pd.DataFrame,
     alpha: float = 0.05,
     ann_factor: float = 252,
     lags: Optional[int] = None,
     min_periods: int = 60,
-    dependence: str = "same_period",
+    dependence: str = "auto",
     prewhiten: bool = True,
+    idle: str = "drop",
     **kwargs: Any,
 ) -> pd.Series:
     """
     Selection-corrected Sharpe ratio of the best trial of a return matrix, in annual units.
 
-    The Sharpe ratios and the covariance of their errors come from `sharpe_vector_covariance`, and
+    The Sharpe ratios and the covariance of their errors are those of `sharpe_vector_covariance`, and
     `winner_inference` does the rest; ``null_value`` (annual Sharpe ratio) and the other arguments are
     passed on. The matrix must hold every trial that competed, in time order.
 
     Parameters
     ----------
-    dependence : how the errors of two trials are taken to move together.
-        ``"same_period"`` (default): as their influence functions do within a period, and the whole
-        matrix is scaled by the ratio of the winner's long-run to its one-period variance. The winner's
-        standard error is then the long-run one, and how much a rival's Sharpe ratio moves with the
-        winner's is read from same-day returns. For variants of one strategy this is what keeps the
-        correction in the right direction: the estimated Sharpe ratios of two near-copies move one for
-        one, and the noise of the lag terms, small as it is, is larger than their difference. With 50
-        variants correlated 0.995 and 250 days, ``"long_run"`` puts a rival above the winner in nine
-        samples of ten and moves the corrected estimate up by more than half a standard error in one
-        of twenty; this setting moves it up in none, with the same coverage.
-        ``"long_run"``: every entry from the long-run covariance. The setting for trials whose returns
-        follow one another with a delay (markets that close at different hours, a rule and the same
-        rule a day late on slow prices). There ``"same_period"`` takes the trials for less related
-        than they are and corrects more than needed: the interval stays valid (coverage 94% in
-        simulation), the test becomes conservative.
+    dependence : how the error of a rival's Sharpe ratio is taken to move with the winner's. The winner's
+        standard error is the long-run one under every setting. What differs is the covariance of each
+        rival with the winner: if the rival's Sharpe ratio moves less than one for one with the winner's,
+        it bounds the winner from below and the correction is downwards; if more, from above.
+        ``"same_period"``: as the influence functions move within a period (the one-period matrix,
+        scaled to the winner's long-run variance). Right for variants of one strategy, whose Sharpe
+        ratios move almost one for one: the difference from one is then smaller than the noise of the
+        lag terms. With 50 variants correlated 0.995 and 250 days, ``"long_run"`` puts a rival above
+        the winner in nine samples of ten and moves the corrected estimate up by more than half a
+        standard error in one of twenty; this setting in none.
+        ``"long_run"``: every entry from the long-run covariance. Right when returns relate across
+        days: trials that follow one another with a delay (markets that close at different hours, a
+        rule and the same rule a day late), and trials that differ in serial correlation (a slow and a
+        fast version of one signal). There ``"same_period"`` misreads how far a rival moves with the
+        winner: the intervals keep their coverage, but given the kind of winner the corrected estimate
+        is off (above the true value in 58% of samples for the slow winners and 25% for the fast ones,
+        in a simulation with half the trials autocorrelated 0.4), and the test at 5% refuses a true
+        value in 8% and 1% of samples.
+        ``"auto"`` (default): rival by rival. Each rival starts from ``"same_period"``; the long-run
+        covariance is used for a rival when its lag part is distinguishable from zero, at 5% over all
+        rivals together. In simulation this gives the results of ``"same_period"`` for near-copies and
+        those of ``"long_run"`` for delays and for different serial correlation. ``n_long_run`` in the
+        result counts the rivals read from the long-run covariance.
     prewhiten, lags, min_periods : as in `sharpe_vector_covariance`.
+    idle : what to do with a trial whose returns are zero on every common date (a rule that never
+        traded). ``"drop"`` (default): it is left out of the race, and the result is the one without
+        it; ``n_idle`` counts such trials. ``"zero"``: it competes with a Sharpe ratio of exactly zero
+        and no error, so that the winner is corrected for having also beaten doing nothing, which is
+        a stricter reading: the range in which the winner stays the winner then starts at zero or
+        above. An error is raised when the idle trial is the best.
 
-    Returns the Series of `winner_inference` with every Sharpe ratio annualized, plus ``n_obs`` and
-    ``runner_up`` (the trial with the second highest Sharpe ratio, which is not always the one that
-    sets ``margin_se``: see ``margin_trial``).
+    Returns the Series of `winner_inference` with every Sharpe ratio annualized, plus ``n_obs``,
+    ``n_idle``, ``n_long_run`` and ``runner_up`` (the trial with the second highest Sharpe ratio, which
+    is not always the one that sets ``margin_se``: see ``margin_trial``).
     """
-    if dependence not in {"same_period", "long_run"}:
-        raise ValueError("dependence must be 'same_period' or 'long_run'.")
+    if dependence not in {"auto", "same_period", "long_run"}:
+        raise ValueError("dependence must be 'auto', 'same_period' or 'long_run'.")
+    if idle not in {"drop", "zero"}:
+        raise ValueError("idle must be 'drop' or 'zero'.")
     if not np.isfinite(ann_factor) or ann_factor <= 0.0:
         raise ValueError("ann_factor must be a positive number.")
-    sr, cov = sharpe_vector_covariance(returns_matrix, lags=lags, min_periods=min_periods, prewhiten=prewhiten)
-    values = sr.to_numpy()
-    w = int(np.argmax(values))
-    if cov.iloc[w, w] <= 0.0:
-        raise ValueError(f"The best trial ({sr.index[w]!r}) has returns of zero throughout: no trial that traded has a "
-                         "positive Sharpe ratio, and there is no winner to correct.")
-    if dependence == "same_period":
-        _, same = sharpe_vector_covariance(returns_matrix, lags=0, min_periods=min_periods)
-        cov = same * (cov.iloc[w, w] / same.iloc[w, w])
+    columns, sr, psi, is_idle = _sharpe_influence(returns_matrix, min_periods)
+    t_obs = psi.shape[0]
+    n_lags = _number_of_lags(returns_matrix, lags, t_obs)
+    n_idle = int(is_idle.sum())
+    if n_idle == len(columns):
+        raise ValueError("Every trial has returns of zero throughout: there is no winner to correct.")
+    if idle == "drop" and n_idle:
+        columns, sr, psi, is_idle = columns[~is_idle], sr[~is_idle], psi[:, ~is_idle], is_idle[~is_idle]
     scale = float(np.sqrt(ann_factor))
-    out = winner_inference(sr * scale, cov * scale ** 2, alpha=alpha, **kwargs)
-    out["n_obs"] = int(returns_matrix.dropna(how="any").shape[0])
+    values = sr * scale
+    w = int(np.argmax(values))              # on the values handed on, so that the two always name the same winner
+    if is_idle[w]:
+        raise ValueError(f"The best trial ({columns[w]!r}) has returns of zero throughout: no trial that traded has a "
+                         "positive Sharpe ratio, and there is no winner to correct.")
+    cov = _long_run_covariance(psi, n_lags, prewhiten) / t_obs
+    column = None
+    n_long_run = len(columns) - 1
+    if dependence != "long_run" and n_lags > 0:
+        long_run = cov
+        same = psi.T @ psi / t_obs / t_obs
+        cov = same * (long_run[w, w] / same[w, w])
+        n_long_run = 0
+        if dependence == "auto" and len(columns) > 1:
+            # two-sided at _LAG_LEVEL over all rivals together (Bonferroni)
+            use = _lag_part_statistics(psi, w, n_lags) > float(norm.ppf(1.0 - _LAG_LEVEL / (2.0 * (len(columns) - 1))))
+            n_long_run = int(use.sum())
+            if n_long_run:
+                column = np.where(use, long_run[:, w], cov[:, w]) * scale ** 2
+    out = _winner_inference(pd.Series(values, index=columns), pd.DataFrame(cov * scale ** 2, index=columns, columns=columns),
+                            column, alpha=alpha, **kwargs)
+    out["n_obs"] = int(t_obs)
+    out["n_idle"] = n_idle
+    out["n_long_run"] = n_long_run
     others = np.delete(np.arange(values.size), w)
-    out["runner_up"] = sr.index[others[int(np.argmax(values[others]))]] if others.size else None
+    out["runner_up"] = columns[others[int(np.argmax(values[others]))]] if others.size else None
     return out

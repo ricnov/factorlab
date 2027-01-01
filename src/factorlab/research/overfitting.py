@@ -990,7 +990,10 @@ class TrialRegistry:
         Only the dates on which every trial has a return are used, so one short trial shortens the
         sample for all, and the winner on those dates need not be `best()`. ``common_share`` in the
         result is the number of rows used over the length of the longest trial; below one half a warning
-        names the shortest trial, and another warning says when the winner is not `best()`.
+        names the shortest trial, and another warning says when the winner is not `best()`. A trial
+        whose returns are zero throughout has no Sharpe ratio: as for `best()` it is not a candidate,
+        and ``n_idle`` counts such trials (``idle="zero"`` lets it compete at exactly zero instead).
+        Keyword arguments go to `sharpe_winner_inference`.
         """
         from factorlab.research.selection_inference import sharpe_winner_inference
 
