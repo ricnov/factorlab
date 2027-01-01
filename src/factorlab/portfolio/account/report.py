@@ -462,6 +462,23 @@ def _picks_section(
         )
 
 
+def _macro_section(page: Any, macro: Mapping[str, Any]) -> None:
+    page.heading("What rates, oil and the dollar did to these holdings", level=3)
+    page.paragraph(str(macro.get("text", "")))
+    table = macro.get("table")
+    if isinstance(table, pd.DataFrame) and len(table):
+        page.table(
+            table,
+            formats={"effect": "{:+.2f}%", "error": "{:.2f}%", "expected": "{:+.2f}%", "held": "{:.0f} in 100"},
+            rename={
+                "move": "A month's usual move", "effect": "The holdings did", "error": "Give or take", "expected": "Expect",
+                "reading": "Lean", "held": "Direction held",
+            },
+            index_label="When this rises",
+            caption=str(macro.get("caption", "")),
+        )
+
+
 def _views_section(page: Any, inputs: AccountInputs, plan: AccountPlan, views: Optional[pd.DataFrame]) -> None:
     """Top-down: what is expected of each sector, and how much of the account is in it."""
     page.heading("Sectors, from the top down")
@@ -655,6 +672,7 @@ def account_html(
     own: Optional[pd.DataFrame] = None,
     sources: Sequence[Mapping[str, Any]] = (),
     trials: Optional[Mapping[str, Any]] = None,
+    macro: Optional[Mapping[str, Any]] = None,
 ) -> str:
     """
     The report as one self-contained HTML page.
@@ -667,6 +685,7 @@ def account_html(
     (:meth:`~factorlab.portfolio.account.attribution.AccountAttribution.summary`, ``describe``) and, if there are any,
     ``factors``, ``shares`` and ``figure`` (a figure and its caption).
     ``trials`` are signals that are followed on paper only (:meth:`~factorlab.research.signal_trial.SignalTrial.report`).
+    ``macro`` is what rates, oil and the currencies did to the holdings (:func:`~factorlab.portfolio.account.macro.macro_block`).
     """
     from factorlab.visualization.report import HtmlReport
 
@@ -717,6 +736,8 @@ def account_html(
         _checks_section(page, status)
         _orders_section(page, plan, sheet, home)
     _holdings_section(page, plan, inputs, mix, unresearched, home)
+    if macro:
+        _macro_section(page, macro)
     if picks:
         _views_section(page, inputs, plan, views)
     _ideas_section(page, s, ideas, my_ideas, home, own)
