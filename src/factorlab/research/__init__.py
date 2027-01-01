@@ -70,7 +70,29 @@ from factorlab.research.portfolio_shrinkage import (
     upsa_weights,
     walk_forward_portfolios,
 )
+from factorlab.research.promotion import (
+    DEFAULT_BETS,
+    PromotionLedger,
+    decay_detector,
+    grid_log_evidence,
+    plan_budget,
+    promotion_odds,
+    promotion_scale,
+    promotion_scores,
+    years_to_promotion,
+)
 from factorlab.research.regime import AllocationRegimeForecaster, StatisticalJumpModel
+from factorlab.research.rebalance_timing import (
+    rebalance_schedules,
+    timing_luck,
+    timing_luck_sweep,
+    tranche_returns,
+)
+from factorlab.research.selection_inference import (
+    sharpe_vector_covariance,
+    sharpe_winner_inference,
+    winner_inference,
+)
 from factorlab.research.sharpe_statistics import (
     bayesian_selected_sharpe,
     bayesian_selected_sharpe_table,
@@ -213,6 +235,13 @@ __all__ = [
     "fdr_critical_sharpe",
     "sharpe_inference",
     "sharpe_inference_table",
+    "winner_inference",
+    "sharpe_vector_covariance",
+    "sharpe_winner_inference",
+    "rebalance_schedules",
+    "tranche_returns",
+    "timing_luck",
+    "timing_luck_sweep",
     "rademacher_complexity",
     "rademacher_antiserum",
     "simultaneous_bounds",
@@ -229,6 +258,15 @@ __all__ = [
     "three_fund_rule",
     "upsa_weights",
     "walk_forward_portfolios",
+    "DEFAULT_BETS",
+    "PromotionLedger",
+    "decay_detector",
+    "grid_log_evidence",
+    "plan_budget",
+    "promotion_odds",
+    "promotion_scale",
+    "promotion_scores",
+    "years_to_promotion",
     "PlantedSignals",
     "skill_kept",
     "prewhiten_causal_ar1",

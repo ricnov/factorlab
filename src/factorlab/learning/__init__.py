@@ -10,6 +10,22 @@ from factorlab.learning.supervised_learning import (
     SupervisedLearning,
     add_lags,
 )
+from factorlab.learning.complexity_audit import (
+    add_reversal,
+    complexity_audit,
+    forecast_weight_profile,
+    rff_effective_parameters,
+    rff_forecast_weights,
+    ridge_effective_parameters,
+    ridge_forecast_weights,
+    volatility_timed_momentum,
+)
+from factorlab.learning.forecast_uncertainty import (
+    ForecastUncertainty,
+    panel_forecast_uncertainty,
+    significant_forecasts,
+    uncertainty_averse_weights,
+)
 from factorlab.learning.decision_focused import (
     DualGovernedPortfolioLearner,
     compute_implementable_precision,
@@ -38,6 +54,18 @@ __all__ = [
     "compute_implementable_precision",
     "project_out_exposures",
     "IPCA",
+    "add_reversal",
+    "complexity_audit",
+    "forecast_weight_profile",
+    "rff_effective_parameters",
+    "rff_forecast_weights",
+    "ridge_effective_parameters",
+    "ridge_forecast_weights",
+    "volatility_timed_momentum",
+    "ForecastUncertainty",
+    "panel_forecast_uncertainty",
+    "significant_forecasts",
+    "uncertainty_averse_weights",
     "ListFoldRanker",
     "RandomFourierFeaturesRidge",
     "RecursiveFeatureMachineRegressor",

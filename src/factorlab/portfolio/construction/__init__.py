@@ -7,6 +7,12 @@ from factorlab.portfolio.construction.factor_mimicking import (
     bai_ng_num_factors,
     lowdin_orthogonalize,
 )
+from factorlab.portfolio.construction.whole_shares import (
+    OrderCosts,
+    WholeSharePortfolio,
+    round_to_whole_shares,
+    whole_share_portfolio,
+)
 
 __all__ = [
     'Weights',
@@ -16,4 +22,8 @@ __all__ = [
     'PortfolioAnalysis',
     'lowdin_orthogonalize',
     'bai_ng_num_factors',
+    'OrderCosts',
+    'WholeSharePortfolio',
+    'round_to_whole_shares',
+    'whole_share_portfolio',
 ]
