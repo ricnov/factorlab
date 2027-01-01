@@ -77,6 +77,13 @@ Estimation choices, with their sources:
   riskier than predicted. The bias of each eigenvalue is measured by
   simulating the estimator itself; eigenvalues are rescaled, eigenvectors and
   factor volatilities are kept.
+* Scheduled events (``event_col``; earnings releases): the bars around an
+  event carry a multiple of an asset's ordinary specific variance, measured
+  on past events. The bar of the event stays out of the asset's ordinary
+  variance, and the regressions divide an asset's weight by the multiple of
+  the bar (``event_weights``): weighted least squares with the variances of
+  the day, so that the return of a company on its results does not move the
+  factor returns of the day.
 * A factor that starts later than the others (a new industry label, a style
   that needs a year of prices) is phased in. From the day assets load on it,
   it has the median variance of the established factors of its group and no
@@ -407,6 +414,10 @@ class _Data:
         self.event_offset: Optional[np.ndarray] = None
         self.event_next: Optional[np.ndarray] = None
         self.event_last: Optional[np.ndarray] = None
+        # With ``event_weights``, once a first pass has measured the multipliers (dates x assets): the multiple of an
+        # ordinary bar's variance on the bar the regression weights of each date are for, as known at its close (1
+        # outside an event window). The weights are divided by it. ``None``: the weights know no calendar.
+        self.event_scale: Optional[np.ndarray] = None
         self.avail: np.ndarray
 
 
@@ -447,6 +458,8 @@ class FactorRiskModel:
         ``"auto"`` is ``"sqrt_cap"`` when ``weight_col`` is given, else
         ``"equal"``. ``"inv_specific_var"`` runs a first pass, then weights each
         asset by the inverse of its lagged specific variance from that pass.
+        With a calendar of events every one of these is divided by the
+        multiple of the asset's variance on the bar (``event_weights``).
     standardize : bool
         ``False`` uses the style columns as they are (already standardized).
     exposure_clip : float, optional
@@ -480,7 +493,10 @@ class FactorRiskModel:
     bias_correction : bool
         Subtract the sampling-error covariance of the estimated factor returns.
         The correction is bounded: no factor and no combination of factors
-        keeps less than 10% of the variance of its estimated returns.
+        keeps less than 10% of the variance of its estimated returns. With a
+        calendar of events and ``event_weights`` the sampling error is that
+        of the weighted regressions, from the variance that each asset is
+        forecast to have on the bar.
     shrinkage : float
         Shrink factor correlations towards zero by this share (0: none).
     specific_half_life : float
@@ -779,12 +795,19 @@ class FactorRiskModel:
         - With ``max_stale_bars``, an event on a bar on which the asset
           did not trade moves to its next return, which spans the gap.
 
-        Only specific variances change. Factor returns, specific returns
-        and the factor covariance are those of the model without the
-        column, a column that marks no event gives that model's forecasts
-        exactly, and a forecast uses the calendar and the returns up to its
-        own date. On the S&P 500 the bias statistic becomes 1.00 on the
-        reaction bar, 1.01 on the bar after (from 1.33) and 1.03 on
+        The regressions know the calendar too (``event_weights``, the
+        default): an asset weighs less on the bars of its window, so the
+        factor returns, the specific returns and the factor covariance
+        are no longer those of the model without the column. With
+        ``event_weights=False`` they are, element by element, and only
+        specific variances change. Either way a column that marks no event
+        gives the model without it exactly, and a forecast uses the
+        calendar and the returns up to its own date.
+
+        What the calendar does for specific risk was measured with
+        ``event_weights=False``, so that both models are scored on the same
+        specific returns. On the S&P 500 the bias statistic becomes 1.00
+        on the reaction bar, 1.01 on the bar after (from 1.33) and 1.03 on
         ordinary bars, and the QLIKE per stock-day falls by 0.222
         (t -14.8): by 13.7 on the reaction bar and by 0.018 on ordinary
         bars (t -3.8). In portfolios the gain is where specific risk is:
@@ -794,7 +817,9 @@ class FactorRiskModel:
         lower QLIKE (t -9.5, -6.6 and -4.3), and the index is all but
         unchanged. A calendar with every fifth release a bar off keeps 91%
         of the gain, one without the time of day 94%, and one of random
-        dates costs a hundredth of it (README, section 5.7).
+        dates costs a hundredth of it. With the weights every one of these
+        bias statistics is within 0.005 of its value without them (README,
+        section 5.7).
 
         The dates have to be known ahead, as those of earnings releases
         are: a history built from the releases that took place treats each
@@ -804,10 +829,10 @@ class FactorRiskModel:
         Bars before and after the event bar that get a multiplier of their
         own, each from 0 to 20. Default ``(1, 5)``: on the S&P 500 the
         variance is 1.24 times an ordinary bar's the bar before a reaction
-        and 2.47, 1.55, 1.28, 1.25 and 1.15 times on the five bars after
+        and 2.46, 1.55, 1.28, 1.24 and 1.15 times on the five bars after
         it, no different two to five bars before, and within a tenth of
         an ordinary bar's from the sixth bar after (a window of ten bars
-        after forecasts no better: QLIKE -0.000, t -0.8). A longer window
+        after forecasts no better: QLIKE -0.000, t -0.6). A longer window
         costs an asset none of its history, since every bar but the event
         bar still counts, but each place adds a multiplier to estimate,
         which a universe of twenty stocks does with noise.
@@ -821,11 +846,67 @@ class FactorRiskModel:
         averaged with this many events at 1. Default 8, two years of
         quarterly releases. Some companies move several times more on
         their release than others, year after year (on the S&P 500 the
-        own multiplier runs from 7.8 at the 5th percentile to 45 at the
+        own multiplier runs from 7.6 at the 5th percentile to 46 at the
         95th), and following that lowers the QLIKE of the reaction bar by
-        0.127 (t -10.4). ``None``: the common multiplier for every asset.
+        0.132 (t -10.4). ``None``: the common multiplier for every asset.
         The other bars of the window always use the common one: an asset's
         own history there was tried and forecast no better.
+    event_weights : bool
+        With ``event_col``: divide the regression weight of an asset by the
+        multiple of an ordinary bar's variance that the bar of the
+        regression holds for it, as the model knew it the day before (the
+        multiplier of the bar's place in the window, on the event bar the
+        asset's own). Default ``True``. Without a calendar, or with one
+        that marks no event, it changes nothing.
+
+        A regression that weighs a reporting stock like any other lets its
+        jump into the factor returns of the day and, through them, into
+        the specific returns of every other stock. A regression weight is
+        the inverse of a variance, and the model forecasts that variance:
+        with the weights the regressions are the weighted least squares of
+        the model's own forecast for the bar. The multipliers come from
+        the model itself, so it runs the regressions three times: with
+        ordinary weights, with the multipliers of that pass, and with those
+        of the second pass, whose residuals also give the variances of an
+        ordinary bar that go into the sampling error of the factor returns
+        (``bias_correction``). Read off the first pass those are too high,
+        by 5% in a universe of 40 assets, since its residuals still hold
+        the returns of the reporting assets. On the S&P 500 panel a fit
+        takes 39 seconds instead of 27.
+
+        On the S&P 500, 2016 to 2026, the regression takes back 0.3% of
+        the return of a stock on its reaction bar instead of 4.0%. On the
+        tenth of the days with the most releases (5.6% of the members or
+        more) the variance of the industry factor returns is 27% lower and
+        that of the styles 17%; over all days 8% and 5%, and 0.4% for the
+        market factor. What went was noise: with the regressions run on a
+        random half of the members, the factor returns leave 2.1% less of
+        the other half's variance unexplained on ordinary bars (t -9.7)
+        and 9.6% less on those busiest days. In simulated markets, where
+        the true factor returns are known, their error falls by 9%, in
+        universes of 200 and of 40 stocks alike.
+
+        Risk forecasts gain where the universe is small. In thirty
+        universes of 20 S&P 500 stocks the QLIKE of a stock's total
+        variance falls by 0.005 (t -4.3) and that of every portfolio tested
+        falls too (t -1.5 to -4.0). With all members the forecasts are the
+        same within noise for indices and random portfolios, a little
+        better for single stocks and the minimum-variance portfolio
+        (t -1.6 and -2.7), and a little worse for the active risk of an
+        industry held against the index and of twenty random stocks (bias
+        statistic 1.046 and 1.048 against 1.024 and 1.034; QLIKE +0.004
+        and +0.002, t 2.1 and 2.3). The industry and style factors are
+        forecast with 6% to 7% less variance, and that is closer to the
+        variance of the true factor returns as two halves of the index
+        measure it (the mean product of the factor returns estimated on
+        each half, which share nothing but the true ones): its ratio to
+        the forecast goes from 0.88-0.91 to 0.93-0.96 for the industries
+        and from 0.94-0.96 to 0.96-0.99 for the styles. Active risk, which
+        the model reads too low with or without a calendar (1.045 and
+        1.062), had part of that gap covered by factor variances that
+        were too high (README, section 5.7).
+
+        ``False``: the regressions of the model without the calendar.
     regime_persistence : float or None
         ``None`` (default): the volatility regime adjustment is an
         exponential average that keeps its last value for every horizon, as
@@ -940,6 +1021,7 @@ class FactorRiskModel:
         event_shrinkage: Optional[float] = 8.0,
         regime_persistence: Optional[float] = None,
         regime_gain: float = 0.1,
+        event_weights: bool = True,
     ):
         self.style_factors = [str(c) for c in style_factors]
         if len(set(self.style_factors)) != len(self.style_factors):
@@ -1017,6 +1099,8 @@ class FactorRiskModel:
             raise ValueError("event_half_life must be > 0.")
         if event_shrinkage is not None and not float(event_shrinkage) > 0.0:
             raise ValueError("event_shrinkage must be > 0, or None for one multiplier for all assets.")
+        if not isinstance(event_weights, (bool, np.bool_)):
+            raise ValueError("event_weights must be True or False.")
 
         self.industry_col = industry_col
         self.country_col = country_col
@@ -1062,6 +1146,7 @@ class FactorRiskModel:
         self.event_window = window
         self.event_half_life = float(event_half_life)
         self.event_shrinkage = None if event_shrinkage is None else float(event_shrinkage)
+        self.event_weights = bool(event_weights)
         self._fitted = False
 
     # ------------------------------------------------------------------------------------------ data
@@ -1257,6 +1342,21 @@ class FactorRiskModel:
 
     # ------------------------------------------------------------------------------------- regressions
     def _weights(self, d: _Data, s: int, mode: str, spec_var: Optional[np.ndarray]) -> np.ndarray:
+        """
+        Regression weights of the assets at date index ``s``, for the bar ``s + exposure_lag``.
+
+        With ``event_weights`` and a calendar they are divided by the multiple of an ordinary bar's variance
+        that the bar holds for each asset (``_Data.event_scale``): a weight is the inverse of a variance, and
+        on the bar an asset reports its variance is that many times the one its weight was set for. The
+        quantiles that bound the weights of ``"inv_specific_var"`` are those of ordinary bars.
+        """
+        w = self._ordinary_weights(d, s, mode, spec_var)
+        if d.event_scale is not None:
+            w = w / d.event_scale[s]
+        return w
+
+    @staticmethod
+    def _ordinary_weights(d: _Data, s: int, mode: str, spec_var: Optional[np.ndarray]) -> np.ndarray:
         N = len(d.assets)
         if mode == "sqrt_cap":
             return np.sqrt(d.cap[s])
@@ -1269,6 +1369,27 @@ class FactorRiskModel:
                 return 1.0 / np.clip(filled, max(lo, 1e-300), max(hi, 1e-300))
             return np.sqrt(d.cap[s]) if d.cap is not None else np.ones(N)
         return np.ones(N)
+
+    def _regression_scale(self, ahead: np.ndarray) -> np.ndarray:
+        """
+        ``_Data.event_scale`` from the multiples of ``_event_multipliers`` (its third value: at each date, the
+        multiple of the bar ``max(exposure_lag, 1)`` bars on). Without a lag the weights of a date are for its own
+        bar, and the multiple is what the close before knew about it.
+        """
+        if self.exposure_lag == 0:
+            return np.vstack([np.ones((1, ahead.shape[1])), ahead[:-1]])
+        return ahead
+
+    def _scale_of_bar(self, d: _Data) -> Optional[np.ndarray]:
+        """
+        With ``event_weights``: the multiple that the regression of each bar took for each asset (dates x assets),
+        which is ``_Data.event_scale`` of the date its weights are from. ``None`` when the weights know no calendar.
+        """
+        if d.event_scale is None or self.exposure_lag == 0:
+            return d.event_scale
+        out = np.ones_like(d.event_scale)
+        out[self.exposure_lag:] = d.event_scale[:-self.exposure_lag]
+        return out
 
     def _cross_section(self, d: _Data, s: int, idx: np.ndarray, w: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
@@ -1392,6 +1513,9 @@ class FactorRiskModel:
                 good = np.isfinite(dv) & (dv > 0.0)
                 if good.any():
                     dv = np.where(good, dv, np.median(dv[good]))
+                    if d.event_scale is not None:
+                        # the variances are those of an ordinary bar: an asset in its event window has a multiple
+                        dv = dv * d.event_scale[s, idx]
                     ERR[t][np.ix_(cols, cols)] = (P * dv[None, :]) @ P.T
 
             # assets outside the estimation universe still get a specific return
@@ -1543,7 +1667,7 @@ class FactorRiskModel:
     def _specific(self, d: _Data, E: np.ndarray, H: np.ndarray, structural: bool = False,
                   fcov: Optional[np.ndarray] = None, events: bool = False, one_bar: bool = False
                   ) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], Optional[np.ndarray],
-                             Optional[Tuple[np.ndarray, np.ndarray]]]:
+                             Optional[Tuple[np.ndarray, np.ndarray, np.ndarray]]]:
         """
         Specific variances per bar (dates x assets), the variance multiplier of the regime adjustment and,
         with Newey-West lags, what serial correlation adds: the variance per bar of a return over several
@@ -1570,14 +1694,14 @@ class FactorRiskModel:
         """
         place = d.event_offset if events else None
         pre, mult, serial, added, share, next_bar = self._specific_pass(d, E, H, structural, fcov, place, None)
+        event = None
+        if place is not None:
+            event = self._event_multipliers(d, E, H, pre, next_bar, added, share)
+            if bool(((place != _NO_EVENT) & (place != 0)).any()):
+                pre, mult, serial, added, share, next_bar = self._specific_pass(d, E, H, structural, fcov, place, event[1])
+                event = self._event_multipliers(d, E, H, pre, next_bar, added, share)
         if one_bar:
             mult = next_bar
-        if place is None:
-            return pre * mult[:, None], mult, serial, added, None
-        event = self._event_multipliers(d, E, H, pre, next_bar, added, share)
-        if bool(((place != _NO_EVENT) & (place != 0)).any()):
-            pre, mult, serial, added, share, next_bar = self._specific_pass(d, E, H, structural, fcov, place, event[1])
-            event = self._event_multipliers(d, E, H, pre, next_bar, added, share)
         return pre * mult[:, None], mult, serial, added, event
 
     def _specific_pass(self, d: _Data, E: np.ndarray, H: np.ndarray, structural: bool, fcov: Optional[np.ndarray],
@@ -1597,6 +1721,7 @@ class FactorRiskModel:
         """
         T, N = E.shape
         before = self.event_window[0]
+        assumed = self._scale_of_bar(d)     # with event weights: the multiple each regression took for each asset
         lam, L = _decay(self.specific_half_life), self.specific_nw_lags
         # the serial correlation of an asset's specific returns can be measured over a longer history than its variance
         own = self.specific_nw_half_life is None or self.specific_nw_half_life == self.specific_half_life
@@ -1640,7 +1765,8 @@ class FactorRiskModel:
                             inside = keep & ~ordinary
                             scale = np.ones(len(ea))
                             scale[inside] = 1.0 / np.sqrt(self._residual_multiple(
-                                seasonal[t - 1, where[inside].astype(np.int64) + before], H[t, m][inside]))
+                                seasonal[t - 1, where[inside].astype(np.int64) + before], H[t, m][inside],
+                                None if assumed is None else assumed[t, m][inside]))
                             ea = ea * scale
                         m = np.flatnonzero(m)[keep]
                         ea = ea[keep]
@@ -1770,7 +1896,8 @@ class FactorRiskModel:
                             season = np.ones(len(where))
                             inside = where != _NO_EVENT
                             season[inside] = self._residual_multiple(
-                                seasonal[t - 1, where[inside].astype(np.int64) + before], H[t, ok][inside])
+                                seasonal[t - 1, where[inside].astype(np.int64) + before], H[t, ok][inside],
+                                None if assumed is None else assumed[t, ok][inside])
                 if ok.sum() >= 5:
                     predicted = pre[t - 1, ok]
                     if season is not None:
@@ -1807,7 +1934,8 @@ class FactorRiskModel:
             return None
         return _Regime(self.regime_half_life, self.regime_persistence, self.regime_gain, self.horizon)
 
-    def _residual_multiple(self, multiplier: np.ndarray, leverage: np.ndarray) -> np.ndarray:
+    def _residual_multiple(self, multiplier: np.ndarray, leverage: np.ndarray,
+                           assumed: Optional[np.ndarray] = None) -> np.ndarray:
         """
         What the multiplier of a bar of an event window makes of the variance of the asset's residual, as a
         multiple of the residual of an ordinary bar.
@@ -1818,22 +1946,29 @@ class FactorRiskModel:
         ordinary bar's, against ``1 - h`` on an ordinary bar. The multiple is their ratio, ``(1 - h) m + h``:
         less than ``m``, and the more so the larger the asset's weight in the regression. Without
         ``dof_adjust`` the model reads a residual as the specific return, and the multiple is ``m``.
+
+        With ``event_weights`` the regression has divided the asset's weight by the multiple ``c`` it took for
+        the bar (``assumed``). What the others give the asset is ``h (1 - h)`` of the variance its weight stands
+        for, which is then ``c`` times an ordinary bar's, and ``h`` is the leverage under those weights: the
+        multiple is ``(1 - h) m + h c``, which is ``m`` when the regression took the right one.
         """
         if not self.dof_adjust:
             return multiplier
         lev = np.minimum(leverage.astype(float), _MAX_LEVERAGE)
-        return (1.0 - lev) * multiplier + lev
+        return (1.0 - lev) * multiplier + lev * (1.0 if assumed is None else assumed)
 
     def _event_multipliers(self, d: _Data, E: np.ndarray, H: np.ndarray, pre: np.ndarray, next_bar: np.ndarray,
-                           added: Optional[np.ndarray], share: Optional[np.ndarray]) -> Tuple[np.ndarray, np.ndarray]:
+                           added: Optional[np.ndarray], share: Optional[np.ndarray]
+                           ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
         What the event calendar puts into the specific variances.
 
-        Returns, both as known at the close of each date: the multiple of an ordinary bar's variance inside each
+        Returns, all as known at the close of each date: the multiple of an ordinary bar's variance inside each
         asset's forecast (dates x assets; the mean over the bars of the horizon, 1 where none of them is in an
         event window, each bar with its own regime multiplier when that fades: ``next_bar`` is the multiplier of the
-        first one) and the multiplier of every bar of the window, common to all assets (dates x bars of the
-        window).
+        first one), the multiplier of every bar of the window, common to all assets (dates x bars of the
+        window), and the multiple of the one bar that the regression weights of the date are for (dates x assets:
+        the bar ``exposure_lag`` bars on, the next one when that is 0).
 
         A multiplier is the mean, exponentially weighted over time, of the squared specific returns of past bars
         in that place of the window over the variance of an ordinary bar predicted for them, with
@@ -1850,15 +1985,28 @@ class FactorRiskModel:
         before, after = self.event_window
         n_places = before + after + 1
         lam_e, kappa, h = _decay(self.event_half_life), self.event_shrinkage, self.horizon
+        assumed = self._scale_of_bar(d)     # with event weights: the multiple each regression took for each asset
+        step = max(self.exposure_lag, 1)    # bars from a date to the bar its regression weights are for
         p_num, p_den = np.zeros(n_places), np.zeros(n_places)       # per place of the window, decayed
         own_num, own_den = np.zeros(N), np.zeros(N)                 # per asset, on its event bars
         common = np.ones((T, n_places))
         inside = np.ones((T, N))
+        weighted = np.ones((T, N))
         m_now = np.ones(n_places)
 
         def intensity(assets: np.ndarray) -> np.ndarray:
             # an asset's event bars against the common multiplier of their day, shrunk towards 1
             return np.maximum(kappa + own_num[assets], 0.0) / (kappa + own_den[assets])
+
+        def multiples(t: int, ahead: int) -> Tuple[np.ndarray, np.ndarray]:
+            # the assets for which the bar ``ahead`` bars after date t is in an event window, and its multiple
+            where = self._event_place(t + ahead, d.event_next[t], d.event_last[t])
+            hit = np.flatnonzero(where != _NO_EVENT)
+            k = where[hit].astype(np.int64) + before
+            m = m_now[k]
+            if kappa is not None:
+                m = np.where(k == before, np.maximum(m * intensity(hit), _EVENT_FLOOR), m)
+            return hit, m
 
         for t in range(T):
             p_num *= lam_e
@@ -1889,8 +2037,14 @@ class FactorRiskModel:
                         # multipliers too high: by a tenth for an ordinary bar at a leverage of 0.3, the mean of a
                         # universe of 20 assets with 6 factors. The sums also give an asset with a large weight in
                         # the regression, whose residual says less about its own return, the smaller say it should have.
+                        #
+                        # With event weights the regression has divided the asset's weight by the multiple c it took
+                        # for the bar. The others' part is h (1 - h) of the variance that the weight stands for, so it
+                        # is c times as large, and h is the leverage under those weights, which is small on an event bar.
                         lev = np.minimum(H[t, idx].astype(float), _MAX_LEVERAGE)
                         own_share, others = (1.0 - lev) ** 2, lev * (1.0 - lev)
+                        if assumed is not None:
+                            others = others * assumed[t, idx]
                     else:
                         own_share, others = np.ones(len(idx)), np.zeros(len(idx))
                     ratio = np.minimum(ratio, _Z_CLIP ** 2 * (own_share * expected + others)) - others
@@ -1907,17 +2061,13 @@ class FactorRiskModel:
             path = 1.0 + (next_bar[t] - 1.0) * self.regime_persistence ** np.arange(h) if fading else np.ones(h)
             path = path / path.mean()                       # a jump in volatility counts most for the first bars
             for j in range(1, h + 1):
-                ahead = self._event_place(t + j, d.event_next[t], d.event_last[t])
-                hit = np.flatnonzero(ahead != _NO_EVENT)
-                if len(hit) == 0:
-                    continue
-                k = ahead[hit].astype(np.int64) + before
-                m = m_now[k]
-                if kappa is not None:
-                    m = np.where(k == before, np.maximum(m * intensity(hit), _EVENT_FLOOR), m)
-                extra[hit] += (m - 1.0) * path[j - 1]
+                hit, m = multiples(t, j)
+                if len(hit):
+                    extra[hit] += (m - 1.0) * path[j - 1]
             inside[t] = 1.0 + extra / h
-        return inside, common
+            hit, m = multiples(t, step)
+            weighted[t, hit] = m
+        return inside, common, weighted
 
     # --------------------------------------------------------------------------------- factor covariance
     def _eigen_bias(self, population: np.ndarray, n_obs: int, z: np.ndarray) -> np.ndarray:
@@ -2231,9 +2381,30 @@ class FactorRiskModel:
         # specific variances of one bar of a first pass. That pass does without the structural variance of
         # short histories, so the factor returns and their covariance do not depend on ``specific_structural``.
         # The variances that are published come last, and serial correlation is put on them at the end.
+        #
+        # With a calendar and ``event_weights`` the first pass also measures the multipliers of the bars of an event
+        # window, and the regressions that follow divide the weight of an asset in its window by the multiple of the
+        # bar, as known at the close the weights are from: the variance of its return on that bar is that many times
+        # the one its weight was set for, and so is what it adds to the sampling error of the factor returns. The
+        # variances of an ordinary bar are then measured once more, on the residuals of regressions that know the
+        # calendar. Those of the first pass are too high: a regression with ordinary weights spreads part of a
+        # reporting asset's return over the residuals of the others (a twentieth of their variance in a universe of
+        # 40 assets), and the sampling error of the factor returns would be overstated by as much.
         weight_var = None                                       # the variances the published regressions were weighted by
-        if mode == "inv_specific_var" or self.bias_correction:
+        needs_var = mode == "inv_specific_var" or self.bias_correction
+        if self.event_weights and d.event_offset is not None:
+            first = self._specific(d, res["E"], res["H"], events=True, one_bar=True)
+            if bool((first[4][2] != 1.0).any()):
+                d.event_scale = self._regression_scale(first[4][2])
+                if needs_var:
+                    res = self._regress(d, first_mode, None, want_err=False)
+                    first = self._specific(d, res["E"], res["H"], events=True, one_bar=True)
+                    d.event_scale = self._regression_scale(first[4][2])
+            if needs_var:
+                weight_var = first[0]
+        elif needs_var:
             weight_var = self._specific(d, res["E"], res["H"], one_bar=True)[0]
+        if weight_var is not None or d.event_scale is not None:
             res = self._regress(d, mode, weight_var, want_err=self.bias_correction)
         forecaster, market_var = None, None
         if self.market_vol is not None:
@@ -2380,12 +2551,16 @@ class FactorRiskModel:
         says, so that the test is fair in a small universe and shows the forecasts of a model
         fitted with ``dof_adjust=False`` as too low.
 
-        On a bar inside an event window (``event_col``) the factor is smaller. The regression
+        On a bar inside an event window (``event_col``) the factor is another. The regression
         takes back the share ``h`` of the asset's own return, whose variance is the whole
-        forecast, and gives it the share ``h`` of the other assets' returns, whose variances are
+        forecast, and gives it the share ``h`` of the other assets' returns, whose variances
+        are those the regression weights stand for. With ``event_weights=False`` these are
         ordinary: the residual has the variance ``(1 - h) * ((1 - h) * v + h * v / m)`` for a
         forecast ``v`` that holds the multiple ``m`` of an ordinary bar's variance, which is
-        ``(1 - h) * v`` again when ``m`` is 1.
+        ``(1 - h) * v`` again when ``m`` is 1. With ``event_weights`` the regression divided
+        the asset's weight by the multiple ``c`` it took for the bar, and the second term is
+        ``h * v * c / m``: ``(1 - h) * v`` once more when the regression took the multiple of
+        the forecast, with the small ``h`` such a weight leaves the asset.
         """
         self._check()
         resid = self.specific_returns_.to_numpy(dtype=float)
@@ -2394,10 +2569,12 @@ class FactorRiskModel:
         before[1:] = np.where(self._d.avail[:-1], self._spec[:-1], np.nan)
         own = 1.0 - lev
         if self._event_inside is not None:
-            # of the forecast of a bar in an event window only the ordinary part is shared with the other assets
+            # of the forecast of a bar in an event window only the ordinary part is shared with the other assets,
+            # or the part that the regression weights of the bar stand for
             multiple = np.ones(resid.shape)
             multiple[1:] = self._event_inside[:-1]
-            own = (1.0 - lev) * ((1.0 - lev) + lev / multiple)
+            assumed = self._scale_of_bar(self._d)
+            own = (1.0 - lev) * ((1.0 - lev) + (lev if assumed is None else lev * assumed) / multiple)
         with np.errstate(divide="ignore", invalid="ignore"):
             z = resid / np.sqrt(own * before)
         z[~np.isfinite(z)] = np.nan
@@ -2474,6 +2651,9 @@ class FactorRiskModel:
         constraint and no style exposure, and an industry portfolio is long its industry and short
         the market; with countries it also holds every country in the market's proportions, and a
         country portfolio is the mirror image. Only assets of the estimation universe carry weight.
+        With a calendar of events (``event_col``, ``event_weights``) an asset inside an event window
+        on the next bar carries less weight, and one that reports on it next to none: the portfolios
+        keep their exposures and step around the returns that say least about the factors.
         """
         t = self._locate(date)
         d = self._d
