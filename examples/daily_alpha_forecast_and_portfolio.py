@@ -4076,7 +4076,9 @@ def calibrate_return_forecasts_and_evidence(
     vol_hist_21 = ret_act_1d.rolling(63, min_periods=15).std(ddof=1) * np.sqrt(21.0)
     cs_med_v21 = vol_hist_21.median(axis=1).fillna(float((spec_vol_d * np.sqrt(21.0)).median()))
     vol_hist_21 = vol_hist_21.T.fillna(cs_med_v21).T.fillna(0.05)
-    vol_hist_21.loc[latest_date] = (spec_vol_d * np.sqrt(21.0)).reindex(active_tickers)
+    # Today's row keeps the scale of every other row: the multiplier is a quantile of |outcome - forecast| / scale over
+    # the matured rows, so it only fits the scale it was measured with. The risk model's specific volatility leaves the
+    # factor bets out and is smaller than a stock's active volatility; a band built on it is narrower than its name.
     f_hist_21 = z_hist_wide.fillna(0.0) * float(ic_comp) * vol_hist_21
     f_hist_21.loc[latest_date] = exp_act_21d.reindex(active_tickers)
 
@@ -10491,7 +10493,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional path to taxable-account tax lots CSV (ticker,shares,cost_basis,acquired_date[,lot_id]) for "
-            "Moehle-Kochenderfer-Boyd-Ang (2021) two-pass convex tax-loss harvesting and 30-day wash-sale optimization."
+            "Moehle-Kochenderfer-Boyd-Ang (2021) two-pass convex tax-loss harvesting and 30-day wash-sale optimization. "
+            "US rules and rates (37%% on lots held up to a year, 20%% on older ones), in every market; give the whole "
+            "account value with --capital, what the lots do not cover counts as cash. Not with --account or --paper."
         ),
     )
     p.add_argument(
@@ -10711,9 +10715,17 @@ def _csv(text: Optional[str]) -> Tuple[str, ...]:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
-    args = build_arg_parser().parse_args(argv)
+    parser = build_arg_parser()
+    args = parser.parse_args(argv)
     # yfinance announces a change of its own for every stock whose share count is read
     warnings.filterwarnings("ignore", message=".*fast_info.*", category=DeprecationWarning)
+    if args.account and args.tax_lots:
+        # Ignoring the file would leave the impression that the account's orders had been weighed against taxes
+        parser.error(
+            "--tax-lots does not go with --account: the lot optimizer follows US rules (a short- and a long-term rate, "
+            "the 30-day wash sale, lots chosen one by one), and the account mode plans an Italian account, taxed at one "
+            "rate on the average cost. Give the account's positions with --holdings."
+        )
     if args.account:
         account_markets = _csv(args.account_markets)
         return run_private_account(
