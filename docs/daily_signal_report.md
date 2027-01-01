@@ -599,3 +599,55 @@ New outputs:
   * `jkp_prior`.
   * `orders_md`.
 * Blotter summary: `cash_before` / `cash_after`.
+
+#### 8. Forecast intervals, execution columns and tax lots
+
+**The 21-day composite.** The 21-day sleeve blends ten combinations with fixed weights. Since 30 December
+2026 one of them is `wf_imp_sdf_21d` (`implementable_sdf_combination`, 8% of the sleeve, taken from the
+cost-aware SDF, the RFF SDF, the ridge and the trees), and the catalogue has 156 factors, of which 133
+enter the fitted combinations on a Yahoo-only Eurozone panel. Every forecast, pick and order depends on the sleeve, so a change
+of its weights starts a new record: the evidence a paper portfolio had gathered belongs to the signal
+before the change. On the 50 Eurozone stocks from 2021 to 2026 the 21-day rank IC was 0.030 before and
+0.034 after, a difference of 0.9 standard errors, and the eight highest-ranked stocks earned the same.
+
+**Forecast intervals.** `latest_forecasts.csv` carries `conformal_low_21d_pct`, `conformal_high_21d_pct`
+and `conformal_half_width_21d_pct`: a band around `exp_active_21d_pct` meant to hold the stock's 21-day
+return against the average stock four times in five (`AdaptiveConformalAlpha`, after Gibbs & Candès
+2021). The half width is a multiplier times the stock's volatility against the average stock over the
+last 63 days; the multiplier is the quantile that gave 80% on the 21-day returns that are already
+known, and only those. With an IC of a few hundredths the forecast moves the centre of the band by a
+fraction of a percent and the band is several percent wide on either side: it is a statement about
+risk, and the honest reading of a forecast of +0.2% with a band from -9% to +9% (a typical Eurozone
+large cap) is that the stock may do either. `latest.json["conformal_diagnostics"]` gives the multiplier and the share of past bands that
+held their outcome. The band changes no weight and no order.
+
+**Execution columns.** `latest_orders.csv` carries, for every order, `adv_20d` (median daily turnover
+of the last 20 sessions, in the market's currency), `pct_adv` (the order as a percentage of it),
+`pred_impact_bps` (half the stock's daily specific volatility times the square root of that share),
+`urgency` (`HIGH` when the 5-day score agrees strongly with the order or the stock leaves the
+portfolio, `LOW` when it disagrees) and `exec_style`. The style names are those of an institutional
+desk (`PASSIVE_LIMIT`, `IS_ADAPTIVE`, `TWAP_FULL_DAY` from 1% of the daily turnover, `VWAP_MULTI_DAY`
+from 5%). For a private account every order is far below 1%, and the two styles that remain mean: a
+limit order at the price of the order sheet, or, for `IS_ADAPTIVE`, an order to fill today. The columns
+do not change the orders.
+
+**Tax lots (`--tax-lots lots.csv`).** Columns `ticker, shares, cost_basis, acquired_date` and
+optionally `lot_id`; `cost_basis` is per share. Without `--holdings` the lots are the account's
+positions, `--capital` is the whole account value and what the lots do not cover counts as cash. In the `long_only` and `benchmark_relative` modes the target then comes from
+`TaxAwarePortfolioOptimizer` (Moehle, Kochenderfer, Boyd & Ang 2021) under the same limits as the
+ordinary target, and `latest_tax_lot_disposals.csv` names the lots to sell with their gain and tax;
+`latest.json["tax_summary"]` adds the totals. Three things to know before using it:
+
+* The rules are those of a US taxable account and the script passes no others: 37% on lots held up to
+  a year, 20% on older lots, the 30-day wash sale, and lots sold one by one. They are applied in every
+  market, also to a Eurozone run. An Italian account under the *regime amministrato* is taxed at 26%
+  whatever the holding period, on the average cost of all purchases of the security, so there is no lot
+  to choose; losses offset later gains on shares for four years and never the gain of an ETF; there is
+  no wash-sale rule. For that reason `--account fineco` refuses the option.
+* The limits per stock, sector and country stay hard. A position above the limit per stock is cut to
+  it whatever the tax: the optimizer only decides which lots to take and what to do with the room the
+  limits leave.
+* The lot list is in the optimizer's fractions of a share, the order sheet in whole shares: sell the
+  number of the order sheet, from the lots in the order of the list.
+
+`--tax-lots` does not go with `--paper`.
