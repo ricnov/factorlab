@@ -1787,6 +1787,8 @@ def test_where_no_line_drops_out_a_year_ago_is_the_same_level_252_rows_earlier()
     # F holds more cash than its capital: the floor of a quarter of the assets under the cash return binds
     columns["cash"][:, 5] = (columns["book_equity"] + columns["long_term_debt"] + columns["short_term_debt"]
                              - 0.1 * columns["total_assets"])[:, 5]
+    # G spends more on capital than it writes off: its upkeep is the depreciation, today's and the one of a year ago
+    columns["capex"][:, 6] = 1.6 * columns["depreciation"][:, 6]
     panel = tiny(columns, n, tickers)
     year = fundamental.YEAR
     for name, want in _plain_reading(panel).items():
