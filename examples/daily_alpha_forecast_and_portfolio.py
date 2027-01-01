@@ -260,6 +260,7 @@ from factorlab.portfolio.account import (
     write_text_atomic,
 )
 from factorlab.portfolio.account.holdings import parse_number
+from factorlab.portfolio.account.macro import account_macro_reading, macro_block
 from factorlab.portfolio.account.report import MARKET_NAMES, fixed_lists_text, to_json
 from factorlab.portfolio.cost_models import (
     CompositeCostModel,
@@ -299,7 +300,7 @@ from factorlab.research import (
 from factorlab.research import paper_portfolio as paper_ledger
 from factorlab.research.signal_trial import SignalTrial, TrialData, default_signals
 from factorlab.risk import FactorRiskModel, RiskMetrics, size_factor_structure
-from factorlab.risk.characteristics import style_characteristics
+from factorlab.risk.characteristics import macro_shocks, style_characteristics
 from factorlab.strategy.strategy import Strategy
 from factorlab.visualization.report import HtmlReport
 
@@ -319,6 +320,8 @@ ACCOUNT_HURDLE = 3.0                                 # --account: times an order
 ACCOUNT_LEAST_SKILL = 0.005                          # --account: rank correlation behind the list of picks while none has been measured
 #: Endings of Yahoo's tickers on exchanges that quote in euro
 EURO_LISTINGS = ("MI", "DE", "PA", "AS", "BR", "MC", "HE", "VI", "LS", "IR", "F", "AT")
+#: What the holdings of an account are read against, beside the currencies of its markets: name -> FRED series.
+ACCOUNT_MACRO_SERIES = {"rate": "DGS10", "oil": "DCOILWTICO"}
 ACCOUNT_STATE_NAME = "account_state.json"            # what the last run saw: tells a share split from a crash
 ACCOUNT_SIMULATION_NAME = "account_simulation.json"  # --simulate: the rules in the past, shown until the next run of it
 PAPER_ACCOUNT_NAME = "paper_account.json"            # --paper with --account
@@ -9733,6 +9736,21 @@ def follow_signal_trials(path: Path, inputs: Union[TrialData, str], picks: Seque
     return trial.report(picks, names)
 
 
+def account_macro_shocks(days: pd.DatetimeIndex, simulated: bool = False, seed: int = 0) -> pd.DataFrame:
+    """
+    Daily changes of the ten-year Treasury yield (percentage points) and of the oil price (log returns) on the days of
+    an account. From FRED, which needs no key; with ``FRED_API_KEY`` in the environment through its API, which some
+    networks reach when they do not reach the download. Offline: random numbers of the size of the real series.
+    """
+    if simulated:
+        rng = np.random.default_rng(int(seed) + 977)
+        return pd.DataFrame({"rate": rng.normal(0.0, 0.05, len(days)), "oil": rng.normal(0.0, 0.025, len(days))}, index=days)
+    from factorlab.data.sources import FredClient
+
+    levels = FredClient().macro_levels(start=days[0] - pd.Timedelta(days=10), end=days[-1], series=ACCOUNT_MACRO_SERIES)
+    return macro_shocks(levels, days)
+
+
 def upcoming_reports(source: Any, tickers: Sequence[str], day: pd.Timestamp, within_days: int = 10) -> Dict[str, pd.Timestamp]:
     """Next earnings date of each ticker that falls within ``within_days`` days of ``day``, from Yahoo; silent when unknown."""
     out: Dict[str, pd.Timestamp] = {}
@@ -10180,6 +10198,22 @@ def _private_account_day(
         for t, when in upcoming_reports(prices_source, single[:40], latest).items():
             day.warnings.append(f"{t} reports earnings on {when.date()}: expect a much larger move than usual on that day.")
 
+    # What rates, oil and the dollar did to the holdings after the orders: it describes them, nothing is decided on it
+    macro: Optional[Dict[str, Any]] = None
+    try:
+        calendar = data.calendar()
+        calendar = calendar[calendar <= latest][-300:]
+        series: Optional[pd.DataFrame] = None
+        try:
+            series = account_macro_shocks(calendar, simulated, seed)
+        except Exception as exc:  # the currencies of the account need no download
+            day.notes.append(f"Yields and the oil price could not be read today ({type(exc).__name__}: {exc}); the holdings are read against the currencies only.")
+        after = day.plan.positions["weight"][day.plan.positions["shares"] > 0]
+        if len(after):
+            macro = macro_block(account_macro_reading(data, after, series, latest), data.currency)
+    except Exception as exc:
+        day.notes.append(f"What rates, oil and the dollar did to the holdings could not be worked out ({type(exc).__name__}: {exc}). The picks and the orders do not depend on it.")
+
     # What the same list earned in the past: a few seconds, on every run
     past: Optional[Dict[str, Any]] = None
     if picks:
@@ -10278,7 +10312,7 @@ def _private_account_day(
             day.plan, day.inputs, day.sheet, day.ideas, fees, as_of_by_market, mix, day.status, evidence=evidence, alternatives=day.alternatives,
             simulation=sim_block, unresearched=day.unresearched, my_ideas=[t.upper() for t in my_ideas], paper=paper_block, figures=figures,
             title=title, listed=day.listed, why=why, record=past, views=views, cash_rate=cash_rate, own=day.own, trials=trials,
-            sources=parts,
+            sources=parts, macro=macro,
         )
 
     try:
@@ -10307,6 +10341,7 @@ def _private_account_day(
                     "settings": settings, "summary": day.plan.summary, "orders": day.sheet, "picks": listed,
                     "record": past["summary"] if past is not None else None, "fund_basis": day.inputs.info["fund_basis"],
                     "sources": [{"name": x["name"], "summary": x["summary"]} for x in sources],
+                    "macro": macro["reading"] if macro else None,
                 }
             ),
         ),
@@ -10356,7 +10391,7 @@ def _private_account_day(
         print("=" * 100)
     return {
         "day": day, "data": data, "fees": fees, "evidence": evidence, "record": past, "simulation": simulation, "paper": ledger, "settings": settings,
-        "diary": diary, "sources": sources, "trials": trial_block,
+        "diary": diary, "sources": sources, "trials": trial_block, "macro": macro,
         "blocking": day.blocking, "paths": {k: str(v) for k, v in paths.items()}, "exit_code": 3 if day.blocking else 0,
     }
 
