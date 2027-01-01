@@ -4,7 +4,9 @@ Tests of the specific risk of scheduled events: `FactorRiskModel(event_col=...)`
 
 They run on simulated markets (`factorlab.risk.simulate_factor_panel`) where every stock reports each 63
 bars and the variance of its specific return on that bar is a known multiple of an ordinary bar's.
-Thresholds were chosen to hold for any random seed, not only for `SEED` (12 seeds were run).
+Thresholds were chosen to hold for any random seed, not only for `SEED` (12 seeds were run). The model with
+the calendar is the default one, whose regressions use the calendar too (`event_weights`): what that changes
+is tested in `tests/test_factor_risk_event_weights.py`.
 """
 
 import warnings
@@ -71,13 +73,13 @@ def test_the_simulated_events_are_what_they_say():
 
 
 # ------------------------------------------------------------------------------------------------- the model
-def test_the_calendar_moves_specific_risk_and_nothing_else(market):
+def test_the_calendar_moves_specific_risk_and_leaves_the_exposures_alone(market):
+    """
+    With `event_weights=False` the calendar moves nothing but specific risk: factor returns, specific returns and the factor
+    covariance are then those of the model without it, element by element (`tests/test_factor_risk_event_weights.py`).
+    """
     panel, _, plain, aware, _ = market
-    assert np.array_equal(plain.factor_returns_.to_numpy(), aware.factor_returns_.to_numpy(), equal_nan=True)
-    assert np.array_equal(plain.specific_returns_.to_numpy(), aware.specific_returns_.to_numpy(), equal_nan=True)
-    assert np.array_equal(plain.regime_multiplier_["factor"].to_numpy(), aware.regime_multiplier_["factor"].to_numpy())
     for date in (panel.index.levels[0][300], panel.index.levels[0][-1]):
-        assert np.array_equal(plain.factor_covariance(date).to_numpy(), aware.factor_covariance(date).to_numpy())
         assert np.array_equal(plain.exposures(date).to_numpy(), aware.exposures(date).to_numpy())
     assert not np.allclose(plain.specific_variances().to_numpy(), aware.specific_variances().to_numpy(), equal_nan=True)
     assert plain.event_multiplier_ is None
