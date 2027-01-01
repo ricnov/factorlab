@@ -13,7 +13,7 @@ from factorlab.research.promotion import (
     DEFAULT_BETS,
     PromotionLedger,
     decay_detector,
-    e_benjamini_hochberg,
+    _weighted_e_bh,
     grid_log_evidence,
     plan_budget,
     promotion_odds,
@@ -123,7 +123,7 @@ def test_evidence_rarely_reaches_a_level_when_there_is_no_edge():
 
 def test_adaptive_births_with_a_budget_keep_false_promotions_below_alpha():
     """Births that react to the data (the stream that looks best so far is registered) do not break the bound."""
-    alpha, promoted, naive, births = 0.05, 0, 0, 0
+    alpha, promoted, listed, naive, births = 0.05, 0, 0, 0, 0
     programs = 300
     for seed in range(programs):
         rng = np.random.default_rng(1000 + seed)
@@ -149,9 +149,11 @@ def test_adaptive_births_with_a_budget_keep_false_promotions_below_alpha():
         births += len(ledger)
         assert ledger.spent <= 1.0 + 1e-12
         promoted += bool(ledger.promoted())
+        listed += bool(ledger.shortlist().any())               # no stream has an edge: any entry is a false one
         naive += any_naive
     assert births / programs > 3.0                              # the programs did register candidates
     assert promoted / programs <= alpha
+    assert listed / programs <= alpha                           # the shortlist weighs by share, so births may react too
     assert naive / programs > 0.5                               # the same births read with a daily t-test
 
 
@@ -339,7 +341,7 @@ def test_file_round_trip_and_refusal_of_an_edited_file(tmp_path):
         PromotionLedger(alpha=0.05, path=path)
 
 
-def test_shortlist_uses_every_candidate_ever_registered():
+def test_shortlist_uses_every_candidate_ever_registered_with_its_share():
     ledger = PromotionLedger(alpha=0.05)
     days = _days(400)
     rng = np.random.default_rng(4)
@@ -347,38 +349,66 @@ def test_shortlist_uses_every_candidate_ever_registered():
         ledger.register(f"c{k}", {"k": k}, birth=days[0], share=1 / 12, scale=0.03)
         ledger.record(f"c{k}", pd.Series(mean + 0.01 * rng.standard_normal(399), index=days[1:]))
     ledger.abandon("c5", days[-1])
-    evidence = ledger.status()["evidence"]
+    status = ledger.status()
     picked = ledger.shortlist()
-    assert list(picked.index) == list(evidence.index) and len(picked) == 6
-    assert picked.equals(e_benjamini_hochberg(evidence.to_dict(), 0.05))
+    assert list(picked.index) == list(status.index) and len(picked) == 6
+    assert picked.equals(_weighted_e_bh(status["evidence"].to_dict(), status["share"].to_dict(), 0.05))
     assert picked[["c0", "c1"]].all() and not picked[["c2", "c3", "c4", "c5"]].any()
+    # a promotion is the case k = 1 of the list, so what is promoted and still stands is listed
+    assert set(ledger.promoted()) <= set(picked.index[picked])
+
+
+def test_shortlist_weighs_by_share_and_adds_to_the_promotions():
+    # 1 / alpha = 20. Shares 1/2, 1/4, 1/8: only b is past its own boundary (90 >= 80; a needs 40, c needs 160)
+    shares = {"a": 0.5, "b": 0.25, "c": 0.125}
+    evidence = {"a": 30.0, "b": 90.0, "c": 100.0}
+    # share * evidence = 15, 22.5, 12.5 against 20 / k: 22.5 >= 20, 15 >= 10, 12.5 >= 6.67
+    assert _weighted_e_bh(evidence, shares, 0.05).to_dict() == {"a": True, "b": True, "c": True}
+    # two strong candidates are listed together though neither is past its own boundary: 15 >= 20 / 2 and 12.5 >= 20 / 2
+    assert _weighted_e_bh({"a": 30.0, "b": 1.0, "c": 100.0}, shares, 0.05).to_dict() == {"a": True, "b": False, "c": True}
+    # one of them alone is not: 15 < 20
+    assert not _weighted_e_bh({"a": 30.0, "b": 1.0, "c": 1.0}, shares, 0.05).any()
+    # the same evidence with equal weights over the three would list on a lower bar than the shares allow
+    assert _weighted_e_bh({"a": 1.0, "b": 1.0, "c": 70.0}, {k: 1 / 3 for k in shares}, 0.05).to_dict()["c"]
+    assert not _weighted_e_bh({"a": 1.0, "b": 1.0, "c": 70.0}, shares, 0.05).any()
+    with pytest.raises(ValueError, match="at most one"):
+        _weighted_e_bh(evidence, {"a": 0.6, "b": 0.3, "c": 0.2}, 0.05)
+    with pytest.raises(ValueError, match="weight"):
+        _weighted_e_bh(evidence, {"a": 0.5, "b": 0.25}, 0.05)
 
 
 # --------------------------------------------------------------------------- e-BH
 
 
+def _equal(e):
+    return {k: 1.0 / len(e) for k in e}
+
+
 def test_e_bh_matches_its_definition():
     e = {"a": 100.0, "b": 45.0, "c": 3.0, "d": 0.5}
     # K = 4, 1/alpha = 20: k=1 -> 25 ok; k=2 -> 22.5 ok; k=3 -> 2.25 no; k=4 -> 0.5 no
-    assert e_benjamini_hochberg(e, 0.05).to_dict() == {"a": True, "b": True, "c": False, "d": False}
-    assert not e_benjamini_hochberg({"a": 70.0, "b": 1.0, "c": 1.0, "d": 1.0}, 0.05).any()      # 70 / 4 < 20
-    assert e_benjamini_hochberg({"a": 20.0}, 0.05).all()                                          # one hypothesis: e >= 1/alpha
+    assert _weighted_e_bh(e, _equal(e), 0.05).to_dict() == {"a": True, "b": True, "c": False, "d": False}
+    e = {"a": 70.0, "b": 1.0, "c": 1.0, "d": 1.0}
+    assert not _weighted_e_bh(e, _equal(e), 0.05).any()                                           # 70 / 4 < 20
+    assert _weighted_e_bh({"a": 20.0}, {"a": 1.0}, 0.05).all()                                    # one hypothesis: e >= 1/alpha
     # a larger e-value further down can pull in the ones above it (step-up)
-    assert e_benjamini_hochberg({"a": 30.0, "b": 30.0, "c": 30.0, "d": 1.0}, 0.05).to_dict() == {"a": True, "b": True, "c": True, "d": False}
-    assert e_benjamini_hochberg({}, 0.05).empty
+    e = {"a": 30.0, "b": 30.0, "c": 30.0, "d": 1.0}
+    assert _weighted_e_bh(e, _equal(e), 0.05).to_dict() == {"a": True, "b": True, "c": True, "d": False}
+    assert _weighted_e_bh({}, {}, 0.05).empty
     with pytest.raises(ValueError):
-        e_benjamini_hochberg({"a": -1.0})
+        _weighted_e_bh({"a": -1.0}, {"a": 1.0}, 0.05)
 
 
 def test_e_bh_controls_the_false_discovery_rate_under_dependence():
     rng = np.random.default_rng(8)
     alpha, fdp = 0.1, []
+    weights = dict(enumerate(np.r_[np.full(10, 0.08), np.full(10, 0.02)]))     # unequal, summing to one
     for _ in range(400):
         common = rng.standard_normal(600)                                    # the nulls move together
         scores = np.clip((0.7 * common[None, :] + 0.7 * rng.standard_normal((20, 600))) / 3.0, -1.0, 1.0)
         scores[:5] = np.clip(scores[:5] + 0.12, -1.0, 1.0)                   # five with an edge
         e = np.exp(_evidence_matrix(scores)[:, -1])
-        picked = e_benjamini_hochberg(dict(enumerate(e)), alpha).to_numpy()
+        picked = _weighted_e_bh(dict(enumerate(e)), weights, alpha).to_numpy()
         fdp.append(picked[5:].sum() / max(1, picked.sum()))
     assert np.mean(fdp) <= alpha
 

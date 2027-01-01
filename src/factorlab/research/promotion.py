@@ -35,7 +35,7 @@ What the guarantee does not cover, and what the ledger therefore shows next to i
   share of observations cut and the return the cut removed.
 * It says nothing about the edge lasting after promotion. ``decay_detector`` is the mirror image for that: an
   alarm when the record is no longer consistent with a pre-declared expectation, with a guaranteed average
-  time between false alarms (Shin, Ramdas and Rinaldo 2023).
+  time between false alarms (Shin, Ramdas and Rinaldo 2024).
 * Its price is time. ``years_to_promotion``, ``promotion_odds`` and ``plan_budget`` give the arithmetic before a
   candidate is registered: with a one-day Sharpe ratio ``SR / sqrt(252)`` the evidence grows by about ``SR^2 / 2`` per year
   in log units, and the boundary is ``ln(1 / (alpha pi))``.
@@ -47,15 +47,20 @@ Functions
 ``PromotionLedger``                         births, budget, daily records, promotions, alarms, a file
 ``years_to_promotion``, ``promotion_odds``, ``plan_budget``     how long, how likely within a horizon, and how to split the budget
 ``decay_detector``                          the alarm after promotion
-``e_benjamini_hochberg``                    selection with false discovery rate control from e-values
+``PromotionLedger.shortlist``               a wider list with a bound on the false discovery rate
 
 References
 ----------
 Benhamou, E., Ohana, J.-J., Guez, B., Setrouk, E., Saadi, C. & Jacquot, T. (2026). Can We Stop the Backtest
     Yet? Anytime-Valid Promotion Tests for Adaptive Financial Research Agents. arXiv:2611.03384.
-Shin, J., Ramdas, A. & Rinaldo, A. (2023). E-detectors: a nonparametric framework for sequential change
-    detection. *The New England Journal of Statistics in Data Science*. arXiv:2203.03532.
+Qu, B., Chen, M. & Wang, L. (2026). Propose, Don't Judge: An Anytime-Valid Referee for LLM Agents That Mine
+    Investment Factors. arXiv:2609.27051. (Uses the same Shiryaev-Roberts alarm to retire a factor, with a
+    level of 1,260 sessions, and a list by false discovery rate over a fixed number of slots.)
+Shin, J., Ramdas, A. & Rinaldo, A. (2024). E-detectors: a nonparametric framework for sequential change
+    detection. *The New England Journal of Statistics in Data Science* 2(2), 229-260. arXiv:2203.03532.
 Ville, J. (1939). *Etude critique de la notion de collectif*. Gauthier-Villars.
+Wang, H., Dandapanthula, S. & Ramdas, A. (2025). Anytime-valid FDR control with the stopped e-BH procedure.
+    arXiv:2502.08539.
 Wang, R. & Ramdas, A. (2022). False discovery rate control with e-values. *Journal of the Royal Statistical
     Society B* 84(3), 822-852.
 """
@@ -83,7 +88,6 @@ __all__ = [
     "DEFAULT_BETS",
     "PromotionLedger",
     "decay_detector",
-    "e_benjamini_hochberg",
     "grid_log_evidence",
     "plan_budget",
     "promotion_odds",
@@ -449,7 +453,7 @@ def plan_budget(
 def decay_detector(
     scores: Any,
     healthy_mean: float,
-    alpha: float = 1.0 / 1260.0,
+    alpha: float = 1.0 / 5040.0,
     bets: Sequence[float] = DEFAULT_BETS,
     kind: str = "sr",
 ) -> pd.DataFrame:
@@ -462,21 +466,32 @@ def decay_detector(
     (``kind="sr"``) and the CUSUM form ``M_t = L_t max(M_{t-1}, 1)`` (``"cusum"``), both started at zero and
     averaged over the grid of bets, raise an alarm when ``M_t >= 1 / alpha``. While the rule stays healthy,
     the average number of observations until a false alarm is then at least ``1 / alpha``, whatever the
-    distribution (Shin, Ramdas and Rinaldo 2023).
+    distribution (Shin, Ramdas and Rinaldo 2024).
 
     Read the promise for what it is: a *frequency* of false alarms, not a probability of ever raising one. A
     monitor that runs for ever does raise false alarms; ``alpha`` sets how often, and the default is once in
-    five years of daily data. The Shiryaev-Roberts detector sums the capital of a bet started on every past
-    day, so on a rule that is only just healthy it climbs by about one unit per observation and its false
-    alarms come close to the stated frequency. The CUSUM detector keeps only the best starting day: it is
-    never above the other, alarms no earlier, and its false alarms are rarer than stated.
+    twenty years of daily data for a rule that earns exactly its declared mean. The Shiryaev-Roberts detector
+    sums the capital of a bet started on every past day, so on a rule that is only just healthy it climbs by
+    about one unit per observation and its false alarms come close to the stated frequency. The CUSUM
+    detector keeps only the best starting day: it is never above the other, alarms no earlier, and its false
+    alarms are far rarer than stated, so that it needs a much larger ``alpha`` for the same behaviour (on
+    simulated daily returns the CUSUM form at ``alpha = 1 / 20`` and the Shiryaev-Roberts form at
+    ``1 / 5040`` raise false alarms and detect a decay about equally often).
 
     ``healthy_mean`` is declared before monitoring starts, in units of the score: the mean return per period
     the rule is expected to keep, after its haircut, divided by the scale. A rule that does better than its
-    haircut pulls the detector down, which is what makes room for a haircut. Detection is slow for small
-    edges: after a fall from ``healthy_mean`` to a mean ``d`` lower, the detector grows by about
-    ``d^2 / (2 v)`` per observation in logs (``v`` the variance of the score), the same arithmetic as a
-    promotion.
+    haircut pulls the detector down, which is what makes room for a haircut.
+
+    What it can detect. Daily returns say little about a mean, so this is a tripwire for a rule that turns
+    clearly bad, not a test of whether an edge has halved. After a fall from ``healthy_mean`` to a mean ``d``
+    lower, the detector grows by about ``d^2 / (2 v)`` per observation in logs (``v`` the variance of the
+    score), the same arithmetic as a promotion. In simulation (normal daily returns, a rule declared at an
+    annual Sharpe ratio of 0.5 that earns 1.0 for five years and then changes, default settings): a rule
+    that keeps earning 1.0 raises a false alarm within five years in 1% of cases and within ten years in 3%;
+    a fall to a Sharpe ratio of 0 is found within three years in 19% of cases, a fall to -1 in 79% (half of
+    them within two years) and a fall to -2 in 99% (half within 14 months). At ``alpha = 1 / 1260`` the
+    same falls are found within three years in 84%, 100% and 100% of cases, and a rule that keeps earning
+    1.0 raises a false alarm within five years in 23% of cases.
 
     Returns a frame with the columns ``score``, ``detector`` (the average over the grid) and ``alarm``
     (true from the first crossing on). After an alarm, start a new detector on the observations that follow.
@@ -509,32 +524,29 @@ def decay_detector(
 # --------------------------------------------------------------------------- false discovery rate from e-values
 
 
-def e_benjamini_hochberg(e_values: Mapping[Any, float], alpha: float = 0.05) -> pd.Series:
+def _weighted_e_bh(e_values: Mapping[Any, float], weights: Mapping[Any, float], alpha: float) -> pd.Series:
     """
-    Select hypotheses from their e-values with the false discovery rate held at ``alpha`` (e-BH).
+    The e-value procedure of Benjamini and Hochberg with a weight per hypothesis (Wang and Ramdas 2022).
 
-    Sort the ``K`` e-values from the largest; with ``k*`` the largest ``k`` such that ``k e_(k) / K >= 1 /
-    alpha``, the ``k*`` largest are selected. Unlike the p-value procedure it needs no correction for
-    dependence: the false discovery rate is at most ``alpha`` however the e-values depend on each other (Wang
-    and Ramdas 2022). It is less strict than the ledger's promotion rule, which bounds the chance of a single
-    false promotion: here a tenth, say, of the selected may be false. The evidence of the ledger's candidates
-    can be passed at any one reading, chosen in any way (the first day the procedure selects something
-    included), because evidence read at a stopping time is still an e-value. What is not covered is the
-    union of selections made at different readings. Every candidate ever registered has to be passed,
-    abandoned ones included.
-
-    Returns a boolean Series, true for the selected.
+    The weights are non-negative and sum to at most one. With ``k*`` the largest ``k`` such that at least
+    ``k`` hypotheses have ``w_h e_h >= 1 / (alpha k)``, the ``k*`` hypotheses with the largest ``w_h e_h``
+    are selected. The false discovery proportion is then at most ``alpha`` times the sum of ``w_h e_h`` over
+    the true nulls, whose mean is at most one, however the e-values depend on each other. Equal weights
+    ``1 / K`` give the ordinary procedure. Returns a boolean Series, true for the selected.
     """
     if not (0.0 < float(alpha) < 1.0):
         raise ValueError("`alpha` must lie strictly between 0 and 1.")
     e = pd.Series(dict(e_values), dtype=float)
     if e.empty:
         return pd.Series(dtype=bool)
+    w = pd.Series(dict(weights), dtype=float).reindex(e.index)
+    if w.isna().any() or (w < 0.0).any() or float(w.sum()) > 1.0 + 1e-9:
+        raise ValueError("Every hypothesis needs a non-negative weight, and the weights sum to at most one.")
     if (e.dropna() < 0.0).any():
         raise ValueError("e-values are non-negative.")
-    ranked = e.fillna(0.0).sort_values(ascending=False, kind="stable")
+    ranked = (w * e.fillna(0.0)).sort_values(ascending=False, kind="stable")
     k = np.arange(1, len(ranked) + 1, dtype=float)
-    ok = np.flatnonzero(k * ranked.to_numpy() / len(ranked) >= 1.0 / float(alpha) - 1e-12)
+    ok = np.flatnonzero(k * ranked.to_numpy() >= 1.0 / float(alpha) - 1e-12)
     selected = pd.Series(False, index=e.index)
     if ok.size:
         selected[ranked.index[: int(ok[-1]) + 1]] = True
@@ -688,7 +700,7 @@ class PromotionLedger:
         scale: Optional[float] = None,
         pre_birth_returns: Any = None,
         healthy_mean: Optional[float] = None,
-        decay_alpha: float = 1.0 / 1260.0,
+        decay_alpha: float = 1.0 / 5040.0,
         decay_kind: str = "sr",
         note: str = "",
     ) -> Dict[str, Any]:
@@ -948,14 +960,27 @@ class PromotionLedger:
 
     def shortlist(self, alpha: Optional[float] = None) -> pd.Series:
         """
-        Candidates selected by ``e_benjamini_hochberg`` on the evidence as it stands, abandoned ones included.
+        Candidates selected with a bound on the false discovery rate, from the evidence as it stands.
 
-        A wider net than promotion: the expected share of false entries in the list is at most ``alpha`` (the
-        ledger's level by default), where promotion bounds the chance of a single false one. Valid at any one
-        reading of the ledger; do not pool the lists of several readings.
+        A wider net than promotion: among the candidates listed, the expected share without an edge is at
+        most ``alpha`` (the ledger's level by default), where promotion bounds the chance of a single false
+        one. The procedure is the e-value form of Benjamini and Hochberg's (Wang and Ramdas 2022) with each
+        candidate weighted by its share of the budget: with ``k*`` the largest ``k`` such that ``k`` candidates
+        have ``share * evidence >= 1 / (alpha k)``, those ``k*`` are listed. A promoted candidate passes with
+        ``k = 1``, so the list contains the promotions that still stand at this reading and adds to them
+        when several candidates are strong at once.
+
+        The shares are what keeps it valid in a ledger whose number of candidates depends on what was seen:
+        with equal weights over the candidates registered so far, registering many after a loss would
+        dilute the loss. It holds under any dependence between the candidates, with births that react to
+        the past, and at a reading time chosen by any rule that looks only at the past, because the
+        evidence of every candidate is judged given everything recorded (Wang, Dandapanthula and Ramdas
+        2025). It does not hold for the union of the lists of several readings. Abandoned candidates stay
+        in the count with the evidence they had.
         """
         evidence = {k: math.exp(float(c["log_evidence"])) for k, c in self._candidates.items()}
-        return e_benjamini_hochberg(evidence, self.alpha if alpha is None else float(alpha))
+        shares = {k: float(c["share"]) for k, c in self._candidates.items()}
+        return _weighted_e_bh(evidence, shares, self.alpha if alpha is None else float(alpha))
 
     def status(self, ann_factor: int = 252) -> pd.DataFrame:
         """
