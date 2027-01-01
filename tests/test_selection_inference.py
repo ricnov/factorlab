@@ -1,14 +1,18 @@
 """Tests of factorlab.research.selection_inference (inference on the best of several trials)."""
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.optimize import brentq
 from scipy.stats import norm, truncnorm
 
 from factorlab.research.sharpe_statistics import sharpe_moments, sharpe_variance
 from factorlab.research.selection_inference import (
     _projection_critical_value,
     _truncated_normal_cdf,
+    _truncated_normal_sf,
     sharpe_vector_covariance,
     sharpe_winner_inference,
     winner_inference,
@@ -38,6 +42,20 @@ def test_truncated_normal_cdf_is_stable_far_in_the_tails():
     cdf = np.array([_truncated_normal_cdf(0.4, m, 1.0, lower, upper) for m in grid])
     assert np.all(np.diff(cdf) <= 1e-12)
     assert cdf[0] > 0.999 and cdf[-1] < 0.001
+
+
+def test_truncated_normal_upper_tail_keeps_its_digits():
+    for x, mu, sigma, lower, upper in [(0.3, 0.0, 1.0, -1.0, 2.0), (1.5, 2.0, 0.5, 1.0, np.inf), (5.2, 0.0, 1.0, 5.0, 6.0)]:
+        expected = truncnorm.sf(x, (lower - mu) / sigma, (upper - mu) / sigma, loc=mu, scale=sigma)
+        assert _truncated_normal_sf(x, mu, sigma, lower, upper) == pytest.approx(expected, rel=1e-9)
+        assert _truncated_normal_sf(x, mu, sigma, lower, upper) + _truncated_normal_cdf(x, mu, sigma, lower, upper) == pytest.approx(1.0)
+    # 12 and 30 standard deviations out, where one minus the distribution function is exactly zero
+    for d in (8.5, 12.0, 30.0):
+        assert _truncated_normal_sf(d, 0.0, 1.0, 0.0, np.inf) == pytest.approx(2.0 * norm.sf(d), rel=1e-9, abs=0.0)
+    # with an upper point: P(xi >= 9 | 2 <= xi <= 9.01)
+    expected = (norm.sf(9.0) - norm.sf(9.01)) / (norm.sf(2.0) - norm.sf(9.01))
+    assert _truncated_normal_sf(9.0, 0.0, 1.0, 2.0, 9.01) == pytest.approx(expected, rel=1e-9, abs=0.0)
+    assert _truncated_normal_sf(1.0, 0.0, 1.0, 2.0, 3.0) == 1.0 and _truncated_normal_sf(3.5, 0.0, 1.0, 2.0, 3.0) == 0.0
 
 
 def test_projection_critical_value_one_trial_and_independent_trials():
@@ -100,6 +118,134 @@ def test_truncation_bounds_keep_the_winner_the_winner():
         assert (int(np.argmax(moved)) == 0) is wins
 
 
+def _reference(x, sigma, lower, upper, target, half=None):
+    """The mean at which the truncated normal distribution function at x equals target, by scipy alone."""
+    def f(mu):
+        lo, hi = (lower, upper) if half is None else (max(lower, mu - half), min(upper, mu + half))
+        return truncnorm.cdf(x, (lo - mu) / sigma, (hi - mu) / sigma, loc=mu, scale=sigma) - target
+    if half is None:
+        return brentq(f, x - 40.0 * sigma, x + 40.0 * sigma, xtol=1e-13)
+    return brentq(f, x - half + 1e-9, x + half - 1e-9, xtol=1e-13)
+
+
+def test_a_rival_that_bounds_the_winner_from_above_enters_every_value():
+    # variances 1 and 4, correlation 0.9: trial 0 wins only while its own estimate is below an upper point
+    cov = np.array([[1.0, 1.8], [1.8, 4.0]])
+    x = np.array([-1.0, -1.24])
+    out = winner_inference(x, cov, null_value=-0.5)
+    upper = (x[1] - 1.8 * x[0]) / (1.0 - 1.8)                   # Proposition 1 by hand: -0.7
+    assert upper == pytest.approx(-0.7)
+    assert out["winner"] == 0 and out["truncation_low"] == -np.inf
+    assert out["truncation_high"] == pytest.approx(upper)
+    # the margin is the distance to the nearer point, which here is the upper one, and the correction is upwards
+    assert out["margin_se"] == pytest.approx(upper - x[0])
+    assert out["margin_side"] == "above" and out["margin_trial"] == 1
+    assert out["conditional_estimate"] > out["estimate"] and out["hybrid_estimate"] > out["estimate"]
+    for key, target in [("conditional_estimate", 0.5), ("conditional_low", 0.975), ("conditional_high", 0.025)]:
+        assert out[key] == pytest.approx(_reference(x[0], 1.0, -np.inf, upper, target), abs=1e-6)
+    half = out["projection_high"] - out["estimate"]
+    tail = (0.05 - 0.005) / (2.0 * (1.0 - 0.005))
+    for key, target in [("hybrid_estimate", 0.5), ("hybrid_low", 1.0 - tail), ("hybrid_high", tail)]:
+        assert out[key] == pytest.approx(_reference(x[0], 1.0, -np.inf, upper, target, half), abs=1e-6)
+    assert out["p_value"] == pytest.approx(truncnorm.sf(x[0], -np.inf, upper + 0.5, loc=-0.5, scale=1.0), rel=1e-8)
+    # an ordinary race is bounded from below and named so
+    below = winner_inference(np.array([2.0, 1.5, 1.9]), np.eye(3))
+    assert below["margin_side"] == "below" and below["margin_trial"] == 2 and below["margin_se"] == pytest.approx(0.1)
+
+
+def test_p_value_tests_the_null_value_given_and_keeps_its_digits_far_out():
+    out = winner_inference(np.array([2.0, 1.2, 0.1]), np.eye(3), null_value=0.7)
+    assert out["p_value"] == pytest.approx(truncnorm.sf(2.0, 1.2 - 0.7, np.inf, loc=0.7, scale=1.0), rel=1e-9)
+    assert out["p_value"] != pytest.approx(winner_inference(np.array([2.0, 1.2, 0.1]), np.eye(3))["p_value"], rel=0.05)
+    far = winner_inference(np.array([12.0, 0.0]), np.eye(2))
+    assert far["p_value"] == pytest.approx(2.0 * norm.sf(12.0), rel=1e-9, abs=0.0)      # 1 - cdf is exactly 0 here
+
+
+def test_a_tie_for_first_place_warns_and_returns_the_limits():
+    with pytest.warns(RuntimeWarning, match="tied with trial 1"):
+        out = winner_inference(np.array([1.0, 1.0, 0.3]), np.eye(3))
+    assert out["margin_se"] == 0.0 and out["p_value"] == 1.0
+    assert out["conditional_estimate"] == -np.inf and out["conditional_high"] == -np.inf
+    assert out["hybrid_low"] == out["hybrid_estimate"] == out["hybrid_high"] == out["projection_low"]
+    # a tie against a rival that bounds from above: the same limits on the other side
+    cov = np.array([[1.0, 1.8], [1.8, 4.0]])
+    with pytest.warns(RuntimeWarning, match="tied"):
+        up = winner_inference(np.array([0.0, 0.0]), cov)
+    assert up["conditional_estimate"] == np.inf and up["hybrid_estimate"] == up["projection_high"] and up["p_value"] == 0.0
+    # one rounding step away from the tie there is a result and no error from the root finder
+    rng = np.random.default_rng(5)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for _ in range(300):
+            k = int(rng.integers(2, 6))
+            a = rng.standard_normal((k, k + 2))
+            c = a @ a.T
+            x = rng.standard_normal(k)
+            x[int(rng.integers(k))] = x.max() * (1.0 + float(rng.choice([0.0, 1e-16, -1e-16, 3e-16])))
+            near = winner_inference(x, c, n_sims=1000)
+            assert near["projection_low"] - 1e-9 <= near["hybrid_low"] <= near["hybrid_high"] <= near["projection_high"] + 1e-9
+
+
+def test_results_do_not_depend_on_the_unit_or_the_level():
+    x = np.array([0.50, 0.45, 0.10, -0.20])
+    cov = np.diag([0.04, 0.05, 0.03, 0.06]) + 0.01
+    base = winner_inference(x, cov)
+    keys = ["conditional_estimate", "conditional_low", "conditional_high", "hybrid_estimate", "hybrid_low", "hybrid_high"]
+    for scale in (1e-12, 1e-6, 1e9):
+        out = winner_inference(x * scale, cov * scale ** 2)
+        assert out["margin_se"] == pytest.approx(base["margin_se"], rel=1e-9)
+        assert out["p_value"] == pytest.approx(base["p_value"], rel=1e-8)
+        for key in keys[:3]:
+            assert out[key] / scale == pytest.approx(base[key], rel=1e-8, abs=1e-9)
+        for key in keys[3:]:                       # the simulated critical value may differ in its last digits
+            assert out[key] / scale == pytest.approx(base[key], abs=0.02 * base["std_error"])
+    # a race at a high level: the correction is the same as at level zero
+    shifted = winner_inference(x + 1e6, cov, null_value=1e6)        # the inputs themselves keep ten digits of the gaps
+    assert shifted["conditional_estimate"] - 1e6 == pytest.approx(base["conditional_estimate"], abs=1e-7)
+    assert shifted["conditional_low"] - 1e6 == pytest.approx(base["conditional_low"], abs=1e-7)
+    assert shifted["p_value"] == pytest.approx(base["p_value"], rel=1e-6)
+    # an asymmetric covariance is refused whatever its unit
+    bad = np.array([[1.0, 0.5], [0.1, 1.0]]) * 1e-14
+    with pytest.raises(ValueError, match="symmetric"):
+        winner_inference(np.array([1e-7, 2e-7]), bad)
+
+
+def test_a_copy_of_the_winner_with_rounding_noise_does_not_enter_the_race():
+    rng = np.random.default_rng(2)
+    t_obs = 1500
+    r = pd.DataFrame(rng.standard_normal((t_obs, 5)) * 0.01 + np.array([8e-4, 2e-4, 0.0, 1e-4, 3e-4]), columns=list("abcde"))
+    plain = sharpe_winner_inference(r)
+    stored = r.copy()
+    stored["a_rounded"] = r["a"].round(6)           # the same trial read back from a file with six decimals
+    with_copy = sharpe_winner_inference(stored)
+    assert plain["n_copies"] == 0 and with_copy["n_copies"] == 1
+    assert with_copy["winner"] in ("a", "a_rounded")
+    for key in ("margin_se", "conditional_estimate", "p_value"):
+        assert with_copy[key] == pytest.approx(plain[key], rel=5e-3, abs=5e-3)
+    for key in ("hybrid_low", "hybrid_estimate", "hybrid_high"):
+        assert with_copy[key] == pytest.approx(plain[key], abs=0.05 * plain["std_error"])
+    # a real variant, correlated 0.999 with the winner, is a rival and not a copy
+    variant = r.copy()
+    variant["a_variant"] = r["a"] + rng.standard_normal(t_obs) * 0.01 * 0.045
+    assert sharpe_winner_inference(variant)["n_copies"] == 0
+
+
+def test_the_simulated_critical_value_follows_the_seed_and_has_enough_draws():
+    x, cov = np.array([2.0, 1.9, 1.0, 0.5, 0.2]), np.eye(5)
+    one = winner_inference(x, cov, random_state=1)
+    assert winner_inference(x, cov, random_state=1)["projection_low"] == one["projection_low"]
+    other = winner_inference(x, cov, random_state=2)
+    assert other["projection_low"] != one["projection_low"]
+    assert other["projection_low"] == pytest.approx(one["projection_low"], abs=0.05)
+    assert np.isfinite(winner_inference(x, cov, random_state=None)["hybrid_estimate"])
+    # a small n_sims is raised to 50 / beta draws: the bound is then close to the exact one, not a sample maximum
+    exact = norm.ppf(0.5 + (1.0 - 1e-4) ** (1.0 / 5) / 2.0)
+    small = winner_inference(x, cov, alpha=1e-3, n_sims=1000)
+    assert (small["projection_high"] - small["estimate"]) == pytest.approx(exact, abs=0.1)
+    with pytest.raises(ValueError, match="simulated draws"):
+        winner_inference(x, cov, alpha=1e-6)
+
+
 def test_labels_are_aligned_and_results_scale():
     est = pd.Series({"a": 0.2, "b": 1.1, "c": 0.9})
     cov = pd.DataFrame([[1.0, 0.3, 0.1], [0.3, 0.5, 0.2], [0.1, 0.2, 0.8]], index=list("abc"), columns=list("abc")) / 10.0
@@ -127,6 +273,13 @@ def test_input_errors():
         winner_inference(np.array([1.0, 2.0]), np.eye(2), alpha=0.05, beta=0.05)
     with pytest.raises(ValueError, match="alpha"):
         winner_inference(np.array([1.0, 2.0]), np.eye(2), alpha=1.0)
+    with pytest.raises(ValueError, match="null_value"):
+        winner_inference(np.array([1.0, 2.0]), np.eye(2), null_value=np.nan)
+    # correlations of -0.9 among three trials, and a correlation of 2: not covariance matrices
+    with pytest.raises(ValueError, match="positive semi-definite"):
+        winner_inference(np.array([1.0, 2.0, 0.5]), np.full((3, 3), -0.9) + 1.9 * np.eye(3))
+    with pytest.raises(ValueError, match="positive semi-definite"):
+        winner_inference(np.array([1.0, 2.0]), np.array([[1.0, 2.0], [2.0, 1.0]]))
 
 
 @pytest.mark.parametrize("rho, means", [(0.0, np.zeros(5)), (0.5, np.array([0.5, 0.0, 0.0, -0.5, 0.3]))])
@@ -135,14 +288,15 @@ def test_coverage_given_selection_in_simulation(rho, means):
     k = means.size
     cov = np.full((k, k), rho) + (1.0 - rho) * np.eye(k)
     chol = np.linalg.cholesky(cov)
-    rng = np.random.default_rng(11)
-    n = 1500
+    rng = np.random.default_rng(12)
+    n = 3000
     rows = []
     for _ in range(n):
         x = means + chol @ rng.standard_normal(k)
         out = winner_inference(x, cov, n_sims=2000, random_state=3)
         truth = means[out["winner"]]
         rows.append((
+            out["winner"],
             out["naive_low"] <= truth <= out["naive_high"],
             out["conditional_low"] <= truth <= out["conditional_high"],
             out["hybrid_low"] <= truth <= out["hybrid_high"],
@@ -151,10 +305,19 @@ def test_coverage_given_selection_in_simulation(rho, means):
             out["estimate"] >= truth,
             out["hybrid_high"] - out["hybrid_low"] <= out["projection_high"] - out["projection_low"] + 1e-9,
         ))
-    naive, cond, hybrid, cond_above, hybrid_above, naive_above, shorter = np.mean(rows, axis=0)
-    assert cond == pytest.approx(0.95, abs=0.02)                # standard error 0.006
+    table = pd.DataFrame(rows, columns=["winner", "naive", "cond", "hybrid", "cond_above", "hybrid_above", "naive_above", "shorter"])
+    naive, cond, hybrid, cond_above, hybrid_above, naive_above, shorter = table.drop(columns="winner").mean()
+    # given each winner, not only pooled over the winners: every trial that wins often enough is checked on its own
+    by_winner = table.groupby("winner")[["cond", "cond_above"]].agg(["mean", "size"])
+    often = by_winner[by_winner[("cond", "size")] >= 200]
+    assert len(often) >= 2
+    for _, row in often.iterrows():
+        wins = row[("cond", "size")]
+        assert row[("cond", "mean")] == pytest.approx(0.95, abs=3.5 * np.sqrt(0.95 * 0.05 / wins))
+        assert row[("cond_above", "mean")] == pytest.approx(0.5, abs=3.5 * np.sqrt(0.25 / wins))
+    assert cond == pytest.approx(0.95, abs=0.014)               # standard error 0.004
     assert 0.93 <= hybrid <= 0.975
-    assert cond_above == pytest.approx(0.5, abs=0.045)           # median-unbiased; standard error 0.013
+    assert cond_above == pytest.approx(0.5, abs=0.032)           # median-unbiased; standard error 0.009
     assert hybrid_above == pytest.approx(0.5, abs=0.05)
     assert naive_above > 0.6                                     # the plain estimate is biased upwards
     assert shorter == 1.0

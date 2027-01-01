@@ -982,13 +982,15 @@ class TrialRegistry:
         Estimate and confidence interval of the annual Sharpe ratio of the best trial, valid given that it
         was picked as the best of the trials logged (on their common dates). It answers "what is the
         winner worth", where `deflated_sharpe` and `multiple_testing` answer "does it beat zero". Read
-        the `hybrid_` values and `margin_se`. See `factorlab.research.selection_inference`.
+        the `hybrid_` values, and `margin_se` for how much of a correction there is: the distance, in
+        standard errors, to the point at which the winner would lose first place, set by the trial
+        `margin_trial`. See `factorlab.research.selection_inference`.
         """
         from factorlab.research.selection_inference import sharpe_winner_inference
 
         self._require(2)
         out = sharpe_winner_inference(self.returns_matrix("inner"), ann_factor=self.ann_factor, **kwargs)
-        for key in ("winner", "runner_up"):
+        for key in ("winner", "runner_up", "margin_trial"):
             out[key + "_name"] = self._meta[out[key]]["name"] if out[key] in self._meta else None
         return out
 

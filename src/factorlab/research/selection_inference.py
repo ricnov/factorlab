@@ -25,8 +25,9 @@ write ``Z = X - Sigma[:, w] / Sigma[w, w] * X[w]``, which is independent of ``X[
 
 Both can be very far from the data when the winner is barely ahead (``X[w]`` close to ``L``), because
 then the data say almost nothing about ``mu[w]``. The hybrid of the same paper bounds them: it also
-conditions on ``mu[w]`` lying in a projection interval of level ``beta = alpha / 10`` (the interval
-that is valid for every trial at once), which adds the truncation ``mu[w] +/- c_beta * sigma[w]``.
+conditions on ``mu[w]`` lying in a projection interval of level ``1 - beta`` with ``beta = alpha / 10``
+(the interval that is valid for every trial at once), which adds the truncation
+``mu[w] +/- c_beta * sigma[w]``.
 The hybrid interval is never longer than the projection interval, and close to the usual interval
 when the winner is well separated. Its coverage is between ``1 - alpha`` and
 ``(1 - alpha) / (1 - beta)``, over repeated samples and not given the winner.
@@ -55,6 +56,7 @@ References
   of Empirical Finance 15(5), 850-859. (Delta method with a HAC covariance.)
 """
 
+import warnings
 from typing import Any, Optional, Tuple, Union
 
 import numpy as np
@@ -70,6 +72,9 @@ __all__ = [
 ]
 
 _MAX_SIGMAS = 1e6     # how far (in standard errors) the conditional estimate is searched before it is called infinite
+_COPY_TOL = 1e-6      # a rival whose difference to the winner has a variance below this share of the winner's is a copy
+_MIN_TAIL_DRAWS = 50  # simulated draws beyond the projection quantile that the critical value must rest on
+_MAX_SIMS = 5_000_000
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -110,41 +115,65 @@ def _truncated_normal_cdf(x: float, mu: float, sigma: float, lower: float, upper
     return float(max(0.0, 1.0 - np.exp(above - den)))
 
 
-def _solve_mu(target: float, x: float, sigma: float, lower: float, upper: float, half_width: Optional[float]) -> float:
-    """
-    The mean ``mu`` at which the truncated normal distribution function at ``x`` equals ``target``.
+def _truncated_normal_sf(x: float, mu: float, sigma: float, lower: float, upper: float) -> float:
+    """P(xi >= x | lower <= xi <= upper) for xi ~ N(mu, sigma^2), accurate when it is very small."""
+    if x <= lower:
+        return 1.0
+    if x >= upper:
+        return 0.0
+    a, b, z = (lower - mu) / sigma, (upper - mu) / sigma, (x - mu) / sigma
+    den = _log_normal_mass(a, b)
+    if not np.isfinite(den):
+        return 0.0 if mu < lower else 1.0
+    below = _log_normal_mass(a, z)
+    above = _log_normal_mass(z, b)
+    if above <= below:
+        return float(min(1.0, np.exp(above - den)))
+    return float(max(0.0, 1.0 - np.exp(below - den)))
 
-    ``half_width=None``: truncation to ``[lower, upper]`` (conditional inference). Otherwise the
-    truncation is also to ``mu +/- half_width`` (hybrid inference), and the root lies within
-    ``x +/- half_width``.
+
+def _solve_shift(target: float, a: float, b: float, half_width: Optional[float]) -> float:
+    """
+    The shift ``d = (mu - x) / sigma`` at which the truncated normal distribution function at the
+    observed value equals ``target``, with the truncation points given in standard errors from the
+    observed value: ``a = (lower - x) / sigma <= 0 <= b = (upper - x) / sigma``. Working in standard
+    errors keeps the result independent of the unit and of the level of the estimates.
+
+    ``half_width=None``: truncation to ``[a, b]`` (conditional inference). Otherwise the truncation is
+    also to ``d +/- half_width`` (hybrid inference), and the root lies within ``+/- half_width``.
     """
     if half_width is None:
-        def f(mu: float) -> float:
-            return _truncated_normal_cdf(x, mu, sigma, lower, upper) - target
+        def f(d: float) -> float:
+            return _truncated_normal_cdf(0.0, d, 1.0, a, b) - target
 
-        lo, hi = x - 8.0 * sigma, x + 8.0 * sigma
-        step = 8.0 * sigma
-        while f(lo) < 0.0:                        # the distribution function decreases in mu
+        lo, hi, step = -8.0, 8.0, 8.0
+        while f(lo) < 0.0:                        # the distribution function decreases in the mean
             step *= 4.0
             lo -= step
-            if x - lo > _MAX_SIGMAS * sigma:
+            if -lo > _MAX_SIGMAS:
                 return -np.inf
-        step = 8.0 * sigma
+        step = 8.0
         while f(hi) > 0.0:
             step *= 4.0
             hi += step
-            if hi - x > _MAX_SIGMAS * sigma:
+            if hi > _MAX_SIGMAS:
                 return np.inf
-        return float(brentq(f, lo, hi, xtol=1e-12 * max(1.0, abs(x)), rtol=1e-12, maxiter=500))
+        return float(brentq(f, lo, hi, xtol=1e-12, rtol=1e-12, maxiter=500))
 
-    def g(mu: float) -> float:
-        return _truncated_normal_cdf(x, mu, sigma, max(lower, mu - half_width), min(upper, mu + half_width)) - target
+    def g(d: float) -> float:
+        return _truncated_normal_cdf(0.0, d, 1.0, max(a, d - half_width), min(b, d + half_width)) - target
 
-    lo, hi = x - half_width, x + half_width       # g(lo) = 1 - target > 0 and g(hi) = -target < 0
-    return float(brentq(g, lo, hi, xtol=1e-12 * max(1.0, abs(x)), rtol=1e-12, maxiter=500))
+    lo, hi = -half_width, half_width
+    # g(lo) = 1 - target > 0 and g(hi) = -target < 0, except when the observed value sits on a truncation
+    # point up to rounding: the root is then the end of the range itself
+    if g(lo) <= 0.0:
+        return lo
+    if g(hi) >= 0.0:
+        return hi
+    return float(brentq(g, lo, hi, xtol=1e-12, rtol=1e-12, maxiter=500))
 
 
-def _projection_critical_value(cov: np.ndarray, level: float, n_sims: int, random_state: int) -> float:
+def _projection_critical_value(cov: np.ndarray, level: float, n_sims: int, random_state: Optional[int]) -> float:
     """The ``level`` quantile of ``max_j |xi_j| / sqrt(cov_jj)`` for ``xi ~ N(0, cov)``."""
     sd = np.sqrt(np.diag(cov))
     keep = sd > 0.0
@@ -174,8 +203,8 @@ def winner_inference(
     alpha: float = 0.05,
     beta: Optional[float] = None,
     null_value: float = 0.0,
-    n_sims: int = 50_000,
-    random_state: int = 0,
+    n_sims: int = 200_000,
+    random_state: Optional[int] = 0,
 ) -> pd.Series:
     """
     Estimate and confidence intervals for the true value of the largest of several estimates.
@@ -184,11 +213,18 @@ def winner_inference(
     ----------
     estimates : the K estimates (Sharpe ratios, mean returns, information coefficients ...). The winner
         is the largest; missing values are not allowed.
-    covariance : K x K covariance matrix of the estimation errors (not of the returns).
+    covariance : K x K covariance matrix of the estimation errors (not of the returns). It must be
+        symmetric and positive semi-definite.
     alpha : one minus the confidence level of the intervals.
     beta : level of the projection interval inside the hybrid. Default ``alpha / 10``, the paper's.
+        Because the default moves with ``alpha``, hybrid values computed at different ``alpha`` are
+        comparable (and the intervals nested) only when ``beta`` is passed and held fixed.
     null_value : the conditional p-value tests "the true value of the winner is at most this".
-    n_sims, random_state : simulation of the projection critical value.
+    n_sims, random_state : simulation of the projection critical value. At least ``50 / beta`` draws are
+        used whatever ``n_sims`` says, so that the quantile rests on 50 draws or more. At the defaults
+        the critical value carries a simulation error of about 0.01, so the hybrid values move by up to a
+        few hundredths of a standard error with ``random_state`` and with the order of the trials.
+        ``random_state=None`` draws a new seed at every call.
 
     Returns
     -------
@@ -201,9 +237,24 @@ def winner_inference(
       ``projection_low``, ``projection_high``: the level ``1 - beta`` interval valid for all trials at once;
       ``p_value``: of the null hypothesis, given the winner (one-sided);
       ``truncation_low``, ``truncation_high``: the range of the winner's estimate in which it stays the winner;
-      ``margin_se``: distance of the estimate from ``truncation_low`` in standard errors. Below about 1
-          the correction is large, above about 3 it is negligible;
+      ``margin_se``: distance of the estimate from the nearer of the two truncation points, in standard
+          errors. Below about 1 the correction is large, above about 3 it is negligible. It is not the
+          gap to the runner-up: for a rival correlated with the winner the gap is divided by one minus
+          the regression coefficient of the rival's estimate on the winner's;
+      ``margin_trial``, ``margin_side``: the trial that sets that truncation point, and ``"below"`` or
+          ``"above"``. Below is the ordinary case, a rival that would overtake the winner if the winner's
+          estimate were lower, and the correction is downwards. Above happens when a rival's estimate
+          moves more than one for one with the winner's (a noisier, highly correlated variant): the
+          winner then wins only while its own estimate is low, and the correction is upwards;
+      ``n_copies``: rivals treated as copies of the winner and left out of the race, because the variance
+          of their difference to the winner is below a millionth of the winner's variance (the same
+          trial stored twice, or with rounded returns). Conditioning on beating a copy would make the
+          result depend on rounding noise;
       ``n_trials``.
+
+    A tie for first place between trials that are not copies has no winner in the sense of the method.
+    The values returned are then the limits of the method (conditional values infinite, hybrid values at
+    a projection bound, p-value 1 or 0), with a warning that names the tied trial.
     """
     labels = estimates.index if isinstance(estimates, pd.Series) else None
     x = np.asarray(estimates, dtype=float).ravel()
@@ -216,15 +267,29 @@ def winner_inference(
         raise ValueError(f"covariance must be {k} x {k}, got {cov.shape}.")
     if not np.isfinite(x).all() or not np.isfinite(cov).all():
         raise ValueError("estimates and covariance must be finite (covariance labels must match the estimates).")
-    if not np.allclose(cov, cov.T, rtol=1e-8, atol=1e-12 * max(1.0, float(np.abs(cov).max()))):
+    scale = float(np.abs(cov).max())
+    if not np.allclose(cov, cov.T, rtol=1e-8, atol=1e-12 * scale):
         raise ValueError("covariance must be symmetric.")
+    if scale > 0.0:
+        eig = np.linalg.eigvalsh((cov + cov.T) / 2.0)
+        if eig[0] < -1e-8 * max(float(eig[-1]), 0.0) or eig[-1] <= 0.0:
+            raise ValueError("covariance must be positive semi-definite.")
     if not 0.0 < alpha < 1.0:
         raise ValueError("alpha must be in (0, 1).")
     beta = alpha / 10.0 if beta is None else float(beta)
     if not 0.0 < beta < alpha:
         raise ValueError("beta must be in (0, alpha).")
-    if n_sims < 1000:
-        raise ValueError("n_sims must be at least 1000.")
+    null_value = float(null_value)
+    if not np.isfinite(null_value):
+        raise ValueError("null_value must be finite.")
+    n_sims = int(n_sims)
+    if n_sims < 1:
+        raise ValueError("n_sims must be positive.")
+    needed = int(np.ceil(_MIN_TAIL_DRAWS / beta))
+    if needed > _MAX_SIMS:
+        raise ValueError(f"beta = {beta:g} needs {needed} simulated draws for the projection critical value; "
+                         f"use a beta of at least {_MIN_TAIL_DRAWS / _MAX_SIMS:g}.")
+    n_sims = max(n_sims, needed)
 
     w = int(np.argmax(x))
     var_w = float(cov[w, w])
@@ -238,30 +303,54 @@ def winner_inference(
     gap = var_w - cov[:, w]
     tol = 1e-12 * var_w
     others = np.arange(k) != w
+    copies = others & (var_w + np.diag(cov) - 2.0 * cov[:, w] <= _COPY_TOL * var_w)
     ratio = np.full(k, np.nan)
-    ok = others & (np.abs(gap) > tol)
+    ok = others & ~copies & (np.abs(gap) > tol)
     ratio[ok] = var_w * z[ok] / gap[ok]
     low_set = ok & (gap > tol)
     high_set = ok & (gap < -tol)
-    lower = float(ratio[low_set].max()) if low_set.any() else -np.inf
-    upper = float(ratio[high_set].min()) if high_set.any() else np.inf
+    low_trial = int(np.flatnonzero(low_set)[np.argmax(ratio[low_set])]) if low_set.any() else None
+    high_trial = int(np.flatnonzero(high_set)[np.argmin(ratio[high_set])]) if high_set.any() else None
+    lower = float(ratio[low_trial]) if low_trial is not None else -np.inf
+    upper = float(ratio[high_trial]) if high_trial is not None else np.inf
     lower, upper = min(lower, xw), max(upper, xw)        # rounding only: the winner is inside by construction
+    a, b = (lower - xw) / sigma, (upper - xw) / sigma    # truncation points in standard errors from the estimate
 
-    z_alpha = float(norm.ppf(1.0 - alpha / 2.0))
-    cond_mid = _solve_mu(0.5, xw, sigma, lower, upper, None)
-    cond_low = _solve_mu(1.0 - alpha / 2.0, xw, sigma, lower, upper, None)
-    cond_high = _solve_mu(alpha / 2.0, xw, sigma, lower, upper, None)
+    def name(i: Optional[int]) -> Any:
+        return None if i is None else (labels[i] if labels is not None else i)
 
-    c_beta = _projection_critical_value(cov, 1.0 - beta, int(n_sims), int(random_state))
+    c_beta = _projection_critical_value(cov, 1.0 - beta, n_sims, None if random_state is None else int(random_state))
     half = c_beta * sigma
+    z_alpha = float(norm.ppf(1.0 - alpha / 2.0))
     tail = (alpha - beta) / (2.0 * (1.0 - beta))
-    hyb_mid = _solve_mu(0.5, xw, sigma, lower, upper, half)
-    hyb_low = _solve_mu(1.0 - tail, xw, sigma, lower, upper, half)
-    hyb_high = _solve_mu(tail, xw, sigma, lower, upper, half)
+    tied_low, tied_high = a >= 0.0, b <= 0.0
+    if tied_low or tied_high:
+        rival = name(low_trial if tied_low else high_trial)
+        warnings.warn(
+            f"The largest estimate is tied with trial {rival!r}: there is no single winner, and the values returned "
+            "are the limits of the method.", RuntimeWarning, stacklevel=2)
+        if tied_low and tied_high:
+            cond_mid = cond_low = cond_high = hyb_mid = hyb_low = hyb_high = p_value = np.nan
+        elif tied_low:
+            cond_mid = cond_low = cond_high = -np.inf
+            hyb_mid = hyb_low = hyb_high = xw - half
+            p_value = 1.0
+        else:
+            cond_mid = cond_low = cond_high = np.inf
+            hyb_mid = hyb_low = hyb_high = xw + half
+            p_value = 0.0
+    else:
+        cond_mid = xw + sigma * _solve_shift(0.5, a, b, None)
+        cond_low = xw + sigma * _solve_shift(1.0 - alpha / 2.0, a, b, None)
+        cond_high = xw + sigma * _solve_shift(alpha / 2.0, a, b, None)
+        hyb_mid = xw + sigma * _solve_shift(0.5, a, b, c_beta)
+        hyb_low = xw + sigma * _solve_shift(1.0 - tail, a, b, c_beta)
+        hyb_high = xw + sigma * _solve_shift(tail, a, b, c_beta)
+        p_value = _truncated_normal_sf(0.0, (null_value - xw) / sigma, 1.0, a, b)
 
-    p_value = 1.0 - _truncated_normal_cdf(xw, float(null_value), sigma, lower, upper)
+    from_below = -a <= b
     out = {
-        "winner": labels[w] if labels is not None else w,
+        "winner": name(w),
         "estimate": xw,
         "std_error": sigma,
         "naive_low": xw - z_alpha * sigma,
@@ -277,7 +366,10 @@ def winner_inference(
         "p_value": float(p_value),
         "truncation_low": lower,
         "truncation_high": upper,
-        "margin_se": (xw - lower) / sigma,
+        "margin_se": float(min(-a, b)),
+        "margin_trial": name(low_trial if from_below else high_trial),
+        "margin_side": None if (low_trial is None and high_trial is None) else ("below" if from_below else "above"),
+        "n_copies": int(copies.sum()),
         "n_trials": k,
     }
     return pd.Series(out, name="winner_inference", dtype=object)
