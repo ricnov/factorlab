@@ -346,8 +346,13 @@ hands on small differences.
 
 ## What the model does not know
 
-- **Earnings days.** The horizon is half a year, in which every company reports twice, so the risk model does not
-  treat one date differently. The page warns when a share it would hold reports within ten days.
+- **Earnings days.** The horizon is half a year, in which every company reports twice, so the risk model that sizes
+  the picks does not treat one date differently. The page does: when a share it would hold reports within ten
+  days, a warning gives the date, how far the share has moved on such days against an ordinary day (its own
+  part, apart from market and sector; one standard deviation) and what that is of the account in euro. Later
+  dates within 45 days are listed on one line of the notes, and a note per market says how the figures were
+  checked ([details](daily_signal_report.md#9-days-of-results)). A company that reports after the close moves
+  on the next session. None of this changes a pick or an order.
 - **The rule of each fund.** Weights inside sector and country funds are worked out from the researched shares, and
   the difference to the fund's real returns is counted as extra risk.
 - **Who left the index.** US constituents are known day by day (removed companies included, when their prices can
