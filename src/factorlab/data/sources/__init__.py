@@ -117,6 +117,7 @@ from factorlab.data.sources.fred import (
 from factorlab.data.sources.french import KenFrenchLibrary, parse_french_csv
 from factorlab.data.sources.industries import (
     FF12_DEFINITIONS,
+    FF49_DEFINITIONS,
     SIC_DIVISIONS,
     parse_sic_definitions,
     sic_to_industry,
@@ -303,6 +304,7 @@ __all__ = [
     "parse_openap_signal_doc",
     "parse_openap_ls_wide",
     "FF12_DEFINITIONS",
+    "FF49_DEFINITIONS",
     "SIC_DIVISIONS",
     "parse_sic_definitions",
     "sic_to_industry",

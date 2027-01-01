@@ -355,9 +355,10 @@ hands on small differences.
   still be downloaded); the euro-area list is the one of today, which flatters its past.
 - **Which company is behind a new receipt.** Foreign companies quoted in New York through receipts for more or less than
   one share (PDD, JD, NetEase, Baidu) are in a table, `SHARES_PER_RECEIPT`; a new one has to be added by hand.
-- **What a very narrow industry shares.** The risk model knows broad industries. Three shares of the same small
-  industry move together more than it says, so the limit of three names a sector does work that the forecast of risk
-  does not.
+- **What a very narrow industry shares.** For US shares the risk model knows the industries that have ten shares
+  (chip makers, software, banks, insurers, drug makers and about fifteen more) and the rest of each sector; for the
+  euro area, with fifty shares, it knows sectors only. Three shares of the same small industry move together more
+  than it says, so the limit of three names a sector does work that the forecast of risk does not.
 - **Your other accounts**, your tax credits from past losses, and stamp duty (0.2% a year whatever you hold).
 - **Execution.** Orders are assumed to fill near the close with half the usual spread. The 1% limits protect you from
   a jump overnight, not from a slow drift.

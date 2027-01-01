@@ -320,6 +320,12 @@ ACCOUNT_HURDLE = 3.0                                 # --account: times an order
 ACCOUNT_LEAST_SKILL = 0.005                          # --account: rank correlation behind the list of picks while none has been measured
 #: Endings of Yahoo's tickers on exchanges that quote in euro
 EURO_LISTINGS = ("MI", "DE", "PA", "AS", "BR", "MC", "HE", "VI", "LS", "IR", "F", "AT")
+#: SIC codes that are an industry of their own in the risk model, beside the 49 Fama-French industries. Semiconductor
+#: makers (3674) share the industry "Chips" (electronic equipment) with defence electronics, connectors and navigation
+#: devices. On the S&P 500, 2016 to 2026, ten chip makers had 27% more risk against the index than the model forecast
+#: with "Chips" as one factor and 13% more with the chip makers apart (45% more with twelve sectors), in both halves
+#: of the period; the other companies of "Chips" were read 7% too high with one factor and are right apart.
+FINE_INDUSTRY_OWN_CODES = {3674: "Semis"}
 #: What the holdings of an account are read against, beside the currencies of its markets: name -> FRED series.
 ACCOUNT_MACRO_SERIES = {"rate": "DGS10", "oil": "DCOILWTICO"}
 ACCOUNT_STATE_NAME = "account_state.json"            # what the last run saw: tells a share split from a crash
@@ -2083,6 +2089,9 @@ def ingest_market_and_pit_panel(
         ff_ind = sic_to_industry(codes, scheme="ff12")
         mapped_ind = t_lvl.map(ff_ind)
         panel["industry"] = np.where(mapped_ind.notna(), mapped_ind, panel["sector"])
+        # The 49 industries inside the 12, for the risk model: one with ten stocks becomes a factor of its own (chip
+        # makers apart from software, banks apart from insurers) where the universe has room (stage 3)
+        panel["industry_fine"] = t_lvl.map(fine_industries_from_sic(codes)).astype(object)
     else:
         panel["industry"] = panel["sector"]
     # If custom tickers remain "Unknown" without EDGAR SIC, map unmapped Unknowns using US_SECTOR_LEADERS_50/EUROZONE names
@@ -2337,6 +2346,19 @@ def compute_full_factor_catalogue(
 # ---------------------------------------------------------------------------
 
 
+def fine_industries_from_sic(codes: pd.Series) -> pd.Series:
+    """
+    The finer industry of each SIC code for the risk model: the 49 Fama-French industries, with the codes of
+    ``FINE_INDUSTRY_OWN_CODES`` as industries of their own. A missing code stays missing (the stock then stays
+    with its sector).
+    """
+    numbers = pd.to_numeric(codes, errors="coerce")
+    fine = sic_to_industry(numbers, scheme="ff49")
+    for own_code, own_label in FINE_INDUSTRY_OWN_CODES.items():
+        fine[(numbers == own_code).to_numpy()] = own_label
+    return fine
+
+
 def benchmark_weights_from_caps(caps: pd.Series) -> pd.Series:
     """
     Index weights of one date from market caps that may be missing: the rule of ``cap_weight_basis``.
@@ -2389,7 +2411,9 @@ def fit_fundamental_risk_model_and_regimes(
     # market), then the styles that are known for most stocks and whose exposures last a month (which leaves
     # the 21-day reversal out), in the library's order of priority. Twenty stocks get the market and five
     # styles; with thirteen parameters a day's regression would have seven degrees of freedom left and its
-    # factor returns would be the specific returns of a few stocks (README, section 5.7).
+    # factor returns would be the specific returns of a few stocks (README, section 5.7). A universe of
+    # hundreds of stocks has room for the industries inside the sectors: on the S&P 500 a list of ten stocks
+    # of one industry had 17% more risk against the index than twelve sectors forecast, and 7% more with them.
     styles = style_characteristics(panel, universe_col="in_universe")
     structure = size_factor_structure(
         sized,
@@ -2400,6 +2424,7 @@ def fit_fundamental_risk_model_and_regimes(
         weight_col=weight_col,
         universe_col="in_universe",
         lookback_bars=lookback,
+        fine_industry_col="industry_fine" if {"industry", "industry_fine"} <= set(sized.columns) else None,
     )
     if weight_col is not None and not structure.weights_known:
         weight_col = None

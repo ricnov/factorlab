@@ -25,6 +25,7 @@ import pytest
 
 from factorlab.data.sources import (
     FF12_DEFINITIONS,
+    sic_to_industry,
     DataQuotaError,
     DataSourceError,
     EdgarClient,
@@ -99,7 +100,11 @@ def test_live_french_industries_match_the_built_in_ff12_table(tmp_path):
     pd.testing.assert_frame_equal(theirs, ours, check_dtype=False)
     returns = _live(lambda: french.industry_portfolios(12, "monthly", "value"))
     assert list(returns.columns) == FF12_DEFINITIONS["code"].drop_duplicates().tolist()
-    assert len(_live(lambda: french.industry_definitions(49))["code"].unique()) == 49
+    # the 49 industries of the package are the published ones, range by range once neighbours are joined
+    live49 = _live(lambda: french.industry_definitions(49))
+    assert len(live49["code"].unique()) == 49
+    codes = pd.Series(range(10000))
+    pd.testing.assert_series_equal(sic_to_industry(codes, scheme="ff49"), sic_to_industry(codes, definitions=live49))
 
 
 # ----------------------------------------------------------------------- FRED

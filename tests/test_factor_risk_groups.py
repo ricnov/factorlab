@@ -142,6 +142,31 @@ def test_thin_labels_join_the_rest_of_their_parent():
     assert got["parent"].to_dict() == PARENT
 
 
+def test_the_rest_of_a_sector_can_have_a_lower_bar_than_its_industries():
+    """An industry needs ten stocks; what is left of its sector is a broad group and needs five, as a sector does."""
+    parent = {**PARENT, "D1": "D"}
+    panel = _labels({
+        "2020-01-02": {"A1": 12, "A2": 6, "B1": 10, "B2": 2, "C1": 7, "D1": 4},
+        "2021-01-04": {"A1": 12, "A2": 6, "B1": 10, "B2": 2, "C1": 3, "D1": 4},
+        "2022-01-03": {"A1": 12, "A2": 6, "B1": 10, "B2": 2, "C1": 2, "D1": 4},
+    }, parent)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        same_bar = fold_thin_groups(panel, "label", parent_col="parent", min_names=10)
+        lower = fold_thin_groups(panel, "label", parent_col="parent", min_names=10, min_pool_names=5)
+    d = "2020-01-02"
+    assert _folded_of(same_bar, d, "A2") == ["A1"] and _folded_of(same_bar, d, "C1") == ["Other"]
+    assert _folded_of(lower, d, "A1") == ["A1"] and _folded_of(lower, d, "B1") == ["B1"]
+    assert _folded_of(lower, d, "A2") == ["A: other"]                  # six stocks: the rest of sector A stands alone
+    assert _folded_of(lower, d, "B2") == ["B1"]                        # two stocks still join the industry of their sector
+    assert _folded_of(lower, d, "C1") == ["C: other"]                  # a sector without a large industry keeps its seven stocks together
+    assert _folded_of(lower, d, "D1") == ["Other"]                     # four stocks are below the bar of a sector as well
+    assert _folded_of(lower, "2021-01-04", "C1") == ["C: other"]       # it stays down to three stocks
+    assert _folded_of(lower, "2022-01-03", "C1") == ["Other"]
+    with pytest.raises(ValueError, match="min_pool_names"):
+        fold_thin_groups(panel, "label", parent_col="parent", min_names=10, min_pool_names=0)
+
+
 def test_without_parents_thin_labels_share_one_pool():
     panel = _labels({"2020-01-02": {"X": 12, "Y": 3, "Z": 2}})
     with warnings.catch_warnings():
