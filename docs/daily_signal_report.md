@@ -651,3 +651,45 @@ ordinary target, and `latest_tax_lot_disposals.csv` names the lots to sell with 
   number of the order sheet, from the lots in the order of the list.
 
 `--tax-lots` does not go with `--paper`.
+
+#### 9. Days of results
+
+**What the risk figures leave out.** The risk model of the page takes every day alike, so a share's
+specific risk is an average over its ordinary days and the four days a year on which it reports. On
+the day of its results a share moves three to five times its ordinary amount (Beaver 1968; Patton &
+Verardo 2012). Measured on the script's own panels from 2021 to 2026, index members only: over 12,233
+release days of the S&P 500 with the Nasdaq-100 the move was 4.0 times what the model expected of any
+day, and over 842 release days of the 50 Eurozone shares 2.7 times. With the calendar in the model
+the two figures are 1.01 and 1.07 (1 is right), and dates drawn at random change nothing.
+
+**What the run adds.** After Stage 3 the same model is fitted a second time with the calendar
+(`FactorRiskModel(event_col=...)`, about five seconds for 50 shares). From it come
+
+- two columns of `latest_forecasts.csv`: `ordinary_day_vol_pct` and `release_day_vol_pct`, the
+  share's daily move apart from its market and sector (one standard deviation) on an ordinary day and
+  on the day of its results;
+- a status line "Days of results" with the check above for today's panel;
+- for every share the portfolio holds after the orders and that reports within 10 days, a warning in
+  the status and on the order sheet, such as "ASML.AS reports earnings on 2027-01-27: on such a day
+  the share has moved about 4.6% up or down apart from its market and sector, against 1.1% on an
+  ordinary day. At 5% of the portfolio that is 0.23% of it, about 230 EUR."; later dates within 45
+  days go on one line;
+- `latest.json["release_risk"]`: the multiple of variance by place in the release window (0 the day
+  of the results, 1 the day after), the check, and the dates ahead.
+
+The figure is one standard deviation: about two release days in three stay inside it, one in twenty
+goes beyond twice that. It is the share's own part, and what the market does that day comes on top.
+
+**Where the dates come from.** Past dates are the panel's `earnings_announcement` column (for US
+shares the 8-K filings with item 2.02 at SEC EDGAR, for Eurozone shares Yahoo's earnings dates), set
+on the first session on which the results could be traded. Dates ahead come from Yahoo's calendar, in
+live runs, for the 40 largest positions; a company that reports after the close moves on the next
+session. A share without a past date in the data gets the multiple of the other shares, and its
+sentence says so. When the release days of a panel move less than twice the variance of an ordinary
+day (simulated data, or a calendar that is wrong), the status line says so and no figure per share is
+given.
+
+**What it does not change.** No forecast, weight or order reads the calendar. The forecasts are sized
+with each share's specific volatility (`IC x volatility x score`), so a risk model that quadruples a
+share's risk on the eve of its results would quadruple its forecast too. Moving the portfolio's risk
+model to the calendar is a change of the signal and needs its own test on the paper record first.

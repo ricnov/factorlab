@@ -164,3 +164,25 @@ def test_paper_ledger_refuses_a_tax_lots_file(daily_runner, tmp_path):
         daily_runner.run_daily_alpha_forecast_and_portfolio(
             market="us_50", tickers=US_SUBSET, paper=True, tax_lots_path=str(tmp_path / "lots.csv"), verbose=False
         )
+
+
+def test_the_calendar_of_results_reaches_the_report_and_no_order(tax_lot_run, daily_runner):
+    """
+    The second fit of the risk model with the calendar runs in every report. The simulated market has release dates
+    and no larger moves on them, so the report states the check and gives no figure per share.
+    """
+    out, _, _ = tax_lot_run
+    found = out["risk"]["release_risk"]
+    assert found is not None and "release_risk_error" not in out["notes"]
+    assert found["release_days"] >= daily_runner.RELEASE_MIN_DAYS and found["shares_with_dates"] == len(US_SUBSET)
+    assert found["check"]["release_days"] > 0 and 0.5 < found["check"]["plain"] < 2.0
+    assert not found["found"] and found["table"].empty
+    paths = out["paths"]
+    report = json.loads(Path(paths["json"]).read_text(encoding="utf-8"))
+    assert report["release_risk"]["check"]["release_days"] == found["check"]["release_days"]
+    assert report["release_risk"]["ahead"] == {} and "table" not in report["release_risk"]
+    assert "Days of results: the" in Path(paths["html"]).read_text(encoding="utf-8")
+    written = pd.read_csv(paths["forecasts_csv"], index_col=0)
+    assert "release_day_vol_pct" not in written.columns            # no figure per share without an effect
+    # the model that sizes the forecasts is the one without the calendar
+    assert out["risk"]["risk_model"].event_col is None

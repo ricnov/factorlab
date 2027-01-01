@@ -299,7 +299,7 @@ from factorlab.research import (
 )
 from factorlab.research import paper_portfolio as paper_ledger
 from factorlab.research.signal_trial import SignalTrial, TrialData, default_signals
-from factorlab.risk import FactorRiskModel, RiskMetrics, size_factor_structure
+from factorlab.risk import FactorRiskModel, RiskMetrics, bars_to_next_event, size_factor_structure
 from factorlab.risk.characteristics import macro_shocks, style_characteristics
 from factorlab.strategy.strategy import Strategy
 from factorlab.visualization.report import HtmlReport
@@ -2412,7 +2412,7 @@ def fit_fundamental_risk_model_and_regimes(
         rm_extra["market_vol"] = None
 
     min_hist = min(126, max(40, int(panel.index.get_level_values(0).nunique() // 4)))
-    risk_model = FactorRiskModel(
+    risk_model_kwargs: Dict[str, Any] = dict(
         style_factors=chosen["style_factors"],
         industry_col=chosen["industry_col"],
         country_col=chosen["country_col"],
@@ -2427,7 +2427,8 @@ def fit_fundamental_risk_model_and_regimes(
         max_stale_bars=3 if is_multi_exchange else 0,
         ann_factor=ANN_FACTOR,
         **rm_extra,
-    ).fit(risk_panel)
+    )
+    risk_model = FactorRiskModel(**risk_model_kwargs).fit(risk_panel)
 
     cov_latest = risk_model.covariance(latest_date, on_missing="drop")
     spec_var_latest = risk_model.specific_variance(latest_date, on_missing="drop")
@@ -2481,6 +2482,7 @@ def fit_fundamental_risk_model_and_regimes(
 
     return {
         "risk_model": risk_model,
+        "risk_model_kwargs": risk_model_kwargs,
         "risk_panel": risk_panel,
         "risk_structure": structure,
         "style_columns": list(structure.style_factors),
@@ -2498,6 +2500,192 @@ def fit_fundamental_risk_model_and_regimes(
         "regime_label": regime_label,
         "market_vol": market_vol,
     }
+
+
+RELEASE_COL = "earnings_announcement"     # 1 on the first session on which a company's results could be traded
+RELEASE_MIN_DAYS = 40                     # with fewer release days in the panel no multiple is worth printing
+RELEASE_LOOK_AHEAD_DAYS = 45              # calendar days ahead for which the report names the next results
+RELEASE_WARNING_DAYS = 10                 # and from which a release is a warning
+RELEASE_MIN_MULTIPLE = 2.0                # variance of a release day over an ordinary day's; below it the dates mark nothing
+
+
+def release_day_risk(panel: pd.DataFrame, risk_bundle: Mapping[str, Any], latest_date: pd.Timestamp) -> Optional[Dict[str, Any]]:
+    """
+    How far a share moves on the day of its results: a second fit of the Stage 3 risk model that knows the calendar.
+
+    The model of Stage 3 takes every day alike, so its specific risk is an average over ordinary days and the four
+    release days of a year; on a release day a share moves three to five times its ordinary amount (Beaver 1968;
+    Patton & Verardo 2012). ``FactorRiskModel(event_col=...)`` keeps the release days out of a share's ordinary
+    variance and learns a multiple for them, common to all shares and scaled by each share's own record.
+
+    Returns ``None`` when the panel has too few release days, and otherwise
+
+    * ``table``: per share the specific volatility of an ordinary day and of a release day (both daily, as
+      fractions), the multiple of variance between them, the number of its releases and the last one. The table is
+      empty when the release days of the panel move less than ``RELEASE_MIN_MULTIPLE`` times the variance of an
+      ordinary day: then the dates mark nothing (simulated data, or a calendar that is wrong);
+    * ``multiples``: the common multiple of variance by place in the release window (0 the release day, 1 the day
+      after, -1 the day before);
+    * ``check``: over the index members' release days so far, the root mean square of the specific return over
+      the forecast made the day before, for the Stage 3 model (``plain``) and for this one (``calendar``); 1 is right.
+
+    The result is for the report. No forecast, weight or order reads it: the forecasts of Stage 5 are sized with a
+    share's specific volatility, and a model that quadruples it on the eve of a release would quadruple the forecast.
+    """
+    kwargs = risk_bundle.get("risk_model_kwargs")
+    if kwargs is None or RELEASE_COL not in panel.columns:
+        return None
+    flagged = pd.to_numeric(panel[RELEASE_COL], errors="coerce").fillna(0.0) > 0.0
+    days = panel.index.get_level_values(0)
+    # The first session of the panel also carries the releases from before it, which are no release days
+    flagged = flagged[flagged.to_numpy(dtype=bool) & (days <= latest_date) & (days > days.min())]
+    if int(len(flagged)) < RELEASE_MIN_DAYS:
+        return None
+    releases = pd.Series(
+        pd.DatetimeIndex(flagged.index.get_level_values(0)).to_numpy(), index=flagged.index.get_level_values(1).to_numpy()
+    )
+    risk_panel: pd.DataFrame = risk_bundle["risk_panel"]
+    with_calendar = risk_panel.assign(bars_to_release=bars_to_next_event(risk_panel.index, releases))
+    model = FactorRiskModel(**{**kwargs, "event_col": "bars_to_release"}).fit(with_calendar)
+
+    place = model.event_offsets().loc[:latest_date]
+    inside = model.event_multipliers().loc[:latest_date]
+    variance = model.specific_variances().loc[:latest_date]
+    common_path = model.event_multiplier_.loc[:latest_date]
+    common = common_path.iloc[-1]
+    release_multiple = float(common.loc[0])
+    # A share's own multiple: today's common one, times what its own record had added to or taken from the common
+    # one in the forecast made on the eve of its last release (1 for a share without a release so far)
+    eve = place.shift(-1) == 0.0
+    own_share = inside.where(eve).div(common_path[0].reindex(inside.index), axis=0).ffill().iloc[-1]
+    own = (release_multiple * own_share.where(np.isfinite(own_share) & (own_share > 0.0), 1.0)).clip(lower=1.0)
+    ordinary = np.sqrt(variance.iloc[-1] / inside.iloc[-1])
+    per_share = releases.groupby(level=0)
+    table = pd.DataFrame(
+        {
+            "ordinary_day_vol": ordinary,
+            "release_day_vol": ordinary * np.sqrt(own),
+            "release_multiple": own,
+            "releases": per_share.size().reindex(ordinary.index).fillna(0).astype(int),
+            "last_release": per_share.max().reindex(ordinary.index),
+        }
+    ).dropna(subset=["ordinary_day_vol"])
+
+    plain = risk_bundle["risk_model"].standardized_specific_returns().reindex_like(place)
+    calendar = model.standardized_specific_returns().reindex_like(place)
+    members = (
+        panel["in_universe"].where(lambda x: x.notna(), False).astype(bool).unstack(level=1).reindex_like(place).fillna(False).astype(bool)
+        if "in_universe" in panel.columns
+        else pd.DataFrame(True, index=place.index, columns=place.columns)
+    )
+    scored = (place == 0.0) & members & plain.notna() & calendar.notna()
+    n_scored = int(scored.to_numpy().sum())
+    check = {
+        "release_days": n_scored,
+        "plain": float(np.sqrt(np.nanmean(plain.where(scored).to_numpy() ** 2))) if n_scored else None,
+        "calendar": float(np.sqrt(np.nanmean(calendar.where(scored).to_numpy() ** 2))) if n_scored else None,
+    }
+    found = bool(np.isfinite(release_multiple) and release_multiple >= RELEASE_MIN_MULTIPLE)
+    return {
+        "table": table if found else table.iloc[0:0],
+        "found": found,
+        "multiples": {int(k): float(v) for k, v in common.items() if np.isfinite(v)},
+        "check": check,
+        "release_days": int(len(releases)),
+        "shares_with_dates": int(per_share.ngroups),
+        "shares": int(panel.index.get_level_values(1).nunique()),
+    }
+
+
+def _share_of_whole(x: float) -> str:
+    return f"{x * 100:.1f}%" if x >= 0.001 else f"{x * 100:.2f}%"
+
+
+def describe_release(
+    ticker: str, when: pd.Timestamp, release_risk: Optional[Mapping[str, Any]], weight: Optional[float] = None,
+    account_value: Optional[float] = None, currency: str = "", whole: str = "account",
+) -> str:
+    """One sentence on a coming release: the date, the size of the move to expect and what it is of the account."""
+    text = f"{ticker} reports earnings on {pd.Timestamp(when).date()}"
+    table = release_risk.get("table") if release_risk else None
+    if table is None or ticker not in table.index:
+        return text + ": expect a much larger move than usual on that day."
+    usual, release = float(table.at[ticker, "ordinary_day_vol"]), float(table.at[ticker, "release_day_vol"])
+    if not (np.isfinite(usual) and np.isfinite(release)):
+        return text + ": expect a much larger move than usual on that day."
+    if int(table.at[ticker, "releases"]) if "releases" in table.columns else 1:
+        text += f": on such a day the share has moved about {release * 100:.1f}% up or down apart from its market and sector"
+    else:   # no past release of this share in the data: the multiple of the other shares on its own ordinary day
+        text += (
+            ": none of its past results are in the data, and at the multiple of the other shares such a day is a move of "
+            f"about {release * 100:.1f}% up or down apart from its market and sector"
+        )
+    text += f", against {usual * 100:.1f}% on an ordinary day"
+    if weight is not None and np.isfinite(weight) and weight > 0.0:
+        text += f". At {weight * 100:.0f}% of the {whole} that is {_share_of_whole(weight * release)} of it"
+        if account_value is not None and np.isfinite(account_value) and account_value > 0.0:
+            text += f", about {weight * release * account_value:,.0f} {currency}".rstrip()
+    return text + "."
+
+
+def weights_after_orders(blotter: pd.DataFrame) -> pd.Series:
+    """Weights of the positions the portfolio holds once the orders of the blotter are filled, as fractions."""
+    column = "executed_weight_pct" if "executed_weight_pct" in blotter.columns else "target_weight_pct"
+    held = pd.to_numeric(blotter[column], errors="coerce") / 100.0
+    return held[np.isfinite(held) & (held > 0.0)]
+
+
+def release_check_sentence(release_risk: Optional[Mapping[str, Any]], shares_of: str = "") -> Optional[str]:
+    """What the calendar fit found, in one sentence for the report; ``None`` when there is nothing to say."""
+    check = dict((release_risk or {}).get("check") or {})
+    multiple = dict((release_risk or {}).get("multiples") or {}).get(0)
+    if not check.get("release_days") or check.get("plain") is None or multiple is None:
+        return None
+    if not release_risk.get("found", True):
+        return (
+            f"Days of results{shares_of}: the {int(check['release_days']):,d} release days in the data move no more than "
+            f"ordinary days ({np.sqrt(float(multiple)):.1f} times), so nothing is said per share. Either the data are "
+            "simulated or the dates are wrong."
+        )
+    return (
+        f"Days of results{shares_of}: on the day of its results a share moves about {np.sqrt(float(multiple)):.1f} times its "
+        f"ordinary amount. Over {int(check['release_days']):,d} such days the move was {float(check['plain']):.1f} times what the "
+        f"risk model of this page expects of any day, and {float(check['calendar']):.2f} times what the same model expects "
+        f"once it knows the calendar ({int(release_risk['shares_with_dates'])} of {int(release_risk['shares'])} shares have "
+        "dates). The risk figures of this page are averages over all days."
+    )
+
+
+def release_lines(
+    ahead: Mapping[str, Any], release_risk: Optional[Mapping[str, Any]], latest: pd.Timestamp, weights: Mapping[str, float],
+    account_value: Optional[float], currency: str, whole: str = "account",
+) -> Tuple[List[str], Optional[str]]:
+    """The releases ahead: a sentence for each within ``RELEASE_WARNING_DAYS`` days, and one line for the later ones."""
+    soon: List[str] = []
+    later: List[str] = []
+    table = release_risk.get("table") if release_risk else None
+    for ticker, when in sorted(ahead.items(), key=lambda item: (pd.Timestamp(item[1]), item[0])):
+        when = pd.Timestamp(when)
+        if when <= pd.Timestamp(latest) + pd.Timedelta(days=RELEASE_WARNING_DAYS):
+            soon.append(describe_release(ticker, when, release_risk, weights.get(ticker), account_value, currency, whole))
+        elif table is not None and ticker in table.index and np.isfinite(float(table.at[ticker, "release_day_vol"])):
+            own_record = bool(int(table.at[ticker, "releases"])) if "releases" in table.columns else True
+            later.append(
+                f"{ticker} on {when.date()} ({float(table.at[ticker, 'release_day_vol']) * 100:.1f}% "
+                f"against {float(table.at[ticker, 'ordinary_day_vol']) * 100:.1f}%"
+                + ("" if own_record else ", from the other shares' results: none of its own are in the data")
+                + ")"
+            )
+        else:
+            later.append(f"{ticker} on {when.date()}")
+    if not later:
+        return soon, None
+    has_sizes = any("against" in item for item in later)
+    return soon, (
+        f"Results further ahead, within {RELEASE_LOOK_AHEAD_DAYS} days"
+        + (", with the share's move on such a day against an ordinary day" if has_sizes else "")
+        + ": " + "; ".join(later) + "."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -6996,6 +7184,11 @@ def write_daily_alpha_dashboard_and_artifacts(
     ftable["gp_aim_weight_pct"] = portfolio_bundle["gp_aim_weights"].reindex(ftable.index) * 100.0
     ftable["cmvo_weight_pct"] = portfolio_bundle["cmvo_weights"].reindex(ftable.index) * 100.0
     ftable["benchmark_weight_pct"] = portfolio_bundle["benchmark_weights"].reindex(ftable.index) * 100.0
+    release_risk = risk_bundle.get("release_risk")
+    if release_risk is not None and len(release_risk["table"]):    # daily specific volatility, ordinary day and day of results
+        release_table = release_risk["table"].reindex(ftable.index)
+        ftable["ordinary_day_vol_pct"] = release_table["ordinary_day_vol"] * 100.0
+        ftable["release_day_vol_pct"] = release_table["release_day_vol"] * 100.0
     ftable["active_weight_pct"] = ftable["target_weight_pct"] - (
         0.0 if portfolio_mode == "market_neutral" else ftable["benchmark_weight_pct"]
     )
@@ -7298,6 +7491,18 @@ def write_daily_alpha_dashboard_and_artifacts(
                 "shows any; use the default 'sceptical' prior for orders you intend to trade.",
             )
         )
+    releases_soon, releases_later = release_lines(
+        dict(notes.get("releases_ahead") or {}), release_risk, latest_date, weights_after_orders(blotter).to_dict(),
+        float(bsum.get("capital", 0.0) or 0.0), market.currency, whole="portfolio",
+    )
+    status_items.extend(("warning", line) for line in releases_soon)
+    if releases_later:
+        status_items.append(("info", releases_later))
+    release_sentence = release_check_sentence(release_risk)
+    if release_sentence:
+        status_items.append(("info", release_sentence))
+    elif notes.get("release_risk_error"):
+        status_items.append(("info", f"The calendar of results could not be fitted ({notes['release_risk_error']}). No forecast or order depends on it."))
     relaxed = {str(k): float(v) for k, v in dict((portfolio_bundle.get("primary_diagnostics") or {}).get("relaxed") or {}).items()}
     if relaxed:
         status_items.append(
@@ -7857,6 +8062,7 @@ def write_daily_alpha_dashboard_and_artifacts(
     if kept_txt:
         order_warnings.append(f"Kept without a forecast today (no fresh price): {', '.join(kept_txt)}. Look at them yourself.")
     order_warnings.extend(data_gaps)
+    order_warnings.extend(releases_soon)
     if dq.get("enabled") and int(dq.get("checked", 0) or 0) == 0:
         order_warnings.append("No order price could be compared with a second source: compare the last closes with your broker first.")
     for d, names_then in dict(notes.get("prices_after_the_scores") or {}).items():
@@ -8036,6 +8242,16 @@ def write_daily_alpha_dashboard_and_artifacts(
         },
         "conformal_diagnostics": _jsonable(forecast_bundle.get("conformal_diagnostics")),
         "history_evidence": _jsonable(forecast_bundle.get("history_evidence")),
+        "release_risk": (
+            _jsonable(
+                {
+                    **{k: v for k, v in release_risk.items() if k != "table"},
+                    "ahead": {str(t): str(pd.Timestamp(d).date()) for t, d in dict(notes.get("releases_ahead") or {}).items()},
+                }
+            )
+            if release_risk is not None
+            else None
+        ),
         "portfolio_metrics": {
             "predicted_vol_ann": _clean_json_scalar(portfolio_bundle["predicted_vol_ann"], 5),
             "predicted_te_ann": _clean_json_scalar(portfolio_bundle["predicted_te_ann"], 5),
@@ -8914,6 +9130,15 @@ def research_market(
         panel, mkt, ingested["benchmark_ret"], latest_date, market_vol=market_vol
     )
 
+    # What the calendar of results adds to a share's risk, for the report only (a second fit of the same model)
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            risk_bundle["release_risk"] = release_day_risk(panel, risk_bundle, latest_date)
+    except Exception as exc:  # no forecast and no order depends on it
+        risk_bundle["release_risk"] = None
+        notes["release_risk_error"] = f"{type(exc).__name__}: {exc}"
+
     # Stage 4: Multi-Horizon & Macro-Residual ML Walk-Forward Alpha Combinations (5d, 21d, 63d; Cost-Aware & Nonlinear RFF SDF, Ridge, GBDT, IPCA, RFF, PP, JKP, OpenAP)
     alpha_bundle = combine_multi_horizon_alphas(
         panel,
@@ -9284,6 +9509,18 @@ def run_daily_alpha_forecast_and_portfolio(
             min_commission=min_comm,
             ic_prior=ic_prior,
         )
+
+    # Results ahead of the shares the portfolio holds after the orders (live runs; at most 40 look-ups)
+    if risk_bundle.get("release_risk") is not None and not notes.get("simulated"):
+        held_after = list(weights_after_orders(blotter_bundle["blotter"]).sort_values(ascending=False).index[:40])
+        try:
+            if yf_module is None:
+                import yfinance as release_source
+            else:
+                release_source = yf_module
+            notes["releases_ahead"] = upcoming_reports(release_source, held_after, latest_date, within_days=RELEASE_LOOK_AHEAD_DAYS)
+        except Exception as exc:  # a calendar that does not answer must not stop the orders
+            notes["releases_ahead_error"] = f"{type(exc).__name__}: {exc}"
 
     # Stage 8: Self-Contained HTML Dashboard, CSVs & Persistent State
     paths = write_daily_alpha_dashboard_and_artifacts(
@@ -10096,6 +10333,7 @@ def _private_account_day(
     mix = {m: mix[m] if len(markets) > 1 else 1.0 for m in markets}
     data_by_market: List[MarketData] = []
     records: List[Dict[str, Any]] = []
+    release_by_market: Dict[str, Optional[Dict[str, Any]]] = {}
     taxes = PurchaseTaxes()
     problems: List[str] = []
     cash_rate = 0.02
@@ -10122,6 +10360,12 @@ def _private_account_day(
         market_data, record = account_market_data(research, holding_days, ic_prior, index_members_on_dates(simulated) if key == "us" else None)
         data_by_market.append(market_data)
         records.append(record)
+        release_by_market[key] = research["risk"].get("release_risk")
+        if research["ingested"]["notes"].get("release_risk_error"):
+            problems.append(
+                f"{'US' if key == 'us' else 'Euro area'}: the calendar of results could not be fitted "
+                f"({research['ingested']['notes']['release_risk_error']}). No pick or order depends on it."
+            )
         mkt = research["ingested"]["market"]
         # The account names the shares without a price itself
         gaps = [gap for gap in describe_data_gaps(research["ingested"]["notes"]) if not gap.startswith("No price today")]
@@ -10195,10 +10439,29 @@ def _private_account_day(
         day.blocking.append(f"this page is for {pd.Timestamp(as_of).date()}, a day in the past.")
     if ledger is not None and ledger.last is not None and holdings.empty and not holdings.cash:
         day.warnings.insert(0, "The orders on this page are for a new account with the capital given. What the paper account holds is in its own section below.")
+    # Results ahead of the shares held after the orders: the date, and how far the share moves on such a day
+    release_tables = [r["table"] for r in release_by_market.values() if r is not None]
+    release_all = {"table": pd.concat(release_tables)} if release_tables else None
+    if release_all is not None:   # a ticker belongs to one market; should two tables ever name it, the first one counts
+        release_all["table"] = release_all["table"][~release_all["table"].index.duplicated()]
     if prices_source is not None:
-        single = [t for t in day.plan.positions.index if not bool(day.plan.positions.at[t, "is_fund"])]
-        for t, when in upcoming_reports(prices_source, single[:40], latest).items():
-            day.warnings.append(f"{t} reports earnings on {when.date()}: expect a much larger move than usual on that day.")
+        positions = day.plan.positions
+        single = [t for t in positions.index if not bool(positions.at[t, "is_fund"])]
+        soon, later = release_lines(
+            upcoming_reports(prices_source, single[:40], latest, within_days=RELEASE_LOOK_AHEAD_DAYS),
+            release_all,
+            latest,
+            {str(t): float(positions.at[t, "weight"]) for t in single},
+            float(day.plan.summary.get("account_value", 0.0) or 0.0),
+            str(day.plan.summary.get("currency", "EUR")),
+        )
+        day.warnings.extend(soon)
+        if later:
+            day.notes.append(later)
+    for key, found in release_by_market.items():
+        sentence = release_check_sentence(found, f" ({'US' if key == 'us' else 'euro area'} shares)")
+        if sentence:
+            day.notes.append(sentence)
 
     # What rates, oil and the dollar did to the holdings after the orders: it describes them, nothing is decided on it
     macro: Optional[Dict[str, Any]] = None
@@ -10342,6 +10605,7 @@ def _private_account_day(
                     "as_of": stamp, "prices_of": as_of_by_market, "trade": not day.blocking, "blocking": day.blocking, "warnings": day.warnings,
                     "settings": settings, "summary": day.plan.summary, "orders": day.sheet, "picks": listed,
                     "record": past["summary"] if past is not None else None, "fund_basis": day.inputs.info["fund_basis"],
+                    "release_risk": {k: ({x: y for x, y in r.items() if x != "table"} if r is not None else None) for k, r in release_by_market.items()},
                     "sources": [{"name": x["name"], "summary": x["summary"]} for x in sources],
                     "macro": macro["reading"] if macro else None,
                 }
