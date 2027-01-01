@@ -1012,6 +1012,17 @@ class TrialRegistry:
         self._require(1)
         return rademacher_antiserum(self.returns_matrix("inner"), kind="sharpe", ann_factor=self.ann_factor, **kwargs)
 
+    def simultaneous_bounds(self, **kwargs: Any) -> pd.DataFrame:
+        """
+        Lower bounds on the Sharpe ratio of every trial that hold for all trials logged at once, from the distribution
+        of the largest error. Trials may cover different dates. The usable version of :meth:`rademacher`.
+        See `factorlab.research.data_snooping.simultaneous_bounds`.
+        """
+        from factorlab.research.data_snooping import simultaneous_bounds
+
+        self._require(1)
+        return simultaneous_bounds(self.returns_matrix(), kind="sharpe", ann_factor=self.ann_factor, **kwargs)
+
     def summary(self, method: str = "mc", n_boot: int = 500, random_state: int = 42) -> pd.DataFrame:
         """
         One row per trial, best Sharpe first: name, n_obs, sharpe, psr, dsr, p_val_romano_wolf,
@@ -1041,3 +1052,166 @@ class TrialRegistry:
         out.attrs.update(dsr.attrs)
         out.attrs["pbo"] = pbo_val
         return out
+
+
+# ---------------------------------------------------------------------------------------------------
+# Attribution-based residual decomposition & overfitting detection (Bilokon 2025)
+# ---------------------------------------------------------------------------------------------------
+def residual_attribution_overfitting(
+    X_train: Union[pd.DataFrame, np.ndarray],
+    y_train: Union[pd.Series, np.ndarray],
+    X_test: Union[pd.DataFrame, np.ndarray],
+    y_test: Union[pd.Series, np.ndarray],
+    ridge: float = 0.0,
+    inflation_threshold: float = 1.25,
+) -> pd.DataFrame:
+    """
+    Feature-level residual decomposition, out-of-sample error inflation and shrinkage weights for
+    linear predictive models (Bilokon 2025, "Attribution-Based Residual Decomposition and Overfitting
+    Detection in Linear Regression").
+
+    Given training data ``(X_train, y_train)`` and out-of-sample validation data ``(X_test, y_test)``:
+
+    1. Fits the centered linear / ridge regression ``beta = (X'X + ridge * n * I)^-1 X'y``.
+    2. Decomposes each observation's prediction error ``e_t = y_t - y_hat_t`` across features in
+       proportion to their active signal leverage ``|x_{t,j} * beta_j| / sum_k |x_{t,k} * beta_k|``
+       (exact additive decomposition ``sum_j e_{t,j} = e_t`` wherever ``y_hat_t != intercept``), and
+       also evaluates the exact leave-one-feature-out marginal MSE degradation
+       ``oos_mse_harm_j = MSE_oos(full) - MSE_oos(without j)`` (positive when keeping ``beta_j``
+       increases out-of-sample squared error).
+    3. Computes the residual-variance inflation ratio ``Var_oos(e_j) / Var_is(e_j)`` and an optimal
+       feature-level post-shrinkage multiplier ``shrinkage_weight in [0, 1]`` that downweights
+       coefficients whose residual attribution inflates out of sample.
+
+    Returns
+    -------
+    pd.DataFrame indexed by feature name with columns ``coef``, ``is_signal_var``, ``is_residual_var``,
+    ``oos_residual_var``, ``residual_var_inflation``, ``oos_mse_harm``, ``shrinkage_weight``,
+    ``shrunk_coef`` and ``overfit`` (bool). ``.attrs`` records ``is_r2``, ``oos_r2`` and
+    ``oos_r2_shrunk``.
+    """
+    lam = float(ridge)
+    thresh = float(inflation_threshold)
+    if not (np.isfinite(lam) and lam >= 0.0):
+        raise ValueError(f"ridge must be >= 0, got {ridge}.")
+    if not (np.isfinite(thresh) and thresh > 1.0):
+        raise ValueError(f"inflation_threshold must exceed 1.0, got {inflation_threshold}.")
+
+    if isinstance(X_train, pd.DataFrame):
+        feat_names = list(X_train.columns)
+        x_tr_raw = X_train.to_numpy(dtype=float)
+    else:
+        x_tr_raw = np.asarray(X_train, dtype=float)
+        if x_tr_raw.ndim != 2:
+            raise ValueError("X_train must be 2-dimensional.")
+        feat_names = [f"f_{j}" for j in range(x_tr_raw.shape[1])]
+
+    x_te_raw = X_test[feat_names].to_numpy(dtype=float) if isinstance(X_test, pd.DataFrame) else np.asarray(X_test, dtype=float)
+    y_tr_raw = np.asarray(y_train, dtype=float).ravel()
+    y_te_raw = np.asarray(y_test, dtype=float).ravel()
+
+    if x_tr_raw.ndim != 2 or x_te_raw.ndim != 2 or x_tr_raw.shape[1] != x_te_raw.shape[1] or x_tr_raw.shape[1] < 1:
+        raise ValueError("X_train and X_test must be 2D matrices with the same non-zero number of columns.")
+    if x_tr_raw.shape[0] != y_tr_raw.size or x_te_raw.shape[0] != y_te_raw.size:
+        raise ValueError("Row counts of X and y must match in both train and test.")
+
+    ok_tr = np.isfinite(x_tr_raw).all(axis=1) & np.isfinite(y_tr_raw)
+    ok_te = np.isfinite(x_te_raw).all(axis=1) & np.isfinite(y_te_raw)
+    x_tr, y_tr = x_tr_raw[ok_tr], y_tr_raw[ok_tr]
+    x_te, y_te = x_te_raw[ok_te], y_te_raw[ok_te]
+    n_tr, p = x_tr.shape
+    n_te = x_te.shape[0]
+    if n_tr < max(10, p + 2 if lam == 0.0 else 10) or n_te < 10:
+        raise ValueError("Insufficient clean rows in train or test split for residual attribution.")
+
+    x_mean = x_tr.mean(axis=0)
+    y_mean = float(y_tr.mean())
+    xc_tr = x_tr - x_mean[None, :]
+    yc_tr = y_tr - y_mean
+    xc_te = x_te - x_mean[None, :]
+    yc_te = y_te - y_mean
+
+    gram = (xc_tr.T @ xc_tr) / n_tr + lam * np.eye(p)
+    rhs = (xc_tr.T @ yc_tr) / n_tr
+    beta = np.linalg.solve(gram, rhs)
+
+    contrib_tr = xc_tr * beta[None, :]
+    contrib_te = xc_te * beta[None, :]
+    pred_tr = contrib_tr.sum(axis=1)
+    pred_te = contrib_te.sum(axis=1)
+    err_tr = yc_tr - pred_tr
+    err_te = yc_te - pred_te
+
+    # Exact additive error attribution proportional to active feature contribution |x_{t,j} * beta_j|
+    abs_tr = np.abs(contrib_tr)
+    denom_tr = abs_tr.sum(axis=1, keepdims=True)
+    shares_tr = np.where(denom_tr > 1e-15, abs_tr / np.where(denom_tr > 1e-15, denom_tr, 1.0), 1.0 / p)
+    e_attr_tr = shares_tr * err_tr[:, None]
+
+    abs_te = np.abs(contrib_te)
+    denom_te = abs_te.sum(axis=1, keepdims=True)
+    shares_te = np.where(denom_te > 1e-15, abs_te / np.where(denom_te > 1e-15, denom_te, 1.0), 1.0 / p)
+    e_attr_te = shares_te * err_te[:, None]
+
+    is_sig_var = np.var(contrib_tr, axis=0, ddof=1)
+    is_res_var = np.maximum(np.var(e_attr_tr, axis=0, ddof=1), 1e-18)
+    oos_res_var = np.var(e_attr_te, axis=0, ddof=1)
+    inflation = oos_res_var / is_res_var
+
+    # Normalize against overall OOS/IS market-wide return variance shift so macro vol spikes aren't mislabeled as feature overfit
+    base_y_ratio = max(float(np.var(yc_te, ddof=1)) / max(float(np.var(yc_tr, ddof=1)), 1e-18), 1e-6)
+    rel_inflation = inflation / base_y_ratio
+
+    mse_full = float(np.mean(err_te ** 2))
+    # MSE(without j) = mean((err_te + contrib_te[:, j])^2) => harm = MSE(full) - MSE(without j)
+    mse_without = np.mean((err_te[:, None] + contrib_te) ** 2, axis=0)
+    oos_mse_harm = mse_full - mse_without
+
+    # Optimal 1D coordinate shrinkage s_j minimizing OOS MSE holding others fixed:
+    # min_{s in [0, 1]} mean(( (err_te + c_j) - s * c_j )^2) => s_j* = Cov_te(err_te + c_j, c_j) / Var_te(c_j)
+    # Blended conservatively with 1 / max(rel_inflation, 1) so noisy features shrink smoothly:
+    c_te_sq = np.mean(contrib_te ** 2, axis=0)
+    opt_s = np.where(
+        c_te_sq > 1e-18,
+        np.sum((err_te[:, None] + contrib_te) * contrib_te, axis=0) / (n_te * np.where(c_te_sq > 1e-18, c_te_sq, 1.0)),
+        1.0,
+    )
+    infl_weight = 1.0 / np.maximum(rel_inflation, 1.0)
+    shrink_w = np.clip(0.5 * np.clip(opt_s, 0.0, 1.0) + 0.5 * infl_weight, 0.0, 1.0)
+    # Only shrink features that actually show excess inflation or OOS harm
+    no_overfit_mask = (rel_inflation <= 1.0) & (oos_mse_harm <= 0.0)
+    shrink_w = np.where(no_overfit_mask, 1.0, shrink_w)
+    shrunk_beta = beta * shrink_w
+
+    overfit_flag = (rel_inflation > thresh) | (oos_mse_harm > 0.0)
+
+    ss_tr = max(float(np.mean(yc_tr ** 2)), 1e-18)
+    ss_te = max(float(np.mean(yc_te ** 2)), 1e-18)
+    is_r2 = 1.0 - float(np.mean(err_tr ** 2)) / ss_tr
+    oos_r2 = 1.0 - mse_full / ss_te
+    oos_r2_shrunk = 1.0 - float(np.mean((yc_te - xc_te @ shrunk_beta) ** 2)) / ss_te
+
+    out = pd.DataFrame(
+        {
+            "coef": beta,
+            "is_signal_var": is_sig_var,
+            "is_residual_var": is_res_var,
+            "oos_residual_var": oos_res_var,
+            "residual_var_inflation": rel_inflation,
+            "oos_mse_harm": oos_mse_harm,
+            "shrinkage_weight": shrink_w,
+            "shrunk_coef": shrunk_beta,
+            "overfit": overfit_flag,
+        },
+        index=pd.Index(feat_names, name="feature"),
+    )
+    out.attrs.update(
+        intercept=y_mean - float(x_mean @ beta),
+        shrunk_intercept=y_mean - float(x_mean @ shrunk_beta),
+        is_r2=is_r2,
+        oos_r2=oos_r2,
+        oos_r2_shrunk=oos_r2_shrunk,
+        base_target_var_ratio=base_y_ratio,
+    )
+    return out
+

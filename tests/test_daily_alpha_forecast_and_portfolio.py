@@ -28,6 +28,7 @@ from factorlab.data.sources import (
     fetch_yahoo_pit_fundamentals,
 )
 from factorlab.factors.library.equity import EQUITY_FACTORS, available_equity_factors, compute_equity_factors
+from factorlab.portfolio.account import price_tick
 from factorlab.portfolio.optimization import GarleanuPedersenOptimizer
 
 DAILY_SCRIPT = Path(__file__).resolve().parents[1] / "examples" / "daily_alpha_forecast_and_portfolio.py"
@@ -64,7 +65,7 @@ def daily_runner():
 
 
 def test_yahoo_pit_fundamentals_rich_statements_and_positive_outflows():
-    assert len(EQUITY_FACTORS) == 137
+    assert len(EQUITY_FACTORS) == 156
     assert len(US_SECTOR_LEADERS_50.tickers) == 50
     assert get_market("us_50") is US_SECTOR_LEADERS_50
 
@@ -150,6 +151,60 @@ def test_yahoo_pit_fundamentals_ias21_fx_and_semiannual_ifrs():
     assert after_h2["book_equity"].iloc[0] == pytest.approx(expected_be_eur, rel=1e-9)
     # Market cap is EUR share price (60) * 1bn shares = 60bn EUR (share count is never FX-divided)
     assert after_h2["mkt_cap"].iloc[0] == pytest.approx(60.0e9, rel=1e-9)
+
+
+@pytest.mark.parametrize("source", ["yahoo", "edgar"])
+def test_a_spin_off_listed_as_a_split_changes_the_value_and_no_share_count(daily_runner, source):
+    """
+    Yahoo lists the spin-off of a company in its split column (General Electric, 2 April 2024: 1.253). The
+    capitalization is the traded price times an unchanged share count, from Yahoo's statements and from filings.
+    """
+    day = pd.Timestamp("2025-03-14")
+
+    class ListsSpinOff(SyntheticYahoo):
+        def download(self, tickers, *args, **kwargs):
+            frame = super().download(tickers, *args, **kwargs)
+            if ("Stock Splits", "AAPL") in frame.columns and day in frame.index:
+                frame.loc[day, ("Stock Splits", "AAPL")] = 1.253
+            return frame
+
+    class Filings:
+        def fundamentals(self, ids, dates, fields=(), period_end_for=(), universe=None, filed_for=()):
+            index = pd.MultiIndex.from_product([dates, ids], names=["date", "ticker"])
+            when = index.get_level_values(0)
+            # a count of January 2024, and the next one only in August 2025
+            late = when >= pd.Timestamp("2025-08-04")
+            return pd.DataFrame({
+                "shares_outstanding": np.where(late, 0.99e9, 1.0e9),
+                "shares_outstanding_period_end": np.where(late, pd.Timestamp("2025-07-21"), pd.Timestamp("2024-01-22")),
+                "net_income": 1.0e10, "revenue": 5.0e10,
+            }, index=index)
+
+        def sic_codes(self, ids, universe=None):
+            return pd.Series("3571", index=list(ids))
+
+        def resolve_ciks(self, ids, universe=None):
+            return pd.Series(dtype=object)
+
+    yahoo = ListsSpinOff(seed=5, today="2026-12-11", rich_statements=True, split_tickers={})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        panel = daily_runner.ingest_market_and_pit_panel(
+            market="us", tickers=("AAPL", "MSFT"), start="2024-06-03", as_of="2026-12-11", yf_module=yahoo,
+            **({"fundamentals": "edgar", "edgar": Filings()} if source == "edgar" else {}),
+        )["panel"]
+    apple = panel.xs("AAPL", level=1)
+    before = apple.index < day
+    assert np.allclose(apple["split_factor"], np.where(before, 1.253, 1.0)) and (apple["share_factor"] == 1.0).all()
+    shares = (apple["mkt_cap"] / apple["close_unadj"]).dropna()
+    if source == "edgar":
+        assert np.allclose(shares, np.where(shares.index >= pd.Timestamp("2025-08-04"), 0.99e9, 1.0e9))
+    else:
+        assert np.allclose(shares, yahoo.Ticker("AAPL")._fund["shares_restated"].iloc[-1])
+    assert len(shares) > 400 and (shares.index < day).any()
+    issued = compute_equity_factors(panel, ["net_stock_issuance"])["net_stock_issuance"].xs("AAPL", level=1)
+    year_after = issued.loc[day: pd.Timestamp("2025-07-31")].dropna()
+    assert len(year_after) > 20 and np.abs(year_after.to_numpy()).max() < 1e-9
 
 
 # ---------------------------------------------------------------------------
@@ -810,7 +865,11 @@ def test_max_names_fractional_and_min_order_on_small_eurozone_account(daily_runn
     assert s["invested_notional"] + s["total_execution_cost"] <= 2500.0 + 1e-6
     assert s["cash_after"] == pytest.approx(s["cash_residual"], abs=1e-6) and s["cash_before"] == pytest.approx(2500.0)
     buys = b[b["action"] == "BUY"]
-    assert (buys["limit_price"] == (buys["price"] * 1.003).round(2)).all()
+    # 0.3% above the close, on the next price step the exchange accepts
+    room = buys["limit_price"] - buys["price"] * 1.003
+    steps = buys["limit_price"].map(price_tick)
+    assert (room >= -1e-9).all() and (room <= steps + 1e-9).all()
+    assert np.allclose(buys["limit_price"] / steps, (buys["limit_price"] / steps).round(), atol=1e-6)
     assert buys["reason"].str.contains("alpha z").all() and buys["reason"].str.contains("rank").all()
 
     frac = daily_runner.build_holdings_and_order_blotter(
@@ -1771,7 +1830,7 @@ def test_wave4_cost_aware_sdf_finnhub_pit_and_openap_prior_integration(daily_run
         sleeve_dict={"sleeve_value": combs["ew_all"], "sleeve_momentum": combs["fmom_all"]},
         full_idx=combs.index,
         in_univ=res["alphas"]["in_universe"],
-        market=daily_runner.EUROZONE_LARGE_CAP,
+        market=EUROZONE_LARGE_CAP,
         enabled=True,
         openap_client=_MockOpenAP(),
     )
@@ -1785,7 +1844,7 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
          unaffordable_whole_share before --max-names so they never waste slots rounding to 0 shares.
       2. long_only buys ZERO negative-alpha stocks when positive-alpha diversification capacity is ample.
       3. latest_forecasts.csv and latest_orders.csv agree on active_weight_pct, predicted_te_ann < predicted_vol_ann,
-         and market_exposure / market_hedge_overlay (EXW1.DE) are populated cleanly.
+         and market_exposure (EXW1.DE) is populated cleanly; a hedge is suggested only where selling short is allowed.
       4. US EDGAR ingestion resolves tickers via resolve_ciks into a {ticker: cik} mapping for sec_filing_panel.
     """
     ez_20 = (
@@ -1884,8 +1943,9 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
     buys = blot_b["blotter"][blot_b["blotter"]["action"] == "BUY"]
     assert len(buys) == 8  # All 8 --max-names slots execute as affordable whole-share BUYs!
     assert (buys["exp_active_21d_pct"] > 0.0).all() and (buys["alpha_composite"] > 0.0).all()
-    assert blot_b["summary"]["market_hedge_overlay"]["benchmark_etf"] == "EXW1.DE"
-    assert blot_b["summary"]["market_hedge_overlay"]["short_hedge_notional"] > 1000.0
+    # A long-only account cannot sell the index short: no hedge is suggested, though its size stays in the report
+    assert blot_b["summary"]["market_hedge_overlay"] is None
+    assert port_b["market_exposure"]["benchmark_etf"] == "EXW1.DE"
 
     paths = daily_runner.write_daily_alpha_dashboard_and_artifacts(
         report_dir=tmp_path / "ez_2500_rep",
@@ -1906,13 +1966,13 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
     common_idx = fc_csv.index.intersection(ord_csv.index)
     assert np.allclose(fc_csv.loc[common_idx, "active_weight_pct"], ord_csv.loc[common_idx, "active_weight_pct"], atol=1e-6)
     orders_md_txt = Path(paths["orders_md"]).read_text(encoding="utf-8")
-    assert "Optional Pure-Alpha Market Hedge Overlay" in orders_md_txt and "EXW1.DE" in orders_md_txt
+    assert "Hedge Overlay" not in orders_md_txt                       # a long-only account cannot sell short
 
     # Verify US EDGAR sec_filing_panel receives {ticker: cik} dictionary via client.resolve_ciks
     called_ciks: Dict[str, Any] = {}
 
     class _FakeEdgar:
-        def fundamentals(self, tickers, trading_dates, fields=None, period_end_for=(), universe=None):
+        def fundamentals(self, tickers, trading_dates, fields=None, period_end_for=(), universe=None, filed_for=()):
             idx_e = pd.MultiIndex.from_product([trading_dates, list(tickers)], names=["date", "ticker"])
             return pd.DataFrame(
                 {"book_equity": 100.0, "total_assets": 250.0, "revenue": 150.0, "net_income": 25.0, "shares_outstanding": 10.0},
@@ -1959,7 +2019,7 @@ def test_eurozone_small_capital_long_only_pure_alpha_affordability_and_sec_ciks(
     all_px_with_etf = all_px.copy()
     all_px_with_etf.loc[mkt.benchmark] = float(ing["notes"]["benchmark_price"])
     blot_etf = daily_runner.build_holdings_and_order_blotter(
-        ft, port_b, curr_sh, curr_w, 2500.0, extra_prices=all_px_with_etf, market=mkt, no_trade_band=0.005, fractional=False
+        ft, {**port_b, "portfolio_mode": "benchmark_relative"}, curr_sh, curr_w, 2500.0, extra_prices=all_px_with_etf, market=mkt, no_trade_band=0.005, fractional=False
     )
     ov = blot_etf["summary"]["market_hedge_overlay"]
     assert ov["benchmark_etf_price"] is not None and ov["benchmark_etf_price"] > 0.0

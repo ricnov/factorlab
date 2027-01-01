@@ -680,6 +680,13 @@ def test_input_validation(market):
     fitted = FactorRiskModel().fit(panel)
     with pytest.raises(ValueError, match="before the first date"):
         fitted.covariance("2000-01-01")
+    # a missing date sorts after every date: it must not return the newest forecast
+    for missing in (None, pd.NaT, np.nan, np.datetime64("NaT")):
+        for read in (fitted.covariance, fitted.exposures, fitted.factor_covariance, fitted.specific_variance,
+                     fitted.factor_structure):
+            with pytest.raises(ValueError, match="The date is missing"):
+                read(missing)
+    assert fitted.exposures(fitted.dates_[-1] + pd.Timedelta(days=30)).equals(fitted.exposures(fitted.dates_[-1]))
     with pytest.raises(ValueError, match="No factor covariance"):
         fitted.covariance(fitted.dates_[5])
     with pytest.raises(ValueError, match="on_missing"):

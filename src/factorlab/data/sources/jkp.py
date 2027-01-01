@@ -129,6 +129,7 @@ FACTORLAB_THEME_TO_JKP: Dict[str, Optional[str]] = {
     "seasonality": "seasonality",      # seas_*an (same-calendar-month returns)
     "intangibles": "quality",          # organizational_capital (Eisfeldt-Papanikolaou SG&A stock / assets)
     "filings": None,                   # no text / filing-behaviour signals in JKP
+    "ownership": None,                 # neither insiders' trades nor managers' holdings in JKP
     "shorting": None,                  # no short-selling cluster in JKP
 }
 

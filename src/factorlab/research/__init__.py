@@ -6,6 +6,9 @@ from factorlab.research.anytime import (
     betting_test,
     mixture_log_wealth,
     observations_to_decision,
+    online_ebh_discoveries,
+    prewhiten_causal_ar1,
+    retirement_betting_test,
     variance_forecast_test,
 )
 from factorlab.research.factor_combination import (
@@ -13,12 +16,21 @@ from factorlab.research.factor_combination import (
     cost_aware_sdf_combination,
     equal_weight_composite,
     factor_momentum_composite,
+    implementable_sdf_combination,
     nonlinear_rff_sdf_combination,
-    random_feature_ridge_combination,
     oriented_ranks,
+    portfolio_kernel_combination,
     principal_portfolios,
+    random_feature_ridge_combination,
     rank_factor_returns,
+    supervised_pca_combination,
     walk_forward_combination,
+)
+from factorlab.research.interactions import (
+    SLassoRegressor,
+    SpecificationLasso,
+    rank_interaction_persistence,
+    slasso_interaction_combination,
 )
 from factorlab.research.data_snooping import (
     easy_fdr_bound,
@@ -26,17 +38,27 @@ from factorlab.research.data_snooping import (
     empirical_bayes_shrinkage,
     rademacher_antiserum,
     rademacher_complexity,
+    simultaneous_bounds,
     storey_qvalues,
 )
 from factorlab.research.factor_zoo import FactorZooResult, bootstrap_draws, evaluate_factor_zoo, spanning_alpha
+from factorlab.research.hedged_learning import (
+    DesignLadder,
+    constant_risk_weights,
+    design_ladder,
+    hedged_labels,
+    hedged_portfolio_weights,
+)
 from factorlab.research.overfitting import (
     TrialRegistry,
     deflated_sharpe_table,
     describe_backtest,
     effective_n_trials,
     expected_max_sharpe,
+    residual_attribution_overfitting,
     sharpe_difference_test,
 )
+from factorlab.research.planted_signals import PlantedSignals, skill_kept
 from factorlab.research.portfolio_shrinkage import (
     WALK_FORWARD_METHODS,
     ThreeFundResult,
@@ -60,7 +82,7 @@ from factorlab.research.promotion import (
     promotion_scores,
     years_to_promotion,
 )
-from factorlab.research.regime import StatisticalJumpModel
+from factorlab.research.regime import AllocationRegimeForecaster, StatisticalJumpModel
 from factorlab.research.rebalance_timing import (
     rebalance_schedules,
     timing_luck,
@@ -73,7 +95,10 @@ from factorlab.research.selection_inference import (
     winner_inference,
 )
 from factorlab.research.sharpe_statistics import (
+    bayesian_selected_sharpe,
+    bayesian_selected_sharpe_table,
     fdr_critical_sharpe,
+    linear_signal_oos_sharpe_decay,
     max_normal_cdf,
     max_normal_moments,
     max_normal_quantile,
@@ -115,6 +140,21 @@ from factorlab.research.sota import (
     qis_covariance,
     romano_wolf_stepdown,
     tail_dependence_matrix,
+)
+from factorlab.research.top_picks import BuyOnlyList, PickComparison, buy_only_list, compare_picks, multi_horizon_scores
+from factorlab.research.conformal_alpha import (
+    AdaptiveConformalAlpha,
+    ConformalAlphaResult,
+    conformal_cost_gate,
+)
+from factorlab.research.forecast_evaluation import (
+    MCSResult,
+    campbell_thompson_oos_r2,
+    clark_west_nested_test,
+    diebold_mariano_test,
+    grs_spanning_test,
+    hansen_jagannathan_distance,
+    model_confidence_set,
 )
 
 __all__ = [
@@ -166,10 +206,21 @@ __all__ = [
     "equal_weight_composite",
     "factor_momentum_composite",
     "walk_forward_combination",
+    "DesignLadder",
+    "constant_risk_weights",
+    "design_ladder",
+    "hedged_labels",
+    "hedged_portfolio_weights",
+    "BuyOnlyList",
+    "PickComparison",
+    "buy_only_list",
+    "compare_picks",
+    "multi_horizon_scores",
     "principal_portfolios",
     "cost_aware_ridge_combination",
     "random_feature_ridge_combination",
     "cost_aware_sdf_combination",
+    "implementable_sdf_combination",
     "nonlinear_rff_sdf_combination",
     "sharpe_variance",
     "max_normal_cdf",
@@ -194,6 +245,7 @@ __all__ = [
     "timing_luck_sweep",
     "rademacher_complexity",
     "rademacher_antiserum",
+    "simultaneous_bounds",
     "empirical_bayes_shrinkage",
     "empirical_bayes_sharpe",
     "storey_qvalues",
@@ -217,4 +269,30 @@ __all__ = [
     "promotion_scale",
     "promotion_scores",
     "years_to_promotion",
+    "PlantedSignals",
+    "skill_kept",
+    "prewhiten_causal_ar1",
+    "retirement_betting_test",
+    "online_ebh_discoveries",
+    "linear_signal_oos_sharpe_decay",
+    "bayesian_selected_sharpe",
+    "bayesian_selected_sharpe_table",
+    "residual_attribution_overfitting",
+    "AllocationRegimeForecaster",
+    "portfolio_kernel_combination",
+    "rank_interaction_persistence",
+    "SpecificationLasso",
+    "SLassoRegressor",
+    "slasso_interaction_combination",
+    "supervised_pca_combination",
+    "MCSResult",
+    "model_confidence_set",
+    "campbell_thompson_oos_r2",
+    "diebold_mariano_test",
+    "clark_west_nested_test",
+    "grs_spanning_test",
+    "hansen_jagannathan_distance",
+    "ConformalAlphaResult",
+    "conformal_cost_gate",
+    "AdaptiveConformalAlpha",
 ]

@@ -25,7 +25,7 @@ def _resolve_fontdict(font_spec: Optional[Union[str, Dict[str, Any]]]) -> Option
 
 def _add_logo(fig, x: int = 0, y: int = 0) -> None:
     try:
-        logo_ref = resources.files("factorlab").joinpath("systamental_logo.png")
+        logo_ref = resources.files("factorlab").joinpath("factorlab_logo.png")
         if logo_ref.is_file():
             with resources.as_file(logo_ref) as img_path:
                 with Image.open(img_path) as im:

@@ -85,6 +85,7 @@ class StatisticalJumpModel(BaseTransform):
         feature_cols: Optional[List[str]] = None,
         causal_filter: bool = True,
         append_columns: Optional[bool] = None,
+        max_features_l1: Optional[float] = None,
         random_state: int = 42,
     ):
         if int(n_states) < 2:
@@ -93,10 +94,12 @@ class StatisticalJumpModel(BaseTransform):
             raise ValueError(f"jump_penalty must be finite and >= 0, got {jump_penalty}.")
         if int(max_iter) < 1 or int(n_init) < 1:
             raise ValueError("max_iter and n_init must be >= 1.")
+        if max_features_l1 is not None and (not np.isfinite(float(max_features_l1)) or float(max_features_l1) < 1.0):
+            raise ValueError(f"max_features_l1 must be >= 1.0 (or None), got {max_features_l1}.")
 
         super().__init__(
             name="StatisticalJumpModel",
-            description="Shu-Yu-Mulvey (2024) & Nystrup et al. (2020) jump-penalized regime model.",
+            description="Shu-Yu-Mulvey (2024) & Nystrup et al. (2020, 2021) sparse jump-penalized regime model.",
         )
         self.n_states = int(n_states)
         self.jump_penalty = float(jump_penalty)
@@ -109,11 +112,13 @@ class StatisticalJumpModel(BaseTransform):
         self.feature_cols = list(feature_cols) if feature_cols is not None else None
         self.causal_filter = bool(causal_filter)
         self.append_columns = append_columns
+        self.max_features_l1 = float(max_features_l1) if max_features_l1 is not None else None
         self.random_state = int(random_state)
 
         self.centroids_: Optional[np.ndarray] = None
         self.feature_mean_: Optional[np.ndarray] = None
         self.feature_std_: Optional[np.ndarray] = None
+        self.feature_weights_: Optional[pd.Series] = None
         self.states_: Optional[pd.Series] = None
         self.objective_: Optional[float] = None
         self.feature_names_: Optional[list] = None
@@ -262,7 +267,47 @@ class StatisticalJumpModel(BaseTransform):
         perm = np.argsort(score)
         return centroids[perm, :]
 
-    def _fit_array(self, z_arr: np.ndarray, f_names: list, seed: int) -> Tuple[np.ndarray, np.ndarray, float]:
+    @staticmethod
+    def _sparse_feature_weights(b_vec: np.ndarray, l1_bound: float) -> np.ndarray:
+        """
+        Project non-negative between-cluster dispersion ``b_vec`` onto ``{w >= 0 : ||w||_2 = 1, ||w||_1 <= l1_bound}``
+        via exact soft-threshold bisection (Witten & Tibshirani 2010; Nystrup, Kolm & Lindstrom 2021).
+        """
+        p = b_vec.size
+        b = np.maximum(np.asarray(b_vec, dtype=float), 0.0)
+        norm_b = float(np.linalg.norm(b))
+        if norm_b <= 1e-15:
+            w_eq = np.full(p, 1.0 / np.sqrt(p), dtype=float)
+            return w_eq
+        kappa = float(np.clip(l1_bound, 1.0, np.sqrt(float(p))))
+        if kappa <= 1.0 + 1e-12:
+            w = np.zeros(p, dtype=float)
+            w[int(np.argmax(b))] = 1.0
+            return w
+        u = b / norm_b
+        if float(u.sum()) <= kappa:
+            return u
+        lo, hi = 0.0, float(b.max())
+        for _ in range(50):
+            mid = 0.5 * (lo + hi)
+            st = np.maximum(b - mid, 0.0)
+            n_st = float(np.linalg.norm(st))
+            if n_st <= 1e-15:
+                hi = mid
+                continue
+            if float(st.sum()) / n_st > kappa:
+                lo = mid
+            else:
+                hi = mid
+        st = np.maximum(b - 0.5 * (lo + hi), 0.0)
+        n_st = float(np.linalg.norm(st))
+        if n_st <= 1e-15:
+            w = np.zeros(p, dtype=float)
+            w[int(np.argmax(b))] = 1.0
+            return w
+        return st / n_st
+
+    def _fit_single_pass(self, z_arr: np.ndarray, f_names: list, seed: int, weights: np.ndarray) -> Tuple[np.ndarray, np.ndarray, float]:
         t_obs, n_f = z_arr.shape
         k = self.n_states
         rng = np.random.default_rng(seed)
@@ -281,7 +326,8 @@ class StatisticalJumpModel(BaseTransform):
                 centroids = np.empty((k, n_f), dtype=float)
                 centroids[0] = z_arr[int(rng.integers(0, t_obs))]
                 for c_idx in range(1, k):
-                    d2 = np.min(np.sum((z_arr[:, None, :] - centroids[None, :c_idx, :]) ** 2, axis=2), axis=1)
+                    diff2 = (z_arr[:, None, :] - centroids[None, :c_idx, :]) ** 2
+                    d2 = np.min(np.sum(diff2 * weights[None, None, :], axis=2), axis=1)
                     d2_sum = float(np.sum(d2))
                     if d2_sum > 1e-18:
                         probs = d2 / d2_sum
@@ -291,7 +337,7 @@ class StatisticalJumpModel(BaseTransform):
 
             prev_states = None
             for _ in range(self.max_iter):
-                loss_mat = 0.5 * np.sum((z_arr[:, None, :] - centroids[None, :, :]) ** 2, axis=2)
+                loss_mat = 0.5 * np.sum(((z_arr[:, None, :] - centroids[None, :, :]) ** 2) * weights[None, None, :], axis=2)
                 states, _, _ = _viterbi_jump_dp(loss_mat, self.jump_penalty)
                 if prev_states is not None and np.array_equal(states, prev_states):
                     break
@@ -309,16 +355,49 @@ class StatisticalJumpModel(BaseTransform):
                         point_loss[worst_idx] = -1.0
                 centroids = new_c
 
-            loss_mat = 0.5 * np.sum((z_arr[:, None, :] - centroids[None, :, :]) ** 2, axis=2)
+            loss_mat = 0.5 * np.sum(((z_arr[:, None, :] - centroids[None, :, :]) ** 2) * weights[None, None, :], axis=2)
             _, _, obj = _viterbi_jump_dp(loss_mat, self.jump_penalty)
             if obj < best_obj:
                 best_obj = obj
                 best_centroids = centroids.copy()
 
         ordered_c = self._order_centroids(best_centroids, f_names)
-        loss_ord = 0.5 * np.sum((z_arr[:, None, :] - ordered_c[None, :, :]) ** 2, axis=2)
+        loss_ord = 0.5 * np.sum(((z_arr[:, None, :] - ordered_c[None, :, :]) ** 2) * weights[None, None, :], axis=2)
         states_ord, _, obj_ord = _viterbi_jump_dp(loss_ord, self.jump_penalty)
         return ordered_c, states_ord, obj_ord
+
+    def _fit_array(self, z_arr: np.ndarray, f_names: list, seed: int) -> Tuple[np.ndarray, np.ndarray, float, np.ndarray]:
+        n_f = z_arr.shape[1]
+        if self.max_features_l1 is None:
+            unit_w = np.ones(n_f, dtype=float)
+            c_ord, st_ord, obj_ord = self._fit_single_pass(z_arr, f_names, seed, unit_w)
+            return c_ord, st_ord, obj_ord, unit_w
+
+        # Sparse Jump Model BCDM alternation (Nystrup, Kolm & Lindstrom 2021):
+        # Scale L2-unit weights by sqrt(n_f) so jump_penalty keeps comparable units to equal-weight SJM,
+        # and subtract the BIC null degrees-of-freedom floor (K - 1) * ln(T) on standardized features so
+        # pure white-noise columns receive exact zero weight even when sqrt(|active|) < max_features_l1.
+        t_obs = float(z_arr.shape[0])
+        col_var = np.maximum(np.var(z_arr, axis=0, ddof=0), 1e-12)
+        bic_floor = float(max(self.n_states - 1, 1)) * float(np.log(max(t_obs, 2.0))) * col_var
+        w_l2 = np.full(n_f, 1.0 / np.sqrt(float(n_f)), dtype=float)
+        total_tss = np.sum((z_arr - np.mean(z_arr, axis=0, keepdims=True)) ** 2, axis=0)
+        c_ord, st_ord, obj_ord = None, None, np.inf
+        for _ in range(10):
+            prev_w = w_l2.copy()
+            eff_w = w_l2 * np.sqrt(float(n_f))
+            c_ord, st_ord, obj_ord = self._fit_single_pass(z_arr, f_names, seed, eff_w)
+            within_ss = np.sum((z_arr - c_ord[st_ord]) ** 2, axis=0)
+            raw_bcss = np.maximum(total_tss - within_ss, 0.0)
+            bcss = np.maximum(raw_bcss - bic_floor, 0.0)
+            if float(bcss.sum()) <= 1e-12:
+                bcss = raw_bcss
+            w_l2 = self._sparse_feature_weights(bcss, self.max_features_l1)
+            if float(np.max(np.abs(w_l2 - prev_w))) < 1e-5:
+                break
+        eff_w = w_l2 * np.sqrt(float(n_f))
+        c_ord, st_ord, obj_ord = self._fit_single_pass(z_arr, f_names, seed, eff_w)
+        return c_ord, st_ord, obj_ord, w_l2
 
     def fit(self, X: Union[pd.Series, pd.DataFrame], y=None) -> "StatisticalJumpModel":
         feat_df, from_rets = self._prepare_matrix(X, auto_features=True)
@@ -331,10 +410,17 @@ class StatisticalJumpModel(BaseTransform):
         z_arr, mu, sd = self._standardize_fit(clean.to_numpy(dtype=float))
         self.feature_mean_ = mu
         self.feature_std_ = sd
-        self.centroids_, states_arr, self.objective_ = self._fit_array(z_arr, self.feature_names_, self.random_state)
+        self.centroids_, states_arr, self.objective_, w_arr = self._fit_array(z_arr, self.feature_names_, self.random_state)
+        self.feature_weights_ = pd.Series(w_arr, index=self.feature_names_, name="feature_weight")
         self.states_ = pd.Series(states_arr, index=clean.index, name="regime_state", dtype=int)
         self._is_fitted = True
         return self
+
+    def _effective_weights(self) -> np.ndarray:
+        n_f = len(self.feature_names_)
+        if self.max_features_l1 is None or self.feature_weights_ is None:
+            return np.ones(n_f, dtype=float)
+        return self.feature_weights_.to_numpy(dtype=float) * np.sqrt(float(n_f))
 
     def _decode_with_mode(self, X: Union[pd.Series, pd.DataFrame], use_causal_filter: bool) -> pd.DataFrame:
         if not self._is_fitted or self.centroids_ is None:
@@ -351,7 +437,8 @@ class StatisticalJumpModel(BaseTransform):
         )
         if not clean.empty:
             z_arr = (clean.to_numpy(dtype=float) - self.feature_mean_[None, :]) / self.feature_std_[None, :]
-            loss_mat = 0.5 * np.sum((z_arr[:, None, :] - self.centroids_[None, :, :]) ** 2, axis=2)
+            eff_w = self._effective_weights()
+            loss_mat = 0.5 * np.sum(((z_arr[:, None, :] - self.centroids_[None, :, :]) ** 2) * eff_w[None, None, :], axis=2)
             smoothed_states, v_table, _ = _viterbi_jump_dp(loss_mat, self.jump_penalty)
 
             # Strictly causal forward Viterbi filtering uses terminal forward DP costs argmin_k V_{t,k}
@@ -412,6 +499,7 @@ class StatisticalJumpModel(BaseTransform):
         curr_c = None
         curr_mu = None
         curr_sd = None
+        curr_w = np.ones(len(f_names), dtype=float)
         steps_since_fit = int(refit_step)
         w = int(window_size)
         m_obs = min(w, int(min_obs))
@@ -427,12 +515,13 @@ class StatisticalJumpModel(BaseTransform):
             win_arr = arr_full[lo : t + 1][win_mask]
             if curr_c is None or steps_since_fit >= int(refit_step):
                 z_win, curr_mu, curr_sd = self._standardize_fit(win_arr)
-                curr_c, _, _ = self._fit_array(z_win, f_names, self.random_state)
+                curr_c, _, _, w_l2 = self._fit_array(z_win, f_names, self.random_state)
+                curr_w = np.ones(len(f_names), dtype=float) if self.max_features_l1 is None else w_l2 * np.sqrt(float(len(f_names)))
                 steps_since_fit = 0
             else:
                 z_win = (win_arr - curr_mu[None, :]) / curr_sd[None, :]
 
-            loss_win = 0.5 * np.sum((z_win[:, None, :] - curr_c[None, :, :]) ** 2, axis=2)
+            loss_win = 0.5 * np.sum(((z_win[:, None, :] - curr_c[None, :, :]) ** 2) * curr_w[None, None, :], axis=2)
             st_seq, v_tab, _ = _viterbi_jump_dp(loss_win, self.jump_penalty)
             steps_since_fit += 1
 
@@ -456,3 +545,173 @@ class StatisticalJumpModel(BaseTransform):
             index=feat_df.index,
         )
         return self._map_date_output_to_input(date_res, X, append=bool(self.append_columns) and isinstance(X, pd.DataFrame))
+
+
+class AllocationRegimeForecaster:
+    """
+    Hybrid Sparse Jump Model + 1-step-ahead supervised regime classifier for dynamic factor and asset
+    allocation (Bosancic, Nie & Mulvey 2024/2025; Luo & Mulvey; Yu, Mulvey & Nie 2026).
+
+    Stage 1 (In-sample label discovery on trailing history ``<= t``):
+        Fits a :class:`StatisticalJumpModel` (optionally sparse via ``max_features_l1``) on the target
+        factor/asset return series up to ``t`` to extract persistent regime labels ``s_0 .. s_t``.
+    Stage 2 (1-step-ahead probability forecast ``P(s_{t+1} = 0 | X_t)``):
+        Fits a regularized classifier (``LogisticRegression`` L2 by default, or any scikit-learn
+        classifier with ``predict_proba``, such as ``HistGradientBoostingClassifier``) mapping state
+        features ``X_u`` (``u <= t - 1``) to next-bar regime ``s_{u + 1}``, then predicts tomorrow's
+        bull-regime probability from ``X_t``.
+
+    Every refit at date ``t`` uses ONLY returns and features observed on or before ``t``.
+    """
+
+    def __init__(
+        self,
+        jump_penalty: float = 25.0,
+        max_features_l1: Optional[float] = 2.0,
+        classifier: Optional[object] = None,
+        min_train_obs: int = 126,
+        window_size: Optional[int] = 756,
+        refit_every: int = 21,
+        defensive_floor: float = 0.0,
+        random_state: int = 42,
+    ):
+        if float(jump_penalty) < 0.0:
+            raise ValueError("jump_penalty must be >= 0.")
+        if int(min_train_obs) < 30:
+            raise ValueError("min_train_obs must be >= 30.")
+        if int(refit_every) < 1:
+            raise ValueError("refit_every must be >= 1.")
+        if not (0.0 <= float(defensive_floor) <= 1.0):
+            raise ValueError("defensive_floor must lie in [0, 1].")
+        self.jump_penalty = float(jump_penalty)
+        self.max_features_l1 = max_features_l1
+        self.classifier = classifier
+        self.min_train_obs = int(min_train_obs)
+        self.window_size = int(window_size) if window_size is not None else None
+        self.refit_every = int(refit_every)
+        self.defensive_floor = float(defensive_floor)
+        self.random_state = int(random_state)
+        self.feature_weights_: Optional[pd.Series] = None
+
+    def _make_clf(self):
+        from sklearn.base import clone
+        from sklearn.linear_model import LogisticRegression
+
+        if self.classifier is not None:
+            return clone(self.classifier)
+        return LogisticRegression(C=0.5, max_iter=500, random_state=self.random_state)
+
+    def walk_forward_forecast(
+        self,
+        target_returns: pd.Series,
+        state_features: Optional[pd.DataFrame] = None,
+    ) -> pd.DataFrame:
+        """
+        Strictly causal walk-forward 1-step-ahead regime forecast ``P(s_{t+1} = Bull | info_t)``.
+
+        Parameters
+        ----------
+        target_returns : pd.Series
+            Daily or monthly return series of the factor or asset being timed.
+        state_features : pd.DataFrame, optional
+            Date-indexed exogenous macro/market predictors known at close ``t``; combined with the
+            causal return/risk features of ``target_returns``.
+
+        Returns
+        -------
+        pd.DataFrame indexed like ``target_returns`` with ``filtered_state_t``, ``forecast_bull_prob_t1``,
+        ``forecast_state_t1`` and ``target_allocation`` (in ``[defensive_floor, 1.0]``).
+        """
+        if not isinstance(target_returns, pd.Series):
+            raise TypeError("target_returns must be a pandas Series.")
+        r = target_returns.sort_index().astype(float).replace([np.inf, -np.inf], np.nan)
+        base_feat = StatisticalJumpModel.build_return_risk_features(r)
+        if state_features is not None:
+            ext = state_features.sort_index().reindex(r.index).astype(float).replace([np.inf, -np.inf], np.nan)
+            x_df = pd.concat([base_feat, ext[[c for c in ext.columns if c not in base_feat.columns]]], axis=1)
+        else:
+            x_df = base_feat
+
+        x_arr = x_df.to_numpy(dtype=float)
+        valid = np.isfinite(x_arr).all(axis=1) & np.isfinite(r.to_numpy(dtype=float))
+        n = len(r)
+
+        filt_state = np.full(n, np.nan, dtype=float)
+        prob_t1 = np.full(n, np.nan, dtype=float)
+        state_t1 = np.full(n, np.nan, dtype=float)
+        alloc = np.full(n, np.nan, dtype=float)
+
+        sjm: Optional[StatisticalJumpModel] = None
+        clf = None
+        x_mu = None
+        x_sd = None
+        constant_prob: Optional[float] = None
+        since_fit = self.refit_every
+
+        for t in range(n):
+            if not valid[t]:
+                continue
+            lo = 0 if self.window_size is None else max(0, t - self.window_size + 1)
+            idx_win = np.flatnonzero(valid[lo : t + 1]) + lo
+            if idx_win.size < self.min_train_obs:
+                continue
+
+            if sjm is None or since_fit >= self.refit_every:
+                sjm = StatisticalJumpModel(
+                    n_states=2,
+                    jump_penalty=self.jump_penalty,
+                    max_features_l1=self.max_features_l1,
+                    random_state=self.random_state,
+                )
+                sub_df = x_df.iloc[idx_win]
+                sjm.fit(sub_df)
+                self.feature_weights_ = sjm.feature_weights_
+                # Smooth labels inside the historical training window <= t (no data > t is touched!)
+                labels_win = sjm.smooth(sub_df)["regime_state"].to_numpy(dtype=int)
+                y_bull_next = (labels_win[1:] == 0).astype(int)
+                x_tr = x_arr[idx_win[:-1]]
+                x_mu = x_tr.mean(axis=0)
+                x_sd = np.where(x_tr.std(axis=0, ddof=1) > 1e-12, x_tr.std(axis=0, ddof=1), 1.0)
+                xs_tr = (x_tr - x_mu[None, :]) / x_sd[None, :]
+                # Include current filtered state at u as an input feature so persistence is learned naturally
+                cur_filt = sjm.transform(sub_df)["regime_state"].to_numpy(dtype=float)[:-1, None]
+                xs_tr_aug = np.column_stack([xs_tr, cur_filt])
+
+                if np.unique(y_bull_next).size < 2:
+                    constant_prob = float(y_bull_next.mean())
+                    clf = None
+                else:
+                    clf = self._make_clf()
+                    clf.fit(xs_tr_aug, y_bull_next)
+                    constant_prob = None
+                since_fit = 0
+            else:
+                since_fit += 1
+
+            dec_t = sjm.transform(x_df.iloc[idx_win])
+            s_now = float(dec_t["regime_state"].iloc[-1])
+            filt_state[t] = s_now
+
+            xs_now = ((x_arr[t] - x_mu) / x_sd)[None, :]
+            xs_now_aug = np.column_stack([xs_now, [[s_now]]])
+            if constant_prob is not None:
+                p_next = constant_prob
+            else:
+                classes = list(clf.classes_)
+                pos_col = classes.index(1)
+                p_next = float(clf.predict_proba(xs_now_aug)[0, pos_col])
+
+            prob_t1[t] = p_next
+            state_t1[t] = 0.0 if p_next >= 0.5 else 1.0
+            alloc[t] = self.defensive_floor + (1.0 - self.defensive_floor) * p_next
+
+        return pd.DataFrame(
+            {
+                "filtered_state_t": filt_state,
+                "forecast_bull_prob_t1": prob_t1,
+                "forecast_state_t1": state_t1,
+                "target_allocation": alloc,
+            },
+            index=target_returns.index,
+        )
+

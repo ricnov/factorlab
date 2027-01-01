@@ -38,6 +38,11 @@ __all__ = [
     "tail_risk_beta", "abdi_ranaldo_spread",
     "salience_filtered_momentum", "panic_hedged_momentum", "peer_overnight_intraday_divergence",
     "delayed_information_drift",
+    # wave 5
+    "overnight_intraday_vol_ratio", "abnormal_intraday_persistence", "downside_tail_corr",
+    "liquidity_confirmed_breakout", "asymmetric_residual_reversal",
+    # wave 6 (RMT subspace cross-covariance network lead)
+    "bbp_intraday_network_lead",
 ]
 
 
@@ -100,6 +105,67 @@ def share_turnover(v: PanelView, window: int = 63) -> np.ndarray:
     """Log of the average daily traded value over the capitalization (Datar, Naik and Radcliffe 1998: heavily traded stocks earn less)."""
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.log(_turnover(v, window))
+
+
+def _characteristic_residuals(v: PanelView) -> np.ndarray:
+    """
+    Daily returns less what industry and seven characteristics of the day before explain, by a regression across the
+    members of each day (weights: square root of the capitalization).
+
+    The characteristics are size, beta, residual volatility, momentum, the last month's return, turnover and, where the panel
+    has book equity, book-to-price, each as a clipped z-score; a missing one counts as average. A day with fewer than two stocks
+    per coefficient has no residuals.
+    """
+    def build() -> np.ndarray:
+        traits = [size(v), market_beta(v), idiosyncratic_volatility(v), momentum(v), short_term_reversal(v)]
+        if v.has("dollar_volume") or v.has("volume"):
+            traits.append(share_turnover(v))
+        if v.has("book_equity"):
+            traits.append(ratio(v.wide("book_equity"), v.cap))
+        exposures = np.stack([np.nan_to_num(cs_zscore(np.where(v.member, t, np.nan))) for t in traits], axis=2)
+        codes = v.industry if v.has(v.industry_col) else np.zeros(v.shape, dtype=int)
+        out = np.full(v.shape, np.nan)
+        for t in range(1, v.shape[0]):
+            use = np.flatnonzero(v.member[t - 1] & np.isfinite(v.ret[t]) & np.isfinite(v.cap[t - 1]))
+            groups, place = np.unique(codes[t - 1, use], return_inverse=True)
+            if len(use) < 2 * (len(groups) + exposures.shape[2]):
+                continue
+            x = np.hstack([np.eye(len(groups))[place], exposures[t - 1, use]])
+            root = np.sqrt(np.sqrt(v.cap[t - 1, use]))
+            coef = np.linalg.lstsq(x * root[:, None], v.ret[t, use] * root, rcond=None)[0]
+            out[t, use] = v.ret[t, use] - x @ coef
+        return out
+    return v._memo("__characteristic_residuals", build)
+
+
+def asymmetric_residual_reversal(v: PanelView, window: int = 21, loser_weight: float = 0.4, min_coverage: float = 0.7,
+                                 column: str = "earnings_announcement") -> np.ndarray:
+    """
+    Sum of the last month's residual returns, the rises at full weight and the falls at 0.4 (Baldi-Lanfranchi,
+    Collin-Dufresne and Daniel 2026): what industry and characteristics do not explain reverses, for a rise slowly over
+    weeks, for a fall mostly on the next day, before anyone can trade on it.
+
+    Residuals of :func:`_characteristic_residuals`. The day before, of and after an earnings release are left out, because
+    a move on news continues; a panel without the column ``earnings_announcement`` keeps them. The day before a release is left
+    out once the release is known, not in advance. At least ``min_coverage`` of the window must be there.
+
+    Differences from the paper: it regresses on more characteristics across the whole market, and weighs the days of the
+    window by their age; here every day counts the same.
+    """
+    if not 0.0 <= loser_weight <= 1.0:
+        raise ValueError("loser_weight must be between 0 and 1.")
+    residual = _characteristic_residuals(v)
+    shock = np.where(residual > 0.0, residual, loser_weight * residual)
+    flag = v.optional(column)
+    release = np.isfinite(flag) & (flag > 0.0)
+    known = release.copy()
+    known[1:] |= release[:-1]
+    ahead = np.zeros(v.shape, dtype=bool)
+    ahead[:-1] = release[1:]
+    kept = np.where(known | ahead, 0.0, shock)
+    total, count = window_sum(np.where(np.isfinite(shock), kept, np.nan), window)
+    total = total + np.where(ahead & ~known & np.isfinite(shock), shock, 0.0)       # tomorrow's release is not known today
+    return _masked(total, count, min_coverage * window)
 
 
 # --------------------------------------------------------------------------------------------- momentum family
@@ -1662,3 +1728,103 @@ def liquidity_confirmed_breakout(v: PanelView, window: int = 252) -> np.ndarray:
     return np.where(ok, brk * (0.5 + u_liq) + 0.20 * (u_liq - 0.5), np.nan)
 
 
+def bbp_intraday_network_lead(
+    v: PanelView,
+    window: int = 252,
+    refit_every: int = 21,
+    min_obs: int = 63,
+    horizon: int = 5,
+    max_subspace_dim: int = 20,
+) -> np.ndarray:
+    """
+    NEW (factorlab). Walk-forward subspace-compressed Random Matrix Theory (Benaych-Georges, Bouchaud and
+    Potters 2023; Manolakis and Bongiorno 2026) cross-asset daytime specific-return lead-lag network momentum
+    (after Lou, Polk and Skouras 2019 and *JFQA* Nov 2025).
+
+    Every ``refit_every`` sessions, projects past daytime market-adjusted returns ``r_day(tau - 1)`` and
+    next-session daytime market-adjusted returns ``r_day(tau)`` strictly over completed pre-formation pairs
+    ``tau <= f`` onto ``K <= min(max_subspace_dim, floor(0.15 * n_pairs))`` orthonormal basis portfolios
+    formed strictly from ``r_day(tau - 1)`` (reducing ``q_K = K / T <= 0.15`` so genuine lead-lag modes
+    clear the BBP phase-transition threshold on large ``N = 500`` panels without collapsing), cleans
+    subspace singular values via :func:`~factorlab.risk.rmt_cleaning.bbp_clean_subspace_cross_covariance`
+    (with light subspace ridge fallback ``0.15 * Q_K Pi_K Q_K'`` only inside the low-dimensional ``K``-subspace
+    when zero spikes exceed the bulk edge, never on raw ``N x N`` pairwise noise), zeroes the own-asset
+    diagonal, and projects trailing ``horizon``-session daytime returns through the cleaned off-diagonal
+    spillover operator (``sign = +1``).
+    """
+    from factorlab.risk.rmt_cleaning import bbp_clean_subspace_cross_covariance
+
+    day_log, _ = _day_night(v)
+    r_day = np.expm1(day_log)
+    abn_day = r_day - v.weighted_mean(r_day)[:, None]
+
+    h = max(int(horizon), 1)
+    d_sum, d_cnt = window_sum(abn_day, h)
+    day_h = _masked(d_sum, d_cnt, max(h // 2 + 1, 2))
+    z_day_h = cs_zscore(day_h, v.member)
+
+    n_rows, _ = v.shape
+    out = np.full(v.shape, np.nan, dtype=float)
+    min_pairs = max(int(min_obs), 20)
+    win = max(int(window), min_pairs + 2)
+    step = max(int(refit_every), 1)
+    first = min_pairs + 2
+    if n_rows <= first:
+        return out
+
+    fin_day = np.isfinite(abn_day)
+    for f in range(first, n_rows, step):
+        lo = max(0, f - win)
+        x_raw = abn_day[lo:f]
+        y_raw = abn_day[lo + 1 : f + 1]
+        n_p = x_raw.shape[0]
+        if n_p < min_pairs:
+            continue
+        pair_fin = fin_day[lo:f] & fin_day[lo + 1 : f + 1]
+        need_col = max(int(0.75 * n_p), min_pairs // 2)
+        col_ok = v.member[f] & (pair_fin.sum(axis=0) >= need_col)
+        cols = np.flatnonzero(col_ok)
+        if len(cols) < 4:
+            continue
+
+        x_sub = np.where(np.isfinite(x_raw[:, cols]), x_raw[:, cols], 0.0)
+        y_sub = np.where(np.isfinite(y_raw[:, cols]), y_raw[:, cols], 0.0)
+        sx = x_sub.std(axis=0)
+        sy = y_sub.std(axis=0)
+        keep = (sx > 1e-10) & (sy > 1e-10)
+        if int(keep.sum()) < 4:
+            continue
+        cols = cols[keep]
+        x_std = (x_sub[:, keep] - x_sub[:, keep].mean(axis=0, keepdims=True)) / sx[keep][None, :]
+        y_std = (y_sub[:, keep] - y_sub[:, keep].mean(axis=0, keepdims=True)) / sy[keep][None, :]
+
+        res = bbp_clean_subspace_cross_covariance(
+            x_std,
+            y_std,
+            max_subspace_dim=int(max_subspace_dim),
+            max_aspect_ratio=0.15,
+        )
+        if res.n_retained > 0:
+            op = np.asarray(res.cleaned, dtype=float).copy()
+        else:
+            # Low-rank subspace ridge fallback (strictly inside the top-K basis of x_std, never raw N x N)
+            k_fb = min(int(max_subspace_dim), len(cols), max(2, int(np.floor(0.10 * float(n_p)))))
+            _, s_x, vt_x = np.linalg.svd(x_std, full_matrices=False)
+            q_fb = vt_x[:k_fb, :].T
+            ux = x_std @ q_fb
+            uy = y_std @ q_fb
+            op = 0.15 * (q_fb @ ((ux.T @ uy) / float(n_p)) @ q_fb.T)
+
+        np.fill_diagonal(op, 0.0)
+        col_norm = np.sqrt((op * op).sum(axis=0, keepdims=True))
+        with np.errstate(invalid="ignore", divide="ignore"):
+            op_norm = np.where(col_norm > 1e-8, op / np.maximum(col_norm, 1e-8), 0.0)
+
+        stop = min(f + step, n_rows)
+        z_blk = z_day_h[f:stop][:, cols]
+        z_clean = np.where(np.isfinite(z_blk), z_blk, 0.0)
+        pred = z_clean @ op_norm
+        valid_pred = v.member[f:stop][:, cols] & np.isfinite(z_blk) & (col_norm > 1e-8)
+        out[f:stop, cols] = np.where(valid_pred, pred, np.nan)
+
+    return out

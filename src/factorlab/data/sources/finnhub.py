@@ -341,6 +341,8 @@ class FinnhubClient:
             self._cache_root = Path(cache_dir)
             resolved_cache = self._cache_root
         self.max_age = float(max_age_days) * 86400.0
+        #: ``True``: ask nothing and answer from the archive, however old it is (see :func:`finnhub_pit_panel`).
+        self.archive_only = False
         #: What went wrong with the archive files in this session (unreadable file set aside, failed write).
         self.archive_issues: List[str] = []
         rl = (int(calls_per_minute), 60.0) if calls_per_minute is not None else None
@@ -375,6 +377,11 @@ class FinnhubClient:
                 raise DataQuotaError(f"Finnhub rate limit reached: {err}")
             raise DataSourceError(f"Finnhub error on {endpoint}: {err}")
         return payload
+
+    def last_asked(self, symbol: str) -> float:
+        """When this stock was last downloaded (seconds since 1970; 0 when never, or without a cache)."""
+        path = self.http.cache_path(f"{FINNHUB_API_URL}/stock/recommendation?{urllib.parse.urlencode({'symbol': str(symbol).strip().upper()})}")
+        return path.stat().st_mtime if path is not None and path.is_file() else 0.0
 
     def _merge_pit_archive(self, kind: str, symbol: str, fresh: pd.DataFrame, key_col: str) -> pd.DataFrame:
         """
@@ -477,13 +484,13 @@ class FinnhubClient:
         params: Dict[str, Any] = {"symbol": sym}
         if limit is not None:
             params["limit"] = int(limit)
-        fresh = parse_finnhub_earnings(self._get_json("stock/earnings", params))
+        fresh = parse_finnhub_earnings([] if self.archive_only else self._get_json("stock/earnings", params))
         return self._merge_pit_archive("earnings", sym, fresh, key_col="period")
 
     def recommendation_trends(self, symbol: str) -> pd.DataFrame:
         """Monthly analyst recommendation counts and consensus score for ``symbol`` (merged with PIT archive)."""
         sym = str(symbol).strip().upper()
-        fresh = parse_finnhub_recommendations(self._get_json("stock/recommendation", {"symbol": sym}))
+        fresh = parse_finnhub_recommendations([] if self.archive_only else self._get_json("stock/recommendation", {"symbol": sym}))
         return self._merge_pit_archive("recommendations", sym, fresh, key_col="period")
 
     def insider_sentiment(
@@ -496,7 +503,7 @@ class FinnhubClient:
         sym = str(symbol).strip().upper()
         start_str = _ts(start).strftime("%Y-%m-%d")
         end_str = (_ts(end) if end is not None else pd.Timestamp.today().normalize()).strftime("%Y-%m-%d")
-        payload = self._get_json("stock/insider-sentiment", {"symbol": sym, "from": start_str, "to": end_str})
+        payload = {} if self.archive_only else self._get_json("stock/insider-sentiment", {"symbol": sym, "from": start_str, "to": end_str})
         fresh = parse_finnhub_insider_sentiment(payload)
         return self._merge_pit_archive("insider_sentiment", sym, fresh, key_col="month_end")
 
@@ -726,7 +733,10 @@ def finnhub_pit_panel(
         Conservative calendar-day lag after fiscal period end when exact announcement date is unknown
         (default ``90``, covering the SEC Form 10-K Q4 deadline).
     max_requests : int, optional
-        Optional cap on live HTTP requests spent across the universe.
+        Optional cap on live HTTP requests spent across the universe. The stocks that were asked for
+        longest ago come first; once the requests are used up the others are read from the local
+        archive as they are. The records are monthly and quarterly, so a run a day that goes through a
+        large universe in turn loses little.
     fiscal_period_ends : mapping ticker -> dates, optional
         The fiscal quarter ends of each company's own filings (for instance the fiscal period
         column of the SEC fundamentals). Finnhub labels a quarter with the end of the calendar
@@ -744,7 +754,8 @@ def finnhub_pit_panel(
     -------
     (panel_df, info_dict)
         ``panel_df`` is indexed by ``(date, ticker)`` with :data:`FINNHUB_PANEL_COLUMNS`.
-        ``info_dict`` also holds ``records_backfilled`` (per feed, the records first seen more
+        ``info_dict`` also holds ``tickers_queried`` and ``tickers_from_archive`` (not asked for in this run
+        because of ``max_requests``), ``records_backfilled`` (per feed, the records first seen more
         than a week after their publication rule: today's vintage standing in for history),
         ``earnings_period_shift`` (tickers whose quarters end before Finnhub's label, with the
         months), ``auth_failed`` and ``archive_issues``.
@@ -758,6 +769,7 @@ def finnhub_pit_panel(
     empty = pd.DataFrame(np.nan, index=full_idx, columns=list(FINNHUB_PANEL_COLUMNS), dtype=float)
     info: Dict[str, Any] = {
         "tickers_queried": 0,
+        "tickers_from_archive": 0,
         "tickers_with_insider": 0,
         "tickers_with_recommendations": 0,
         "tickers_with_earnings": 0,
@@ -794,12 +806,31 @@ def finnhub_pit_panel(
     breadth_blocks: Dict[str, np.ndarray] = {}
     eps_blocks: Dict[str, np.ndarray] = {}
 
-    for sym in clean_tickers:
+    can_wait = hasattr(client, "archive_only") and hasattr(client, "last_asked")
+    was_archive_only = bool(getattr(client, "archive_only", False))
+
+    def stored_only() -> bool:
+        """Whether the requests of this run are used up: the archive answers for the stocks that are left."""
+        if can_wait and client.archive_only:
+            return True
         spent = max(int(getattr(client.http, "n_requests", 0) or 0) - before_reqs, 0)
-        if max_requests is not None and spent >= int(max_requests):
+        if max_requests is None or spent < int(max_requests):
+            return False
+        if not can_wait:
             info["quota_stopped"] = True
+            return True
+        client.archive_only = True
+        return True
+
+    order = list(clean_tickers)
+    if max_requests is not None and can_wait:
+        # The stocks that have waited longest come first, so a run a day goes through all of a large universe in turn
+        order.sort(key=client.last_asked)
+    for sym in order:
+        if stored_only() and not can_wait:
             break
-        info["tickers_queried"] += 1
+        asked_now = not (can_wait and client.archive_only)
+        info["tickers_queried" if asked_now else "tickers_from_archive"] += 1
 
         # 1. Insider Sentiment (10-year monthly history on free tier; omits zero-filing months!)
         try:
@@ -826,7 +857,9 @@ def finnhub_pit_panel(
         except DataQuotaError as exc:
             info["quota_stopped"] = True
             info["errors"].append(f"insider {sym}: {exc}")
-            break
+            if not can_wait:
+                break
+            client.archive_only = True
         except Exception as exc:
             info["errors"].append(f"insider {sym}: {type(exc).__name__}: {str(exc)[:120]}")
             if refused(exc):
@@ -834,9 +867,7 @@ def finnhub_pit_panel(
                 break
 
         # 2. Analyst Recommendation Trends (consensus, dispersion, breadth & calendar-month revisions)
-        spent = max(int(getattr(client.http, "n_requests", 0) or 0) - before_reqs, 0)
-        if max_requests is not None and spent >= int(max_requests):
-            info["quota_stopped"] = True
+        if stored_only() and not can_wait:
             break
         try:
             rec, seen_rec = _final_records(client, "recommendations", client.recommendation_trends(sym), "period")
@@ -928,7 +959,9 @@ def finnhub_pit_panel(
         except DataQuotaError as exc:
             info["quota_stopped"] = True
             info["errors"].append(f"recommendation {sym}: {exc}")
-            break
+            if not can_wait:
+                break
+            client.archive_only = True
         except Exception as exc:
             info["errors"].append(f"recommendation {sym}: {type(exc).__name__}: {str(exc)[:120]}")
             if refused(exc):
@@ -936,9 +969,7 @@ def finnhub_pit_panel(
                 break
 
         # 3. Consensus EPS Surprises
-        spent = max(int(getattr(client.http, "n_requests", 0) or 0) - before_reqs, 0)
-        if max_requests is not None and spent >= int(max_requests):
-            info["quota_stopped"] = True
+        if stored_only() and not can_wait:
             break
         try:
             earn, seen_eps = _final_records(client, "earnings", client.earnings_surprises(sym), "period")
@@ -979,13 +1010,17 @@ def finnhub_pit_panel(
         except DataQuotaError as exc:
             info["quota_stopped"] = True
             info["errors"].append(f"earnings {sym}: {exc}")
-            break
+            if not can_wait:
+                break
+            client.archive_only = True
         except Exception as exc:
             info["errors"].append(f"earnings {sym}: {type(exc).__name__}: {str(exc)[:120]}")
             if refused(exc):
                 info["auth_failed"] = True
                 break
 
+    if can_wait:
+        client.archive_only = was_archive_only
     info["requests_spent"] = max(int(getattr(client.http, "n_requests", 0) or 0) - before_reqs, 0)
     info["errors"] = info["errors"][:10]
     info["archive_issues"] = list(getattr(client, "archive_issues", []) or [])[:10]

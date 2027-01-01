@@ -11,7 +11,7 @@ characteristic as a ``dates x assets`` array; the direction of the premium is in
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import numpy as np
 
@@ -36,6 +36,10 @@ __all__ = [
     "mohanram_g_score", "expected_investment_growth", "chs_distress_risk", "equity_duration",
     "composite_debt_issuance", "working_capital_accruals",
     "clientele_confirmed_value", "margin_stability_moat", "self_funded_growth_efficiency",
+    # wave 5
+    "inventory_productivity", "gross_margin_growth", "retained_earnings_to_market", "elastic_inventory_momentum",
+    # wave 6 (Peters-Taylor intangibles & credit impulse diffusion)
+    "knowledge_capital_yield", "intangible_roe", "total_q_investment", "credit_impulse_lead",
 ]
 
 YEAR = 252
@@ -141,19 +145,28 @@ def _traded_price(v: PanelView) -> Optional[np.ndarray]:
     """
     The price paid on the day, on today's split basis: ``close_unadj / split_factor``. None when the panel has
     no unadjusted close. The total-return price is no substitute where a LEVEL is needed: it is scaled down by
-    every dividend paid after the date, so a yield over it knows the dividends of the following years.
+    every dividend paid after the date, so a yield over it knows the dividends of the following years. None as
+    well for a panel that has ``splits`` or a ``share_factor`` and no ``split_factor``: it says that there were
+    splits, and not which basis its prices and dividends are on.
     """
     if v.has("close_unadj", "split_factor"):
         return ratio(v.wide("close_unadj"), v.wide("split_factor"))
-    if v.has("close_unadj") and not v.has("splits"):
+    if v.has("close_unadj") and not v.has("splits") and not v.has("share_factor"):
         return v.wide("close_unadj")
     return None
 
 
 def _shares(v: PanelView) -> np.ndarray:
-    """Shares outstanding on today's split basis: capitalization over the split-adjusted price."""
+    """
+    Shares outstanding on one split basis: capitalization over the traded price, restated for share splits. The
+    ratio of a spin-off, which price sources list among the splits, is left out: no share count changed, and
+    counting it would show the parent as having bought back a fifth of its shares.
+    """
+    if v.has("close_unadj") and (v.has("split_factor") or v.has("share_factor")):
+        return ratio(v.cap, ratio(v.wide("close_unadj"), v.share_basis))
     traded = _traded_price(v)
-    return ratio(v.cap, v.price if traded is None else traded)
+    # without the traded price: the adjusted one, in which a spin-off counts as a split
+    return ratio(v.cap, v.price if traded is None else traded) * v.spin_offs
 
 
 def net_stock_issuance(v: PanelView) -> np.ndarray:
@@ -168,6 +181,72 @@ def _any_known(*arrays: np.ndarray) -> np.ndarray:
     for a in arrays:
         known |= np.isfinite(a)
     return known
+
+
+#: Bars for which a statement line that has dropped out of the data keeps its last report in a comparison over
+#: the year: two years, which bridges a line left out of two annual reports in a row.
+CARRY = 2 * YEAR
+
+
+def _carried(line: np.ndarray, limit: int = CARRY) -> np.ndarray:
+    """The last reported value of a statement line where it has been missing for at most ``limit`` bars; NaN before its first report and past the limit."""
+    rows = np.arange(line.shape[0]).reshape((-1,) + (1,) * (line.ndim - 1))
+    last = np.maximum.accumulate(np.where(np.isfinite(line), rows, -1), axis=0)
+    held = (last >= 0) & (rows - last <= limit)
+    return np.where(held, np.take_along_axis(line, np.maximum(last, 0), axis=0), np.nan)
+
+
+def _over_the_year(line: np.ndarray, absent: float = 0.0, limit: int = CARRY) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    An optional statement line at the two ends of a comparison over the year: ``(now, a year ago)``.
+
+    In a level a missing optional line counts as zero. In a change over the year that convention reads every
+    hole in the data as an event: a line that drops out of the panel (a tag the company stopped using, a
+    value past the staleness limit of the data layer) looks like the whole amount repaid, and its return like
+    the whole amount raised. The two ends are therefore read together:
+
+    * A line that is reported, or has been missing for at most ``limit`` bars, stands at its last report.
+    * A line that has been missing for longer is left out of **both** ends (``absent`` now and a year ago): it
+      does not read as repaid, and an amount last reported years ago does not stay in the level.
+    * A line that stands now and did not a year ago is ``absent`` a year ago: a first report is an issue.
+
+    On the S&P 500, 2013 to 2026, net borrowing from the cash-flow statement referees the 65,000 stock-days
+    on which one of the two debt lines is missing at one end of the year. Where long-term debt vanishes, the
+    zero reading is off by 7.1% of assets at the median and correlates -0.33 with net borrowing; this rule is
+    off by 2.1%. Where long-term debt first appears, the zero reading correlates 0.77 with net borrowing and
+    leaving the line out of both ends 0.52. Over all those stock-days the median error is 1.8% of assets with
+    this rule and 2.2% with a zero for every missing value (1.25% where nothing is missing). The limit does
+    not move these figures (1.8% from 0 to 756 bars); it is there so that a value depends on the last
+    ``YEAR + limit`` bars only, and not on where the panel starts. The first ``YEAR`` rows have no year ago.
+
+    What the rule does not do. (1) A line that was repaid in full and then no longer tagged is not read as
+    repaid, at any time; a line reported at zero is. The referee decides for the rule on average and not in
+    every case (the current portion of debt that vanishes: off by 1.7% of assets at the median with a zero,
+    1.1% with the rule). (2) On the first bar past the limit the factor steps from the reading with the line
+    to the reading without it, with no filing behind the step: one step where the zero convention had two,
+    when the line vanished and a year later. (3) A line that returns after more than ``limit`` bars reads as
+    a first report on the bars whose year ago falls where it was left out, from ``YEAR + limit`` bars after
+    it vanished to ``YEAR`` bars after its return; under the zero convention every return read so for a
+    whole year. On the S&P 500 one closing hole in six of long-term debt and one in four of the current
+    portion is that long (about 1,600 and 8,900 stock-days of members). Carrying the year-ago end a year
+    longer removes the reading for holes of up to three years and is closer to net borrowing on the 1,700
+    stock-days it changes (median error 4.5% of assets against 7.9%), at the price of a fourth year of
+    history before a value stops depending on where the panel starts; 46% of those readings are still
+    off by more than 5% of assets (59% with this rule), and several of the long holes do end in new
+    borrowing.
+    """
+    held = _carried(line, limit)
+    held_before = lagged(held, YEAR)
+    here = np.isfinite(held)
+    now = np.where(here, held, absent)
+    before = np.where(here & np.isfinite(held_before), held_before, absent)
+    before[:YEAR] = np.nan
+    return now, before
+
+
+def _a_year_ago(flag: np.ndarray) -> np.ndarray:
+    """A boolean panel as it was a year ago (False for the first ``YEAR`` rows)."""
+    return lagged(flag.astype(float), YEAR) > 0.5
 
 
 def net_payout_yield(v: PanelView) -> np.ndarray:
@@ -217,7 +296,11 @@ def piotroski_f(v: PanelView) -> np.ndarray:
     assets_before = lagged(assets, YEAR)
     income, cash_flow = v.wide("net_income"), v.wide("operating_cash_flow")
     roa, roa_before = ratio(income, assets), lagged(ratio(income, assets), YEAR)
-    leverage = ratio(_zero(v.optional("long_term_debt")), assets)
+    debt = v.optional("long_term_debt")
+    leverage = ratio(_zero(debt), assets)
+    # Lower leverage counts where the debt line is reported at both dates, or at neither (no debt): a line that
+    # drops out of the data is not a repayment (see ``_over_the_year``).
+    comparable = np.isfinite(debt) == np.isfinite(lagged(debt, YEAR))
     liquidity = ratio(v.optional("current_assets"), v.optional("current_liabilities"))
     margin = ratio(_gross_profit(v), v.optional("revenue"))
     turnover = ratio(v.optional("revenue"), assets)
@@ -228,7 +311,7 @@ def piotroski_f(v: PanelView) -> np.ndarray:
             cash_flow > 0.0,
             roa > roa_before,
             cash_flow > income,
-            leverage < lagged(leverage, YEAR),
+            comparable & (leverage < lagged(leverage, YEAR)),
             liquidity > lagged(liquidity, YEAR),
             shares <= lagged(shares, YEAR) * 1.005,
             margin > lagged(margin, YEAR),
@@ -436,9 +519,12 @@ def stakeholder_payout_yield(v: PanelView) -> np.ndarray:
     issuance = net_stock_issuance(v)
     assets = v.wide("total_assets")
     has_lag_assets = np.isfinite(lagged(assets, YEAR))
-    debt = _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt"))
-    net_debt = debt - _zero(v.optional("cash"))
-    d_net_debt_yield = np.where(has_lag_assets, ratio(net_debt - lagged(net_debt, YEAR), v.cap), 0.0)
+    # A line that has dropped out of the data is not a repayment (see ``_over_the_year``).
+    lt, lt_before = _over_the_year(v.optional("long_term_debt"))
+    st, st_before = _over_the_year(v.optional("short_term_debt"))
+    cash, cash_before = _over_the_year(v.optional("cash"))
+    d_net_debt = (lt + st - cash) - (lt_before + st_before - cash_before)
+    d_net_debt_yield = np.where(has_lag_assets, ratio(d_net_debt, v.cap), 0.0)
     return np.where(np.isfinite(issuance) & has_lag_assets, _zero(div_yield) - issuance - _zero(d_net_debt_yield), np.nan)
 
 
@@ -542,18 +628,26 @@ def operating_cash_roic_momentum(v: PanelView) -> np.ndarray:
     ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
     be = v.wide("book_equity")
     ocf = v.wide("operating_cash_flow")
-    debt = _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt"))
-    cash = _zero(v.optional("cash"))
-    dep = v.optional("depreciation")
-    cx = _outflow(v.optional("capex"))
-    maint = np.where(
-        np.isfinite(dep) & np.isfinite(cx),
-        np.minimum(np.maximum(dep, 0.0), cx),
-        np.where(np.isfinite(dep), np.maximum(dep, 0.0), 0.5 * _zero(cx)),
-    )
-    inv_cap = np.maximum(be + debt - cash, 0.25 * ta)
-    croic = np.where(v.financial, np.nan, np.clip(ratio(ocf - maint, inv_cap), -1.5, 2.0))
-    d_croic = croic - lagged(croic, YEAR)
+    # The optional lines are read at the two ends of the year together (see ``_over_the_year``), in the level as
+    # in its change: a hole in the debt line is not a jump in the return on capital.
+    lt, lt_before = _over_the_year(v.optional("long_term_debt"))
+    st, st_before = _over_the_year(v.optional("short_term_debt"))
+    cash, cash_before = _over_the_year(v.optional("cash"))
+    dep, dep_before = _over_the_year(v.optional("depreciation"), absent=np.nan)
+    cx, cx_before = _over_the_year(_outflow(v.optional("capex")), absent=np.nan)
+
+    def cash_roic(ocf, be, ta, debt, cash, dep, cx, financial):
+        maint = np.where(
+            np.isfinite(dep) & np.isfinite(cx),
+            np.minimum(np.maximum(dep, 0.0), cx),
+            np.where(np.isfinite(dep), np.maximum(dep, 0.0), 0.5 * _zero(cx)),
+        )
+        inv_cap = np.maximum(be + debt - cash, 0.25 * ta)
+        return np.where(financial, np.nan, np.clip(ratio(ocf - maint, inv_cap), -1.5, 2.0))
+
+    croic = cash_roic(ocf, be, ta, lt + st, cash, dep, cx, v.financial)
+    d_croic = croic - cash_roic(lagged(ocf, YEAR), lagged(be, YEAR), lagged(ta, YEAR), lt_before + st_before,
+                                cash_before, dep_before, cx_before, _a_year_ago(v.financial))
     z_lvl = cs_zscore(croic, v.member)
     z_chg = cs_zscore(d_croic, v.member)
     raw_comp = np.where(np.isfinite(z_lvl) & np.isfinite(z_chg), 0.5 * (z_lvl + z_chg), z_lvl)
@@ -574,11 +668,15 @@ def balance_sheet_runway_delta(v: PanelView) -> np.ndarray:
     raw_lt = v.optional("long_term_debt")
     raw_st = v.optional("short_term_debt")
     raw_cash = v.optional("cash")
-    has_cd = np.isfinite(raw_lt) | np.isfinite(raw_st) | np.isfinite(raw_cash)
-    debt = _zero(raw_lt) + _zero(raw_st)
-    cash = _zero(raw_cash)
-    net_cash_ta = np.where((~v.financial) & has_cd, np.clip(ratio(cash - debt, ta), -2.0, 2.0), np.nan)
-    d_net_cash = net_cash_ta - lagged(net_cash_ta, YEAR)
+    # A line that has dropped out of the data is not a repayment (see ``_over_the_year``).
+    covered = (~v.financial) & (np.isfinite(raw_lt) | np.isfinite(raw_st) | np.isfinite(raw_cash))
+    lt, lt_before = _over_the_year(raw_lt)
+    st, st_before = _over_the_year(raw_st)
+    cash, cash_before = _over_the_year(raw_cash)
+    net_cash_ta = np.where(covered, np.clip(ratio(cash - lt - st, ta), -2.0, 2.0), np.nan)
+    net_cash_before = np.where(_a_year_ago(covered),
+                               np.clip(ratio(cash_before - lt_before - st_before, lagged(ta, YEAR)), -2.0, 2.0), np.nan)
+    d_net_cash = net_cash_ta - net_cash_before
 
     ca = v.optional("current_assets")
     cl = v.optional("current_liabilities")
@@ -633,7 +731,9 @@ def beneish_m_score(v: PanelView) -> np.ndarray:
     indices of receivables to sales, gross margin, asset quality ``1 - (CA + PPE) / TA``, sales, depreciation
     rate, SG&A to sales and leverage, and total accruals ``(NI - OCF) / TA``. Beneish, Lee and Nichols (2013,
     *FAJ*) show that a high score predicts low returns. An index whose inputs are not reported is set to 1
-    (no change); indices are clipped to ``[0.25, 4]``. Financial companies are left out.
+    (no change); indices are clipped to ``[0.25, 4]``. Three lines are read at the two ends of the year
+    together (see ``_over_the_year``), so that a hole in the data is not a change: PPE in the asset quality,
+    current liabilities and long-term debt in the leverage. Financial companies are left out.
     """
     ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
     sales = np.where(v.wide("revenue") > 0.0, v.wide("revenue"), np.nan)
@@ -648,15 +748,23 @@ def beneish_m_score(v: PanelView) -> np.ndarray:
     ca = v.optional("current_assets")
     dsri = yoy(ratio(v.optional("receivables"), sales))
     gmi = yoy_inverse(ratio(_gross_profit(v), sales))
-    soft = np.where(np.isfinite(ca), 1.0 - ratio(ca + _zero(ppe), ta), np.nan)
-    aqi = yoy(np.where(soft > 0.0, soft, np.nan))
+    # The optional lines of the asset-quality and leverage indices are read at the two ends of the year together
+    # (see ``_over_the_year``): a tag absent from one filing is not a change over the year.
+    ta_before, ca_before = lagged(ta, YEAR), lagged(ca, YEAR)
+    ppe_now, ppe_before = _over_the_year(ppe)
+    soft = np.where(np.isfinite(ca), 1.0 - ratio(ca + ppe_now, ta), np.nan)
+    soft_before = np.where(np.isfinite(ca_before), 1.0 - ratio(ca_before + ppe_before, ta_before), np.nan)
+    aqi = _index(np.where(soft > 0.0, soft, np.nan), np.where(soft_before > 0.0, soft_before, np.nan))
     sgi = np.clip(ratio(sales, lagged(sales, YEAR)), 0.25, 4.0)
     dep = v.optional("depreciation")
     depi = yoy_inverse(np.where(np.isfinite(ppe), ratio(dep, dep + ppe), np.nan))
     sgai = yoy(ratio(v.optional("sga_expense"), sales))
     cl, ltd = v.optional("current_liabilities"), v.optional("long_term_debt")
-    debt_like = np.where(_any_known(cl, ltd), _zero(cl) + _zero(ltd), np.nan)
-    lvgi = yoy(ratio(debt_like, ta))
+    known = _any_known(cl, ltd)
+    cl_now, cl_before = _over_the_year(cl)
+    ltd_now, ltd_before = _over_the_year(ltd)
+    lvgi = _index(ratio(np.where(known, cl_now + ltd_now, np.nan), ta),
+                  ratio(np.where(_a_year_ago(known), cl_before + ltd_before, np.nan), ta_before))
     tata = np.clip(ratio(v.wide("net_income") - v.wide("operating_cash_flow"), ta), -1.0, 1.0)
     score = (-4.84 + 0.920 * dsri + 0.528 * gmi + 0.404 * aqi + 0.892 * sgi + 0.115 * depi - 0.172 * sgai
              + 4.679 * tata - 0.327 * lvgi)
@@ -683,12 +791,20 @@ def asset_turnover_change(v: PanelView, cap: float = 20.0) -> np.ndarray:
     One-year change in asset turnover ``Sales / NOA`` (Soliman 2008, *TAR*, the DuPont decomposition):
     investors underreact to improvements in the efficiency with which net operating assets (debt plus book
     equity minus cash) generate sales. Turnover is missing where NOA is not positive and capped at ``cap``.
-    Financial companies are left out.
+    The debt and cash lines are read at the two ends of the year together, so that a hole in the data is not
+    a change in turnover (see ``_over_the_year``). Financial companies are left out.
     """
-    debt = _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt"))
-    noa = debt + v.wide("book_equity") - _zero(v.optional("cash"))
-    turnover = np.where(v.financial, np.nan, np.clip(ratio(v.wide("revenue"), noa), 0.0, cap))
-    return turnover - lagged(turnover, YEAR)
+    lt, lt_before = _over_the_year(v.optional("long_term_debt"))
+    st, st_before = _over_the_year(v.optional("short_term_debt"))
+    cash, cash_before = _over_the_year(v.optional("cash"))
+    equity, sales = v.wide("book_equity"), v.wide("revenue")
+
+    def turnover(sales, noa, financial):
+        return np.where(financial, np.nan, np.clip(ratio(sales, noa), 0.0, cap))
+
+    return (turnover(sales, lt + st + equity - cash, v.financial)
+            - turnover(lagged(sales, YEAR), lt_before + st_before + lagged(equity, YEAR) - cash_before,
+                       _a_year_ago(v.financial)))
 
 
 def tangibility(v: PanelView) -> np.ndarray:
@@ -753,7 +869,7 @@ def dividend_yield(v: PanelView, min_coverage: float = 0.90) -> np.ndarray:
     price = _traded_price(v)
     if price is None:
         raise KeyError("dividend_yield needs the unadjusted close 'close_unadj' (and 'split_factor' where the "
-                       "panel has a 'splits' column).")
+                       "panel has a 'splits' or a 'share_factor' column).")
     total, count = window_sum(raw, YEAR)
     return np.where(count >= min_coverage * YEAR, ratio(total, price), np.nan)
 
@@ -1098,14 +1214,19 @@ def composite_debt_issuance(v: PanelView) -> np.ndarray:
     One-year log growth in total book debt ``log((LTD_t + STD_t) / (LTD_{t-252} + STD_{t-252}))`` (Spiess and
     Affleck-Graves 1999, *JFE*; Lyandres, Sun and Zhang 2008, *RFS*; the JKP ``debt_issuance`` cluster), with
     ``1% * TA`` boundary padding when either endpoint is zero so debt initiations (``0 -> >0``) and full debt
-    retirements (``>0 -> 0``) remain finite. Firms expanding debt aggressively earn lower subsequent stock
-    returns (``sign = -1``; financial companies excluded).
+    retirements (``>0 -> 0``) remain finite. A debt line counts as zero before the company first reports it,
+    and one that drops out of the data is not read as repaid: against net borrowing from the cash-flow
+    statement, a line that appears is debt raised and a line that vanishes is a hole in the data (see
+    ``_over_the_year``). Firms expanding debt aggressively earn lower subsequent stock returns
+    (``sign = -1``; financial companies excluded).
     """
     lt, st = v.optional("long_term_debt"), v.optional("short_term_debt")
     ta = v.optional("total_assets")
-    known = _any_known(lt, st)
-    debt = np.where(known & (~v.financial), np.maximum(_zero(lt) + _zero(st), 0.0), np.nan)
-    debt_lag = lagged(debt, YEAR)
+    covered = _any_known(lt, st) & (~v.financial)
+    lt_now, lt_before = _over_the_year(lt)
+    st_now, st_before = _over_the_year(st)
+    debt = np.where(covered, np.maximum(lt_now + st_now, 0.0), np.nan)
+    debt_lag = np.where(_a_year_ago(covered), np.maximum(lt_before + st_before, 0.0), np.nan)
     ta_lag = lagged(ta, YEAR)
     both_fin = np.isfinite(debt) & np.isfinite(debt_lag)
     both_pos = both_fin & (debt > 0.0) & (debt_lag > 0.0)
@@ -1226,18 +1347,21 @@ def self_funded_growth_efficiency(v: PanelView) -> np.ndarray:
 def inventory_productivity(v: PanelView) -> np.ndarray:
     """
     One-year log growth in inventory turnover ``Delta log(COGS / Inventory)`` (falling back to
-    ``Revenue / Inventory`` when ``cost_of_revenue`` is absent; financial companies excluded) (Alan, Gao and
+    ``Revenue / Inventory`` at both dates when ``cost_of_revenue`` is absent at either; financial companies excluded) (Alan, Gao and
     Gaur 2014, *Management Science*, "Does Inventory Productivity Predict Future Stock Returns?"). Rising
     inventory turnover reflects accelerating end-demand sell-through and lean supply-chain execution ahead of
     consensus earnings revisions (``sign = +1``).
     """
     inv = np.where((~v.financial) & (v.wide("inventory") > 0.0), v.wide("inventory"), np.nan)
-    cogs = v.optional("cost_of_revenue")
-    rev = v.wide("revenue")
-    has_cogs = np.isfinite(cogs) & (cogs > 0.0)
+    cogs, cogs_lag = v.optional("cost_of_revenue"), lagged(v.optional("cost_of_revenue"), YEAR)
+    rev, rev_lag = v.wide("revenue"), lagged(v.wide("revenue"), YEAR)
+    # The same measure at both dates: cost of revenue where both filings report it, revenue at both otherwise.
+    # Cost of revenue over inventory against revenue over inventory a year earlier is not a change in turnover.
+    has_cogs = np.isfinite(cogs) & (cogs > 0.0) & np.isfinite(cogs_lag) & (cogs_lag > 0.0)
     flow = np.where(has_cogs, cogs, np.where(rev > 0.0, rev, np.nan))
+    flow_lag = np.where(has_cogs, cogs_lag, np.where(rev_lag > 0.0, rev_lag, np.nan))
     turn = ratio(flow, inv)
-    turn_lag = lagged(turn, YEAR)
+    turn_lag = ratio(flow_lag, lagged(inv, YEAR))
     ok = (~v.financial) & np.isfinite(turn) & (turn > 0.0) & np.isfinite(turn_lag) & (turn_lag > 0.0)
     with np.errstate(invalid="ignore", divide="ignore"):
         return np.where(ok, np.clip(np.log(ratio(turn, turn_lag)), -2.5, 2.5), np.nan)
@@ -1316,5 +1440,157 @@ def elastic_inventory_momentum(v: PanelView) -> np.ndarray:
     pos = np.minimum(np.maximum(z_inv, 0.0), np.maximum(z_gm, 0.0))
     neg = np.minimum(np.maximum(-z_inv, 0.0), np.maximum(-z_gm, 0.0))
     return np.where(ok, 0.5 * (z_inv + z_gm) + 0.5 * (pos - neg), np.nan)
+
+
+# --------------------------------------------------------------------------------------------- wave 6: intangibles & credit impulse
+def _peters_taylor_intangibles(
+    v: PanelView,
+    delta_rd: float = 0.15,
+    delta_org: float = 0.20,
+    growth: float = 0.10,
+    years: int = 5,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Separate perpetual-inventory Knowledge Capital (100% of R&D depreciated at ``delta_rd=0.15``) and
+    Organization Capital (30% of SG&A depreciated at ``delta_org=0.20``), alongside physical PPE and
+    balance-sheet external intangibles, following Peters and Taylor (2017, *JFE*).
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    sga_raw = v.wide("sga_expense")
+    sga_flow = np.where(np.isfinite(ta) & (sga_raw >= 0.0), 0.30 * sga_raw, np.nan)
+    rd_opt = v.optional("rd_expense")
+    # Non-reporting industrial filers have zero R&D flow rather than missing knowledge capital
+    rd_flow = np.where(np.isfinite(ta), np.maximum(_zero(rd_opt), 0.0), np.nan)
+
+    k_know = _capitalized(rd_flow, delta_rd, growth, years)
+    k_org = _capitalized(sga_flow, delta_org, growth, years)
+
+    ppe_opt = v.optional("ppe_net")
+    ca_opt = v.optional("current_assets")
+    gw = np.maximum(_zero(v.optional("goodwill")), 0.0)
+    intang = np.maximum(_zero(v.optional("intangibles")), 0.0)
+    k_ext = gw + intang
+    ppe_proxy = np.where(
+        np.isfinite(ca_opt),
+        np.maximum(ta - np.maximum(ca_opt, 0.0) - k_ext, 0.10 * ta),
+        0.35 * ta,
+    )
+    k_phy = np.where(np.isfinite(ppe_opt) & (ppe_opt >= 0.0), ppe_opt, ppe_proxy)
+    return k_know, k_org, k_phy, k_ext, rd_flow, sga_flow
+
+
+def knowledge_capital_yield(v: PanelView) -> np.ndarray:
+    """
+    Internal intangible capital yield ``(K_know + K_org) / EV`` (Peters and Taylor 2017, *JFE*; Eisfeldt, Kim
+    and Papanikolaou 2022, *RFS*). Capitalizes 100% of R&D at 15% annual depreciation (Knowledge Capital) and
+    30% of SG&A at 20% annual depreciation (Organization Capital) separately via perpetual inventory and scales
+    by enterprise value (financial companies excluded; ``sign = +1``).
+    """
+    k_know, k_org, _, _, _, _ = _peters_taylor_intangibles(v)
+    net_debt = np.maximum(
+        _zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt")) - _zero(v.optional("cash")),
+        0.0,
+    )
+    ev = np.where(v.cap > 0.0, v.cap + net_debt, np.nan)
+    ok = (~v.financial) & np.isfinite(k_know) & np.isfinite(k_org) & np.isfinite(ev)
+    return np.where(ok, np.clip(ratio(k_know + k_org, ev), 0.0, 10.0), np.nan)
+
+
+def intangible_roe(v: PanelView) -> np.ndarray:
+    """
+    Intangible-capitalized Return on Equity ``(NetIncome + RD + 0.30*SGA - Amort_int) / (BookEquity + K_int)``
+    (Lev and Srivastava 2019; Peters and Taylor 2017, *JFE*). Restores GAAP-expensed knowledge and organization
+    investments to earnings while deducting economic amortization ``0.15 * K_know_{t-1} + 0.20 * K_org_{t-1}``
+    and adding ``K_int = K_know + K_org`` to book equity, removing conservative accounting distortion across R&D
+    and brand franchises (financial companies excluded; ``sign = +1``).
+    """
+    k_know, k_org, _, _, rd_flow, sga_flow = _peters_taylor_intangibles(v)
+    ni = v.wide("net_income")
+    be = v.wide("book_equity")
+    k_know_lag = lagged(k_know, YEAR)
+    k_org_lag = lagged(k_org, YEAR)
+    k_know_prev = np.where(np.isfinite(k_know_lag), k_know_lag, k_know / 1.10)
+    k_org_prev = np.where(np.isfinite(k_org_lag), k_org_lag, k_org / 1.10)
+    amort = 0.15 * k_know_prev + 0.20 * k_org_prev
+    ni_adj = ni + rd_flow + sga_flow - amort
+    be_adj = np.where((be + k_know + k_org) > 0.0, be + k_know + k_org, np.nan)
+    ok = (~v.financial) & np.isfinite(ni_adj) & np.isfinite(be_adj)
+    return np.where(ok, np.clip(ratio(ni_adj, be_adj), -2.0, 3.0), np.nan)
+
+
+def total_q_investment(v: PanelView) -> np.ndarray:
+    """
+    Total physical plus intangible investment rate ``(CapEx + RD + 0.30*SGA) / K_tot`` of Peters and Taylor
+    (2017, *JFE*, "Intangible capital and the investment-q relation"), where replacement-cost total capital
+    ``K_tot = K_phy + K_know + K_org + K_ext`` combines physical PPE, capitalized knowledge and organization
+    stocks, and balance-sheet external intangibles. High total investment rates relative to replacement capital
+    predict lower subsequent stock returns under q-theory (financial companies excluded; ``sign = -1``).
+    """
+    k_know, k_org, k_phy, k_ext, rd_flow, sga_flow = _peters_taylor_intangibles(v)
+    cx = np.maximum(_zero(_outflow(v.optional("capex"))), 0.0)
+    k_tot = np.where((k_phy + k_know + k_org + k_ext) > 0.0, k_phy + k_know + k_org + k_ext, np.nan)
+    ok = (~v.financial) & np.isfinite(k_tot) & np.isfinite(rd_flow) & np.isfinite(sga_flow)
+    return np.where(ok, np.clip(ratio(cx + rd_flow + sga_flow, k_tot), 0.0, 3.0), np.nan)
+
+
+def credit_impulse_lead(v: PanelView, window: int = 21) -> np.ndarray:
+    """
+    NEW (factorlab). Equity-implied structural credit-impulse diffusion (after Friewald, Wagner and Zechner
+    2014, *JF*, and Merton 1974).
+
+    Constructs each non-financial firm's structural solvency score ``z_solv`` from 1-year market-leverage
+    reduction ``-Delta(TL / (ME + TL))`` and operating cash-flow debt coverage ``OCF / max(Debt, 0.05 * TA)``,
+    measures the causal daily cross-sectional credit-health factor return ``f_cred(t) = mean_i(z_solv(t-1, i) * r(t, i))``,
+    and interacts its trailing ``window``-session standardized impulse with firm-level solvency and market
+    leverage so delayed equity repricing of credit-spread compression and flight-to-quality regimes is captured
+    causally without look-ahead (``sign = +1``).
+    """
+    ta = np.where(v.wide("total_assets") > 0.0, v.wide("total_assets"), np.nan)
+    be = v.wide("book_equity")
+    ocf = v.wide("operating_cash_flow")
+    me = np.where(v.cap > 0.0, v.cap, np.nan)
+    tl_opt = v.optional("total_liabilities")
+    tl = np.maximum(np.where(np.isfinite(tl_opt), tl_opt, ta - be), 0.0)
+    debt = np.maximum(_zero(v.optional("long_term_debt")) + _zero(v.optional("short_term_debt")), 0.0)
+
+    mkt_lev = np.where((~v.financial) & np.isfinite(me) & np.isfinite(tl), ratio(tl, me + tl), np.nan)
+    delev_1y = -(mkt_lev - lagged(mkt_lev, YEAR))
+    cf_cov = np.where(
+        (~v.financial) & np.isfinite(ocf) & np.isfinite(ta),
+        np.clip(ratio(ocf, np.maximum(debt, 0.05 * ta)), -2.0, 4.0),
+        np.nan,
+    )
+    z_delev = cs_zscore(delev_1y, v.member)
+    z_cov = cs_zscore(cf_cov, v.member)
+    solv_raw = np.where(np.isfinite(z_delev) & np.isfinite(z_cov), 0.5 * (z_delev + z_cov), z_cov)
+    z_solv = cs_zscore(solv_raw, v.member)
+
+    z_lag = lagged(z_solv, 1)
+    r_mat = v.ret
+    pair_ok = v.member & np.isfinite(z_lag) & np.isfinite(r_mat)
+    cnt = pair_ok.sum(axis=1)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        f_cred = np.where(
+            cnt >= 4,
+            np.where(pair_ok, z_lag * r_mat, 0.0).sum(axis=1) / np.maximum(cnt, 1),
+            np.nan,
+        )
+
+    w = max(int(window), 5)
+    f_col = f_cred[:, None]
+    f_sum, f_cnt = window_sum(f_col, w)
+    f_vol = rolling_std(f_col, max(3 * w, 42), min_periods=w)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        imp = np.where(
+            (f_cnt >= int(0.7 * w)) & (f_vol > 1e-10),
+            np.clip(f_sum / (np.sqrt(float(w)) * np.maximum(f_vol, 1e-10)), -2.5, 2.5),
+            0.0,
+        )
+
+    u_lev = cs_rank(mkt_lev, v.member)
+    ok = (~v.financial) & v.member & np.isfinite(z_solv) & np.isfinite(u_lev) & (f_cnt >= int(0.7 * w))
+    score = 0.55 * (1.0 + 0.5 * np.maximum(imp, 0.0)) * z_solv - 0.45 * imp * u_lev
+    return np.where(ok, score, np.nan)
+
 
 

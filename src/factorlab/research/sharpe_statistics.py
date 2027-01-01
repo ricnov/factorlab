@@ -80,6 +80,9 @@ __all__ = [
     "fdr_critical_sharpe",
     "sharpe_inference",
     "sharpe_inference_table",
+    "linear_signal_oos_sharpe_decay",
+    "bayesian_selected_sharpe",
+    "bayesian_selected_sharpe_table",
 ]
 
 _MAX_ABS_AUTOCORR = 0.95
@@ -548,3 +551,544 @@ def sharpe_inference_table(returns_matrix: pd.DataFrame, **kwargs: Any) -> pd.Da
                 raise
             rows[col] = pd.Series(dtype=float)
     return pd.DataFrame(rows).T
+
+
+# ---------------------------------------------------------------------------------------------------
+# Bayesian selected Sharpe posterior & post-selection alpha decay (Jacquier et al. 2025, 2026)
+# ---------------------------------------------------------------------------------------------------
+def linear_signal_oos_sharpe_decay(
+    r2_true: float,
+    n_features: float,
+    n_obs: float,
+    ridge: float = 0.0,
+    ann_factor: float = 252.0,
+) -> Dict[str, float]:
+    """
+    Analytical relationship between true, in-sample and out-of-sample Sharpe ratios for linear
+    predictive models with Gaussian signals and returns (Jacquier, Muhle-Karbe & Mulligan 2025).
+
+    With ``P`` isotropic predictive features, ``T`` estimation observations (concentration ``c = P / T``),
+    population predictive ``R^2`` in ``[0, 1)``, and ridge penalty ``ridge >= 0`` (scaled relative to
+    feature variance, where ``ridge = 0`` is OLS for ``c < 1`` or ridgeless minimum-norm for ``c > 1``):
+
+    * True attainable annualized Sharpe ratio: ``SR_* = sqrt(ann_factor * R^2 / (1 - R^2))``;
+    * In-sample OLS/ridge Sharpe inflation from fitting noise;
+    * Expected out-of-sample Sharpe ratio after estimation variance attenuation.
+
+    Parameters
+    ----------
+    r2_true : float
+        Population predictive R-squared in ``[0, 1)``.
+    n_features : float
+        Number of linear predictors ``P >= 1``.
+    n_obs : float
+        In-sample estimation length ``T > 0``.
+    ridge : float, default 0.0
+        Non-negative ridge regularization ``lambda >= 0`` (where ``lambda_opt = c * (1 - R^2) / R^2``
+        achieves the Bayes-optimal isotropic shrinkage when ``R^2 > 0``).
+    ann_factor : float, default 252.0
+        Periods per year.
+
+    Returns
+    -------
+    dict with ``true_sharpe``, ``expected_is_sharpe``, ``expected_oos_sharpe``, ``optimal_ridge``,
+    ``retention_ratio`` (OOS / true), and ``is_to_oos_decay`` (OOS / IS).
+    """
+    r2 = float(r2_true)
+    p = float(n_features)
+    t = float(n_obs)
+    lam = float(ridge)
+    ann = float(ann_factor)
+    if not (0.0 <= r2 < 1.0 and np.isfinite(r2)):
+        raise ValueError(f"r2_true must lie in [0, 1), got {r2_true}.")
+    if not (np.isfinite(p) and p >= 1.0):
+        raise ValueError(f"n_features must be >= 1, got {n_features}.")
+    if not (np.isfinite(t) and t > 0.0):
+        raise ValueError(f"n_obs must be > 0, got {n_obs}.")
+    if not (np.isfinite(lam) and lam >= 0.0):
+        raise ValueError(f"ridge must be >= 0, got {ridge}.")
+    if not (np.isfinite(ann) and ann > 0.0):
+        raise ValueError(f"ann_factor must be > 0, got {ann_factor}.")
+
+    c = p / t
+    snr = r2 / (1.0 - r2)  # per-period squared true Sharpe
+    sr_true = float(np.sqrt(ann * snr))
+    opt_ridge = float(c / snr) if snr > 0.0 else float("inf")
+
+    # Marchenko-Pastur Stieltjes transform m(-lam) for isotropic features X'X / T:
+    # For lam > 0: m(z) with z = -lam solves c * z * m^2 - (1 - c - z) * m + 1 = 0
+    if lam > 1e-12:
+        b_term = 1.0 - c + lam
+        rad = float(np.sqrt(max(b_term * b_term + 4.0 * c * lam, 0.0)))
+        m_val = (rad - b_term) / (2.0 * c * lam)
+        # Quotient rule on m(lam) = (rad - b_term) / (2 * c * lam) with db/dlam = 1, drad/dlam = (b_term + 2*c)/rad:
+        drad = (b_term + 2.0 * c) / max(rad, 1e-15)
+        dm_dlam = ((drad - 1.0) * lam - (rad - b_term)) / (2.0 * c * (lam ** 2))
+        m_prime = max(-dm_dlam, 0.0)  # int 1 / (s + lam)^2 dF(s)
+        # Moments of shrinkage filter g(s) = s / (s + lam):
+        # int s/(s+lam) dF = 1 - lam * m;  int s^2/(s+lam)^2 dF = 1 - 2*lam*m + lam^2 * m_prime
+        e_g1 = max(1.0 - lam * m_val, 0.0)
+        e_g2 = max(1.0 - 2.0 * lam * m_val + (lam ** 2) * m_prime, 0.0)
+        # Noise variance term: c * int s / (s + lam)^2 dF = c * (m - lam * m_prime)
+        noise_oos = max(c * (m_val - lam * m_prime), 0.0)
+        signal_num = snr * e_g1
+        var_pred_oos = snr * e_g2 + noise_oos
+    else:
+        if abs(c - 1.0) <= 1e-6:
+            # Ridgeless interpolation peak singularity at P = T: OOS Sharpe collapses to 0
+            signal_num = snr
+            var_pred_oos = float("inf")
+        elif c < 1.0:
+            # Classical OLS regime (P < T): E[(X'X/T)^-1] trace factor = c / (1 - c)
+            signal_num = snr
+            var_pred_oos = snr + c / (1.0 - c)
+        else:
+            # Overparameterized ridgeless minimum-norm regime (P > T)
+            signal_num = snr / c
+            var_pred_oos = snr / c + 1.0 / (c * (c - 1.0))
+
+    if snr == 0.0 or not np.isfinite(var_pred_oos) or var_pred_oos <= 0.0:
+        sr_oos = 0.0
+    else:
+        sr_oos_per_period = signal_num / np.sqrt(var_pred_oos)
+        sr_oos = float(np.sqrt(ann) * sr_oos_per_period)
+
+    # Expected in-sample per-period R^2 under OLS/ridge:
+    if lam <= 1e-12:
+        r2_is = min(1.0 - (1.0 - r2) * max(1.0 - c, 0.0), 0.999999)
+    else:
+        dof_ratio = min(c * e_g1, 0.999999)
+        r2_is = min(r2 * (e_g1 ** 2 / max(e_g2, 1e-12)) + (1.0 - r2) * dof_ratio, 0.999999)
+    sr_is = float(np.sqrt(ann * r2_is / max(1.0 - r2_is, 1e-12)))
+
+    retention = float(sr_oos / sr_true) if sr_true > 0.0 else 0.0
+    decay = float(sr_oos / sr_is) if sr_is > 0.0 else 0.0
+    return {
+        "true_sharpe": sr_true,
+        "expected_is_sharpe": sr_is,
+        "expected_oos_sharpe": sr_oos,
+        "optimal_ridge": opt_ridge,
+        "retention_ratio": retention,
+        "is_to_oos_decay": decay,
+    }
+
+
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    z = np.clip(x, -500.0, 500.0)
+    return np.where(z >= 0.0, 1.0 / (1.0 + np.exp(-z)), np.exp(z) / (1.0 + np.exp(z)))
+
+
+def _log_sigmoid(x: np.ndarray) -> np.ndarray:
+    z = np.clip(x, -500.0, 500.0)
+    return -np.logaddexp(0.0, -z)
+
+
+def _posterior_on_grid(
+    sr_hat_ann: float,
+    n_obs: float,
+    skew: float,
+    kurtosis: float,
+    autocorr: float,
+    ann_factor: float,
+    prior_mean: float,
+    prior_sd: float,
+    n_trials: float = 1.0,
+    avg_correlation: float = 0.0,
+    grid_points: int = 201,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Deterministic quadrature grid and normalized posterior weights for annualized true Sharpe ``S``
+    given observed annualized Sharpe ``sr_hat_ann`` under the non-normal, AR(1) sampling variance
+    ``sharpe_variance`` and exact correlated-maximum winner's-curse likelihood for ``n_trials > 1``.
+    """
+    ann = float(np.sqrt(ann_factor))
+    se0 = float(np.sqrt(sharpe_variance(0.0, n_obs, skew, kurtosis, autocorr))) * ann
+    n_tr, rho_tr = _check_trials(n_trials, avg_correlation)
+    max_shift = max_normal_moments(n_tr, rho_tr)[0] * se0 if n_tr > 1.0 else 0.0
+    lo = min(prior_mean - 6.0 * prior_sd, sr_hat_ann - max_shift - 6.0 * max(se0, 0.1))
+    hi = max(prior_mean + 6.0 * prior_sd, sr_hat_ann + 6.0 * max(se0, 0.1))
+    s_grid = np.linspace(lo, hi, int(grid_points))
+
+    # Heteroskedastic, non-normal, AR(1) annualized sampling SD at each candidate true Sharpe S
+    sd_grid = np.array(
+        [np.sqrt(sharpe_variance(s / ann, n_obs, skew, kurtosis, autocorr)) * ann for s in s_grid],
+        dtype=float,
+    )
+    log_prior = -0.5 * ((s_grid - prior_mean) / prior_sd) ** 2 - np.log(prior_sd)
+
+    # When observed sr_hat_ann is the best of n_trials correlated variants around true edge S,
+    # z = (sr_hat_ann - S) / sd(S) follows the maximum distribution max_normal_cdf(z, n_trials, rho_tr).
+    if n_tr > 1.0 and rho_tr < 1.0:
+        eps_z = 1e-4
+        z_vals = (sr_hat_ann - s_grid) / sd_grid
+        dens = np.array(
+            [
+                max(
+                    (max_normal_cdf(float(z + eps_z), n_tr, rho_tr) - max_normal_cdf(float(z - eps_z), n_tr, rho_tr))
+                    / (2.0 * eps_z),
+                    1e-300,
+                )
+                for z in z_vals
+            ],
+            dtype=float,
+        )
+        log_lik = np.log(dens) - np.log(sd_grid)
+    else:
+        log_lik = -0.5 * ((sr_hat_ann - s_grid) / sd_grid) ** 2 - np.log(sd_grid)
+
+    log_post = log_prior + log_lik
+    log_post -= float(np.max(log_post))
+    weights = np.exp(log_post)
+    total = float(np.sum(weights))
+    weights = weights / total if total > 0.0 else np.full_like(s_grid, 1.0 / len(s_grid))
+    return s_grid, sd_grid, weights
+
+
+def bayesian_selected_sharpe(
+    returns: Optional[Union[pd.Series, np.ndarray]] = None,
+    *,
+    sharpe: Optional[float] = None,
+    n_obs: Optional[float] = None,
+    skew: float = 0.0,
+    kurtosis: float = 3.0,
+    autocorr: Union[str, float] = "estimate",
+    ann_factor: float = 252.0,
+    prior_mean: float = 0.0,
+    prior_sd: float = 0.4,
+    n_trials: float = 1.0,
+    avg_correlation: float = 0.0,
+    selection_t_threshold: Optional[float] = None,
+    selection_steepness: float = 4.0,
+    alpha_decay: float = 1.0,
+    alpha_decay_sd: float = 0.0,
+    ci_level: float = 0.90,
+) -> pd.Series:
+    """
+    Bayesian posterior of a strategy's true in-sample and out-of-sample Sharpe ratio accounting for
+    skewness, kurtosis, serial correlation, selection bias and post-selection alpha decay ``delta``
+    (Jacquier, Joenvaara, Muhle-Karbe & Mulligan 2026).
+
+    Supply either a ``returns`` series or scalar ``(sharpe, n_obs)`` (where ``sharpe`` is annualized).
+
+    Model components
+    ----------------
+    1. **Non-normal, serially correlated likelihood**: uses ``sharpe_variance`` at every candidate true
+       Sharpe ``S`` (skewness, fat tails and AR(1) autocorrelation depend on ``S`` itself).
+    2. **Selection bias**:
+       * ``n_trials > 1``: winner's-curse order-statistic conditioning for picking the best of
+         ``n_trials`` correlated backtests;
+       * ``selection_t_threshold`` (``c``): reports the sigmoid acceptance probability
+         ``1 / (1 + exp(-kappa * (t_hat - c)))`` and deflates the prior via the survival-conditioned
+         truncation factor when the prior was calibrated on unselected ideas.
+    3. **Out-of-sample alpha decay** ``delta in (0, 1]``: models structural post-selection decay
+       ``SR_oos = delta * SR_true`` (crowding / arbitrage, McLean & Pontiff 2016; Jacquier et al. 2026),
+       with optional uncertainty ``alpha_decay_sd >= 0`` around ``alpha_decay``.
+
+    Returns
+    -------
+    pd.Series with ``observed_sharpe``, ``t_stat``, ``std_error``, ``selection_prob``,
+    ``posterior_is_sharpe``, ``posterior_is_sd``, ``alpha_decay``, ``posterior_oos_sharpe``,
+    ``posterior_oos_sd``, ``oos_ci_low``, ``oos_ci_high``, ``prob_oos_positive`` and
+    ``haircut_ratio`` (``posterior_oos_sharpe / observed_sharpe``).
+    """
+    ann = float(np.sqrt(_check_pos(ann_factor, "ann_factor")))
+    p_sd = _check_pos(prior_sd, "prior_sd")
+    p_mu = float(prior_mean)
+    delta = float(alpha_decay)
+    delta_sd = float(alpha_decay_sd)
+    if not (0.0 < delta <= 2.0 and np.isfinite(delta)):
+        raise ValueError(f"alpha_decay must lie in (0, 2], got {alpha_decay}.")
+    if not (0.0 <= delta_sd <= 1.0 and np.isfinite(delta_sd)):
+        raise ValueError(f"alpha_decay_sd must lie in [0, 1], got {alpha_decay_sd}.")
+    if not (0.0 < float(ci_level) < 1.0):
+        raise ValueError(f"ci_level must lie in (0, 1), got {ci_level}.")
+
+    if returns is not None:
+        m = sharpe_moments(returns)
+        if isinstance(autocorr, str):
+            if autocorr != "estimate":
+                raise ValueError("autocorr must be 'estimate' or a number.")
+            rho = float(m["autocorr"])
+        else:
+            rho = float(autocorr)
+        sr_obs = float(m["sharpe"]) * ann
+        t_obs = float(m["n_obs"])
+        g3, g4 = float(m["skew"]), float(m["kurtosis"])
+        name = getattr(returns, "name", None)
+    else:
+        if sharpe is None or n_obs is None:
+            raise ValueError("Provide either `returns` or both `sharpe` (annualized) and `n_obs`.")
+        sr_obs = float(sharpe)
+        t_obs = float(n_obs)
+        g3, g4 = float(skew), float(kurtosis)
+        rho = 0.0 if autocorr == "estimate" else float(autocorr)
+        _check_moments(t_obs, g4, rho)
+        name = None
+
+    se0 = float(np.sqrt(sharpe_variance(0.0, t_obs, g3, g4, rho))) * ann
+    se_obs = float(np.sqrt(sharpe_variance(sr_obs / ann, t_obs, g3, g4, rho))) * ann
+    t_stat = sr_obs / max(se0, 1e-12)
+
+    if selection_t_threshold is not None:
+        kappa = _check_pos(selection_steepness, "selection_steepness")
+        c_thresh = float(selection_t_threshold)
+        sel_prob = float(_sigmoid(np.asarray(kappa * (t_stat - c_thresh))))
+        # If only a single reported survivor is shown with an explicit publication/acceptance t-hurdle
+        # and n_trials was left at 1, convert the hurdle's false-positive tail under the prior into its
+        # implied selection pool 1 / P(survive under prior) so survivor bias is still accounted for.
+        if float(n_trials) <= 1.0:
+            s_tmp = np.linspace(p_mu - 5.0 * p_sd, p_mu + 5.0 * p_sd, 121)
+            w_tmp = norm.pdf(s_tmp, p_mu, p_sd)
+            w_tmp /= w_tmp.sum()
+            # Gauss-Hermite nodes for E[sigmoid(kappa * (U / se0 - c))] under U ~ N(S, se0^2)
+            gh_x, gh_w = np.polynomial.hermite.hermgauss(24)
+            gh_w = gh_w / np.sqrt(np.pi)
+            u_mat = s_tmp[:, None] + np.sqrt(2.0) * se0 * gh_x[None, :]
+            z_s = (_sigmoid(kappa * (u_mat / max(se0, 1e-12) - c_thresh)) * gh_w[None, :]).sum(axis=1)
+            marginal_survive = float(np.clip(np.dot(w_tmp, z_s), 1e-4, 1.0))
+            eff_trials = max(1.0 / marginal_survive, 1.0)
+        else:
+            eff_trials = float(n_trials)
+    else:
+        sel_prob = 1.0
+        eff_trials = float(n_trials)
+
+    s_grid, _, weights = _posterior_on_grid(
+        sr_hat_ann=sr_obs,
+        n_obs=t_obs,
+        skew=g3,
+        kurtosis=g4,
+        autocorr=rho,
+        ann_factor=ann_factor,
+        prior_mean=p_mu,
+        prior_sd=p_sd,
+        n_trials=eff_trials,
+        avg_correlation=avg_correlation,
+    )
+
+    post_is_mean = float(np.dot(weights, s_grid))
+    post_is_var = float(max(np.dot(weights, (s_grid - post_is_mean) ** 2), 0.0))
+    post_is_sd = float(np.sqrt(post_is_var))
+
+    # Out-of-sample SR_oos = delta * S with E[delta] = delta, Var(delta) = delta_sd^2 (independent of S):
+    # E[delta * S] = delta * E[S]
+    # Var(delta * S) = delta^2 * Var(S) + delta_sd^2 * (Var(S) + E[S]^2)
+    post_oos_mean = delta * post_is_mean
+    post_oos_var = (delta ** 2) * post_is_var + (delta_sd ** 2) * (post_is_var + post_is_mean ** 2)
+    post_oos_sd = float(np.sqrt(max(post_oos_var, 0.0)))
+
+    # Posterior quantiles & P(SR_oos > 0)
+    cdf = np.cumsum(weights)
+    cdf[-1] = 1.0
+    tail_q = 0.5 * (1.0 - float(ci_level))
+    if delta_sd <= 1e-12:
+        oos_grid = delta * s_grid
+        ci_lo = float(np.interp(tail_q, cdf, oos_grid))
+        ci_hi = float(np.interp(1.0 - tail_q, cdf, oos_grid))
+        prob_pos = float(np.sum(weights[s_grid > 0.0]))
+    else:
+        z_q = float(norm.ppf(1.0 - tail_q))
+        ci_lo = post_oos_mean - z_q * post_oos_sd
+        ci_hi = post_oos_mean + z_q * post_oos_sd
+        prob_pos = float(norm.cdf(post_oos_mean / max(post_oos_sd, 1e-12)))
+
+    haircut = float(post_oos_mean / sr_obs) if abs(sr_obs) > 1e-12 else float("nan")
+    return pd.Series(
+        {
+            "observed_sharpe": sr_obs,
+            "n_obs": t_obs,
+            "t_stat": t_stat,
+            "std_error": se_obs,
+            "selection_prob": sel_prob,
+            "posterior_is_sharpe": post_is_mean,
+            "posterior_is_sd": post_is_sd,
+            "alpha_decay": delta,
+            "posterior_oos_sharpe": post_oos_mean,
+            "posterior_oos_sd": post_oos_sd,
+            "oos_ci_low": ci_lo,
+            "oos_ci_high": ci_hi,
+            "prob_oos_positive": prob_pos,
+            "haircut_ratio": haircut,
+        },
+        name=name,
+    )
+
+
+def _check_pos(val: float, label: str) -> float:
+    out = float(val)
+    if not (np.isfinite(out) and out > 0.0):
+        raise ValueError(f"{label} must be > 0, got {val}.")
+    return out
+
+
+def bayesian_selected_sharpe_table(
+    returns_is: pd.DataFrame,
+    returns_oos: Optional[pd.DataFrame] = None,
+    *,
+    ann_factor: float = 252.0,
+    selection_t_threshold: Optional[float] = 1.96,
+    selection_steepness: float = 4.0,
+    estimate_prior: bool = True,
+    prior_mean: float = 0.0,
+    prior_sd: float = 0.4,
+    alpha_decay: Optional[float] = None,
+    autocorr: Union[str, float] = "estimate",
+    min_periods: int = 30,
+    ci_level: float = 0.90,
+) -> pd.DataFrame:
+    """
+    Hierarchical Empirical-Bayes estimation of true and out-of-sample Sharpe ratios across a table
+    of backtested strategies under soft sigmoid selection truncation and post-selection alpha decay
+    (Jacquier, Joenvaara, Muhle-Karbe & Mulligan 2026).
+
+    * When ``estimate_prior=True`` and ``selection_t_threshold`` is set, fits the untruncated prior
+      dispersion ``prior_sd`` (and ``prior_mean`` when ``prior_mean="estimate"``) by maximizing the
+      selection-truncated marginal likelihood ``prod_i p(SR_hat_i) * pi(t_i) / Z(mu_0, tau_0)``, so a
+      table containing only surviving/published strategies does not mistake survivor truncation for a
+      high population mean.
+    * When ``returns_oos`` is also supplied and ``alpha_decay=None``, estimates the structural post-IS
+      alpha decay parameter ``delta in (0, 2]`` by Empirical-Bayes regression / marginal likelihood of
+      realized OOS Sharpe ratios on posterior IS Sharpe ratios, and attaches ``realized_oos_sharpe``.
+
+    Returns
+    -------
+    pd.DataFrame indexed by trial, sorted by ``posterior_oos_sharpe`` descending, with ``.attrs``
+    recording ``prior_mean``, ``prior_sd``, ``alpha_decay``, ``selection_t_threshold`` and ``n_trials``.
+    """
+    if not isinstance(returns_is, pd.DataFrame) or returns_is.shape[1] < 1:
+        raise ValueError("returns_is must be a wide DataFrame with one column per strategy.")
+    ann = float(np.sqrt(_check_pos(ann_factor, "ann_factor")))
+    mat_is = returns_is.sort_index().astype(float).replace([np.inf, -np.inf], np.nan)
+
+    meta: Dict[Any, Dict[str, float]] = {}
+    for col in mat_is.columns:
+        s = mat_is[col].dropna()
+        if len(s) < int(min_periods) or float(s.std(ddof=1)) <= 1e-12:
+            continue
+        m = sharpe_moments(s)
+        rho = float(m["autocorr"]) if autocorr == "estimate" else float(autocorr)
+        se0 = float(np.sqrt(sharpe_variance(0.0, m["n_obs"], m["skew"], m["kurtosis"], rho))) * ann
+        sr_ann = float(m["sharpe"]) * ann
+        meta[col] = {
+            "sr": sr_ann,
+            "n_obs": float(m["n_obs"]),
+            "skew": float(m["skew"]),
+            "kurtosis": float(m["kurtosis"]),
+            "autocorr": rho,
+            "se0": se0,
+            "t_stat": sr_ann / max(se0, 1e-12),
+        }
+    if not meta:
+        raise ValueError(f"No column in returns_is has at least {min_periods} valid observations.")
+
+    cols = list(meta.keys())
+    sr_vec = np.array([meta[c]["sr"] for c in cols], dtype=float)
+    se0_vec = np.array([meta[c]["se0"] for c in cols], dtype=float)
+    t_vec = np.array([meta[c]["t_stat"] for c in cols], dtype=float)
+
+    p_mu = float(prior_mean)
+    p_sd = float(prior_sd)
+    if estimate_prior and len(cols) >= 5:
+        if selection_t_threshold is not None:
+            kappa = _check_pos(selection_steepness, "selection_steepness")
+            c_th = float(selection_t_threshold)
+            gh_x, gh_w = np.polynomial.hermite.hermgauss(32)
+            gh_w = gh_w / np.sqrt(np.pi)
+            med_se0 = float(np.median(se0_vec))
+
+            def neg_trunc_ll(log_tau: float) -> float:
+                tau = float(np.exp(log_tau))
+                marg_var = tau * tau + se0_vec * se0_vec
+                ll = -0.5 * np.sum(((sr_vec - p_mu) ** 2) / marg_var + np.log(marg_var))
+                # Truncation normalizer: P(selected | mu_0, tau) under marginal U ~ N(p_mu, tau^2 + med_se0^2)
+                sd_marg = float(np.sqrt(tau * tau + med_se0 * med_se0))
+                u_nodes = p_mu + np.sqrt(2.0) * sd_marg * gh_x
+                z_bar = float(np.clip(np.dot(gh_w, _sigmoid(kappa * (u_nodes / max(med_se0, 1e-12) - c_th))), 1e-8, 1.0))
+                return float(-(ll - len(cols) * np.log(z_bar)))
+
+            opt = minimize_scalar(neg_trunc_ll, bounds=(np.log(0.02), np.log(2.5)), method="bounded")
+            p_sd = float(np.exp(opt.x))
+        else:
+            excess_var = float(np.mean((sr_vec - p_mu) ** 2 - se0_vec ** 2))
+            p_sd = float(np.clip(np.sqrt(max(excess_var, 0.02 ** 2)), 0.02, 2.5))
+
+    # First pass with delta=1.0 to get posterior IS Sharpe of each column
+    is_post = {}
+    for col in cols:
+        info = meta[col]
+        res_i = bayesian_selected_sharpe(
+            sharpe=info["sr"],
+            n_obs=info["n_obs"],
+            skew=info["skew"],
+            kurtosis=info["kurtosis"],
+            autocorr=info["autocorr"],
+            ann_factor=ann_factor,
+            prior_mean=p_mu,
+            prior_sd=p_sd,
+            n_trials=1.0,
+            selection_t_threshold=None,  # truncation already incorporated in fitted prior (p_mu, p_sd)
+            alpha_decay=1.0,
+            ci_level=ci_level,
+        )
+        if selection_t_threshold is not None:
+            res_i["selection_prob"] = float(
+                _sigmoid(np.asarray(float(selection_steepness) * (info["t_stat"] - float(selection_t_threshold))))
+            )
+        is_post[col] = res_i
+
+    oos_realized: Dict[Any, float] = {}
+    if returns_oos is not None:
+        mat_oos = returns_oos.sort_index().astype(float).replace([np.inf, -np.inf], np.nan)
+        for col in cols:
+            if col in mat_oos.columns:
+                s_o = mat_oos[col].dropna()
+                if len(s_o) >= int(min_periods) and float(s_o.std(ddof=1)) > 1e-12:
+                    oos_realized[col] = float(s_o.mean() / s_o.std(ddof=1) * ann)
+
+    if alpha_decay is None:
+        if len(oos_realized) >= 3:
+            common = [c for c in cols if c in oos_realized]
+            x_is = np.array([is_post[c]["posterior_is_sharpe"] for c in common], dtype=float)
+            y_oos = np.array([oos_realized[c] for c in common], dtype=float)
+            denom = float(np.dot(x_is, x_is))
+            delta_hat = float(np.clip(np.dot(x_is, y_oos) / denom, 0.05, 1.5)) if denom > 1e-10 else 1.0
+        else:
+            delta_hat = 1.0
+    else:
+        delta_hat = float(alpha_decay)
+
+    rows = {}
+    for col in cols:
+        info = meta[col]
+        row = bayesian_selected_sharpe(
+            sharpe=info["sr"],
+            n_obs=info["n_obs"],
+            skew=info["skew"],
+            kurtosis=info["kurtosis"],
+            autocorr=info["autocorr"],
+            ann_factor=ann_factor,
+            prior_mean=p_mu,
+            prior_sd=p_sd,
+            n_trials=1.0,
+            selection_t_threshold=None,
+            alpha_decay=delta_hat,
+            ci_level=ci_level,
+        )
+        if selection_t_threshold is not None:
+            row["selection_prob"] = float(
+                _sigmoid(np.asarray(float(selection_steepness) * (info["t_stat"] - float(selection_t_threshold))))
+            )
+        if returns_oos is not None:
+            row["realized_oos_sharpe"] = oos_realized.get(col, float("nan"))
+        rows[col] = row
+
+    out = pd.DataFrame(rows).T.sort_values("posterior_oos_sharpe", ascending=False, kind="stable")
+    out.attrs.update(
+        prior_mean=p_mu,
+        prior_sd=p_sd,
+        alpha_decay=delta_hat,
+        selection_t_threshold=selection_t_threshold,
+        n_trials=len(cols),
+    )
+    return out
+

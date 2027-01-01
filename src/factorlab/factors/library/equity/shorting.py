@@ -26,12 +26,26 @@ Share splits
 FINRA counts shares as they traded on the day of the file or, for short interest, on the settlement date. A
 panel's ``volume`` and its share count are usually restated for later splits. A ratio of two FINRA numbers of
 one day needs no care; anything else does, and every function here first puts its inputs on one basis with
-the panel's ``split_factor`` (the product of all split ratios after a date: shares as traded on a date times
-the factor of that date are shares of today). For short interest the factor is read on the SETTLEMENT date,
+the panel's ``share_factor``, or its ``split_factor`` without the spin-offs (the product of all split ratios
+after a date: shares as traded on a date times the factor of that date are shares of today). For short interest the factor is read on the SETTLEMENT date,
 not on the row's date, because a split between the two changes the share count the position is written in.
 Only ratios of factors of one stock enter, so a value on day ``t`` depends on the splits up to ``t`` alone and
-a split that happens later leaves it unchanged. A panel without a ``split_factor`` column is taken to have no
-splits.
+a split that happens later leaves it unchanged. A panel with neither column is taken to have no splits, and one
+with ``share_factor`` alone to have no spin-off ratio in its volume, because nothing in it would show one.
+
+Spin-offs: Yahoo lists the price adjustment for a spin-off as if it were a split (General Electric, 2 April
+2024: 1.253) and puts it into ``split_factor`` and into the volume, although nobody's number of shares changed.
+Against the average daily volume in FINRA's reports, the panel's volume before six such dates is too large by
+exactly these ratios (1.196 to 6.665). The share basis therefore leaves spin-offs out, and the panel's volume is
+freed of them. The panel's ``share_factor`` says which ones they are; a panel without that column is read by the
+rule of :mod:`factorlab.data.share_basis`: a ratio above one that no share split has (n for 1, or a fraction of
+small numbers such as 3 for 2 and 5 for 4) is a spin-off. On the S&P 500 panel of 2018 to 2026 the rule agrees
+with the split flag in FINRA's reports on 137 of 140 events.
+What remains: the ratio alone cannot tell a rare share split (6 for 5, 7 for 2, a stock dividend of 5%) from a
+spin-off, and it is taken for one, which misstates short interest by that ratio until the next report and the average
+volume until its window has passed. A reverse split and a spin-off on one day come as one ratio; the cases known
+in the S&P 500 are listed in ``KNOWN_SHARE_RATIOS``, a new one is used as it is. ``build_equity_panel`` settles
+both with the share counts filed around the date, so its ``share_factor`` is better than the rule.
 
 Each function takes a :class:`~factorlab.factors.library.equity._wide.PanelView` and returns the raw
 characteristic as a ``dates x assets`` array (row ``t`` uses rows ``<= t`` only); the direction of the premium
@@ -57,7 +71,11 @@ import numpy as np
 from factorlab.factors.library.equity._wide import PanelView, ratio, rolling_mean, rolling_std, window_sum
 
 __all__ = [
-    "short_volume_ratio", "abnormal_short_volume", "short_interest_ratio", "days_to_cover", "short_interest_change",
+    "short_volume_ratio",
+    "abnormal_short_volume",
+    "short_interest_ratio",
+    "days_to_cover",
+    "short_interest_change",
 ]
 
 WEEK, MONTH, QUARTER = 5, 21, 63
@@ -79,28 +97,6 @@ def _need(min_periods: Optional[int], default: int, window: int, name: str = "mi
     if need > window:
         raise ValueError(f"{name}={need} is larger than its window of {window} sessions.")
     return need
-
-
-def _carried(a: np.ndarray) -> np.ndarray:
-    """Each column's last finite value so far (NaN before the first)."""
-    rows = np.arange(a.shape[0])[:, None]
-    last = np.maximum.accumulate(np.where(np.isfinite(a), rows, -1), axis=0)
-    return np.where(last >= 0, np.take_along_axis(a, np.clip(last, 0, None), axis=0), np.nan)
-
-
-def _split_basis(v: PanelView) -> np.ndarray:
-    """
-    Factor that turns shares as traded on a date into shares of the panel's common basis.
-
-    The panel's ``split_factor``, carried over the dates on which a stock has no row; ones when the panel
-    has no such column (no splits).
-    """
-    def build() -> np.ndarray:
-        if not v.has("split_factor"):
-            return np.ones(v.shape)
-        factor = v.wide("split_factor")
-        return _carried(np.where(factor > 0.0, factor, np.nan))
-    return v._memo("__short_split_basis", build)
 
 
 def _day_numbers(v: PanelView) -> np.ndarray:
@@ -126,9 +122,9 @@ def _short_interest_common(v: PanelView) -> np.ndarray:
         days = _day_numbers(v)
         with np.errstate(invalid="ignore"):
             interest = np.where(dated & (settlement > days[:, None]), np.nan, interest)
-        if not v.has("split_factor"):
+        if not v.has("split_factor") and not v.has("share_factor"):
             return interest
-        basis = _split_basis(v)
+        basis = v.share_basis
         row = np.searchsorted(days, np.where(dated, settlement, days[0]), side="right") - 1
         at_settlement = np.where(row >= 0, np.take_along_axis(basis, np.clip(row, 0, None), axis=0), np.nan)
         return interest * np.where(dated, at_settlement, basis)
@@ -139,13 +135,13 @@ def _shares_common(v: PanelView) -> np.ndarray:
     """
     Shares outstanding in shares of the common basis: capitalization over the traded price, times the split
     factor of the day. Without ``close_unadj`` the price column is used as it stands (a split-adjusted price
-    gives the common basis directly). All NaN when the panel has no capitalization.
+    gives the common basis directly, once spin-offs are taken out). All NaN when the panel has no capitalization.
     """
     if not v.has(v.cap_col):
         return np.full(v.shape, np.nan)
     if v.has("close_unadj"):
-        return ratio(v.cap, v.wide("close_unadj")) * _split_basis(v)
-    return ratio(v.cap, v.price)
+        return ratio(v.cap, v.wide("close_unadj")) * v.share_basis
+    return ratio(v.cap, v.price) * v.spin_offs
 
 
 def _flows(v: PanelView):
@@ -178,7 +174,7 @@ def short_volume_ratio(v: PanelView, window: int = WEEK, min_periods: Optional[i
     window = _positive_int(window, "window")
     need = _need(min_periods, window // 2 + 1, window)
     short, total, usable = _flows(v)
-    basis = np.where(usable, _split_basis(v), np.nan)
+    basis = np.where(usable, v.share_basis, np.nan)
     numerator, _ = window_sum(short * basis, window)
     denominator, count = window_sum(total * basis, window)
     return np.where(count >= need, ratio(numerator, denominator), np.nan)
@@ -250,9 +246,9 @@ def days_to_cover(
     The shares held short in the latest FINRA report known on the day, over the mean of the panel's
     ``volume`` in the last ``window`` sessions (at least ``min_periods`` of them, default two thirds). The
     volume is the consolidated volume of the panel, not FINRA's off-exchange total. With
-    ``adjusted_volume=True`` (default) the panel's volume is taken to be restated for later splits, as Yahoo
-    and the shared research panel provide it, and the short interest is restated the same way with the
-    ``split_factor`` of its settlement date. With ``adjusted_volume=False`` the volume is taken as traded
+    ``adjusted_volume=True`` (default) the panel's volume is taken to be restated with its ``split_factor``, as
+    Yahoo and the shared research panel provide it, and the short interest is restated the same way with the
+    factor of its settlement date (spin-offs are taken out of both). With ``adjusted_volume=False`` the volume is taken as traded
     and each day is restated with its own factor.
 
     Differences from the paper: it divides the short interest ratio by the average daily turnover of the
@@ -266,8 +262,7 @@ def days_to_cover(
         raise TypeError(f"adjusted_volume must be True or False, got {adjusted_volume!r}.")
     volume = v.optional("volume")
     volume = np.where(volume >= 0.0, volume, np.nan)
-    if not adjusted_volume:
-        volume = volume * _split_basis(v)
+    volume = volume * (v.spin_offs if adjusted_volume else v.share_basis)
     return ratio(_short_interest_common(v), rolling_mean(volume, window, need))
 
 
@@ -309,3 +304,60 @@ def short_interest_change(v: PanelView, max_gap_days: int = 20) -> np.ndarray:
         gap = settlement - old_settlement
         consecutive = has_previous & (gap > 0.0) & (gap <= float(max_gap_days))
     return np.where(consecutive, ratio(position - old_position, _shares_common(v), positive_den=True), np.nan)
+
+
+def _ftd_common(v: PanelView) -> np.ndarray:
+    """
+    Open SEC Fails-to-Deliver shares converted to the panel's common split basis using ``ftd_settlement``
+    (never visible when ``ftd_settlement`` lies after the panel date).
+    """
+    def build() -> np.ndarray:
+        fails = v.optional("ftd_shares")
+        with np.errstate(invalid="ignore"):
+            fails = np.where(fails >= 0.0, fails, np.nan)
+        settlement = v.optional("ftd_settlement")
+        dated = np.isfinite(settlement)
+        days = _day_numbers(v)
+        with np.errstate(invalid="ignore"):
+            fails = np.where(dated & (settlement > days[:, None]), np.nan, fails)
+        if not v.has("split_factor") and not v.has("share_factor"):
+            return fails
+        basis = v.share_basis
+        row = np.searchsorted(days, np.where(dated, settlement, days[0]), side="right") - 1
+        at_settlement = np.where(row >= 0, np.take_along_axis(basis, np.clip(row, 0, None), axis=0), np.nan)
+        return fails * np.where(dated, at_settlement, basis)
+
+    return v._memo("__ftd_common", build)
+
+
+def fails_to_deliver_ratio(v: PanelView) -> np.ndarray:
+    """
+    Open SEC Fails-to-Deliver shares over shares outstanding on a unified split basis
+    (Fotak, Raman and Yadav 2014, *JFE*; Evans, Geczy, Musto and Reed 2009, *RFS*).
+    Elevated settlement fails reflect locate exhaustion and informed short-sale pressure,
+    predicting negative abnormal returns (``sign = -1``).
+    """
+    return ratio(_ftd_common(v), _shares_common(v))
+
+
+def abnormal_fails_to_deliver(
+    v: PanelView,
+    window: int = WEEK,
+    baseline: int = QUARTER,
+    min_baseline: Optional[int] = None,
+) -> np.ndarray:
+    """
+    NEW (factorlab). Surge in open SEC Fails-to-Deliver share of shares outstanding over the last
+    ``window`` sessions relative to the stock's trailing ``baseline``-session level
+    (after Evans, Geczy, Musto and Reed 2009, *RFS*; Fotak, Raman and Yadav 2014, *JFE*).
+    Isolates acute hard-to-borrow locate exhaustion shocks from structural ETF/market-maker fails
+    (``sign = -1``).
+    """
+    w_len = _positive_int(window, "window")
+    b_len = _positive_int(baseline, "baseline")
+    need = _need(min_baseline, max(2, (2 * b_len) // 3), b_len, "min_baseline")
+    ftd_r = fails_to_deliver_ratio(v)
+    recent = rolling_mean(ftd_r, w_len, min_periods=max(1, w_len // 2 + 1))
+    usual = rolling_mean(ftd_r, b_len, min_periods=need, skip=w_len)
+    return recent - usual
+

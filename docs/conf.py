@@ -7,8 +7,8 @@
 # -- Project information -----------------------------------------------------
 
 project = u"factorlab"
-copyright = u"2022, Systamental"
-author = u"Systamental"
+copyright = u"2026, FactorLab Contributors"
+author = u"FactorLab Contributors"
 
 # -- General configuration ---------------------------------------------------
 

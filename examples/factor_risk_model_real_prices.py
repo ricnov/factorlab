@@ -82,7 +82,11 @@ question: is the model calibrated on real stocks, with factors that only approxi
    sensitivities to `N_PLACEBO` series of random numbers, built in the same way, as candidates and as a model
    of their own. `--placebo-draws N` scores N such models, which gives the range a gain has to leave before it
    says anything about the macro series. `--styles wide` is the setting to run it with: the model before is
-   then the one with the fifteen styles that are not candidates.
+   then the one with the fifteen styles that are not candidates. Every model is also asked what its residuals
+   still share, with the mosaic permutation test of Spector, Barber, Hastie, Kahn & Candès (2024)
+   (`mosaic_residuals`, `mosaic_permutation_test`; `--shuffles N` sets the number of shuffled copies and 0
+   leaves the test out): an exact test of the model's claim that what the factors leave is specific to each
+   stock, on all the dates and year by year.
 
 Run:  python examples/factor_risk_model_real_prices.py              (sections 1 to 4; about 30 minutes the first time)
       python examples/factor_risk_model_real_prices.py --offline    (the same code on a simulated market, 1 minute)
@@ -114,7 +118,10 @@ four cores once the panel is cached, about as long again for section 5 and 8 min
 `factor model, own market variance` are the model without that forecast (`market_vol=None`); the rule for short
 histories of earlier versions (`specific_structural=False`) is the first model of section 6. Section 1 is the
 panel as it was assembled on 13 December 2026: every departed ticker has been through the company-name check at
-Tiingo; none was left unfetched.
+Tiingo; none was left unfetched. Sections 1 to 4 were repeated on 26 December 2026 after the market values had been
+corrected for spin-offs that Yahoo lists as splits and for share counts filed after a split; sections 5 to 7 are from
+the runs before. No bias statistic moved by more than 0.01, and the tracking error rose by 0.1 to 0.2 points in the
+50 days of the Covid crash. Section 7 repeated with one placebo draw moves no tilt bias by more than 0.01.
 
     1. Survivorship since 04 January 2016
        724 companies were in the index, 221 have left it. 24 of those have no price at all and 35 lack some of their member
@@ -155,17 +162,17 @@ Tiingo; none was left unfetched.
 
        Bias statistic, minimum-variance portfolio
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d               1.01           0.95         2.01           1.06    1.10           0.97          1.21         0.90
+       factor model, regime 42d               1.01           0.95         2.01           1.05    1.10           0.97          1.21         0.90
        factor model, regime 21d               1.01           0.95         1.87           1.06    1.10           0.97          1.17         0.90
-       factor model, regime 10d               1.00           0.95         1.74           1.06    1.10           0.96          1.13         0.89
-       factor model, own market variance      0.97           0.96         2.26           0.88    1.05           0.91          1.44         0.79
+       factor model, regime 10d               1.00           0.95         1.74           1.06    1.10           0.97          1.14         0.89
+       factor model, own market variance      0.97           0.95         2.25           0.88    1.05           0.91          1.44         0.79
        sample covariance                    126.92          46.83       220.86          79.75   96.57         108.55        157.60       264.09
        Ledoit-Wolf                            2.78           2.65         8.46           1.91    2.92           2.79          3.70         2.07
        QIS shrinkage                          2.05           1.68         6.93           1.59    2.01           1.62          3.30         2.38
 
        QLIKE loss, random long-short portfolios (lower is better)
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d              1.428          1.414        2.102          1.427   1.381          1.404         1.517        1.436
+       factor model, regime 42d              1.428          1.414        2.102          1.427   1.381          1.404         1.517        1.437
        factor model, regime 21d              1.417          1.407        1.881          1.408   1.372          1.401         1.521        1.436
        factor model, regime 10d              1.404          1.397        1.688          1.385   1.360          1.394         1.529        1.433
        factor model, own market variance     1.421          1.408        2.024          1.412   1.374          1.401         1.543        1.434
@@ -175,13 +182,13 @@ Tiingo; none was left unfetched.
 
        QLIKE loss, capitalization-weighted index (lower is better)
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d              1.626          1.751        1.561          1.443   1.434          1.569         2.663        1.592
-       factor model, regime 21d              1.626          1.751        1.560          1.443   1.434          1.569         2.664        1.591
-       factor model, regime 10d              1.626          1.751        1.559          1.444   1.434          1.569         2.666        1.589
-       factor model, own market variance     1.807          1.907        3.759          1.716   1.361          1.593         3.606        1.792
-       sample covariance                     2.155          2.144       10.246          1.945   1.554          1.802         6.387        1.807
-       Ledoit-Wolf                           2.169          2.156       10.969          1.913   1.575          1.794         6.705        1.784
-       QIS shrinkage                         2.164          2.152       10.627          1.930   1.580          1.789         6.722        1.789
+       factor model, regime 42d              1.623          1.744        1.561          1.443   1.434          1.567         2.663        1.592
+       factor model, regime 21d              1.623          1.744        1.560          1.444   1.434          1.567         2.664        1.592
+       factor model, regime 10d              1.623          1.744        1.559          1.444   1.434          1.567         2.667        1.590
+       factor model, own market variance     1.804          1.900        3.753          1.717   1.361          1.591         3.605        1.792
+       sample covariance                     2.152          2.137       10.244          1.944   1.554          1.800         6.387        1.807
+       Ledoit-Wolf                           2.166          2.149       10.967          1.912   1.575          1.793         6.705        1.784
+       QIS shrinkage                         2.161          2.145       10.625          1.929   1.580          1.788         6.722        1.789
 
        Whole test period: realised and predicted volatility of the minimum-variance portfolio, Mahalanobis
        distance (1 is ideal), and the share of calendar quarters with a bias statistic between 0.8 and 1.2 (Q).
@@ -189,7 +196,7 @@ Tiingo; none was left unfetched.
        factor model, regime 42d                        0.120              0.111        1.093         0.932    0.818      0.818
        factor model, regime 21d                        0.120              0.112        1.091         0.955    0.818      0.818
        factor model, regime 10d                        0.119              0.114        1.091         0.977    0.795      0.818
-       factor model, own market variance               0.122              0.127        1.091         0.955    0.455      0.568
+       factor model, own market variance               0.122              0.128        1.091         0.955    0.455      0.568
        sample covariance                               0.744              0.010      146.124         0.818    0.227      0.000
        Ledoit-Wolf                                     0.129              0.049        2.770         0.818    0.227      0.000
        QIS shrinkage                                   0.121              0.061        1.367         0.818    0.227      0.068
@@ -197,37 +204,37 @@ Tiingo; none was left unfetched.
     3. Backtest: tracking-error limit 3%, industries within 3% and names within 1% of the benchmark, turnover cap
     10% per rebalance.
 
-       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.09, 72s
+       regime 42d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.10, 85s
                              days  predicted TE  realised TE   bias
-       all                   2751         2.95%        2.98%   1.01
-       2016-Feb 2020         1039         2.86%        2.83%   0.99
-       Covid crash             50         3.32%        4.03%   1.19
-       May 2020-2021          422         3.01%        3.18%   1.05
+       all                   2751         2.95%        2.99%   1.01
+       2016-Feb 2020         1039         2.86%        2.82%   0.99
+       Covid crash             50         3.32%        4.17%   1.22
+       May 2020-2021          422         3.01%        3.17%   1.05
        2022                   251         2.99%        2.87%   0.96
        2023-Mar 2025          562         2.98%        3.07%   1.03
        Tariff shock            42         2.97%        3.24%   1.12
        Jun 2025 on            385         3.00%        2.87%   0.96
 
-       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.05, 73s
+       regime 21d: 571 rebalances (0 with relaxed limits, 0 failed), 12 holdings written off, information ratio -0.06, 92s
                              days  predicted TE  realised TE   bias
        all                   2751         2.94%        3.00%   1.02
-       2016-Feb 2020         1039         2.84%        2.82%   1.00
-       Covid crash             50         3.29%        3.61%   1.06
-       May 2020-2021          422         3.02%        3.31%   1.10
+       2016-Feb 2020         1039         2.84%        2.82%   0.99
+       Covid crash             50         3.28%        3.85%   1.13
+       May 2020-2021          422         3.02%        3.30%   1.09
        2022                   251         2.99%        2.87%   0.96
        2023-Mar 2025          562         2.98%        3.07%   1.02
-       Tariff shock            42         2.96%        3.25%   1.13
+       Tariff shock            42         2.96%        3.24%   1.13
        Jun 2025 on            385         3.00%        2.88%   0.96
 
-       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.03, 73s
+       regime 10d: 571 rebalances (0 with relaxed limits, 0 failed), 13 holdings written off, information ratio -0.06, 91s
                              days  predicted TE  realised TE   bias
        all                   2751         2.94%        3.00%   1.02
        2016-Feb 2020         1039         2.82%        2.82%   1.00
-       Covid crash             50         3.25%        3.14%   0.94
-       May 2020-2021          422         3.03%        3.34%   1.10
-       2022                   251         2.99%        2.91%   0.97
+       Covid crash             50         3.24%        3.30%   0.98
+       May 2020-2021          422         3.03%        3.32%   1.10
+       2022                   251         2.99%        2.90%   0.97
        2023-Mar 2025          562         2.98%        3.09%   1.03
-       Tariff shock            42         2.94%        3.37%   1.20
+       Tariff shock            42         2.94%        3.36%   1.20
        Jun 2025 on            385         3.00%        2.90%   0.97
 
     4. Tests of the USE4 notes. Rolling bias statistics over 252 forecasts: with a perfect forecast of normal
@@ -235,37 +242,37 @@ Tiingo; none was left unfetched.
 
        MRAD by test portfolio
                                              index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d              0.079       0.084      0.094      0.071    0.081
-       factor model, regime 21d              0.079       0.080      0.093      0.065    0.076
+       factor model, regime 42d              0.079       0.084      0.093      0.071    0.081
+       factor model, regime 21d              0.079       0.080      0.093      0.065    0.077
        factor model, regime 10d              0.079       0.079      0.094      0.062    0.073
-       factor model, own market variance     0.144       0.081      0.093      0.065    0.119
+       factor model, own market variance     0.144       0.081      0.093      0.065    0.120
        sample covariance                     0.336       0.125        nan    100.117  100.267
        Ledoit-Wolf                           0.347       0.122        nan      1.118    1.715
        QIS shrinkage                         0.345       0.123        nan      0.511    0.960
 
        Lowest rolling bias statistic
                                              index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d              0.740       0.880      0.991      0.857    0.801
-       factor model, regime 21d              0.740       0.919      0.998      0.893    0.794
-       factor model, regime 10d              0.740       0.951      0.999      0.926    0.790
-       factor model, own market variance     0.608       0.911      0.998      0.893    0.702
-       sample covariance                     0.447       0.763        nan     22.327   22.266
+       factor model, regime 42d              0.740       0.880      0.992      0.857    0.798
+       factor model, regime 21d              0.740       0.919      0.997      0.893    0.791
+       factor model, regime 10d              0.740       0.951      0.998      0.926    0.787
+       factor model, own market variance     0.608       0.911      0.997      0.893    0.701
+       sample covariance                     0.448       0.763        nan     22.327   22.266
        Ledoit-Wolf                           0.459       0.747        nan      1.289    1.479
        QIS shrinkage                         0.453       0.755        nan      1.074    1.240
 
        Highest rolling bias statistic
                                              index  long-short  eigen low  optimized  min-var
-       factor model, regime 42d              1.190       1.191      1.214      1.186    1.328
-       factor model, regime 21d              1.191       1.169      1.197      1.153    1.296
+       factor model, regime 42d              1.190       1.191      1.216      1.186    1.328
+       factor model, regime 21d              1.191       1.169      1.199      1.153    1.296
        factor model, regime 10d              1.192       1.145      1.194      1.117    1.260
-       factor model, own market variance     1.267       1.182      1.196      1.153    1.325
+       factor model, own market variance     1.267       1.182      1.198      1.153    1.324
        sample covariance                     1.750       1.424        nan    304.440  314.765
        Ledoit-Wolf                           1.801       1.393        nan      2.605    4.476
-       QIS shrinkage                         1.780       1.409        nan      3.453    3.536
+       QIS shrinkage                         1.779       1.409        nan      3.453    3.536
 
        Bias statistic, portfolios optimized on random alphas (minimum risk for a unit of alpha)
                                                all  2016-Feb 2020  Covid crash  May 2020-2021    2022  2023-Mar 2025  Tariff shock  Jun 2025 on
-       factor model, regime 42d               1.02           1.04         1.59           0.91    1.01           1.04          0.96         0.98
+       factor model, regime 42d               1.02           1.04         1.59           0.91    1.02           1.04          0.96         0.98
        factor model, regime 21d               1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
        factor model, regime 10d               1.02           1.04         1.24           0.95    1.01           1.04          0.96         0.99
        factor model, own market variance      1.02           1.04         1.41           0.93    1.01           1.04          0.95         0.99
@@ -282,12 +289,12 @@ Tiingo; none was left unfetched.
        all factors                21      1.029            0.031   0.060
        industry pairs             66      1.022            0.023   0.054
        Furthest from 1: residual_volatility 1.07, beta 1.06, Telcm 1.05, Durbl 1.05, liquidity 1.05
-       GARCH of the market factor, latest of 156 estimates: alpha 0.169, beta 0.795, persistence 0.965, long-run volatility 16.9% a year.
+       GARCH of the market factor, latest of 156 estimates: alpha 0.170, beta 0.795, persistence 0.965, long-run volatility 16.9% a year.
 
        Specific risk by decile of predicted specific volatility (1: the calmest stocks). The robust statistic
        uses the median absolute standardized return, which a few extreme returns do not move.
                            1      2      3      4      5      6      7      8      9     10     all
-       bias             0.99   1.06   1.06   1.08   1.05   1.07   1.06   1.07   1.07   1.11    1.06
+       bias             0.99   1.06   1.06   1.08   1.04   1.07   1.06   1.07   1.07   1.11    1.06
        robust bias      0.77   0.79   0.79   0.78   0.77   0.77   0.76   0.76   0.77   0.80    0.78
        Bias by number of returns a stock has had:
        [0, 60) 1.07 (1,456 stock-days), [60, 252) 1.02 (5,111 stock-days), [252, inf) 1.06 (1,362,250 stock-days)
@@ -297,7 +304,7 @@ Tiingo; none was left unfetched.
        columns weight each window by the variance of the benchmark, as a covariance does.
                                              slope  weighted slope  rank corr.   error  weighted error  predicted spread  realised spread
        factor model                          1.230           1.006       0.709   0.282           0.293             0.305            0.522
-       factor model, own market variance     1.217           0.998       0.708   0.283           0.294             0.309            0.522
+       factor model, own market variance     1.218           0.998       0.708   0.283           0.294             0.309            0.522
        historical, 252 days                  0.972           0.792       0.726   0.269           0.314             0.399            0.522
        historical, 504 days                  1.063           0.836       0.709   0.283           0.317             0.351            0.522
 
@@ -444,7 +451,7 @@ Section 6 (`--short-histories`), same run:
        size-decile median 1.040, library defaults 1.040 (QLIKE -0.00000, t -0.0), fitted exposures 1.040 (QLIKE -0.00013, t -2.4)
 
 Section 7 (`--new-factors --styles wide --placebo-draws 11`), run of 25 December 2026 on the same panel and the
-same defaults (about 12 minutes on four cores for its fifteen models):
+same defaults (about 20 minutes on four cores for its fifteen models):
 
     7. New factors: 2,752 forecast dates (first half 1,376, second half 1,376).
        The model 'styles before' has 15 style factors. The others add:
@@ -491,6 +498,19 @@ same defaults (about 12 minutes on four cores for its fifteen models):
        '+ macro': -6.0% and -6.1.
        '+ accounts, macro': -5.7% and -6.5.
 
+       What the specific returns still share: the mosaic permutation test (3 groups of stocks, tiles of 2
+       days, the exposures of the close before a tile held through it). The share of the variance of each model's
+       residuals on their first principal component, and its mean over 200 copies with the dates of every tile
+       shuffled. Excess: the first over the second, less one; p: the share of the copies that reach the model's
+       figure, which is exact if the specific returns are independent across stocks.
+                                 styles before      + accounts         + macro            + accounts, macro  + placebo
+       first component           1.82%              1.76%              1.36%              1.34%              1.64%
+       shuffled copies           1.36%              1.31%              1.19%              1.17%              1.24%
+       excess                    +33.8% (p 0.005)   +33.9% (p 0.005)   +15.0% (p 0.005)   +14.9% (p 0.005)   +32.0% (p 0.005)
+       by year                   +25.1%, 10 of 10   +24.5%, 9 of 10    +17.5%, 9 of 10    +16.8%, 9 of 10    +23.1%, 9 of 10
+       (by year: mean excess over windows of 252 days that do not overlap, and the windows with p of 0.05 or less)
+       The placebo's excess over its 11 draws: +27.6% to +32.8% (mean +30.8%). '+ macro' is below every draw in 6 of 10 years.
+
        The added factors, each in the first model that has it: share of the days its return is significant (|t| > 2),
        in the whole test and in each half; annual volatility of the factor; correlation of the exposures a month apart;
        variance inflation factor (how much of the exposure the other factors already give); share of stocks with a value
@@ -520,7 +540,7 @@ What it shows, in short (the full reading is in README section 7.5):
 - The market factor's GARCH forecast, the default since this run. The yearly windows of the index run from
   0.74 to 1.19 instead of 0.61 to 1.27 (MRAD 0.079 instead of 0.144), and its QLIKE is lower in six of the
   seven periods (1.63 against 1.81 overall; 2022 is the exception). The minimum-variance portfolio reads
-  1.01 instead of 0.97 with an MRAD of 0.076 instead of 0.119, and realises 12.0% instead of 12.2%. Random
+  1.01 instead of 0.97 with an MRAD of 0.077 instead of 0.119, and realises 12.0% instead of 12.2%. Random
   long-short portfolios change only in the Covid crash (1.33 instead of 1.39) and the style factor `beta`
   reads 1.06 instead of 1.03; optimized portfolios, the other factors and predicted betas stay within 0.01.
   With `--horizon 21` (131 monthly forecasts) the index reads 0.95 instead of 0.91 with a QLIKE of 1.08
@@ -529,7 +549,7 @@ What it shows, in short (the full reading is in README section 7.5):
   `examples/factor_risk_model_calibration.py` (README sections 5.7 and 7.4).
 - `regime_half_life` moves the long-short and minimum-variance rows and no longer the index. 21 or 10 days
   instead of 42 gives a lower or an equal QLIKE for long-short portfolios in every period but the tariff
-  shock, where the three are within 0.012. In the backtest 21 days brings the Covid crash from 4.0% to 3.6%
+  shock, where the three are within 0.012. In the backtest 21 days brings the Covid crash from 4.2% to 3.9%
   against the 3% limit and costs 0.1 points in the twenty months after it. 21 is the library default since
   the run of 13 December 2026; it was 42 before.
 - The eigenfactor adjustment, on by default, moves only the minimum-variance rows. Measured on 13 and 14
@@ -572,7 +592,11 @@ What it shows, in short (the full reading is in README section 7.5):
   eleven placebo models). The minimum-variance portfolio realises 6.0% less variance with them (t -2.1),
   nearly all of it before mid-2021; a placebo model gives -4.1% to +0.6%, so the macro series do more than
   every draw by a margin that eleven years do not settle. They are a function of the library
-  (`macro_sensitivities`), not a default.
+  (`macro_sensitivities`), not a default. The mosaic permutation test refuses every model (p = 0.005, the
+  lowest 200 copies give, and in nine or ten years of ten): the specific returns are not independent. The
+  first component of the residuals stands 34% above its shuffled copies before, 15% with the three
+  sensitivities, 28% to 33% with a placebo and 34% with the account styles, so the sensitivities take away
+  more than half of what the test sees and a placebo a tenth.
 - Specific risk is 6% too low on average and a fifth too high on an ordinary day (robust statistic 0.78): the
   few days with company news make up the difference.
 - The model's betas are right where the variance is (weighted slope 1.01) and too close together in a typical
@@ -600,7 +624,8 @@ from factorlab.backtesting.cpcv import PrecomputedPipeline
 from factorlab.portfolio.optimization import ConstrainedMeanVarianceOptimizer
 from factorlab.risk import (FactorRiskModel, RollingCovariance, calibrated_bias, compare_risk_models,
                             evaluate_factor_forecasts, evaluate_predicted_beta, evaluate_risk_model,
-                            evaluate_specific_risk, fold_thin_groups, simulate_factor_panel, tilt_portfolios)
+                            evaluate_specific_risk, fold_thin_groups, mosaic_permutation_test, mosaic_residuals,
+                            simulate_factor_panel, tilt_portfolios)
 from factorlab.risk.characteristics import (CORE_STYLES, STYLE_CHARACTERISTICS, macro_sensitivities, macro_shocks,
                                             style_characteristics)
 from factorlab.strategy.strategy import Strategy
@@ -661,6 +686,8 @@ BEFORE = "styles before"
 ACCOUNT_STYLES = ("earnings_quality", "earnings_variability", "investment_quality")
 WITH_ACCOUNTS, WITH_MACRO, WITH_BOTH, WITH_PLACEBO = "+ accounts", "+ macro", "+ accounts, macro", "+ placebo"
 N_PLACEBO = 3                              # series of random numbers, as many as there are macro series
+SHUFFLES = 200                             # shuffled copies of the mosaic permutation test
+MOSAIC_BATCH = 2                           # days in a tile of the mosaic test, which holds the exposures through it
 SENSITIVITY_WINDOW, SENSITIVITY_BARS = 252, 5      # the regression behind a sensitivity: bars, and bars per return
 NEW_FACTOR_TESTS = {"cap_weight": "index", "random_long_short": "long-short", "optimized": "optimized",
                     "eigenfactors_low": "eigen low", "min_variance": "min-variance"}
@@ -752,26 +779,32 @@ def clean_share_counts(shares: pd.DataFrame) -> Tuple[pd.DataFrame, int, int]:
     Undo unit errors in share counts and drop values far from a stock's usual level.
 
     `shares` is dates x tickers on one split basis, so a company's count moves slowly. A value within a
-    factor 3 of the ticker's median times a power of 1000 was filed in thousands or millions and is
-    rescaled; what is still more than a factor 6 from the median is dropped. Returns the cleaned frame
-    and the number of values rescaled and dropped.
+    factor 3 of the ticker's median times 1000 or a million (or one over them) was filed in thousands or
+    millions and is rescaled; what is still more than a factor 6 from the median is dropped, such as the one
+    share of a company that exists for a merger. Returns the cleaned frame and the number of values rescaled
+    and dropped.
     """
     with np.errstate(divide="ignore", invalid="ignore"):
         logs = np.log(shares.where(shares > 0.0))
     typical = logs.median(axis=0)
     off = logs - typical
     power = (off / np.log(1000.0)).round()
-    unit = (power != 0) & ((off - power * np.log(1000.0)).abs() < np.log(3.0))
+    unit = (power != 0) & (power.abs() <= 2) & ((off - power * np.log(1000.0)).abs() < np.log(3.0))
     logs = logs.where(~unit, logs - power * np.log(1000.0))
     far = (logs - typical).abs() > np.log(6.0)
     return np.exp(logs.where(~far)), int(unit.sum().sum()), int(far.sum().sum())
 
 
 def on_split_basis(reported: pd.DataFrame, split_events: pd.DataFrame, days: pd.DatetimeIndex) -> pd.DataFrame:
-    """Share counts as reported on each date -> today's split basis (multiplied by every later split ratio)."""
+    """
+    Share counts as reported on each date -> today's split basis (multiplied by every later split ratio).
+
+    `split_events` come from `share_split_events`: their `share_ratio` is what one share became, which is 1 for
+    the spin-offs that Yahoo lists among the splits.
+    """
     out = reported.reindex(reported.index.union(days)).sort_index().ffill().reindex(days)
     for ticker, events in split_events[split_events["ticker"].isin(out.columns)].groupby("ticker"):
-        for when, ratio in zip(pd.to_datetime(events["date"]), events["ratio"]):
+        for when, ratio in zip(pd.to_datetime(events["date"]), events["share_ratio"]):
             out.loc[days < when, ticker] *= float(ratio)
     return out
 
@@ -932,6 +965,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     it changes on the day a new quarter becomes known). Give such a panel its own `store_name` so that it is
     cached apart from this example's.
     """
+    from factorlab.data.share_basis import filed_share_counts, share_split_events
     from factorlab.data.sources import (EdgarClient, MassiveClient, build_equity_panel, fetch_delisting_aware_prices,
                                         fetch_sp500_universe)
     from factorlab.data.sources._http import default_cache_dir
@@ -941,7 +975,9 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     fields = list(dict.fromkeys([*FUNDAMENTALS, *(fundamentals or [])]))
     if store.exists() and not refresh:
         with open(store, "rb") as handle:
-            return pickle.load(handle)
+            stored = pickle.load(handle)
+        if stored[1].get("counts_read_by") == "filing date":   # else from a version with errors in `mkt_cap` around splits
+            return stored
     started = time.time()
 
     # ---- members and prices
@@ -956,6 +992,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
                             for key, value in prices.attrs.items()
                             if key in ("price_sources", "source_counts", "missing_tickers", "recycled_tickers",
                                        "name_mismatches", "ticker_aliases", "not_fetched", "partial_tickers")}
+    info["counts_read_by"] = "filing date"
     splits = pd.DataFrame(prices.attrs.get("split_events"))
     splits.columns = ["date", "ticker", "ratio"][: splits.shape[1]]
     prices.attrs = {}
@@ -984,7 +1021,8 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     edgar = EdgarClient(user_agent=os.environ.get("SEC_USER_AGENT") or GENERIC_AGENT, requests_per_second=5.0,
                         max_age_days=30.0)
     kept = [f for f in fiscal_period_of if f in fields]
-    wanted = dict(fields=fields, period_end_for=list(dict.fromkeys(["shares_outstanding", "weighted_shares", *kept])))
+    counts = ["shares_outstanding", "weighted_shares"]
+    wanted = dict(fields=fields, period_end_for=list(dict.fromkeys([*counts, *kept])), filed_for=counts)
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         companies = sorted(set(cik_of))
@@ -1004,7 +1042,7 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
                     earlier.append(_by_ticker(piece, pd.Series({ticker: cik})))
         for piece in earlier:
             fundamentals = fundamentals.combine_first(piece.reindex(columns=fundamentals.columns))
-    # `build_equity_panel` drops the `_period_end` columns once the capitalization is computed
+    # `build_equity_panel` drops the `_period_end` and `_filed` columns once the capitalization is computed
     for name in kept:
         if f"{name}_period_end" in fundamentals.columns:
             fundamentals[f"{name}_fiscal_period"] = fundamentals[f"{name}_period_end"]
@@ -1017,17 +1055,24 @@ def build_panel(start: str = START, end: Optional[str] = None, max_tiingo_reques
     say(f"   SEC: {len(companies)} companies, {int(sic.notna().sum())} of {len(sic)} tickers with a SIC code "
         f"({time.time() - started:.0f}s)")
 
+    # Yahoo lists spin-offs among the splits: what each entry did to the share count, checked with the filings
+    fundamentals = fundamentals.sort_index()
+    splits = share_split_events(splits, counts=filed_share_counts(fundamentals))
+    prices.attrs["split_events"] = splits
+    info["spin_offs"] = [(r.date, r.ticker, r.ratio, r.share_ratio) for r in splits.itertuples(index=False)
+                         if abs(r.ratio / r.share_ratio - 1.0) > 1e-9]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        panel = build_equity_panel(prices, fundamentals=fundamentals.sort_index(), universe=universe, sic=sic,
+        panel = build_equity_panel(prices, fundamentals=fundamentals, universe=universe, sic=sic,
                                    industry_scheme="ff12", on_bias="ignore")
     panel.attrs = {}
 
-    # ---- capitalization: split-adjusted price x cleaned share count on the same basis
+    # ---- capitalization: price x cleaned share count, both restated for share splits and for nothing else
     names = panel.index.get_level_values(1).unique().sort_values()
-    price = prices["close"].astype(float).reindex(panel.index).unstack().reindex(index=days, columns=names)
+    split_price = (panel["close_unadj"] / panel["share_factor"]).rename("price")
+    price = split_price.unstack().reindex(index=days, columns=names)
     member = panel["in_universe"].astype(bool).unstack().reindex(index=days, columns=names).fillna(False).astype(bool)
-    raw = (panel["mkt_cap"] / prices["close"].astype(float).reindex(panel.index)).unstack().reindex(index=days, columns=names)
+    raw = (panel["mkt_cap"] / split_price).unstack().reindex(index=days, columns=names)
     filed_shares, rescaled, dropped = clean_share_counts(raw)
     filed_shares = filed_shares.ffill(limit=300).where(price.notna())
     info["share_counts"] = {"rescaled": rescaled, "dropped": dropped, "yahoo_whole_history": [], "yahoo_gaps": []}
@@ -1841,7 +1886,7 @@ def placebo_shocks(dates: pd.DatetimeIndex, n: int = N_PLACEBO, seed: int = 7) -
     return pd.DataFrame(values, index=dates, columns=[f"placebo{k + 1}" for k in range(int(n))])
 
 
-def _score_new(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any], pd.DataFrame]:
+def _score_new(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any], pd.DataFrame, Optional[Dict[str, Any]]]:
     s = _SHARED
     added = s["sets"][name]
     with warnings.catch_warnings():
@@ -1853,6 +1898,21 @@ def _score_new(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any], pd.DataFra
         diagnostics = model.exposure_diagnostics(step=21, start=s["first"])
     attrs = dict(table.attrs)
     table.attrs = {}
+    # what the specific returns still share: the mosaic permutation test, on all the dates and by year
+    mosaic: Optional[Dict[str, Any]] = None
+    if s["shuffles"]:
+        try:
+            days = s["wide"]["returns"].index                       # the returns after the first forecast date
+            residuals = mosaic_residuals(s["wide"]["returns"], model, universe=s["wide"]["eligible"],
+                                         start=days[min(days.searchsorted(s["first"], side="right"), len(days) - 1)],
+                                         batch=MOSAIC_BATCH, n_groups=s["groups"], seed=0)
+            mosaic = {"all": mosaic_permutation_test(residuals, "top_eigenvalue", n_permutations=s["shuffles"]).iloc[0]}
+            if len(residuals) >= 2 * ANN:
+                mosaic["windows"] = mosaic_permutation_test(residuals, "top_eigenvalue", n_permutations=s["shuffles"],
+                                                            window=ANN)
+                mosaic["windows"].attrs = {}                            # tables in attrs do not survive pd.concat
+        except ValueError as error:                                     # too few stocks in a group for this many factors
+            mosaic = {"error": str(error)}
     # the factors: how often each is significant on a day, how much it moves in a year, how stable its exposures are
     styles = s["base"] + added
     t_stats = model.t_stats_.loc[s["first"]:, styles]
@@ -1862,13 +1922,14 @@ def _score_new(name: str) -> Tuple[str, pd.DataFrame, Dict[str, Any], pd.DataFra
         factors[f"significant, {period}" if period != "all" else "significant"] = (part.abs() > 2.0).sum() / part.notna().sum()
     factors["volatility"] = model.factor_returns_.loc[s["first"]:, styles].std() * np.sqrt(ANN)
     factors = factors.join(diagnostics[["coverage", "stability", "vif"]])
-    return name, table, attrs, factors
+    return name, table, attrs, factors, mosaic
 
 
 def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.DataFrame] = None,
                 first: Any = None, window: int = WINDOW, n_placebo: int = N_PLACEBO, placebo_draws: int = 1,
                 seed: int = 7, sensitivity_window: int = SENSITIVITY_WINDOW, return_bars: int = SENSITIVITY_BARS,
-                n_random: int = 100, n_optimized: int = N_OPTIMIZED, processes: int = 1) -> pd.DataFrame:
+                n_random: int = 100, n_optimized: int = N_OPTIMIZED, processes: int = 1,
+                shuffles: int = SHUFFLES) -> pd.DataFrame:
     """
     Test characteristics the model does not have yet: do they carry risk it lacks, and is the model better with them?
 
@@ -1894,6 +1955,20 @@ def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.
     its exposures, `.attrs["sets"]` the columns each model adds, `.attrs["candidates"]` the candidates by kind and
     `.attrs["placebo_models"]` the names of the placebo models, one per draw. Models whose columns the panel lacks
     are left out.
+
+    Each model is also asked what its specific returns still share, with the mosaic permutation test
+    (`mosaic_residuals`, `mosaic_permutation_test`, `shuffles` shuffled copies; 0 leaves it out). The test holds the
+    exposures of a model through a tile, so the tiles are two days long: the exposures are then one day old on every
+    second day and never older, where longer tiles would count what the exposures move by against the model. The
+    statistic is the share of the variance of the residuals on their first principal component, and `excess` how
+    far it is above its mean over the copies. A copy of a tile of two days is the tile itself half of the time, so
+    the copies keep half of what the tiles share and the excess reads about half of the distance to independent
+    specific returns; the p-value is exact. Every model is tested on the same split of the stocks into groups, the
+    one the model before would get, so that the figures compare.
+    `.attrs["mosaic"]` has one row per model (`statistic`, `null_mean`, `excess`, `p_value`, ...) and, when the test
+    spans two years and more, `.attrs["mosaic_windows"]` the same by window of a year, indexed by `(model, date)`.
+    When a group has too few stocks for the factors of one of the models, no model is tested and
+    `.attrs["mosaic_error"]` says why.
     """
     styles = list(styles)
     accounts = [name for name in styles if name in ACCOUNT_STYLES]
@@ -1933,22 +2008,35 @@ def new_factors(panel: pd.DataFrame, styles: Sequence[str], shocks: Optional[pd.
     halves = {"first half": (scored[0], scored[scored.searchsorted(middle) - 1]), "second half": (middle, None)}
     settings = factor_settings(data, base)
     keep = list(dict.fromkeys(["ret", "mkt_cap", settings["industry_col"], *([universe] if universe else []), *base, *added]))
+    # groups of the mosaic test: about five stocks per factor of the model before, and the same split for every model
+    n_stocks = int(wide["eligible"].loc[first:].sum(axis=1).median())
+    groups = max(2, n_stocks // (5 * (int(data[settings["industry_col"]].nunique()) + len(base))))
     _SHARED.update(panel=data[keep], wide=wide, sets=sets, base=base, settings=settings, tilts=tilts, first=first,
-                   periods=halves, n_random=n_random, n_optimized=n_optimized)
+                   periods=halves, n_random=n_random, n_optimized=n_optimized, shuffles=int(shuffles), groups=groups)
     try:
         finished = _run(_score_new, list(sets), processes)
     finally:
         _SHARED.clear()
     cards = {}
-    for name, table, attrs, _ in finished:
+    for name, table, attrs, _, _ in finished:
         table.attrs = attrs
         cards[name] = table
     out = compare_risk_models(cards, baseline=BEFORE, periods=halves)
     out.attrs = {"precision": out.attrs["precision"], "baseline": BEFORE, "sets": sets, "candidates": kinds,
                  "placebo_models": placebo_models,
-                 "factors": pd.concat({name: factors for name, _, _, factors in finished}, names=["model"]),
+                 "factors": pd.concat({name: factors for name, _, _, factors, _ in finished}, names=["model"]),
                  "n_dates": {period: int(values["n_dates"]) for period, values in cards[BEFORE].attrs["periods"].items()},
                  "sensitivity": (int(sensitivity_window), int(return_bars))}
+    tested = {name: mosaic for name, _, _, _, mosaic in finished if mosaic is not None}
+    failed = {name: mosaic["error"] for name, mosaic in tested.items() if "error" in mosaic}
+    if failed:                                  # one model cannot be tested: no figure would compare, so none is given
+        out.attrs["mosaic_error"] = failed
+    elif tested:
+        out.attrs["mosaic"] = pd.DataFrame({name: mosaic["all"] for name, mosaic in tested.items()}).T.rename_axis("model")
+        out.attrs["mosaic_setup"] = {"groups": groups, "shuffles": int(shuffles), "batch": MOSAIC_BATCH,
+                                     "window": ANN // MOSAIC_BATCH * MOSAIC_BATCH}
+        if all("windows" in mosaic for mosaic in tested.values()):
+            out.attrs["mosaic_windows"] = pd.concat({name: mosaic["windows"] for name, mosaic in tested.items()}, names=["model"])
     return out
 
 
@@ -2273,6 +2361,42 @@ def print_new_factors(result: pd.DataFrame) -> None:
                 say(f"   '{name}': {100.0 * (precision.loc[(name, 'all'), 'min_variance_var_ratio'] - 1.0):+.1f}% and "
                     f"{result.loc[(name, 'all', 'random_long_short'), 'qlike_t']:+.1f}.")
 
+    if "mosaic" in attrs:
+        mosaic, setup = attrs["mosaic"], attrs["mosaic_setup"]
+        say(f"\n   What the specific returns still share: the mosaic permutation test ({setup['groups']} groups of stocks, tiles of "
+            f"{setup['batch']}")
+        say("   days, the exposures of the close before a tile held through it). The share of the variance of each model's")
+        say(f"   residuals on their first principal component, and its mean over {setup['shuffles']} copies with the dates of every tile")
+        say("   shuffled. Excess: the first over the second, less one; p: the share of the copies that reach the model's")
+        say("   figure, which is exact if the specific returns are independent across stocks.")
+        row("", models)
+        row("first component", [f"{mosaic.loc[model, 'statistic']:.2%}" for model in models])
+        row("shuffled copies", [f"{mosaic.loc[model, 'null_mean']:.2%}" for model in models])
+        row("excess", [f"{mosaic.loc[model, 'excess']:+.1%} (p {mosaic.loc[model, 'p_value']:.3f})" for model in models])
+        if "mosaic_windows" in attrs:
+            windows = attrs["mosaic_windows"]
+            cells = []
+            for model in models:
+                part = windows.xs(model, level="model")
+                cells.append(f"{part['excess'].mean():+.1%}, {int((part['p_value'] <= 0.05).sum())} of {len(part)}")
+            row("by year", cells)
+            say(f"   (by year: mean excess over windows of {setup['window']} days that do not overlap, and the windows with p of "
+                "0.05 or less)")
+        if len(draws) > 1:
+            excess = mosaic.loc[draws, "excess"]
+            line = f"   The placebo's excess over its {len(draws)} draws: {excess.min():+.1%} to {excess.max():+.1%} (mean {excess.mean():+.1%})."
+            if "mosaic_windows" in attrs:
+                by_year = attrs["mosaic_windows"]["excess"].unstack("model")
+                for name in (WITH_MACRO,):
+                    if name in by_year:
+                        below = int((by_year[name] < by_year[draws].min(axis=1)).sum())
+                        line += f" '{name}' is below every draw in {below} of {len(by_year)} years."
+            say(line)
+    elif "mosaic_error" in attrs:
+        model, error = next(iter(attrs["mosaic_error"].items()))
+        say(f"\n   The mosaic permutation test of the residuals was left out: '{model}' cannot be tested.")
+        say(textwrap.fill(error, width=118, initial_indent="   ", subsequent_indent="   "))
+
     say("\n   The added factors, each in the first model that has it: share of the days its return is significant (|t| > 2),")
     say("   in the whole test and in each half; annual volatility of the factor; correlation of the exposures a month apart;")
     say("   variance inflation factor (how much of the exposure the other factors already give); share of stocks with a value")
@@ -2328,6 +2452,9 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
     parser.add_argument("--placebo-draws", type=int, default=1,
                         help="section 7: times the placebo is drawn, each with other series of random numbers "
                              "(default %(default)s; a draw adds a model, about a minute on real prices)")
+    parser.add_argument("--shuffles", type=int, default=SHUFFLES,
+                        help="section 7: shuffled copies of the mosaic permutation test of each model's residuals "
+                             "(default %(default)s; 0 leaves the test out)")
     parser.add_argument("--save", default=None, metavar="FILE",
                         help="pickle the scorecard, the survivorship report and the daily backtest frames to FILE")
     parser.add_argument("--backtest-half-lives", type=float, nargs="*", default=None,
@@ -2423,7 +2550,7 @@ def main(argv: Optional[Sequence[str]] = None) -> Dict[str, Any]:
                 shocks = None
                 say(f"\n   FRED did not answer ({error}); section 7 runs without the macro sensitivities and the placebo.")
         out["new_factors"] = new_factors(panel, styles, shocks, first=first, window=window, processes=args.processes,
-                                         placebo_draws=args.placebo_draws,
+                                         placebo_draws=args.placebo_draws, shuffles=args.shuffles,
                                          sensitivity_window=window // 2 if args.offline else SENSITIVITY_WINDOW)
         print_new_factors(out["new_factors"])
     if args.save:

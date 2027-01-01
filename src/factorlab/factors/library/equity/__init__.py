@@ -14,8 +14,8 @@ from factorlab.factors.library.equity.catalog import EQUITY_FACTORS, HOLDING_BAR
 from factorlab.factors.library.equity.events import earnings_announcement_flags
 from factorlab.factors.library.equity.factor import EquityCharacteristic, available_equity_factors, compute_equity_factors
 from factorlab.factors.library.equity.filings import (
-    RED_FLAG_FORMS, RED_FLAG_ITEMS, SEC_PANEL_COLUMNS, STRUCTURE_COLUMNS, as_of_filing, filing_structure, red_flag_filings,
-    sec_filing_panel,
+    CATALYST_8K_ITEMS, RED_FLAG_FORMS, RED_FLAG_ITEMS, SEC_PANEL_COLUMNS, STRUCTURE_COLUMNS, VOLUNTARY_8K_ITEMS,
+    as_of_filing, catalyst_8k_flags, filing_structure, red_flag_filings, sec_filing_panel, voluntary_8k_delta,
 )
 from factorlab.factors.library.equity.simulate import simulate_equity_panel
 
@@ -31,6 +31,8 @@ __all__ = [
     "earnings_announcement_flags",
     "filing_structure",
     "red_flag_filings",
+    "catalyst_8k_flags",
+    "voluntary_8k_delta",
     "as_of_filing",
     "sec_filing_panel",
     "simulate_equity_panel",
@@ -38,4 +40,6 @@ __all__ = [
     "STRUCTURE_COLUMNS",
     "RED_FLAG_ITEMS",
     "RED_FLAG_FORMS",
+    "CATALYST_8K_ITEMS",
+    "VOLUNTARY_8K_ITEMS",
 ]

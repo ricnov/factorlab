@@ -1,0 +1,10 @@
+# Holdings of a private account for --account fineco. Replace the lines below with your own.
+# List only the money for picks: an index fund you want to keep stays out of this file.
+# ticker as on Yahoo Finance; avg_cost is the average purchase price in euro and may be left out
+# Decimal points, as below. If your spreadsheet writes 7,12 put semicolons between the columns instead of commas.
+# CASH is the money not invested; CASH.USD only for an account that keeps dollars (--multicurrency)
+ticker,shares,avg_cost
+QDVE.DE,60,33.50
+ENEL.MI,250,7.12
+AAPL,10,182.40
+CASH,1500.00

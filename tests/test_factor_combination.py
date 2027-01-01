@@ -708,3 +708,88 @@ def test_the_combiners_keep_their_first_names_and_draws_of_features_can_be_avera
     assert six_draws > one_draw + 0.1
     with pytest.raises(ValueError, match="n_draws"):
         random_feature_ridge_combination(factors, returns, n_draws=0, **kw)
+
+
+def test_supervised_pca_recovers_weak_signal_amidst_high_variance_noise_and_is_causal():
+    from factorlab.research import cross_sectional_ic, supervised_pca_combination
+
+    rng = np.random.default_rng(2026)
+    n_dates, n_assets = 260, 35
+    dates = pd.bdate_range("2022-01-03", periods=n_dates)
+    tickers = [f"A{i:02d}" for i in range(n_assets)]
+    idx = pd.MultiIndex.from_product([dates, tickers], names=["date", "ticker"])
+
+    # Classic Huang, Jiang, Li, Tong & Zhou (2022) / Giglio, Xiu & Zhang (2025) weak-factor setup:
+    # 8 correlated pure-noise factors dominate standard unsupervised PCA variance,
+    # while 2 quieter signal factors actually drive next-period cross-sectional returns.
+    z_noise_common = rng.normal(0.0, 1.0, size=(n_dates, n_assets))
+    noise_cols = {f"noise_{k}": z_noise_common + rng.normal(0.0, 0.35, size=(n_dates, n_assets)) for k in range(8)}
+    sig1 = rng.normal(0.0, 1.0, size=(n_dates, n_assets))
+    sig2 = rng.normal(0.0, 1.0, size=(n_dates, n_assets))
+    for d in range(1, n_dates):
+        sig1[d] = 0.80 * sig1[d - 1] + 0.60 * sig1[d]
+        sig2[d] = 0.80 * sig2[d - 1] + 0.60 * sig2[d]
+
+    r = rng.normal(0.0, 0.012, size=(n_dates, n_assets))
+    r[1:] += 0.0045 * sig1[:-1] + 0.0040 * sig2[:-1]
+
+    factors = pd.DataFrame(
+        {"sig1": sig1.ravel(), "sig2": sig2.ravel(), **{k: v.ravel() for k, v in noise_cols.items()}}, index=idx
+    )
+    returns = pd.Series(r.ravel(), index=idx, name="ret")
+
+    spca_scores, spca_w = supervised_pca_combination(
+        factors,
+        returns,
+        horizon=1,
+        lag=0,
+        n_components=2,
+        t_threshold=1.5,
+        cost_bps=10.0,
+        cost_aversion=0.5,
+        ridge=0.5,
+        min_train=90,
+        refit_every=15,
+        embargo=1,
+        return_weights=True,
+    )
+    last_w = spca_w.dropna(how="all").iloc[-1]
+    sig_share = float((last_w[["sig1", "sig2"]].abs().sum()) / max(float(last_w.abs().sum()), 1e-12))
+    assert last_w["sig1"] > 0.0 and last_w["sig2"] > 0.0
+    assert sig_share > 0.70
+
+    ew_scores = equal_weight_composite(factors, signs={c: 1 for c in factors.columns})
+    fwd_1 = returns.groupby(level=1).shift(-1)
+    oos = idx.get_level_values(0) >= dates[110]
+    mean_ic = float(cross_sectional_ic(spca_scores[oos], fwd_1[oos], min_names=10).iloc[:, 0].mean())
+    mean_ic_ew = float(cross_sectional_ic(ew_scores[oos], fwd_1[oos], min_names=10).iloc[:, 0].mean())
+    assert mean_ic > 0.25
+    assert mean_ic > mean_ic_ew + 0.12
+
+    # Strict causality: corrupting future returns after date 170 does not alter scores <= date 170
+    ret_bad = returns.copy()
+    ret_bad.loc[idx.get_level_values(0) > dates[170]] = 0.45
+    spca_bad = supervised_pca_combination(
+        factors,
+        ret_bad,
+        horizon=1,
+        lag=0,
+        n_components=2,
+        t_threshold=1.5,
+        cost_bps=10.0,
+        cost_aversion=0.5,
+        ridge=0.5,
+        min_train=90,
+        refit_every=15,
+        embargo=1,
+    )
+    past = idx.get_level_values(0) <= dates[170]
+    pd.testing.assert_series_equal(spca_scores[past], spca_bad[past])
+
+    # Custom target look-ahead guard
+    bad_target = returns.copy()
+    bad_target.attrs["horizon"] = 21
+    bad_target.attrs["lag"] = 1
+    with pytest.raises(ValueError, match="target was made with horizon=21"):
+        supervised_pca_combination(factors, returns, horizon=1, min_train=90, target=bad_target)
+

@@ -20,6 +20,9 @@ Source                      What it provides
 ``FinraClient``             FINRA daily short-sale volume (off-exchange trades,
                             from August 2018) and twice-monthly short interest,
                             point in time (no key; read FINRA's terms of use)
+``FinraApiClient``          The same two datasets from FINRA's official API, for
+                            chosen symbols (free credential; short interest from
+                            December 2017, daily volume for one rolling year)
 ``FredClient``              Treasury yields and other FRED series, by the
                             key-free download or the API (free key); the macro
                             series of the risk model's sensitivities
@@ -34,6 +37,7 @@ Source                      What it provides
 ``fetch_delisting_aware_prices``  Yahoo first, then Tiingo and Massive for the
                             stocks Yahoo no longer has
 ``fetch_sp500_universe``    S&P 500 membership through time, from Wikipedia
+``fetch_us_large_universe`` S&P 500 and Nasdaq-100 through time as one universe
 ``load_us_equity_panel``    All of the above joined into a ``(date, ticker)``
                             panel, with a survivorship audit attached
 ``SyntheticYahoo``          A simulated market with the ``yfinance`` interface,
@@ -85,9 +89,31 @@ from factorlab.data.sources.finra import (
     parse_finra_short_volume,
     short_interest_available_date,
     ticker_to_finra_symbol,
+    check_finra_symbols,
+    trace_finra_symbols,
     us_exchange_holidays,
 )
-from factorlab.data.sources.fred import US_MACRO_SERIES, FredClient, yield_to_period_return
+from factorlab.data.sources.finra_api import (
+    FINRA_API_CLIENT_ID_ENV,
+    FINRA_API_CLIENT_SECRET_ENV,
+    FINRA_API_URL,
+    FINRA_TOKEN_URL,
+    FinraApiClient,
+)
+from factorlab.data.sources.cftc import (
+    CFTC_TFF_URL_TEMPLATE,
+    DEFAULT_TFF_CONTRACTS,
+    CftcCotClient,
+    cftc_positioning_features,
+    parse_cftc_tff_table,
+)
+from factorlab.data.sources.fred import (
+    ALFRED_MACRO_SURPRISE_SERIES,
+    US_MACRO_SERIES,
+    FredClient,
+    parse_alfred_vintages,
+    yield_to_period_return,
+)
 from factorlab.data.sources.french import KenFrenchLibrary, parse_french_csv
 from factorlab.data.sources.industries import (
     FF12_DEFINITIONS,
@@ -117,7 +143,15 @@ from factorlab.data.sources.openap import (
     parse_openap_ls_wide,
     parse_openap_signal_doc,
 )
+from factorlab.data.sources.nasdaq100 import (
+    NASDAQ100_MEMBERS,
+    fetch_nasdaq100_universe,
+    fetch_us_large_universe,
+    nasdaq100_universe,
+)
 from factorlab.data.sources.sp500 import fetch_sp500_universe, read_sp500_tables, sp500_universe
+from factorlab.data.sources.former_members import FORMER_MEMBER_SECTORS
+from factorlab.data.sources.weights import SHARE_CLASSES, cap_weight_basis
 from factorlab.data.sources.synthetic import (
     SyntheticMarket,
     SyntheticYahoo,
@@ -140,6 +174,39 @@ from factorlab.data.sources.yahoo_fundamentals import (
     fetch_yahoo_pit_fundamentals,
     shares_on_current_split_basis,
 )
+from factorlab.data.sources.sec_13f import (
+    FUND_PANEL_COLUMNS,
+    FundBooks,
+    Sec13FClient,
+    filing_deadline_13f,
+    focused_managers,
+    fund_asset_embeddings,
+    fund_books,
+    fund_embedding_panel,
+    fund_ownership_panel,
+    fund_ownership_table,
+    parse_13f_set,
+)
+from factorlab.data.sources.sec_fails import (
+    DEFAULT_FTD_DISSEMINATION_LAG_DAYS,
+    FTD_PANEL_COLUMNS,
+    SecFailsClient,
+    estimate_ftd_borrow_bps,
+    ftd_available_date,
+    match_cusips,
+    parse_fails_file,
+    sec_fails_panel,
+)
+from factorlab.data.sources.sec_insiders import (
+    INSIDER_PANEL_COLUMNS,
+    SecInsiderClient,
+    classify_insider_trades,
+    insider_panel,
+    insider_silence_events,
+    join_insider_quarters,
+    parse_insider_quarter,
+)
+from factorlab.data.sources.sec_prices import companies_of_cusips, company_prices, issuer_symbols
 
 __all__ = [
     "SyntheticMarket",
@@ -175,7 +242,14 @@ __all__ = [
     "parse_finra_short_volume",
     "short_interest_available_date",
     "ticker_to_finra_symbol",
+    "trace_finra_symbols",
+    "check_finra_symbols",
     "us_exchange_holidays",
+    "FINRA_API_CLIENT_ID_ENV",
+    "FINRA_API_CLIENT_SECRET_ENV",
+    "FINRA_API_URL",
+    "FINRA_TOKEN_URL",
+    "FinraApiClient",
     "MASSIVE_API_KEY_ENV",
     "MassiveClient",
     "fetch_massive_prices",
@@ -195,10 +269,20 @@ __all__ = [
     "DEFAULT_PANEL_FIELDS",
     "build_equity_panel",
     "load_us_equity_panel",
+    "FORMER_MEMBER_SECTORS",
+    "SHARE_CLASSES",
+    "cap_weight_basis",
     "market_cap",
     "FredClient",
     "US_MACRO_SERIES",
+    "ALFRED_MACRO_SURPRISE_SERIES",
+    "parse_alfred_vintages",
     "yield_to_period_return",
+    "CFTC_TFF_URL_TEMPLATE",
+    "DEFAULT_TFF_CONTRACTS",
+    "CftcCotClient",
+    "parse_cftc_tff_table",
+    "cftc_positioning_features",
     "KenFrenchLibrary",
     "parse_french_csv",
     "JkpClient",
@@ -222,6 +306,10 @@ __all__ = [
     "SIC_DIVISIONS",
     "parse_sic_definitions",
     "sic_to_industry",
+    "NASDAQ100_MEMBERS",
+    "fetch_nasdaq100_universe",
+    "fetch_us_large_universe",
+    "nasdaq100_universe",
     "fetch_sp500_universe",
     "read_sp500_tables",
     "sp500_universe",
@@ -236,4 +324,35 @@ __all__ = [
     "YAHOO_FUNDAMENTAL_FIELDS",
     "shares_on_current_split_basis",
     "fetch_yahoo_pit_fundamentals",
+    # SEC: insiders' trades, managers' holdings, CUSIPs, Fails-to-Deliver
+    "FUND_PANEL_COLUMNS",
+    "FTD_PANEL_COLUMNS",
+    "DEFAULT_FTD_DISSEMINATION_LAG_DAYS",
+    "FundBooks",
+    "INSIDER_PANEL_COLUMNS",
+    "Sec13FClient",
+    "SecFailsClient",
+    "SecInsiderClient",
+    "classify_insider_trades",
+    "estimate_ftd_borrow_bps",
+    "filing_deadline_13f",
+    "focused_managers",
+    "ftd_available_date",
+    "fund_asset_embeddings",
+    "fund_books",
+    "fund_embedding_panel",
+    "fund_ownership_panel",
+    "fund_ownership_table",
+    "insider_panel",
+    "insider_silence_events",
+    "join_insider_quarters",
+    "match_cusips",
+    "parse_13f_set",
+    "parse_fails_file",
+    "parse_insider_quarter",
+    "sec_fails_panel",
+    # SEC: prices of all US companies, dead ones included
+    "companies_of_cusips",
+    "company_prices",
+    "issuer_symbols",
 ]

@@ -29,7 +29,16 @@ import pandas as pd
 from factorlab.data.sources._http import DataSourceError, HttpClient
 from factorlab.data.universe.point_in_time import _ns_index, _ts
 
-__all__ = ["FRED_CSV_URL", "FRED_API_URL", "FRED_API_KEY_ENV", "US_MACRO_SERIES", "FredClient", "yield_to_period_return"]
+__all__ = [
+    "FRED_CSV_URL",
+    "FRED_API_URL",
+    "FRED_API_KEY_ENV",
+    "US_MACRO_SERIES",
+    "ALFRED_MACRO_SURPRISE_SERIES",
+    "FredClient",
+    "yield_to_period_return",
+    "parse_alfred_vintages",
+]
 
 FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
 FRED_API_URL = "https://api.stlouisfed.org/fred/series/observations"
@@ -39,6 +48,15 @@ FRED_API_KEY_ENV = "FRED_API_KEY"
 #: (:func:`~factorlab.risk.characteristics.macro_sensitivities`): the 10-year Treasury yield in percent, the
 #: spot price of West Texas Intermediate crude and the Federal Reserve's broad dollar index. None is revised.
 US_MACRO_SERIES: Dict[str, str] = {"rate": "DGS10", "oil": "DCOILWTICO", "dollar": "DTWEXBGS"}
+
+#: Canonical monthly revised US macro indicators for ALFRED first-release MacroFMP surprises:
+#: headline CPI, industrial production, nonfarm payrolls, and retail sales.
+ALFRED_MACRO_SURPRISE_SERIES: Dict[str, str] = {
+    "cpi": "CPIAUCSL",
+    "indpro": "INDPRO",
+    "payrolls": "PAYEMS",
+    "retail_sales": "RSAFS",
+}
 
 
 def yield_to_period_return(annual_yield_pct: pd.Series, periods_per_year: int = 252) -> pd.Series:
@@ -56,7 +74,8 @@ def yield_to_period_return(annual_yield_pct: pd.Series, periods_per_year: int = 
 
 class FredClient:
     """
-    Reader for FRED series: the key-free CSV endpoint, or the API when there is a key.
+    Reader for FRED and ALFRED archival point-in-time series: the key-free CSV endpoint, or the
+    official FRED/ALFRED JSON API when ``FRED_API_KEY`` is configured.
 
     Parameters
     ----------
@@ -122,6 +141,7 @@ class FredClient:
         start: Optional[Any] = None,
         end: Optional[Any] = None,
         publication_lag: int = 0,
+        as_of: Optional[Any] = None,
     ) -> pd.Series:
         """
         One FRED series, indexed by observation date.
@@ -137,15 +157,25 @@ class FredClient:
             Calendar days added to every date, so that an observation is only
             visible once it had been published. Leave at 0 for daily market
             rates; use the release delay for monthly or quarterly statistics.
+        as_of : date-like, optional
+            When ``FRED_API_KEY`` is configured, queries ALFRED with
+            ``realtime_start = realtime_end = as_of`` so values reflect the exact
+            vintage known on ``as_of`` (excluding observations not yet released on ``as_of``).
         """
         if publication_lag < 0:
             raise ValueError("publication_lag must be >= 0; a negative lag would look into the future.")
+        if as_of is not None and not self._api_key:
+            raise DataSourceError(f"Point-in-time ALFRED vintage queries (as_of=...) require {FRED_API_KEY_ENV}.")
         if self._api_key:
-            query = {"series_id": series_id, "file_type": "json"}
+            query: Dict[str, str] = {"series_id": series_id, "file_type": "json"}
             if start is not None:
                 query["observation_start"] = _ts(start).strftime("%Y-%m-%d")
             if end is not None:
                 query["observation_end"] = _ts(end).strftime("%Y-%m-%d")
+            if as_of is not None:
+                as_of_str = _ts(as_of).strftime("%Y-%m-%d")
+                query["realtime_start"] = as_of_str
+                query["realtime_end"] = as_of_str
             return _parse_fred_json(self._api_text(query), series_id, publication_lag)
         query = {"id": series_id}
         if start is not None:
@@ -154,6 +184,132 @@ class FredClient:
             query["coed"] = _ts(end).strftime("%Y-%m-%d")
         text = self.http.get_text(f"{FRED_CSV_URL}?{urllib.parse.urlencode(query)}", max_age=self.max_age)
         return _parse_fred_csv(text, series_id, publication_lag)
+
+    def vintages(
+        self,
+        series_id: str,
+        start: Optional[Any] = None,
+        end: Optional[Any] = None,
+        realtime_start: Any = "1960-01-01",
+        realtime_end: Any = "9999-12-31",
+    ) -> pd.DataFrame:
+        """
+        Retrieve full ALFRED archival point-in-time revision history for ``series_id``
+        (requires ``FRED_API_KEY``).
+
+        Returns a DataFrame with columns ``["date", "realtime_start", "realtime_end", "value"]``
+        sorted by ``(date, realtime_start)``.
+        """
+        if not self._api_key:
+            raise DataSourceError(f"ALFRED archival vintages require {FRED_API_KEY_ENV}.")
+        rt_start = "1776-07-04" if realtime_start is None else (
+            realtime_start if isinstance(realtime_start, str) and realtime_start in ("1776-07-04", "9999-12-31")
+            else _ts(realtime_start).strftime("%Y-%m-%d")
+        )
+        rt_end = "9999-12-31" if realtime_end is None else (
+            realtime_end if isinstance(realtime_end, str) and realtime_end in ("1776-07-04", "9999-12-31")
+            else _ts(realtime_end).strftime("%Y-%m-%d")
+        )
+        query: Dict[str, str] = {
+            "series_id": series_id,
+            "file_type": "json",
+            "realtime_start": rt_start,
+            "realtime_end": rt_end,
+        }
+        if start is not None:
+            query["observation_start"] = _ts(start).strftime("%Y-%m-%d")
+        if end is not None:
+            query["observation_end"] = _ts(end).strftime("%Y-%m-%d")
+        return parse_alfred_vintages(self._api_text(query), series_id)
+
+    def first_release_table(
+        self,
+        series_id: str,
+        start: Optional[Any] = None,
+        end: Optional[Any] = None,
+        realtime_start: Any = "1960-01-01",
+    ) -> pd.DataFrame:
+        """
+        Build a strictly unrevised first-release vs latest-vintage summary per observation date:
+        ``["date", "release_date", "first_value", "latest_value", "revision"]``.
+        """
+        vint = self.vintages(series_id, start=start, end=end, realtime_start=realtime_start)
+        return _summarize_first_releases(vint)
+
+    def first_release_series(
+        self,
+        series_id: str,
+        start: Optional[Any] = None,
+        end: Optional[Any] = None,
+        lag_days: int = 0,
+        index_by: str = "release_date",
+    ) -> pd.Series:
+        """
+        Unrevised first-print series from ALFRED.
+
+        When ``index_by="release_date"`` (default, strictly causal), each observation is stamped on
+        its actual initial publication date ``realtime_start + lag_days`` (keep latest period when an
+        initial archival backfill date contains multiple historical periods). When
+        ``index_by="observation_date"``, stamps on the reference ``date``.
+        """
+        if lag_days < 0:
+            raise ValueError("lag_days must be >= 0.")
+        if index_by not in {"release_date", "observation_date"}:
+            raise ValueError("index_by must be 'release_date' or 'observation_date'.")
+        tbl = self.first_release_table(series_id, start=start, end=end)
+        if tbl.empty:
+            return pd.Series(dtype=float, name=series_id)
+        if index_by == "observation_date":
+            idx = _ns_index(tbl["date"]) + pd.Timedelta(days=int(lag_days))
+            s = pd.Series(tbl["first_value"].to_numpy(dtype=float), index=idx, name=series_id).sort_index()
+        else:
+            eff_rel = np.maximum(tbl["release_date"], tbl["date"])
+            idx = _ns_index(eff_rel) + pd.Timedelta(days=int(lag_days))
+            s = pd.Series(tbl["first_value"].to_numpy(dtype=float), index=idx, name=series_id)
+            s = s.groupby(level=0).last().sort_index()
+        s.index.name = "date"
+        return s
+
+    def alfred_macro_surprises(
+        self,
+        series: Optional[Mapping[str, str]] = None,
+        start: Optional[Any] = None,
+        end: Optional[Any] = None,
+        growth_lag: int = 1,
+        z_window: int = 36,
+        min_periods: int = 12,
+        lag_days: int = 0,
+    ) -> pd.DataFrame:
+        """
+        Compute strictly point-in-time standardized first-release macro surprises from ALFRED
+        archival vintages (Orphanides 2001; Jurczenko & Teiletche 2020/2023 ``MacroFMP`` input).
+
+        On each initial release date ``r_t`` of period ``t``, percentage change
+        ``(first_value_t / vintage_as_of(r_t, t - growth_lag) - 1)`` uses ONLY the denominator
+        vintage of ``t - growth_lag`` that was actually public on ``r_t`` (eliminating both
+        numerator AND denominator benchmark-revision look-ahead), then standardizes against the
+        trailing ``z_window`` causal releases.
+        """
+        chosen = dict(ALFRED_MACRO_SURPRISE_SERIES if series is None else series)
+        if not chosen:
+            raise ValueError("series mapping is empty.")
+        if int(growth_lag) < 1 or int(z_window) < 3 or int(min_periods) < 2:
+            raise ValueError("growth_lag >= 1, z_window >= 3, and min_periods >= 2 are required.")
+
+        cols: Dict[str, pd.Series] = {}
+        for name, sid in chosen.items():
+            vint = self.vintages(sid, start=start, end=end)
+            cols[str(name)] = _compute_pit_vintage_surprise(
+                vint,
+                name=str(name),
+                growth_lag=int(growth_lag),
+                z_window=int(z_window),
+                min_periods=int(min_periods),
+                lag_days=int(lag_days),
+            )
+        out = pd.concat(cols.values(), axis=1).sort_index() if cols else pd.DataFrame()
+        out.index.name = "date"
+        return out
 
     def frame(self, series_ids: Iterable[str], start: Optional[Any] = None, end: Optional[Any] = None) -> pd.DataFrame:
         """Several series side by side (outer-joined on date, no filling)."""
@@ -168,28 +324,6 @@ class FredClient:
     ) -> pd.DataFrame:
         """
         Levels of the macro series the risk model's sensitivities are measured on.
-
-        Parameters
-        ----------
-        start, end : date-like, optional
-            Observation window. Start a year before the first date the
-            sensitivities are needed for: they are estimated on a year of
-            returns.
-        series : mapping, optional
-            Column name to FRED identifier. Default :data:`US_MACRO_SERIES`:
-            ``rate`` (10-year Treasury yield, percent), ``oil`` (West Texas
-            Intermediate, dollars a barrel) and ``dollar`` (broad dollar
-            index). Other daily series work the same way, for example
-            ``{"inflation": "T10YIE", "credit": "BAA10Y"}``; FRED keeps only
-            three years of the ICE BofA credit spreads.
-
-        Returns
-        -------
-        pd.DataFrame
-            Indexed by observation date, one column per name, as published
-            (no filling). Give it to
-            :func:`~factorlab.risk.characteristics.macro_shocks` with the
-            dates of the panel.
         """
         chosen = dict(US_MACRO_SERIES if series is None else series)
         if not chosen:
@@ -209,19 +343,6 @@ class FredClient:
     ) -> pd.Series:
         """
         Per-period risk-free return from a Treasury yield.
-
-        Parameters
-        ----------
-        series_id : str
-            An annualised yield in percent. ``"DGS3MO"`` (3-month constant
-            maturity, from 1981) by default; ``"DTB3"`` goes back to 1954.
-        periods_per_year : int
-            252 for daily bars, 12 for monthly.
-        calendar : iterable of dates, optional
-            Dates to align to, e.g. the trading days of a price panel. Each
-            date takes the latest yield published on or before it (bond-market
-            holidays inherit the previous day's yield); dates before the first
-            observation stay NaN.
         """
         yields = self.series(series_id, start, end).dropna()
         rate = yield_to_period_return(yields, periods_per_year).rename("rf")
@@ -234,6 +355,121 @@ class FredClient:
         return aligned
 
 
+def parse_alfred_vintages(text: str, series_id: str = "series") -> pd.DataFrame:
+    """Parse FRED/ALFRED JSON observations into a ``(date, realtime_start, realtime_end, value)`` table."""
+    cols = ["date", "realtime_start", "realtime_end", "value"]
+    try:
+        observations = json.loads(text)["observations"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise DataSourceError(f"ALFRED API did not return observations for series {series_id!r}.") from exc
+    if not observations:
+        return pd.DataFrame(columns=cols)
+    obs_dt = pd.to_datetime([r.get("date") for r in observations], errors="coerce")
+    rt_s = pd.to_datetime([r.get("realtime_start") for r in observations], errors="coerce")
+    # 9999-12-31 overflows nanosecond datetime64; map open-ended active vintages to 2260-12-31
+    raw_end = [("2260-12-31" if str(r.get("realtime_end", "")).startswith("9999") else r.get("realtime_end")) for r in observations]
+    rt_e = pd.to_datetime(raw_end, errors="coerce")
+    vals = pd.to_numeric(pd.Series([r.get("value") for r in observations], dtype=object), errors="coerce").to_numpy(dtype=float)
+
+    df = pd.DataFrame(
+        {
+            "date": obs_dt,
+            "realtime_start": rt_s,
+            "realtime_end": rt_e,
+            "value": vals,
+        }
+    )
+    df = df.dropna(subset=["date", "realtime_start", "value"]).sort_values(
+        ["date", "realtime_start"], kind="mergesort"
+    ).reset_index(drop=True)
+    return df
+
+
+def _summarize_first_releases(vint: pd.DataFrame) -> pd.DataFrame:
+    cols = ["date", "release_date", "first_value", "latest_value", "revision"]
+    if vint is None or vint.empty:
+        return pd.DataFrame(columns=cols)
+    ordered = vint.dropna(subset=["date", "realtime_start", "value"]).sort_values(
+        ["date", "realtime_start"], kind="mergesort"
+    )
+    first = ordered.groupby("date", sort=True).first()
+    last = ordered.groupby("date", sort=True).last()
+    out = pd.DataFrame(
+        {
+            "date": first.index,
+            "release_date": first["realtime_start"].to_numpy(),
+            "first_value": first["value"].to_numpy(dtype=float),
+            "latest_value": last["value"].to_numpy(dtype=float),
+            "revision": last["value"].to_numpy(dtype=float) - first["value"].to_numpy(dtype=float),
+        }
+    )
+    return out.reset_index(drop=True)
+
+
+def _compute_pit_vintage_surprise(
+    vint: pd.DataFrame,
+    name: str,
+    growth_lag: int = 1,
+    z_window: int = 36,
+    min_periods: int = 12,
+    lag_days: int = 0,
+) -> pd.Series:
+    """
+    Point-in-time release-day macro surprise z-score from an ALFRED vintage DataFrame.
+    """
+    if vint is None or vint.empty:
+        return pd.Series(dtype=float, name=name)
+    tbl = _summarize_first_releases(vint)
+    if len(tbl) <= growth_lag:
+        return pd.Series(dtype=float, name=name)
+
+    by_date = {d: sub.sort_values("realtime_start") for d, sub in vint.groupby("date", sort=False)}
+    dates = tbl["date"].to_numpy()
+    rel_dates = tbl["release_date"].to_numpy()
+    first_vals = tbl["first_value"].to_numpy(dtype=float)
+
+    changes = np.full(len(tbl), np.nan, dtype=float)
+    stamps = []
+    for i in range(growth_lag, len(tbl)):
+        r_dt = pd.Timestamp(max(rel_dates[i], dates[i]))
+        prev_obs_dt = pd.Timestamp(dates[i - growth_lag])
+        prev_vints = by_date.get(prev_obs_dt)
+        if prev_vints is None or prev_vints.empty:
+            stamps.append(r_dt)
+            continue
+        known_prev = prev_vints[prev_vints["realtime_start"] <= r_dt]
+        if known_prev.empty:
+            stamps.append(r_dt)
+            continue
+        denom_val = float(known_prev["value"].iloc[-1])
+        cur_val = float(first_vals[i])
+        if np.isfinite(denom_val) and np.isfinite(cur_val):
+            if abs(denom_val) > 1e-12 and denom_val > 0.0 and cur_val > 0.0:
+                changes[i] = (cur_val / denom_val) - 1.0
+            else:
+                changes[i] = cur_val - denom_val
+        stamps.append(r_dt)
+
+    chg_s = pd.Series(
+        changes[growth_lag:],
+        index=_ns_index(stamps) + pd.Timedelta(days=int(lag_days)),
+        name=name,
+    )
+    chg_s = chg_s.dropna()
+    if chg_s.empty:
+        return pd.Series(dtype=float, name=name)
+    # Deduplicate any bulk-backfill release timestamps by taking the latest observation released on that day
+    chg_s = chg_s.groupby(level=0).last().sort_index()
+    # Strictly causal trailing mean/std using PRIOR releases (shift(1)) so current shock is never in its own mean/std
+    prior_mean = chg_s.shift(1).rolling(int(z_window), min_periods=int(min_periods)).mean()
+    prior_std = chg_s.shift(1).rolling(int(z_window), min_periods=int(min_periods)).std(ddof=1)
+    z = (chg_s - prior_mean) / prior_std.where(prior_std > 1e-12)
+    z = z.clip(-5.0, 5.0).dropna()
+    z.name = name
+    z.index.name = "date"
+    return z
+
+
 def _parse_fred_json(text: str, series_id: str, publication_lag: int = 0) -> pd.Series:
     try:
         observations = json.loads(text)["observations"]
@@ -243,6 +479,8 @@ def _parse_fred_json(text: str, series_id: str, publication_lag: int = 0) -> pd.
     values = pd.to_numeric(pd.Series([row.get("value") for row in observations], dtype=object), errors="coerce").to_numpy(dtype=float)
     keep = ~dates.isna()
     series = pd.Series(values[keep], index=dates[keep], name=series_id).sort_index()
+    if series.index.has_duplicates:
+        series = series.groupby(level=0).last()
     if publication_lag:
         series.index = series.index + pd.Timedelta(days=int(publication_lag))
     series.index.name = "date"

@@ -26,8 +26,15 @@ from factorlab.learning.forecast_uncertainty import (
     significant_forecasts,
     uncertainty_averse_weights,
 )
+from factorlab.learning.decision_focused import (
+    DualGovernedPortfolioLearner,
+    compute_implementable_precision,
+    project_out_exposures,
+)
 from factorlab.learning.ipca import IPCA
+from factorlab.learning.ranking import ListFoldRanker
 from factorlab.learning.rff import RandomFourierFeaturesRidge
+from factorlab.learning.rfm import RecursiveFeatureMachineRegressor
 from factorlab.learning.time_series_analysis import TimeSeriesAnalysis, expanding_window, rolling_window
 from factorlab.learning.unsupervised.unsupervised_learning import PCAWrapper, PPCA, R2PCA
 
@@ -43,6 +50,9 @@ __all__ = [
     "Classification",
     "Forecast",
     "add_lags",
+    "DualGovernedPortfolioLearner",
+    "compute_implementable_precision",
+    "project_out_exposures",
     "IPCA",
     "add_reversal",
     "complexity_audit",
@@ -56,7 +66,9 @@ __all__ = [
     "panel_forecast_uncertainty",
     "significant_forecasts",
     "uncertainty_averse_weights",
+    "ListFoldRanker",
     "RandomFourierFeaturesRidge",
+    "RecursiveFeatureMachineRegressor",
     "TimeSeriesAnalysis",
     "rolling_window",
     "expanding_window",

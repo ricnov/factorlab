@@ -52,8 +52,12 @@ def simulate_equity_panel(
         ``filing_benford_deviation``, ``sec_red_flags``) and the short selling columns of
         :func:`factorlab.data.sources.finra.finra_short_panel` (``short_volume``, ``short_total_volume``,
         ``short_interest``, ``short_interest_settlement``: a report every 10 bars, shown 8 bars after its
-        settlement date). The short selling columns are noise and come from their own random stream, so the
-        other columns are the same as before they were added.
+        settlement date), those of :func:`factorlab.data.sources.sec_insiders.insider_panel` (``insider_buys``,
+        ``insider_sales``, ``insider_silent_sellers``, ``insider_silent_buyers``) and those of
+        :func:`factorlab.data.sources.sec_13f.fund_ownership_panel` (``fund_ownership``, ``fund_ownership_usual``,
+        ``fund_conviction``, ``ownership_breadth_change``, ``fund_holdings_period``: a new quarter every 63 bars). The short
+        selling and the ownership columns are noise and come from random streams of their own, so the other columns are the
+        same as before they were added.
     """
     if n_dates < 2 or n_assets < 2 or n_industries < 1 or quarter < 2:
         raise ValueError("n_dates, n_assets and quarter must be at least 2, n_industries at least 1.")
@@ -142,4 +146,42 @@ def simulate_equity_panel(
     panel["short_volume"] = (off_exchange * short_share).reshape(-1)
     panel["short_interest"] = np.where(public[:, None], reports[np.clip(known, 0, None)], np.nan).reshape(-1)
     panel["short_interest_settlement"] = np.repeat(settled, n_assets)
+    # what insiders reported on the day (a share of the market value; mostly nothing), and the holdings of fund managers, which
+    # change once a quarter, 45 days after its end
+    own_rng = np.random.default_rng(int(seed) + 30011)
+    shape = (n_dates, n_assets)
+    for name, chance, typical in (("insider_buys", 0.004, 1e-5), ("insider_sales", 0.03, 3e-5)):
+        panel[name] = np.where(own_rng.random(shape) < chance, typical * own_rng.lognormal(0.0, 1.0, shape), 0.0).reshape(-1)
+    month_starts = (days[:, 0] % 21 == 5)[:, None]
+    panel["insider_silent_sellers"] = (month_starts & (own_rng.random(shape) < 0.10)).astype(float).reshape(-1)
+    panel["insider_silent_buyers"] = (month_starts & (own_rng.random(shape) < 0.01)).astype(float).reshape(-1)
+    period, wait = 63, 32
+    ended = (days[:, 0] + 6 * period - wait) // period                                 # number of the latest quarter that is public
+    held = 0.03 * np.exp(np.cumsum(own_rng.normal(0.0, 0.1, (int(ended.max()) + 1, n_assets)), axis=0))
+    usual = np.stack([held[ended - k] for k in range(1, 5)]).mean(axis=0)
+    panel["fund_ownership"], panel["fund_ownership_usual"] = held[ended].reshape(-1), usual.reshape(-1)
+    panel["fund_conviction"] = own_rng.normal(0.0, 0.5, (int(ended.max()) + 1, n_assets))[ended].reshape(-1)
+    panel["ownership_breadth_change"] = own_rng.normal(0.0, 0.01, (int(ended.max()) + 1, n_assets))[ended].reshape(-1)
+    before = pd.bdate_range(end=dates[0], periods=6 * period + 1)[:-1].append(dates)          # days back to the oldest quarter shown
+    first_shown = np.arange(int(ended.max()) + 1) * period + wait                              # its row in `before`
+    quarter_end = before.to_numpy()[np.minimum(first_shown, len(before) - 1)] - np.timedelta64(46, "D")
+    panel["fund_holdings_period"] = np.repeat(quarter_end.astype("datetime64[ns]")[ended], n_assets)
+    # SEC 8-K catalyst/voluntary columns, SEC Fails-to-Deliver, and Form 13F asset embeddings on an isolated stream
+    w6_rng = np.random.default_rng(int(seed) + 40011)
+    panel["sec_catalyst_8k"] = (w6_rng.random(shape) > 0.96).astype(float).reshape(-1)
+    panel["sec_voluntary_8k_delta"] = w6_rng.integers(-3, 4, size=(n_reports, n_assets))[report, columns].astype(float).reshape(-1)
+    ftd_cycle, ftd_lag = 10, 11
+    ftd_known = (days[:, 0] - ftd_lag) // ftd_cycle
+    ftd_pub = ftd_known >= 0
+    ftd_rep = shares[None, :] * 0.0012 * np.exp(w6_rng.normal(0.0, 0.45, (n_dates, n_assets)))
+    ftd_settle = np.where(ftd_pub, dates.to_numpy()[np.clip(ftd_known, 0, None) * ftd_cycle], np.datetime64("NaT", "ns"))
+    panel["ftd_shares"] = np.where(ftd_pub[:, None], ftd_rep, np.nan).reshape(-1)
+    panel["ftd_settlement"] = np.repeat(ftd_settle, n_assets)
+    n_q_emb = int(ended.max()) + 1
+    emb_q = np.zeros((n_q_emb, n_assets, 4), dtype=float)
+    emb_q[0] = w6_rng.normal(0.0, 1.0, (n_assets, 4))
+    for q_i in range(1, n_q_emb):
+        emb_q[q_i] = 0.85 * emb_q[q_i - 1] + 0.52 * w6_rng.normal(0.0, 1.0, (n_assets, 4))
+    for k_e in range(4):
+        panel[f"asset_emb_{k_e + 1}"] = emb_q[ended, :, k_e].reshape(-1)
     return panel

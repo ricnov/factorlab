@@ -213,6 +213,69 @@ fat-tailed model too; the report mentions it from the bias statistic, as informa
 value-at-risk and expected shortfall the matching tools are the e-backtests of Wang, Wang & Ziegel
 (2026), which are not part of this module. The ledger keeps 13,000 daily observations.
 
+## On a history instead of a live record: `replay_evidence`
+
+`replay_evidence(scores, total_returns, betas=None, expected_returns=None)` runs the ledger's daily
+step over a history: `scores` is a dates x assets table of the scores known at each close (NaN for a
+stock outside the universe on that day), `total_returns` the returns that include dividends, `betas`
+and `expected_returns` the optional tables the ledger would have stored. It returns
+
+* `observations`: one row a day (`x`, `assumed`, `n_forecasts`, `n_names`, `ret`, `rank_ic` as in the
+  ledger, plus `dispersion`, the cross-sectional standard deviation of the day's returns),
+* `skill`: the block `evidence_summary` gives for a ledger,
+* `by_dispersion`: the mean return and rank IC by fifth of days, from the calmest to the widest.
+
+```python
+from factorlab.research.paper_portfolio import replay_evidence
+
+out = replay_evidence(scores, total_returns, betas=betas)
+out["skill"]["e_value"], out["skill"]["sharpe"], out["skill"]["sharpe_band"]
+out["by_dispersion"]["ret"] * 1e4      # basis points a day, calm to wide
+```
+
+It calls the function the ledger calls and stores the scores with the ledger's rounding, so a ledger
+filled by a run on each of those days holds the same observations (a test checks this). The daily
+example prints the result for its own walk-forward composite as "Forecast history check".
+
+What the number means on a history. The guarantee of the test is about a record that did not exist
+when the method was fixed. A replay is a backtest: the scores are out of sample model by model, but
+the code, the factor list and the universe were chosen by someone who had seen these years, and no
+correction for that is inside the e-value. Use the replay for what a backtest can give: the units
+(what a rank IC of this size is worth in money), the size check (do forecasts of today's size claim
+more than the history holds) and the anatomy (on which days the scores earn). The evidence that the
+scores work has to come from the days after today.
+
+Three replays (live data of 22 and 24 December 2026, about 1,080 days from September 2022):
+
+| | Eurozone 50 | US 50 | S&P 500 members, point in time |
+|---|---|---|---|
+| Stocks scored on a day (median) | 50 | 50 | 501 |
+| Odds that the scores earn money | 2.7 to 1 | 1.0 to 1 | 1.4 to 1 |
+| Sharpe ratio of the score portfolios (band) | +0.75 (-0.8 to +2.4) | +0.30 (-1.2 to +1.9) | +0.48 (-1.0 to +2.1) |
+| t-statistic of the mean daily rank IC | 3.9 | 1.6 | 3.3 |
+| t-statistic of the mean daily return in units of its volatility | 1.6 | 0.7 | 1.0 |
+| Return by fifth of days, calm to wide (bp a day) | +6.4, +10.0, +9.0, -1.9, -1.8 | +5.2, +12.0, -3.1, +4.2, -13.3 | +11.0, +4.2, +7.8, -1.9, -14.0 |
+
+The third column was run after the first two had shown the pattern, on ten times the stocks: the
+rank IC again looks decisive and the return does not, and the scores again lose on the fifth of days
+with the widest moves. Ten times the breadth did not bring the tenfold shorter record that
+`5.99 / SR^2` promises for independent bets, because the Sharpe ratio hardly rose: the stocks of one
+market share what the composite gets wrong on wide days.
+
+Two things that looked like warnings on the 50-stock histories did not survive the larger sample
+and are not built into anything: the day after a wide or turbulent day (the score portfolios earned
+3 to 5 bp less a day in both small universes, each difference at t 1.5; on the S&P 500 members the
+difference is -0.5 bp at t -0.1 after a wide day and -3.2 bp at t -0.6 after a turbulent one), and
+the direction of the market on the wide days (losses came with a falling market on 50 stocks and
+with a rising one on 500).
+
+The market neutrality of the score portfolios is a forecast and holds as one. Without it the
+composite is a low-beta tilt (beta of the score portfolios to the index -0.09 in the Eurozone 50,
+-0.23 in the US 50, -0.37 on the S&P 500 members); with the stored betas the realised beta to the
+index is +0.03 to +0.06, worth about 0.2 bp a day in a market that rises 10% a year. Against the
+equal-weighted market of the S&P 500 members a beta of -0.11 remains, because the stored betas are
+betas to the index: a day on which small stocks rally counts against the scores.
+
 ## References
 
 * Clarke, R., de Silva, H. & Thorley, S. (2002). Portfolio constraints and the fundamental law of

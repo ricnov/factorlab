@@ -25,6 +25,11 @@
 | Tiingo (free key) | `TiingoClient`, `fetch_tiingo_prices` | Daily prices, dividends, splits, back to the 1960s | Keeps delisted stocks, unless the ticker was reused |
 | Massive, formerly Polygon.io (free key) | `MassiveClient`, `fetch_massive_prices` | Daily prices, dividends, splits for the last two years; list of delisted tickers | Keeps delisted stocks |
 | Finnhub (free key) | `FinnhubClient`, `finnhub_pit_panel` | Quarterly consensus EPS surprises, monthly analyst recommendation trends/revisions, 10-year monthly SEC Form 4 insider MSPR, and live quotes (60 req/min) | Append-only local `pit_archive` |
+| FINRA (files without a key, or the query API with a free credential) | `FinraClient`, `FinraApiClient`, `finra_short_panel` | Twice-monthly short interest from the end of 2017; daily short-sale volume of off-exchange trades (API: the last 12 months) | Keeps delisted stocks, under the symbols of their time |
+| SEC Insider Transactions Data Sets (no key) | `SecInsiderClient`, `insider_panel` | Trades of officers, directors and large holders (Forms 3, 4 and 5) from 2006 | Covers delisted companies |
+| SEC Form 13F Data Sets (no key) | `Sec13FClient`, `fund_books`, `fund_ownership_panel` | Quarterly holdings of every large investment manager from mid-2013 | Covers delisted companies |
+| SEC fails-to-deliver files (no key) | `SecFailsClient`, `match_cusips` | Which CUSIP belongs to which stock, found by comparing prices | Covers delisted companies |
+| SEC fails-to-deliver files (no key) | `company_prices`, `companies_of_cusips`, `issuer_symbols` | Closing prices of US companies since July 2009, on two days in five | Keeps the companies that disappeared |
 | Price waterfall | `fetch_delisting_aware_prices` | Yahoo first, Tiingo then Massive for what Yahoo lacks | Measured by the audit |
 
 ## Point-in-time fundamentals
@@ -53,7 +58,47 @@ panel = EdgarClient().fundamentals(["AAPL", "MSFT"], dates, fields=["inventory",
 
 Yahoo's `close` is restated for every split up to the day you download it. A share count from a filing is as reported on its own date. Multiplying the two is wrong by the split ratio for every date before a split.
 
-`market_cap` first restates the reported share count for the splits that happened after the share count's own date, which puts price and shares on the same basis. The result equals traded price times shares outstanding on every date and uses nothing that was unknown that day. `fetch_yfinance_prices` downloads through today and adds `split_factor` so that `close * split_factor` is the price that actually traded.
+`market_cap` first restates the reported share count for the splits that the count does not include yet, which puts price and shares on the same basis. The result equals traded price times shares outstanding on every date. It uses nothing that was unknown that day, with one exception: what kind of event a split entry stands for can be read from a later filing (rule 5 below). `fetch_yfinance_prices` downloads through today and adds `split_factor` so that `close * split_factor` is the price that actually traded.
+
+### Which splits a share count already includes
+
+The date a count refers to does not tell. Accounts released after a split state all their share counts in new shares, also for a period that ended before the split (SEC Staff Accounting Bulletin Topic 4.C; ASC 260-10-55-12 for averages). Alphabet split 20 for 1 on 18 July 2022 and filed its June quarter eight days later: the count of 30 June has the new shares. Multiplied by 20 once more, it made Alphabet worth 28.8 trillion dollars instead of 1.44 until the next report. The count on the cover of a filing is the opposite case. It is dated a few days before the filing, and if a split falls in between it is in old shares.
+
+`market_cap` therefore reads the count of a period's end as including every split up to the day it was filed, and a count dated at most 14 days before its filing, which is the one on the cover, by its own date. Where a split lies between the two dates it compares both readings with the company's previous report and takes the other one if that leaves less than half the change: a share count does not change by a factor of 20 from one quarter to the next. In the same way it notices a report that states new shares before the split takes place. A. O. Smith did so on 6 May 2013, ten days ahead. A first report has nothing to be compared with, and a large change of the share count in the same quarter can hide which reading is right.
+
+Ask for the filing dates together with the period ends: `EdgarClient.fundamentals(..., period_end_for=[...], filed_for=[...])` adds `<field>_period_end` and `<field>_filed`, `load_us_equity_panel` does it for you, and `build_equity_panel` drops the columns once they are used. Without a filing date a count is taken as filed when the first row shows it, with the same comparison. The count that is there on a stock's first row is then read by its own date, so it can be wrong until the next report. A share count without any date is taken to be as of each row's date.
+
+### Spin-offs are listed as splits
+
+For US and Canadian stocks Yahoo puts spin-offs into the same column as splits. On 2 April 2024, when General Electric handed out GE Vernova, it says 1.253: older prices are divided by that number, but nobody's number of shares changed. Counting it as a split makes the share count 25% too high until the next filing. The market values of S&P 500 members were wrong 87 times since 2013 for this reason, and the next filing came 47 trading days later at the median.
+
+Each event therefore has two numbers (CRSP keeps the same two apart):
+
+| Number | Meaning | GE, April 2024 | A 4-for-1 split |
+| :--- | :--- | ---: | ---: |
+| `ratio` | what older prices were divided by; multiplied up in `split_factor` | 1.253 | 4 |
+| `share_ratio` | what one share became; multiplied up in `share_factor` | 1 | 4 |
+
+`market_cap` and `build_equity_panel` work out `share_ratio` themselves, `build_equity_panel` adds the column `share_factor`, and the factors and risk styles on share issuance use it. The rules are in `factorlab.data.share_basis`:
+
+1. A `share_ratio` you give in `split_events` is kept.
+2. Outside North America the ratio is a share ratio. Yahoo lists no spin-offs there, so an odd ratio is a bonus issue or a stock dividend (Air Liquide, 11 for 10).
+3. A ratio that a split has (2, 10, 1/8, 3/2, 4/5) is a split.
+4. A few events with two parts are listed by hand in `KNOWN_SHARE_RATIOS`. Honeywell did a 1-for-2 reverse split and a spin-off on 29 June 2026, and Yahoo shows one number, 0.9535. SL Green paid a dividend in shares in January 2021 and made it good with a reverse split; Yahoo shows the reverse split alone.
+5. The share counts filed before and after the event decide, if they clearly fit one reading. The terms were public on the day; the later count only tells which of them Yahoo's number stands for. An average count (`weighted_shares`) is read where a company files no other. A count that was published after the event may include it already, so after such a count only a change says something.
+6. Otherwise a ratio above one is a spin-off. A ratio below one is taken as it is, with a warning, because a spin-off or a stock dividend on the same day would be hidden in it. Pass a `share_ratio` to settle it.
+
+Rule 6 is a guess, and until a later share count settles it the guess can be wrong. A US split that few companies choose (6 for 5, 7 for 2) and a small stock dividend look like a spin-off: the capitalization is then too low by that ratio until the next filing. A ratio above one can also hide a reverse split, if the spin-off was the larger part. The shares of a stock dividend are issued weeks after the day it is listed on, and a count dated in between speaks for a spin-off (Iron Mountain in 2014, now in the table).
+
+`fetch_yahoo_pit_fundamentals` applies the same rules with the share counts of Yahoo's statements, which are sometimes restated for later splits and sometimes not. Where they are, they settle nothing, and the capitalization before a split of an unusual ratio is too high by that ratio.
+
+Three things this cannot repair:
+
+- **Spin-offs in Europe.** Yahoo adjusts older prices for them (Siemens Energy, Daimler Truck) and lists nothing. The market value before such a spin-off is too low by the value that was handed out.
+- **New shares in a merger.** They are counted from the next filing on.
+- **Value ratios after a spin-off.** The market value drops on the day; the book value and the earnings on file still include the company that left, until the next report. Book-to-market of the parent is too high in between.
+
+**Weights need a rule for the stocks without a count.** Free share counts start late and arrive one company at a time (Yahoo's statements reach back about four years; Berkshire Hathaway reports no single count at all). Weights that are the capitalisation where it is known and nothing elsewhere turn the weeks in which the first counts of a history arrive into an index of one stock. `cap_weight_basis(panel)` returns a positive number to weight by on every row: the capitalisation once at least half the universe (and three stocks) have one, the median of the known ones for a stock without, and 1.0 for every stock on the dates before. Use it for index weights and for the `weight_col` of `FactorRiskModel`; keep `mkt_cap` itself for the size and valuation factors, where a median is no measurement.
 
 ## Point-in-time universes
 
@@ -193,7 +238,7 @@ For the euro area the pieces are:
 ## Practicalities
 
 - **SEC identification.** The SEC requires automated clients to send a `User-Agent` naming the caller. Pass `EdgarClient(user_agent="Your Name you@example.com")` or set `SEC_USER_AGENT`. There is no built-in default. Requests are limited to 8 per second (the SEC's ceiling is 10).
-- **API keys.** `TIINGO_API_KEY` and `MASSIVE_API_KEY` (free accounts at tiingo.com and massive.com). Without them the layer works as before, on Yahoo alone.
+- **API keys.** `TIINGO_API_KEY` and `MASSIVE_API_KEY` (free accounts at tiingo.com and massive.com). Without them the layer works as before, on Yahoo alone. `FINRA_API_CLIENT_ID` and `FINRA_API_CLIENT_SECRET` for FINRA's query API.
 - **Licences.** Tiingo's free data is for internal use and Massive's free plan for personal, non-professional use. Keep what you download in the local cache; do not commit it to a public repository.
 - **Cache.** Downloads are cached in `~/.cache/factorlab` (override with `FACTORLAB_CACHE_DIR` or `cache_dir=`). Finished quarters of the filing index, the price history of a delisted stock and finished days of Massive's market file are kept permanently; company data is refreshed daily.
 - **Reproducibility.** Yahoo re-adjusts history after each split and dividend, and the French library is revised. Save the panel with your results when they must be reproducible.
@@ -258,3 +303,105 @@ In the December 2026 vintage (monthly, `vw_cap`, `as_of="2026-12-15"`) the US fi
 - **Append-only local `pit_archive`.** Finnhub's free `/stock/earnings` and `/stock/recommendation` endpoints serve rolling recent windows (while `/stock/insider-sentiment` serves 10+ years of monthly Form 4 aggregates). Every call merges fresh rows into `~/.cache/factorlab/finnhub/pit_archive/{kind}/{SYMBOL}.csv` without overwriting older periods, building a growing point-in-time local database automatically.
 - **Strict point-in-time placement (`finnhub_pit_panel`).** Builds six `(date, ticker)` columns (`FINNHUB_PANEL_COLUMNS`: `finnhub_insider_mspr`, `finnhub_analyst_consensus`, `finnhub_analyst_revision`, `finnhub_analyst_dispersion`, `finnhub_analyst_breadth`, `finnhub_eps_surprise_pct`) with conservative causal availability lags and calendar-month windows: Form 4 monthly MSPR becomes usable `insider_lag_bdays=10` business days after month-end; monthly recommendation buckets `YYYY-MM-01` (including Diether-Malloy-Scherbina cross-analyst rating dispersion when `total_analysts >= 3` and bullish coverage breadth + revision) become usable `recommendation_lag_bdays=3` business days after `MonthEnd`; and quarterly EPS surprises become usable `earnings_lag_bdays=1` business day after the stock's matched SEC 8-K Item 2.02 `earnings_announcement` date in `[period + 12d, period + 120d]` (or `fallback_earnings_lag_days=90` calendar days after fiscal period-end when no announcement date is on file, preventing pre-announcement leakage).
 
+## FINRA short selling data
+
+Two datasets, for every US-listed security, departed companies included:
+
+- **Short interest**: shares held short on two settlement dates a month, published on the 7th business day after. From 29 December 2017.
+- **Daily short-sale volume**: shares sold short and all shares in the trades reported to FINRA's facilities. These are the off-exchange trades, about a third of the volume of a large stock, and not a position: a market maker that sells short to fill a buy order counts.
+
+`FinraClient` reads the files on FINRA's website, whose terms restrict bulk and automated use. `FinraApiClient` reads FINRA's official query API and is the way to load a history:
+
+```python
+from factorlab.data.sources import FinraApiClient, finra_short_panel
+
+client = FinraApiClient()                    # FINRA_API_CLIENT_ID and FINRA_API_CLIENT_SECRET
+short = finra_short_panel(panel, client=client, follow_symbols=True)
+panel = panel.join(short)                    # short_volume, short_total_volume, short_interest, ...
+```
+
+- **Credential.** A free "Public" credential from the API Console of FINRA Gateway. The secret is a password you choose yourself through a link that FINRA e-mails; the link expires after 24 hours and the password after a year.
+- **History.** On 26 December 2026 the API held 216 short interest reports (29 December 2017 to 15 December 2026) and 251 days of short volume. The daily data is one rolling year: the oldest day disappears every day. The client keeps every answer on disk, so a store updated at least once a year grows into a longer history. `FinraApiClient(offline=True)` reads a copied store without a credential.
+- **Symbols.** FINRA names a security by the symbol of the day. A panel that names a company's history with its latest ticker finds nothing before a change, or another company. `trace_finra_symbols` follows each company back through the reports, which carry the position of the report before: FB to META, Gardner Denver's `GDI` to Ingersoll Rand's `IR` in March 2020 while the old `IR` became `TT`.
+- **Check it.** The trace can fail: FINRA carried the position of the letters `DOC` on when they passed from Physicians Realty to Healthpeak. `check_finra_symbols` compares FINRA's average daily volume with the panel's. On the S&P 500 members of 2018 to 2026 the ratio is 1.00 at the median, and the changes of nine companies had to be named by hand (`former_symbols`; the list is in `examples/short_selling_factors_real_prices.py`). With them every company that could be compared passes, and 99.97% of the member rows have short interest.
+- **Terms.** FINRA's specific terms for equity data allow one's own non-commercial use and derived data, with FINRA named as the source. Do not commit the data.
+
+What the five factors built on it are worth: `docs/short_selling_factors.md`.
+
+## Insiders and investment managers (SEC)
+
+Two sets of reports say who trades and who owns a stock. Both are free and need no key, only the contact line the SEC asks for (`SEC_USER_AGENT`).
+
+```python
+from factorlab.data.sources import (
+    Sec13FClient, SecFailsClient, SecInsiderClient, fund_books, fund_ownership_panel, fund_ownership_table, insider_panel, match_cusips,
+)
+
+# insiders: 5 to 17 MB a quarter; start three years or more before the panel, to know who trades by habit
+trades = SecInsiderClient().trades("2009-01-01", ciks=panel["cik"].dropna().unique())
+panel = panel.join(insider_panel(panel, trades))           # insider_buys, insider_sales, insider_silent_sellers, insider_silent_buyers
+
+# managers: Form 13F names a stock by its CUSIP, so the map comes first
+cusips = match_cusips(SecFailsClient().fails("2013-01-01"), panel["close_unadj"])
+filings, holdings = Sec13FClient().reports("2013-01-01", cusips=cusips["cusip"].unique())      # up to 110 MB a file, 3.2 GB in all
+books = fund_books(filings, holdings, cusips, panel)
+panel = panel.join(fund_ownership_panel(panel.index, fund_ownership_table(books)))      # fund_ownership, fund_conviction, ...
+```
+
+- **When a value is known.** A trade counts from the first session after the day it was filed. A quarter's holdings count from the first session after the reporting deadline (45 days after the quarter, moved past weekends and federal holidays). Reports after the deadline are left out. A corrected report filed by the deadline replaces the first one.
+- **Which insiders.** Officers and directors, purchases and sales in the open market. Left out: insiders who traded in the same calendar month in each of the last three years, trades under a plan fixed in advance (Rule 10b5-1), and prices more than a factor of two away from that day's close (the forms are typed by hand). A trade that a fund, its manager and its director each report counts once. A company without any form in the files is missing, not quiet.
+- **Share counts are checked against values.** Form 13F is typed by hand too: one manager "held" 43% of Nike at the end of 2014. `fund_books` keeps a position when its value and its number of shares agree with the stock's price within a factor of two. When they don't, it uses the one that fits what the manager held a quarter before, and drops the position when neither does; a report in which most positions stay doubtful is dropped whole. When all managers together hold more than 125% of a company, or a later number of shares outstanding is more than 15% higher without a split and brings the total closer to the quarter before, the number of shares outstanding is out of date (a merger paid in shares, a second share class); the number known at the deadline is used, or the stock is missing for the quarter. `books.counts` says how often each happened.
+- **Not for the last weeks.** The SEC publishes both sets by the quarter. After the last quarter of the insider files the columns are missing, not zero, so a daily signal from insiders would need the single Form 4 filings, which the library doesn't read yet. The 13F file with a quarter's reports appears weeks after the deadline too, so a live run with these files trades later than a backtest, which counts a quarter from the day after the deadline. All reports are on EDGAR by then.
+- **CUSIPs without a licence.** The fails-to-deliver files give CUSIP, symbol and the close of the day before. `match_cusips` compares that close with the panel's, day by day, and accepts a pair after five different prices agree to the cent and at least 70% of all days do. On the S&P 500 panel 730 of 732 tickers got their numbers this way, through every rename and merger.
+- **Hedge funds without a list.** There is no free list of hedge funds, and one made of today's famous names would look ahead. `focused_managers` takes managers that hold 10 to 200 stocks and trade at least 20% of their book in an average quarter: 825 to 1,665 managers a quarter. Most well-known stock pickers are in it; the index houses and the large banks are not.
+- **What is not there.** Short positions, swaps, cash and most foreign shares. The holdings are 45 to 135 days old when they are used.
+- **A company that changed its SEC number.** After a merger or a new holding company, the earlier trades are filed under the former number. `insider_panel(former_ciks=...)` joins them; the list for the S&P 500 is in `examples/ownership_factors_real_prices.py`.
+
+What the factors built on it are worth: `docs/ownership_factors.md`.
+
+## Prices of US companies since July 2009, dead ones included (SEC)
+
+A test outside the S&P 500 needs prices of small companies that went bankrupt or were taken over years ago. Yahoo has dropped them, Tiingo's free plan allows 500 tickers a month and Massive's two years. The SEC's fails-to-deliver files are free and give the closing price of every security with an open fail on that day, whatever became of it later. The library reads them from July 2009; older files are packed by the quarter and have no prices before April 2007.
+
+```python
+from factorlab.data.sources import (
+    MassiveClient, SecFailsClient, SecInsiderClient, companies_of_cusips, company_prices,
+)
+
+fails = SecFailsClient().fails("2013-01-01")                           # date, cusip, symbol, name, price
+issuers = SecInsiderClient().issuers("2011-10-01")                     # who used which ticker when, from the insiders' forms
+companies = companies_of_cusips(fails, issuers)                        # cusip -> SEC number of the company, by ticker and name
+massive = MassiveClient()                                              # splits and dividends of dead tickers too, on the free plan
+tickers = fails.loc[fails["cusip"].isin(companies["cusip"]), "symbol"].unique()
+prices = company_prices(fails, companies, splits=massive.splits(tickers), dividends=massive.dividends(tickers))
+```
+
+`prices` has one series per company: `close_unadj`, `close`, `adj_close`, `split_factor`, the `cusip` and `symbol` of the day, and `company`, the SEC number of the day, by which the fundamentals of `EdgarClient` are joined. From 2013 to 2026 it holds 12,163 companies, many of them tiny: leave out what you would not buy (a price of at least 5 dollars, enough holders in the 13F files) before you compute anything. The first run is long: 330 files from the SEC, and about 17,000 tickers at Massive take 350 calls, more than an hour at 5 calls a minute. Asking only for the tickers that pass your filter saves most of it. Pass all rows of `fails`, not only those of your companies: they show which fund or foreign company had a ticker before. The whole table needs about 5 GB of memory and 90 seconds.
+
+- **How good the prices are.** On S&P 500 members they equal the known close to 0.1% on 99.8% of the days. For the 4,381 companies that still trade, the return of a quarter agrees with Yahoo's within 2% in 98% of the quarters and within 5% in 99.5% (prices of at least 1 dollar). The rest are mostly spin-offs.
+- **Not every day.** A price exists only on days with a fail. A company of more than 300 million dollars has one on 42% of the days (the median company on 40%, one in ten on fewer than 14%), and since 2024 on about 30%. That is enough for monthly tests, not for daily ones. There is no volume.
+- **The date is the settlement date.** Its price is the close of the session before. `company_prices` moves it there, by the calendar of the US exchanges unless you give `sessions`.
+- **After a split the old price stays for up to three sessions**, until the trades from before the split have settled. The step is looked for in the prices. A reverse split brings a new security number and is taken there, unless the old number shows the new price already; stock dividends of up to 10% are taken on their day; a split in a pause of more than 20 sessions is taken after it. Any other split without a step is left out: 537 of 4,767, of which about 440 fall before the first or after the last price of the company. `.attrs["prices"]` counts them.
+- **Splits that Massive's list lacks.** Among the shares above 20 dollars seven were found, three of them new class C shares handed out like a split. Without them the series loses a third to two thirds on that day. Add them by hand:
+
+  ```python
+  missing = pd.DataFrame(
+      [("2013-12-30", "PZZA", 2.0), ("2014-02-10", "MGEE", 1.5), ("2014-04-03", "GOOG", 2.0),   # Papa John's, MGE Energy, Google
+       ("2014-05-20", "BHB", 1.5), ("2014-07-10", "ALK", 2.0), ("2014-07-24", "LMCA", 3.0),     # Bar Harbor, Alaska Air, Liberty Media
+       ("2015-05-15", "NYLD", 2.0)],                                                            # NRG Yield
+      columns=["date", "ticker", "ratio"]).astype({"date": "datetime64[ns]"})
+  splits = pd.concat([massive.splits(tickers), missing])
+  ```
+- **A bankruptcy ends a series.** The new shares go to the creditors. Arch Coal went from 0.05 to 67.70 dollars that way. Joined to the old ones, the new shares of 55 such companies make the average stock of this table earn 2.6% a month instead of 0.9%. When a new number costs more than three times as much as the old one and no listed split explains it, a new series starts (`"0001037676/2"`). That also happens after reverse splits that the list lacks or gives by half: FitLife exchanged 8,000 shares for one and that one for 800 on the same day in 2019, and the list has the 1:8000 only.
+- **A crash stays in its series.** About 20 blank-check companies lost more than half between the last price under the old name and the first one after their merger. That loss is real, so a fall never starts a new series.
+- **A company can change its SEC number** (Google to Alphabet, BlackRock in 2024). When another number takes over ticker and price within two weeks, the series goes on: 71 times from 2013 to 2026.
+- **False prices.** Many new numbers open at 1.00 dollar, some for weeks, which nobody paid. These are left out, and so is a price more than 1.8 times away from two neighbours that agree with each other (1.4 times when it comes three times or more to the cent, 3 times below a dollar): 1,971 of 8.5 million. Of those that Yahoo can check, one in ten was a true jump that was gone at the next price. With 1.4 times for single prices it was one in two.
+- **Shares with a class letter.** The SEC's files write `BRK.B` as `BRKB`. `company_prices` compares letters only, but a data source has to be asked for `BRK.B`.
+- **One share class for the whole life of a company.** Without this rule dozens of series jump between classes. Give the dollars that Form 13F managers hold of each CUSIP as `size=` to keep the class that investors use.
+- **Spin-offs and payouts look like losses.** No free list has them. In a monthly test on 2015 to 2026 (`docs/stock_picking_tests.md`) 48 had to be taken out by hand (Newcastle Investment -80% in November 2014, Home Loan Servicing Solutions -96% in April 2015, Equity Commonwealth -91% in December 2024).
+- **A dividend of more than 10% of the price has to fit the prices.** The list has typing errors (5.05 instead of 0.05 dollars for Peapack-Gladstone in 2014). Such a dividend is moved to the fall that it explains, up to 40 sessions later, or left out when there is none (11 of 161,574).
+- **A list can keep a company's dividends under its latest ticker.** Laclede took the ticker SR in 2016, and Massive has its dividends since 2013 under SR, which until 2015 was Standard Register, a share of 7 dollars. By ticker and day alone about 20 companies would get another one's dividends (LSI, Primo Water, TCF, Gannett) and the true owners none (Symantec, Tyco, ACE). `company_prices` gives such rows to the later user of the ticker when their amounts run on into its later dividends and the list shows no others of it in those years.
+- **Dividends are not complete.** Massive has no dividends, or only the latest, for some companies that later disappeared (HollyFrontier, CoreSite): about 150 in that test. Of the companies that still trade about 125 lack them for years: Public Storage, Kimco, Welltower and KKR before 2022, Blackstone before 2019, MPLX and other partnerships altogether. That is 3% of the years in which they paid one.
+- **The end of a company.** The series ends with the last price. After a takeover that is close to what was paid. After a bankruptcy the last price is often still too high (SVB Financial: 106 dollars), so set a delisting return for those.
+- **Who is missing.** Companies whose insiders file nothing with the SEC: most foreign ones, and banks that report to their own supervisor (First Republic, Signature Bank). Also companies whose name in the files looks like no other (Wabtec for Westinghouse Air Brake); add such pairs to `companies` by hand.
+- **Several share classes on the cover page.** The SEC's company facts leave out numbers that are stated per class, so Visa or Constellation Brands have no number of shares there and no market value (2% to 5% of companies with a price and enough holders).

@@ -3,7 +3,7 @@ name = "factorlab"
 version = "0.1.48"
 # moved data to tests folder, added to gitignore
 description = "Python library which enables the discovery and analysis of alpha and risk factors used in the investment algorithm development process"
-authors = ["Systamental"]
+authors = ["FactorLab Contributors"]
 license = "Apache License 2.0"
 readme = "README.md"
 

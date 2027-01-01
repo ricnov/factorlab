@@ -65,7 +65,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import Any, Dict, Optional, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
@@ -79,6 +79,9 @@ __all__ = [
     "betting_confidence_sequence",
     "variance_forecast_test",
     "observations_to_decision",
+    "prewhiten_causal_ar1",
+    "retirement_betting_test",
+    "online_ebh_discoveries",
 ]
 
 ALTERNATIVES = ("greater", "less", "two-sided")
@@ -561,3 +564,304 @@ def observations_to_decision(effect: float, sd: float, alpha: float = 0.05) -> f
     if not (math.isfinite(effect) and math.isfinite(sd)) or effect <= 0.0 or sd <= 0.0:
         return float("inf")
     return 2.0 * math.log(1.0 / float(alpha)) * sd ** 2 / effect ** 2
+
+
+def prewhiten_causal_ar1(
+    x: ArrayLike,
+    null_mean: float = 0.0,
+    lower: float = -1.0,
+    upper: float = 1.0,
+    max_ar1: float = 0.7,
+    min_periods: int = 20,
+    shrinkage: float = 10.0,
+) -> pd.DataFrame:
+    """
+    Strictly causal AR(1) pre-whitening for anytime-valid betting streams (Qu, Chen & Wang 2026, Sec. 4.2).
+
+    When daily hedged portfolio returns or performance observations exhibit positive serial correlation,
+    testing the conditional mean ``E[x_t | past] <= null_mean`` rejects genuine marginal nulls whose recent
+    shock carries into today's conditional expectation. At step ``t``, using ONLY past observations
+    ``x_0 .. x_{t-1}``, this function estimates a shrunk, capped lag-1 autocorrelation ``rho_t`` and maps
+    ``x_t`` to its unit-scale innovation relative to the predictable AR(1) conditional null
+    ``m_t = clip(m + rho_t * (u_{t-1} - m), eps, 1 - eps)``.
+
+    Every quantity entering ``m_t`` and the stake cap ``phi / (1 + max(rho_t, 0))`` is ``G_{t-1}``-measurable,
+    preserving exact Ville supermartingale validity for the AR(1) innovation null.
+
+    Returns
+    -------
+    pd.DataFrame indexed like ``x`` (missing values dropped) with columns:
+    * ``whitened``: innovation rescaled back to ``[lower, upper]`` around ``null_mean``;
+    * ``unit_value``: ``u_t = (x_t - lower) / (upper - lower)`` in ``[0, 1]``;
+    * ``unit_null``: predictable conditional null ``m_t`` in ``(0, 1)``;
+    * ``ar1``: predictable shrunk lag-1 autocorrelation ``rho_t`` used at step ``t``;
+    * ``stake_scale``: ``1 / (1 + max(rho_t, 0))``, predictable stake dampener from Qu et al. (2026).
+    """
+    rho_cap = float(max_ar1)
+    if not (0.0 <= rho_cap < 0.98 and math.isfinite(rho_cap)):
+        raise ValueError("`max_ar1` must lie in [0, 0.98).")
+    min_p = int(min_periods)
+    if min_p < 3:
+        raise ValueError("`min_periods` must be at least 3.")
+    shr = float(shrinkage)
+    if not (shr >= 0.0 and math.isfinite(shr)):
+        raise ValueError("`shrinkage` must be finite and >= 0.")
+
+    values, index = _clean(x)
+    u = _to_unit(values, lower, upper)
+    m = _unit_null(null_mean, lower, upper)
+    n = u.size
+    if n == 0:
+        return pd.DataFrame(columns=["whitened", "unit_value", "unit_null", "ar1", "stake_scale"], dtype=float)
+
+    eps = 1e-4
+    ar1 = np.zeros(n, dtype=float)
+    unit_null = np.full(n, m, dtype=float)
+
+    # Incremental causal estimation of lag-1 autocorrelation on u_0 .. u_{t-1}
+    for t in range(min_p, n):
+        past = u[:t]
+        c = past - float(past.mean())
+        num = float(np.dot(c[1:], c[:-1]))
+        den = float(np.dot(c, c)) + shr * 0.25
+        rho_t = float(np.clip(num / den, -rho_cap, rho_cap)) if den > 0.0 else 0.0
+        ar1[t] = rho_t
+        unit_null[t] = float(np.clip(m + rho_t * (u[t - 1] - m), eps, 1.0 - eps))
+
+    # Map (u_t - m_t) cleanly onto [0, 1] with stationary null m so standard betting_test can read it directly:
+    # When u_t >= m_t, linear map [m_t, 1] -> [m, 1]; when u_t < m_t, linear map [0, m_t] -> [0, m].
+    # Note: piecewise-linear rescaling would distort conditional expectation unless slope is identical on both sides!
+    # Keep exact affine slope s_t = min(m / m_t, (1 - m) / (1 - m_t)) <= 1 so u_tilde_t = m + s_t * (u_t - m_t)
+    # lies strictly in [0, 1] AND satisfies E[u_tilde_t - m | G_{t-1}] = s_t * E[u_t - m_t | G_{t-1}] with exact sign!
+    slope = np.minimum(m / unit_null, (1.0 - m) / (1.0 - unit_null))
+    u_tilde = np.clip(m + slope * (u - unit_null), 0.0, 1.0)
+    span = float(upper) - float(lower)
+    whitened = float(lower) + span * u_tilde
+    stake_scale = 1.0 / (1.0 + np.maximum(ar1, 0.0))
+    return pd.DataFrame(
+        {
+            "whitened": whitened,
+            "unit_value": u,
+            "unit_null": unit_null,
+            "ar1": ar1,
+            "stake_scale": stake_scale,
+        },
+        index=index,
+    )
+
+
+def retirement_betting_test(
+    x: ArrayLike,
+    viability_mean: float = 0.0,
+    lower: float = -1.0,
+    upper: float = 1.0,
+    alpha: float = 0.05,
+    restart_period: int = 21,
+    bet_halflife: float = 63.0,
+    max_fraction: float = 0.5,
+    ar1_whiten: bool = False,
+    max_ar1: float = 0.7,
+) -> AnytimeTest:
+    """
+    Anytime-valid retirement e-detector for a deployed signal whose edge may decay later
+    (Qu, Chen & Wang 2026, Sec. 4.4; Ramdas, Grunwald, Vovk & Shafer 2023).
+
+    Tests the viability null ``H_0: E[x_t | past] >= viability_mean`` against ``alternative="less"``
+    (the signal's edge has fallen below the economic viability floor ``viability_mean``).
+
+    Why a standard single-start e-process fails at retirement monitoring
+    --------------------------------------------------------------------
+    A signal that works well for its first three years drives a single e-process started at ``t = 0``
+    deep below ``1.0`` (often ``10^-4`` or smaller), while an expanding-window aGRAPA bettor keeps a high
+    historical mean for hundreds of days after the edge dies. Here:
+
+    1. **Causal EWMA-adaptive aGRAPA bets** (half-life ``bet_halflife`` bars, strictly reading ``x_1 .. x_{t-1}``)
+       adapt promptly when recent returns fall below ``viability_mean``;
+    2. **Ville-exact stitched birth mixture**: every ``restart_period`` bars (cohort ``k = 0, 1, 2, ...``),
+       a fresh betting cohort is born with prior reserve share ``p_k = 1 / ((k + 1) * (k + 2))``
+       (``sum_{k >= 0} p_k = 1``), while the unallocated reserve ``1 / (k_last + 2)`` sits in cash.
+       Total capital ``K_t = reserve_t + active_t`` starts at ``1.0``, stays strictly positive, and is
+       an exact non-negative test supermartingale under ``H_0``. By Ville's inequality,
+       ``P(sup_{t >= 1} K_t >= 1 / alpha) <= alpha`` holds at ALL stopping times without parametric or
+       simulation calibration, while newly born cohorts start fresh without earlier boom-period losses.
+
+    ``result.log_wealth.attrs["log_cusum"]`` also records the Page e-CUSUM path
+    ``C_t = max(0, C_{t-1}) + log(1 + lam_t * (u_t - m_t))`` as a fast changepoint diagnostic.
+    """
+    if not (0.0 < float(alpha) < 1.0):
+        raise ValueError("`alpha` must lie strictly between 0 and 1.")
+    period = int(restart_period)
+    if period < 1:
+        raise ValueError("`restart_period` must be >= 1.")
+    hl = float(bet_halflife)
+    if not (hl > 0.0 and math.isfinite(hl)):
+        raise ValueError("`bet_halflife` must be finite and > 0.")
+    c = _check_fraction(max_fraction)
+
+    if ar1_whiten:
+        wh = prewhiten_causal_ar1(x, null_mean=viability_mean, lower=lower, upper=upper, max_ar1=max_ar1)
+        values, index = wh["whitened"].to_numpy(dtype=float), wh.index
+        stake_scale = wh["stake_scale"].to_numpy(dtype=float)
+    else:
+        values, index = _clean(x)
+        stake_scale = np.ones(values.size, dtype=float)
+
+    u = _to_unit(values, lower, upper)
+    m = _unit_null(viability_mean, lower, upper)
+    n = u.size
+    if n == 0:
+        empty = pd.Series(dtype=float, name="log_wealth")
+        return AnytimeTest(empty, float(viability_mean), "less", float(alpha), "retirement_mixture", float(lower), float(upper))
+
+    decay = 1.0 - math.exp(-math.log(2.0) / hl)
+    mu_ewm = m
+    var_ewm = 0.25 * min(m, 1.0 - m) + 0.01
+    active = 0.0
+    reserve = 1.0
+    log_capital = np.empty(n, dtype=float)
+    log_cusum = np.empty(n, dtype=float)
+    cusum_val = 0.0
+
+    for t in range(n):
+        if t % period == 0:
+            k = t // period
+            p_k = 1.0 / ((k + 1.0) * (k + 2.0))
+            active += p_k
+            reserve = 1.0 / (k + 2.0)
+
+        # Predictable non-positive bet backing E[u_t | past] < m
+        edge = mu_ewm - m
+        lo_cap = -c * stake_scale[t] / (1.0 - m)
+        lam = 0.0 if t == 0 or edge >= 0.0 else float(np.clip(edge / (var_ewm + edge * edge), lo_cap, 0.0))
+        mult = 1.0 + lam * (u[t] - m)
+        active *= mult
+        total_cap = max(reserve + active, 1e-300)
+        log_capital[t] = math.log(total_cap)
+
+        cusum_val = max(0.0, cusum_val) + math.log(max(mult, 1e-300))
+        log_cusum[t] = cusum_val
+
+        # Update causal EWMA moments AFTER placing bet on observation t
+        diff_prev = u[t] - mu_ewm
+        mu_ewm = (1.0 - decay) * mu_ewm + decay * u[t]
+        var_ewm = max((1.0 - decay) * var_ewm + decay * diff_prev * (u[t] - mu_ewm), 1e-6)
+
+    path = pd.Series(log_capital, index=index, name="log_wealth")
+    path.attrs["log_cusum"] = pd.Series(log_cusum, index=index, name="log_cusum")
+    return AnytimeTest(
+        log_wealth=path,
+        null_mean=float(viability_mean),
+        alternative="less",
+        alpha=float(alpha),
+        method="retirement_mixture",
+        lower=float(lower),
+        upper=float(upper),
+    )
+
+
+def online_ebh_discoveries(
+    e_values: Union[Mapping[Any, Any], pd.Series, Sequence[Any]],
+    alpha: float = 0.05,
+    n_slots: Optional[int] = None,
+    weights: Optional[Union[Mapping[Any, float], pd.Series, Sequence[float]]] = None,
+    use_max_wealth: bool = False,
+) -> pd.DataFrame:
+    """
+    e-Benjamini-Hochberg (e-BH) false-discovery-rate control over multiple anytime-valid tests
+    (Wang & Ramdas 2022; Qu, Chen & Wang 2026, Sec. 4.3).
+
+    Controls ``FDR <= alpha`` under **arbitrary dependence** among candidate factor/strategy tests!
+
+    * When ``use_max_wealth=False`` (default), reads each candidate's stopped/current ``e_value`` (which
+      satisfies ``E[E_tau] <= 1`` at any stopping time ``tau`` by the optional stopping theorem, so e-BH
+      controls FDR without any extra log penalty).
+    * When ``use_max_wealth=True`` and ``AnytimeTest`` objects are passed, converts ``max_e_value`` via the
+      exact Vovk-Wang calibrator ``e_cal = 0.5 * max_e_value ** 0.5`` (or uses raw ``e_value`` if larger)
+      so supremum-read wealth remains a valid e-variable (`E[e_cal] <= 1`).
+    * ``n_slots`` reserves a total campaign slot budget ``M >= K`` (e.g. ``n_slots=2000`` for an ongoing
+      agentic search where only ``K`` candidates have arrived so far, preventing early candidates from
+      spending the entire FDR budget).
+
+    Returns
+    -------
+    pd.DataFrame indexed by candidate with ``e_value``, ``weight``, ``weighted_e``, ``rank``,
+    ``ebh_threshold`` and ``discovered`` (bool), sorted from strongest to weakest ``weighted_e``.
+    """
+    if not (0.0 < float(alpha) < 1.0):
+        raise ValueError("`alpha` must lie strictly between 0 and 1.")
+
+    if isinstance(e_values, Mapping):
+        names = list(e_values.keys())
+        raw_items = [e_values[k] for k in names]
+    elif isinstance(e_values, pd.Series):
+        names = list(e_values.index)
+        raw_items = list(e_values.to_list())
+    else:
+        raw_items = list(e_values)
+        names = list(range(len(raw_items)))
+
+    k_curr = len(raw_items)
+    if k_curr == 0:
+        return pd.DataFrame(columns=["e_value", "weight", "weighted_e", "rank", "ebh_threshold", "discovered"])
+
+    m_total = int(n_slots) if n_slots is not None else k_curr
+    if m_total < k_curr:
+        raise ValueError(f"`n_slots` ({m_total}) cannot be smaller than the number of supplied e-values ({k_curr}).")
+
+    vals = np.empty(k_curr, dtype=float)
+    for i, item in enumerate(raw_items):
+        if isinstance(item, AnytimeTest):
+            if use_max_wealth:
+                # Calibrated supremum e-value: P(max_t K_t >= u) <= 1/u => E[0.5 * sqrt(max_t K_t)] <= 1
+                vals[i] = max(float(item.e_value), 0.5 * math.sqrt(float(item.max_e_value)))
+            else:
+                vals[i] = float(item.e_value)
+        else:
+            vals[i] = float(item)
+    if not (np.isfinite(vals).all() and (vals >= 0.0).all()):
+        raise ValueError("All `e_values` must be finite and non-negative.")
+
+    if weights is None:
+        w = np.ones(k_curr, dtype=float)
+    elif isinstance(weights, (Mapping, pd.Series)):
+        w_ser = pd.Series(weights).reindex(names)
+        if w_ser.isna().any():
+            raise ValueError("`weights` is missing entries for one or more candidates.")
+        w = w_ser.to_numpy(dtype=float)
+    else:
+        w = np.asarray(list(weights), dtype=float)
+        if w.size != k_curr:
+            raise ValueError("`weights` must have the same length as `e_values`.")
+    if not (np.isfinite(w).all() and (w >= 0.0).all()):
+        raise ValueError("`weights` must be finite and non-negative.")
+    # Budget constraint for weighted e-BH: sum_{i=1}^K w_i <= M (average weight <= 1 across M slots)
+    if float(w.sum()) > float(m_total) + 1e-9:
+        w = w * (float(m_total) / float(w.sum()))
+
+    weighted = w * vals
+    order = np.argsort(-weighted, kind="stable")
+    sorted_we = weighted[order]
+    ranks = np.arange(1, k_curr + 1, dtype=float)
+    thresholds = float(m_total) / (float(alpha) * ranks)
+    passing = np.flatnonzero(sorted_we >= thresholds - 1e-12)
+    k_star = int(passing[-1] + 1) if passing.size else 0
+
+    disc = np.zeros(k_curr, dtype=bool)
+    if k_star > 0:
+        disc[:k_star] = True
+
+    idx_ordered = pd.Index([names[i] for i in order])
+    out = pd.DataFrame(
+        {
+            "e_value": vals[order],
+            "weight": w[order],
+            "weighted_e": sorted_we,
+            "rank": ranks.astype(int),
+            "ebh_threshold": thresholds,
+            "discovered": disc,
+        },
+        index=idx_ordered,
+    )
+    out.attrs.update(alpha=float(alpha), n_candidates=k_curr, n_slots=m_total, n_discoveries=k_star)
+    return out
+

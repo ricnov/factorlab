@@ -14,7 +14,7 @@ from typing import Callable, Dict, Tuple
 import numpy as np
 import pandas as pd
 
-from factorlab.factors.library.equity import events, fundamental, price, shorting
+from factorlab.factors.library.equity import events, fundamental, ownership, price, shorting
 from factorlab.factors.library.equity._wide import PanelView
 
 __all__ = ["EquityFactorSpec", "EQUITY_FACTORS", "HOLDING_BARS", "equity_factor_table"]
@@ -83,11 +83,12 @@ _IND = ("industry",)
 _OHLC = ("open",)
 _VOL = ("dollar_volume", "mkt_cap")
 _ANN = ("earnings_announcement",)
+_FUNDS = ("fund_ownership", "fund_ownership_usual")
 
 
 def _specs() -> Dict[str, EquityFactorSpec]:
     s = EquityFactorSpec
-    f, p, e, sh = fundamental, price, events, shorting
+    f, p, e, sh, ow = fundamental, price, events, shorting, ownership
     items = [
         # ---- the usual styles: the controls every other factor is measured against
         s("size", p.size, "size", "style", -1, "slow", _CAP, "Banz (1981)"),
@@ -338,7 +339,26 @@ def _specs() -> Dict[str, EquityFactorSpec]:
           ("dollar_volume", "high", "low"), "factorlab (2026), after Bhootra and Hur (2013) and Abdi and Ranaldo (2017)"),
         s("elastic_inventory_momentum", f.elastic_inventory_momentum, "profitability", "new", +1, "slow",
           ("revenue", "inventory"), "factorlab (2026), after Alan, Gao and Gaur (2014)"),
-        # ---- short selling (FINRA files, from 2018: see factorlab.data.sources.finra)
+        s("asymmetric_residual_reversal", p.asymmetric_residual_reversal, "reversal", "published", -1, "fast",
+          ("industry", "mkt_cap", "dollar_volume"), "Baldi-Lanfranchi, Collin-Dufresne and Daniel (2026)"),
+        # ---- financial statements & dated filings, published (wave 6)
+        s("knowledge_capital_yield", f.knowledge_capital_yield, "intangibles", "published", +1, "slow",
+          ("sga_expense", "total_assets", "mkt_cap"), "Peters and Taylor (2017); Eisfeldt, Kim and Papanikolaou (2022)"),
+        s("intangible_roe", f.intangible_roe, "profitability", "published", +1, "slow",
+          ("net_income", "book_equity", "sga_expense", "total_assets"), "Lev and Srivastava (2019); Peters and Taylor (2017)"),
+        s("total_q_investment", f.total_q_investment, "investment", "published", -1, "slow",
+          ("sga_expense", "total_assets"), "Peters and Taylor (2017)"),
+        s("sec_8k_catalyst_drift", e.sec_8k_catalyst_drift, "filings", "published", +1, "medium",
+          ("sec_catalyst_8k",), "Lerman and Livnat (2010)"),
+        s("sec_voluntary_8k_delta", _column("sec_voluntary_8k_delta"), "filings", "published", +1, "slow",
+          ("sec_voluntary_8k_delta",), "Guay, Samuels and Taylor (2016); Noh, So and Verdi (2019)", True),
+        # ---- new in factorlab (wave 6: subspace RMT lead-lag and credit impulse)
+        s("bbp_intraday_network_lead", p.bbp_intraday_network_lead, "peers", "new", +1, "fast",
+          _OHLC, "factorlab (2026), after Benaych-Georges, Bouchaud and Potters (2023) and Lou, Polk and Skouras (2019)"),
+        s("credit_impulse_lead", f.credit_impulse_lead, "quality", "new", +1, "fast",
+          ("total_assets", "book_equity", "operating_cash_flow", "mkt_cap"),
+          "factorlab (2026), after Friewald, Wagner and Zechner (2014)"),
+        # ---- short selling (FINRA files, from 2018, and SEC Fails-to-Deliver, from 2004)
         s("short_volume_ratio", sh.short_volume_ratio, "shorting", "published", -1, "fast",
           ("short_volume", "short_total_volume"), "Diether, Lee and Werner (2009); Boehmer, Jones and Zhang (2008)"),
         s("abnormal_short_volume", sh.abnormal_short_volume, "shorting", "new", -1, "fast",
@@ -349,6 +369,32 @@ def _specs() -> Dict[str, EquityFactorSpec]:
           ("short_interest", "volume"), "Hong, Li, Ni, Scheinkman and Yan (2015)"),
         s("short_interest_change", sh.short_interest_change, "shorting", "new", -1, "medium",
           ("short_interest", "short_interest_settlement", "mkt_cap"), "factorlab (2026)"),
+        s("fails_to_deliver_ratio", sh.fails_to_deliver_ratio, "shorting", "published", -1, "fast",
+          ("ftd_shares", "mkt_cap"), "Fotak, Raman and Yadav (2014); Evans, Geczy, Musto and Reed (2009)"),
+        s("abnormal_fails_to_deliver", sh.abnormal_fails_to_deliver, "shorting", "new", -1, "fast",
+          ("ftd_shares", "mkt_cap"), "factorlab (2026), after Evans, Geczy, Musto and Reed (2009)"),
+        # ---- who owns and trades the stock (SEC Forms 4 and 13F: see factorlab.data.sources.sec_insiders and sec_13f)
+        s("insider_opportunistic_trading", ow.insider_opportunistic_trading, "ownership", "published", +1, "medium",
+          ("insider_buys", "insider_sales"), "Cohen, Malloy and Pomorski (2012)", True),
+        s("insider_silence", ow.insider_silence, "ownership", "published", +1, "medium",
+          ("insider_silent_sellers", "insider_silent_buyers"), "Hong and Li (2019)", True),
+        s("abnormal_fund_ownership", ow.abnormal_fund_ownership, "ownership", "published", +1, "slow", _FUNDS,
+          "Chen, Da and Huang (2019)"),
+        s("fund_conviction", ow.fund_conviction, "ownership", "published", +1, "slow", ("fund_conviction",),
+          "Anton, Cohen and Polk (2021)"),
+        s("ownership_breadth_change", ow.ownership_breadth_change, "ownership", "published", +1, "slow",
+          ("ownership_breadth_change",), "Chen, Hong and Stein (2002)"),
+        s("net_arbitrage_trading", ow.net_arbitrage_trading, "ownership", "published", +1, "slow",
+          _FUNDS + ("short_interest", "mkt_cap"), "Chen, Da and Huang (2019)"),
+        s("informed_agreement", ow.informed_agreement, "ownership", "new", +1, "slow",
+          _FUNDS + ("short_interest", "mkt_cap", "insider_buys", "insider_sales"),
+          "factorlab (2026), after Chen, Da and Huang (2019) and Cohen, Malloy and Pomorski (2012)"),
+        s("emb_peer_intraday_lead", ow.emb_peer_intraday_lead, "ownership", "new", +1, "medium",
+          ("asset_emb_1", "asset_emb_2", "open"),
+          "factorlab (2026), after Gabaix, Koijen, Richmond and Yogo (2025) and Lou, Polk and Skouras (2019)"),
+        s("emb_implied_valuation_gap", ow.emb_implied_valuation_gap, "ownership", "published", +1, "slow",
+          ("asset_emb_1", "asset_emb_2", "book_equity", "mkt_cap"),
+          "Gabaix, Koijen, Richmond and Yogo (2025)"),
     ]
     return {item.name: item for item in items}
 

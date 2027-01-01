@@ -20,7 +20,7 @@ from factorlab.factors.library.equity.price import _day_night
 __all__ = [
     "earnings_announcement_flags", "earnings_announcement_return", "earnings_reaction_intraday",
     "earnings_reaction_gap", "earnings_announcement_premium", "dividend_month",
-    "post_earnings_conviction_drift",
+    "post_earnings_conviction_drift", "sec_8k_catalyst_drift",
 ]
 
 EARNINGS_ITEM = "2.02"
@@ -205,4 +205,24 @@ def post_earnings_conviction_drift(
         cnt += fin.astype(int)
     follow_val = np.where(cnt >= 2, follow, np.nan)
     return _carry(v, _events(v, column), follow_val, known_after=3, max_age=max_age)
+
+
+def sec_8k_catalyst_drift(
+    v: PanelView,
+    column: str = "sec_catalyst_8k",
+    max_age: int = 42,
+) -> np.ndarray:
+    """
+    Post-Form 8-K material corporate catalyst drift (Lerman and Livnat 2010, *JAR*, "The New Form 8-K
+    Disclosures"): two-session market-adjusted abnormal return ``(r_t - r_{m,t}) + (r_{t+1} - r_{m,t+1})``
+    around standalone non-earnings Form 8-K filings (items 1.01, 2.01, 7.01, 8.01), visible strictly from
+    ``t + 1`` (``known_after=1``) and carried for ``max_age`` bars (``sign = +1``).
+    """
+    abnormal = v.ret - v.market[:, None]
+    after = np.full(v.shape, np.nan, dtype=float)
+    if v.shape[0] > 1:
+        after[:-1] = abnormal[1:]
+    two_day = abnormal + after
+    return _carry(v, _events(v, column), two_day, known_after=1, max_age=max_age)
+
 

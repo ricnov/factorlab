@@ -58,7 +58,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import pandas as pd
-from scipy import integrate, stats
+from scipy import integrate, special, stats
 
 from factorlab.risk.estimators.covariance import RiskMetrics
 
@@ -74,6 +74,13 @@ __all__ = [
     "evaluate_factor_forecasts",
     "evaluate_specific_risk",
     "evaluate_predicted_beta",
+    "parametric_var_es",
+    "christoffersen_var_backtest",
+    "fissler_ziegel_var_es_loss",
+    "acerbi_szekely_es_test",
+    "quantile_pinball_loss",
+    "winkler_interval_score",
+    "crps_score",
 ]
 
 
@@ -1687,3 +1694,487 @@ def evaluate_predicted_beta(
     out.attrs["by_date"] = by_date
     out.attrs["horizon"] = horizon
     return out
+
+
+# ---------------------------------------------------------------------------
+# Tail-risk (VaR, ES) & distributional forecast evaluation
+# ---------------------------------------------------------------------------
+
+
+def _validate_tail_alpha(alpha: float) -> float:
+    a = float(alpha)
+    if not 0.0 < a < 0.5:
+        raise ValueError(f"alpha must lie strictly in (0, 0.5), got {alpha}.")
+    return a
+
+
+def _validate_convention(convention: str) -> str:
+    c = str(convention).strip().lower()
+    if c not in {"loss", "return"}:
+        raise ValueError(f"convention must be 'loss' or 'return', got {convention!r}.")
+    return c
+
+
+def _align_1d_inputs(*items: Any) -> Tuple[Optional[pd.Index], Tuple[np.ndarray, ...]]:
+    idx: Optional[pd.Index] = None
+    for item in items:
+        if isinstance(item, pd.Series):
+            idx = item.index if idx is None else idx.intersection(item.index, sort=False)
+    arrays: List[np.ndarray] = []
+    if idx is not None and all(isinstance(it, pd.Series) or np.ndim(it) == 0 for it in items):
+        for it in items:
+            if isinstance(it, pd.Series):
+                arrays.append(it.reindex(idx).to_numpy(dtype=float).ravel())
+            else:
+                arrays.append(np.full(len(idx), float(it), dtype=float))
+        return idx, tuple(arrays)
+
+    idx_first = next((it.index for it in items if isinstance(it, pd.Series)), None)
+    bcast = np.broadcast_arrays(*[np.asarray(it, dtype=float) for it in items])
+    flat = tuple(arr.ravel() for arr in bcast)
+    if idx_first is not None and len(idx_first) == len(flat[0]):
+        return idx_first, flat
+    return None, flat
+
+
+def _stationary_bootstrap_indices(n: int, n_boot: int, block_len: float, rng: np.random.Generator) -> np.ndarray:
+    """Politis & Romano (1994) stationary circular block-bootstrap index matrix (n_boot x n)."""
+    p = min(max(1.0 / max(float(block_len), 1.0), 1e-6), 1.0)
+    starts = rng.integers(0, n, size=(n_boot, n))
+    jumps = rng.random((n_boot, n)) < p
+    jumps[:, 0] = True
+    idx = np.empty((n_boot, n), dtype=int)
+    idx[:, 0] = starts[:, 0]
+    for t in range(1, n):
+        idx[:, t] = np.where(jumps[:, t], starts[:, t], (idx[:, t - 1] + 1) % n)
+    return idx
+
+
+def parametric_var_es(
+    forecast_vol: Any,
+    alpha: float = 0.05,
+    *,
+    mean: Any = 0.0,
+    dist: str = "normal",
+    df: float = 5.0,
+    convention: str = "loss",
+) -> Tuple[Any, Any]:
+    """
+    Parametric Value-at-Risk and Expected Shortfall from volatility (and optional mean) forecasts.
+
+    Under ``dist="student_t"`` (``df > 2``), innovations are standardized to unit variance so
+    ``forecast_vol`` remains the forecast standard deviation. Under ``convention="loss"``
+    (default), VaR and ES are positive loss thresholds (``ES >= VaR``); under ``convention="return"``,
+    they are negative left-tail return thresholds.
+    """
+    a = _validate_tail_alpha(alpha)
+    conv = _validate_convention(convention)
+    d = str(dist).strip().lower()
+    if d == "normal":
+        q_loss = float(-stats.norm.ppf(a))
+        es_mult = float(stats.norm.pdf(q_loss) / a)
+    elif d in {"student_t", "t"}:
+        nu = float(df)
+        if not nu > 2.0:
+            raise ValueError("df must be > 2.0 for finite-variance standardized Student-t forecasts.")
+        scale = float(np.sqrt((nu - 2.0) / nu))
+        q_t = float(-stats.t.ppf(a, df=nu))
+        q_loss = scale * q_t
+        es_mult = scale * float(stats.t.pdf(q_t, df=nu) / a * ((nu + q_t ** 2) / (nu - 1.0)))
+    else:
+        raise ValueError(f"dist must be 'normal' or 'student_t', got {dist!r}.")
+
+    def _compute(sig: np.ndarray, mu: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+        bad = np.isfinite(sig) & (sig < 0.0)
+        if np.any(bad):
+            raise ValueError("forecast_vol must be non-negative on finite entries.")
+        var_loss = -mu + sig * q_loss
+        es_loss = -mu + sig * es_mult
+        if conv == "loss":
+            return var_loss, es_loss
+        return -var_loss, -es_loss
+
+    if isinstance(forecast_vol, pd.DataFrame):
+        sig_np = forecast_vol.to_numpy(dtype=float)
+        if isinstance(mean, pd.DataFrame):
+            mu_np = mean.reindex(index=forecast_vol.index, columns=forecast_vol.columns).to_numpy(dtype=float)
+        elif isinstance(mean, pd.Series):
+            mu_np = np.broadcast_to(mean.reindex(forecast_vol.columns).to_numpy(dtype=float), sig_np.shape)
+        else:
+            mu_np = np.broadcast_to(np.asarray(mean, dtype=float), sig_np.shape)
+        v_np, e_np = _compute(sig_np, mu_np)
+        return (
+            pd.DataFrame(v_np, index=forecast_vol.index, columns=forecast_vol.columns),
+            pd.DataFrame(e_np, index=forecast_vol.index, columns=forecast_vol.columns),
+        )
+
+    if isinstance(forecast_vol, pd.Series):
+        sig_np = forecast_vol.to_numpy(dtype=float)
+        mu_np = (
+            mean.reindex(forecast_vol.index).to_numpy(dtype=float)
+            if isinstance(mean, pd.Series)
+            else np.broadcast_to(np.asarray(mean, dtype=float), sig_np.shape)
+        )
+        v_np, e_np = _compute(sig_np, mu_np)
+        return (
+            pd.Series(v_np, index=forecast_vol.index, name="var", dtype=float),
+            pd.Series(e_np, index=forecast_vol.index, name="es", dtype=float),
+        )
+
+    if np.ndim(forecast_vol) == 0 and np.ndim(mean) == 0:
+        v_np, e_np = _compute(np.array([float(forecast_vol)]), np.array([float(mean)]))
+        return float(v_np[0]), float(e_np[0])
+
+    sig_np, mu_np = np.broadcast_arrays(np.asarray(forecast_vol, dtype=float), np.asarray(mean, dtype=float))
+    return _compute(sig_np, mu_np)
+
+
+def christoffersen_var_backtest(
+    returns: Any,
+    var_forecast: Any,
+    alpha: float = 0.05,
+    *,
+    convention: str = "loss",
+) -> Dict[str, float]:
+    """
+    Kupiec (1995) unconditional coverage, Christoffersen (1998) Markov violation-clustering
+    independence, and joint conditional coverage likelihood-ratio tests for VaR forecasts.
+    """
+    a = _validate_tail_alpha(alpha)
+    conv = _validate_convention(convention)
+    _, (r, v) = _align_1d_inputs(returns, var_forecast)
+
+    loss = -r
+    thresh = v if conv == "loss" else -v
+    ok = np.isfinite(loss) & np.isfinite(thresh)
+    n_obs = int(np.sum(ok))
+    if n_obs < 2:
+        raise ValueError("At least 2 finite (return, var_forecast) pairs are required.")
+
+    hits_valid = loss[ok] > thresh[ok]
+    n_ties = int(np.sum(np.isclose(loss[ok], thresh[ok], rtol=0.0, atol=1e-15)))
+    n_viol = int(np.sum(hits_valid))
+    n_non = n_obs - n_viol
+    pi_hat = float(n_viol) / float(n_obs)
+
+    ll_uc0 = float(special.xlogy(n_non, 1.0 - a) + special.xlogy(n_viol, a))
+    ll_uc1 = float(special.xlogy(n_non, 1.0 - pi_hat) + special.xlogy(n_viol, pi_hat))
+    lr_uc = float(max(0.0, -2.0 * (ll_uc0 - ll_uc1)))
+    p_uc = float(stats.chi2.sf(lr_uc, df=1))
+
+    # Count transitions strictly across chronologically adjacent valid bars
+    hits_full = np.zeros(len(loss), dtype=int)
+    hits_full[ok] = (loss[ok] > thresh[ok]).astype(int)
+    adj = ok[:-1] & ok[1:]
+    prev_h = hits_full[:-1][adj]
+    curr_h = hits_full[1:][adj]
+
+    n00 = int(np.sum((prev_h == 0) & (curr_h == 0)))
+    n01 = int(np.sum((prev_h == 0) & (curr_h == 1)))
+    n10 = int(np.sum((prev_h == 1) & (curr_h == 0)))
+    n11 = int(np.sum((prev_h == 1) & (curr_h == 1)))
+
+    n0_dot = n00 + n01
+    n1_dot = n10 + n11
+    n_tr = n0_dot + n1_dot
+
+    if n0_dot == 0 or n1_dot == 0 or n_tr == 0:
+        lr_ind = 0.0
+        p_ind = 1.0
+        pi_01 = float(n01 / n0_dot) if n0_dot > 0 else float("nan")
+        pi_11 = float(n11 / n1_dot) if n1_dot > 0 else float("nan")
+    else:
+        pi_01 = float(n01) / float(n0_dot)
+        pi_11 = float(n11) / float(n1_dot)
+        pi_star = float(n01 + n11) / float(n_tr)
+        ll_ind0 = float(
+            special.xlogy(n00 + n10, 1.0 - pi_star) + special.xlogy(n01 + n11, pi_star)
+        )
+        ll_ind1 = float(
+            special.xlogy(n00, 1.0 - pi_01)
+            + special.xlogy(n01, pi_01)
+            + special.xlogy(n10, 1.0 - pi_11)
+            + special.xlogy(n11, pi_11)
+        )
+        lr_ind = float(max(0.0, -2.0 * (ll_ind0 - ll_ind1)))
+        p_ind = float(stats.chi2.sf(lr_ind, df=1))
+
+    lr_cc = lr_uc + lr_ind
+    p_cc = float(stats.chi2.sf(lr_cc, df=2))
+
+    return {
+        "n_obs": float(n_obs),
+        "n_violations": float(n_viol),
+        "expected_violations": float(n_obs * a),
+        "violation_rate": pi_hat,
+        "violation_ratio": pi_hat / a,
+        "n_ties": float(n_ties),
+        "lr_uc": lr_uc,
+        "p_uc": p_uc,
+        "lr_ind": lr_ind,
+        "p_ind": p_ind,
+        "lr_cc": lr_cc,
+        "p_cc": p_cc,
+        "pi_01": pi_01,
+        "pi_11": pi_11,
+    }
+
+
+def fissler_ziegel_var_es_loss(
+    returns: Any,
+    var_forecast: Any,
+    es_forecast: Any,
+    alpha: float = 0.05,
+    *,
+    convention: str = "loss",
+    family: str = "fz0",
+    return_series: bool = False,
+) -> Union[float, pd.Series, np.ndarray]:
+    """
+    Strictly consistent joint scoring rule for ``(VaR_alpha, ES_alpha)`` forecasts
+    (Fissler & Ziegel 2016; Nolde & Ziegel 2017; Patton, Ziegel & Chen 2019).
+
+    Lower values indicate better joint tail-quantile and expected-shortfall accuracy.
+    ``family="fz0"`` implements the 0-homogeneous scale-invariant Patton-Ziegel-Chen
+    loss (requiring positive loss-ES ``e_t > 0``); ``family="exponential"`` is defined
+    for arbitrary real ``(v_t, e_t)``.
+    """
+    a = _validate_tail_alpha(alpha)
+    conv = _validate_convention(convention)
+    fam = str(family).strip().lower()
+    if fam not in {"fz0", "exponential"}:
+        raise ValueError(f"family must be 'fz0' or 'exponential', got {family!r}.")
+
+    idx, (r, v_raw, e_raw) = _align_1d_inputs(returns, var_forecast, es_forecast)
+    loss = -r
+    v = v_raw if conv == "loss" else -v_raw
+    e = e_raw if conv == "loss" else -e_raw
+
+    ok = np.isfinite(loss) & np.isfinite(v) & np.isfinite(e)
+    if not np.any(ok):
+        raise ValueError("No finite (returns, var_forecast, es_forecast) observations.")
+    if np.any(e[ok] + 1e-10 < v[ok]):
+        raise ValueError("Expected Shortfall (in loss units) must satisfy ES >= VaR on all finite bars.")
+
+    scores = np.full(len(loss), np.nan, dtype=float)
+    exceed = np.maximum(loss[ok] - v[ok], 0.0)
+    if fam == "fz0":
+        if np.any(e[ok] <= 0.0):
+            raise ValueError("family='fz0' requires strictly positive loss ES forecasts (use family='exponential' otherwise).")
+        scores[ok] = (exceed / (a * e[ok])) + (v[ok] / e[ok]) + np.log(e[ok]) - 1.0
+    else:
+        e_clip = np.clip(e[ok], -50.0, 50.0)
+        scores[ok] = 1.0 + np.exp(-e_clip) * ((exceed / a) + v[ok] - e[ok] - 1.0)
+
+    if return_series:
+        return pd.Series(scores, index=idx, name="fz_loss", dtype=float) if idx is not None else scores
+    return float(np.mean(scores[ok]))
+
+
+def acerbi_szekely_es_test(
+    returns: Any,
+    var_forecast: Any,
+    es_forecast: Any,
+    alpha: float = 0.05,
+    *,
+    convention: str = "loss",
+    n_boot: int = 2000,
+    block_len: Optional[float] = None,
+    random_state: int = 0,
+) -> Dict[str, float]:
+    """
+    Acerbi & Szekely (2014) unconditional Expected Shortfall calibration test (``Z_2``)
+    with Politis-Romano stationary block-bootstrap inference.
+
+    Under exact joint ``(VaR_alpha, ES_alpha)`` calibration, ``E[Z_2] = 0``. Negative
+    values (``Z_2 < 0``) indicate tail risk under-prediction (realized tail losses
+    exceed predicted ES or occur more frequently than ``alpha``).
+    """
+    a = _validate_tail_alpha(alpha)
+    conv = _validate_convention(convention)
+    if int(n_boot) < 100:
+        raise ValueError("n_boot must be >= 100.")
+
+    _, (r, v_raw, e_raw) = _align_1d_inputs(returns, var_forecast, es_forecast)
+    loss = -r
+    v = v_raw if conv == "loss" else -v_raw
+    e = e_raw if conv == "loss" else -e_raw
+
+    ok = np.isfinite(loss) & np.isfinite(v) & np.isfinite(e)
+    n_obs = int(np.sum(ok))
+    if n_obs < 10:
+        raise ValueError("At least 10 finite observations are required for Acerbi-Szekely ES backtesting.")
+    if np.any(e[ok] <= 0.0):
+        raise ValueError("Loss Expected Shortfall forecasts must be strictly positive on finite bars.")
+
+    l_ok, v_ok, e_ok = loss[ok], v[ok], e[ok]
+    hits = (l_ok > v_ok).astype(float)
+    u = 1.0 - (l_ok * hits) / (a * e_ok)
+    z2 = float(np.mean(u))
+
+    b_len = float(max(1.0, np.floor(n_obs ** (1.0 / 3.0)))) if block_len is None else float(block_len)
+    rng = np.random.default_rng(int(random_state))
+    b_idx = _stationary_bootstrap_indices(n_obs, int(n_boot), b_len, rng)
+    u_centered = u - z2
+    boot_means = u_centered[b_idx].mean(axis=1)
+    se = float(np.std(boot_means, ddof=1))
+
+    # Left-tail p-value for risk under-prediction (H1: Z_2 < 0) and two-sided calibration p-value
+    p_under = float((np.sum(boot_means <= z2) + 1.0) / (int(n_boot) + 1.0))
+    p_two = float((np.sum(np.abs(boot_means) >= abs(z2)) + 1.0) / (int(n_boot) + 1.0))
+
+    return {
+        "z2_stat": z2,
+        "se": se,
+        "p_value_under": p_under,
+        "p_value": p_two,
+        "n_obs": float(n_obs),
+        "n_violations": float(np.sum(hits)),
+        "mean_tail_ratio": float(1.0 - z2),
+    }
+
+
+def quantile_pinball_loss(
+    y_true: Any,
+    y_quantile: Any,
+    quantile: float = 0.05,
+    *,
+    return_series: bool = False,
+) -> Union[float, pd.Series, np.ndarray]:
+    """
+    Strictly proper Koenker-Bassett pinball (tick) loss for ``quantile in (0, 1)``:
+    ``(quantile - 1[y < q]) * (y - q) >= 0``.
+    """
+    tau = float(quantile)
+    if not 0.0 < tau < 1.0:
+        raise ValueError(f"quantile must lie in (0, 1), got {quantile}.")
+    idx, (y, q) = _align_1d_inputs(y_true, y_quantile)
+    ok = np.isfinite(y) & np.isfinite(q)
+    if not np.any(ok):
+        raise ValueError("No finite (y_true, y_quantile) pairs.")
+    out = np.full(len(y), np.nan, dtype=float)
+    diff = y[ok] - q[ok]
+    out[ok] = np.where(diff < 0.0, (tau - 1.0) * diff, tau * diff)
+    if return_series:
+        return pd.Series(out, index=idx, name="pinball_loss", dtype=float) if idx is not None else out
+    return float(np.mean(out[ok]))
+
+
+def winkler_interval_score(
+    y_true: Any,
+    lower: Any,
+    upper: Any,
+    alpha: float = 0.10,
+    *,
+    return_series: bool = False,
+) -> Union[Dict[str, float], pd.Series, np.ndarray]:
+    """
+    Strictly proper central ``(1 - alpha)`` prediction-interval score (Gneiting & Raftery 2007),
+    jointly rewarding sharpness (narrow width) and nominal coverage ``1 - alpha``.
+    """
+    a = float(alpha)
+    if not 0.0 < a < 1.0:
+        raise ValueError(f"alpha must lie in (0, 1), got {alpha}.")
+    idx, (y, lo, hi) = _align_1d_inputs(y_true, lower, upper)
+    ok = np.isfinite(y) & np.isfinite(lo) & np.isfinite(hi)
+    if not np.any(ok):
+        raise ValueError("No finite (y_true, lower, upper) observations.")
+    if np.any(hi[ok] + 1e-12 < lo[ok]):
+        raise ValueError("upper must be >= lower on all finite observations.")
+
+    scores = np.full(len(y), np.nan, dtype=float)
+    width = np.maximum(hi[ok] - lo[ok], 0.0)
+    below = np.maximum(lo[ok] - y[ok], 0.0)
+    above = np.maximum(y[ok] - hi[ok], 0.0)
+    scores[ok] = width + (2.0 / a) * (below + above)
+
+    if return_series:
+        return pd.Series(scores, index=idx, name="interval_score", dtype=float) if idx is not None else scores
+
+    inside = (y[ok] >= lo[ok]) & (y[ok] <= hi[ok])
+    return {
+        "score": float(np.mean(scores[ok])),
+        "coverage": float(np.mean(inside)),
+        "nominal_coverage": 1.0 - a,
+        "coverage_error": float(np.mean(inside) - (1.0 - a)),
+        "mean_width": float(np.mean(width)),
+        "n_obs": float(np.sum(ok)),
+    }
+
+
+def crps_score(
+    y_true: Any,
+    *,
+    mean: Any = None,
+    std: Any = None,
+    samples: Optional[np.ndarray] = None,
+    dist: str = "normal",
+    df: float = 5.0,
+    return_series: bool = False,
+) -> Union[float, pd.Series, np.ndarray]:
+    """
+    Strictly proper Continuous Ranked Probability Score (Gneiting & Raftery 2007) for
+    predictive distributions: exact closed-form Gaussian or standardized Student-t
+    when ``(mean, std)`` are given, or exact ``O(M log M)`` empirical ensemble CRPS
+    when ``samples`` (shape ``(T, M)`` or ``(M,)``) are provided.
+    """
+    if samples is not None:
+        idx = y_true.index if isinstance(y_true, pd.Series) else None
+        y = np.asarray(y_true, dtype=float).ravel()
+        samp = np.asarray(samples, dtype=float)
+        if samp.ndim == 1:
+            samp = np.broadcast_to(samp[None, :], (len(y), len(samp)))
+        if samp.ndim != 2 or samp.shape[0] != len(y) or samp.shape[1] < 2:
+            raise ValueError("samples must have shape (len(y_true), M) or (M,) with M >= 2.")
+        ok = np.isfinite(y) & np.isfinite(samp).all(axis=1)
+        if not np.any(ok):
+            raise ValueError("No finite observations in (y_true, samples).")
+        scores = np.full(len(y), np.nan, dtype=float)
+        s_sorted = np.sort(samp[ok], axis=1)
+        m = s_sorted.shape[1]
+        weights = (2.0 * np.arange(1, m + 1, dtype=float) - 1.0 - float(m)) / float(m * m)
+        mae_term = np.mean(np.abs(s_sorted - y[ok, None]), axis=1)
+        spread_term = s_sorted @ weights
+        scores[ok] = np.maximum(mae_term - spread_term, 0.0)
+        if return_series:
+            return pd.Series(scores, index=idx, name="crps", dtype=float) if idx is not None else scores
+        return float(np.mean(scores[ok]))
+
+    if mean is None or std is None:
+        raise ValueError("Provide either samples=... or both mean=... and std=....")
+
+    idx, (y, mu, sig) = _align_1d_inputs(y_true, mean, std)
+    ok = np.isfinite(y) & np.isfinite(mu) & np.isfinite(sig)
+    if not np.any(ok):
+        raise ValueError("No finite (y_true, mean, std) observations.")
+    if np.any(sig[ok] <= 0.0):
+        raise ValueError("std must be strictly positive on all finite observations.")
+
+    d = str(dist).strip().lower()
+    scores = np.full(len(y), np.nan, dtype=float)
+    if d == "normal":
+        z = (y[ok] - mu[ok]) / sig[ok]
+        scores[ok] = sig[ok] * (
+            z * (2.0 * stats.norm.cdf(z) - 1.0) + 2.0 * stats.norm.pdf(z) - (1.0 / np.sqrt(np.pi))
+        )
+    elif d in {"student_t", "t"}:
+        nu = float(df)
+        if not nu > 2.0:
+            raise ValueError("df must be > 2.0 for standardized unit-variance Student-t CRPS.")
+        scale = sig[ok] * np.sqrt((nu - 2.0) / nu)
+        z = (y[ok] - mu[ok]) / scale
+        b_ratio = float(np.exp(special.betaln(0.5, nu - 0.5) - 2.0 * special.betaln(0.5, 0.5 * nu)))
+        c_nu = (2.0 * np.sqrt(nu) / (nu - 1.0)) * b_ratio
+        scores[ok] = scale * (
+            z * (2.0 * stats.t.cdf(z, df=nu) - 1.0)
+            + 2.0 * stats.t.pdf(z, df=nu) * ((nu + z ** 2) / (nu - 1.0))
+            - c_nu
+        )
+    else:
+        raise ValueError(f"dist must be 'normal' or 'student_t', got {dist!r}.")
+
+    scores[ok] = np.maximum(scores[ok], 0.0)
+    if return_series:
+        return pd.Series(scores, index=idx, name="crps", dtype=float) if idx is not None else scores
+    return float(np.mean(scores[ok]))
+

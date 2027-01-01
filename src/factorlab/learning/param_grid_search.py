@@ -312,11 +312,11 @@ def param_heatmap(
     )
 
     try:
-        logo_ref = resources.files("factorlab").joinpath("systamental_logo.png")
+        logo_ref = resources.files("factorlab").joinpath("factorlab_logo.png")
         if logo_ref.is_file():
             with resources.as_file(logo_ref) as img_path:
-                img = Image.open(img_path)
-                fig.figimage(img, origin='upper')
+                with Image.open(img_path) as img:
+                    fig.figimage(img.copy(), origin='upper')
     except Exception:
         pass
 
