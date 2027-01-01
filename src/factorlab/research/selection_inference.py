@@ -35,13 +35,20 @@ when the winner is well separated. Its coverage is between ``1 - alpha`` and
   - `winner_inference(estimates, covariance)`: for any vector of jointly normal estimates.
   - `sharpe_vector_covariance(returns_matrix)`: the Sharpe ratios of the columns and the covariance
     matrix of their estimation errors, robust to fat tails, skewness, correlation between trials and
-    serial correlation (delta method on the influence functions with a Newey-West long-run covariance).
+    serial correlation of the returns (delta method on the influence functions; long-run covariance
+    by Newey-West after an AR(1) filter per trial).
   - `sharpe_winner_inference(returns_matrix)`: the two together, in annual Sharpe ratio units.
 
 Limits. The result is asymptotic (normal estimates with a known covariance; the covariance is
 estimated here). It is about selection by the highest value among exactly the trials given: a winner
 chosen by another rule, or among trials that were dropped from the matrix, is not covered. The
-conditional test has little power when the first two trials are close (Pav 2019).
+conditional test has little power when the first two trials are close (Pav 2019). The hybrid values
+are bounded and valid over repeated selections; only the conditional values are valid given which
+trial won, so for a trial that was very unlikely to win the hybrid interval can cover less than stated.
+Serial correlation in volatility (clustering that lasts for months) is not covered by a handful of
+lags: at annual Sharpe ratios of 2 and more on daily data the standard error is then 10% to 20% too
+small. In samples of a year or less with serially correlated returns the intervals are a little too
+short (coverage 93% where 95% is stated, in simulation).
 
 References
 ----------
@@ -54,6 +61,9 @@ References
 - Lo, A. W. (2002). The Statistics of Sharpe Ratios. Financial Analysts Journal 58(4), 36-52.
 - Ledoit, O., & Wolf, M. (2008). Robust Performance Hypothesis Testing with the Sharpe Ratio. Journal
   of Empirical Finance 15(5), 850-859. (Delta method with a HAC covariance.)
+- Andrews, D. W. K., & Monahan, J. C. (1992). An Improved Heteroskedasticity and Autocorrelation
+  Consistent Covariance Matrix Estimator. Econometrica 60(4), 953-966. (The filter before the
+  Newey-West sum, and the limit of 0.97 on its coefficient.)
 """
 
 import warnings
@@ -75,6 +85,7 @@ _MAX_SIGMAS = 1e6     # how far (in standard errors) the conditional estimate is
 _COPY_TOL = 1e-6      # a rival whose difference to the winner has a variance below this share of the winner's is a copy
 _MIN_TAIL_DRAWS = 50  # simulated draws beyond the projection quantile that the critical value must rest on
 _MAX_SIMS = 5_000_000
+_MAX_AR = 0.97        # limit on the coefficient of the AR(1) filter (Andrews & Monahan 1992)
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -382,6 +393,7 @@ def sharpe_vector_covariance(
     returns_matrix: pd.DataFrame,
     lags: Optional[int] = None,
     min_periods: int = 60,
+    prewhiten: bool = True,
 ) -> Tuple[pd.Series, pd.DataFrame]:
     """
     Per-period Sharpe ratios of the columns and the covariance matrix of their estimation errors.
@@ -393,14 +405,23 @@ def sharpe_vector_covariance(
 
     and the covariance of the vector of Sharpe ratios is the long-run covariance of the vector ``psi_t``
     divided by the number of observations (Lo 2002; Ledoit & Wolf 2008). Nothing is assumed about the
-    distribution: for normal returns without serial correlation the diagonal is ``(1 + SR^2 / 2) / T``.
-    The long-run covariance is a Newey-West one, which is positive semidefinite.
+    distribution of a return: for normal returns without serial correlation the diagonal is
+    ``(1 + SR^2 / 2) / T``. The long-run covariance is a Newey-West one, which is positive semidefinite.
+    With ``prewhiten`` each influence function first goes through an AR(1) filter and the result is
+    scaled back (Andrews & Monahan 1992), which recovers most of what a handful of lags misses when
+    returns are serially correlated: with a first-order autocorrelation of 0.2 and 250 days the variance
+    is 10% too low without the filter and 1% with it. Serial correlation in volatility that lasts longer
+    than the lags is not recovered (see the module docstring).
 
     Parameters
     ----------
-    returns_matrix : returns (dates x trials). Only dates on which every trial has a return are used.
-    lags : Newey-West lags. Default ``floor(4 (T / 100) ** (2 / 9))``; 0 ignores serial correlation.
+    returns_matrix : returns (dates x trials), in time order. Only dates on which every trial has a
+        return are used. A trial whose returns are all zero (a rule that never traded) has a Sharpe ratio
+        of exactly 0 with no estimation error; any other constant column is refused.
+    lags : Newey-West lags. Default ``floor(4 (T / 100) ** (2 / 9))``; 0 ignores serial correlation
+        (and the filter).
     min_periods : fewest common dates accepted.
+    prewhiten : apply the AR(1) filter (coefficient limited to 0.97 in size).
 
     Returns
     -------
@@ -408,6 +429,9 @@ def sharpe_vector_covariance(
     """
     if not isinstance(returns_matrix, pd.DataFrame):
         raise TypeError("returns_matrix must be a DataFrame (dates x trials).")
+    if not returns_matrix.index.is_monotonic_increasing:
+        raise ValueError("The index of returns_matrix must be in time order (sort_index()): the serial "
+                         "correlation is read from the order of the rows.")
     mat = returns_matrix.dropna(how="any")
     t_obs, k = mat.shape
     if k < 1:
@@ -415,27 +439,49 @@ def sharpe_vector_covariance(
     if t_obs < max(int(min_periods), 3):
         raise ValueError(f"Only {t_obs} dates have a return for every trial; at least {max(int(min_periods), 3)} are needed.")
     r = mat.to_numpy(dtype=float)
+    bad = ~np.isfinite(r).all(axis=0)
+    if bad.any():
+        raise ValueError(f"Trials with infinite returns: {[str(c) for c in mat.columns[bad]][:5]}.")
     mean = r.mean(axis=0)
     std = r.std(axis=0, ddof=1)
     constant = (r.max(axis=0) - r.min(axis=0)) <= 0.0      # the standard deviation of a constant is rounding noise, not zero
-    if constant.any():
-        flat = [str(c) for c in mat.columns[constant]]
+    idle = constant & (r[0] == 0.0)
+    if (constant & ~idle).any():
+        flat = [str(c) for c in mat.columns[constant & ~idle]]
         raise ValueError(f"Trials with constant returns have no Sharpe ratio: {flat[:5]}.")
-    sr = mean / std
-    zs = (r - mean) / std
+    safe = np.where(idle, 1.0, std)
+    sr = np.where(idle, 0.0, mean / safe)
+    zs = (r - mean) / safe
     psi = zs - 0.5 * sr * (zs ** 2 - 1.0)
     psi = psi - psi.mean(axis=0)
+    psi[:, idle] = 0.0
     n_lags = int(lags) if lags is not None else int(np.floor(4.0 * (t_obs / 100.0) ** (2.0 / 9.0)))
     if n_lags < 0:
         raise ValueError("lags must be non-negative.")
-    n_lags = min(n_lags, t_obs - 2)
-    lrv = psi.T @ psi / t_obs
-    for j in range(1, n_lags + 1):
-        gamma = psi[j:].T @ psi[:-j] / t_obs
-        lrv += (1.0 - j / (n_lags + 1.0)) * (gamma + gamma.T)
+    n_lags = min(n_lags, t_obs - 3)
+    if n_lags > 0 and prewhiten:
+        own = (psi[:-1] ** 2).sum(axis=0)
+        phi = np.where(own > 0.0, (psi[1:] * psi[:-1]).sum(axis=0) / np.where(own > 0.0, own, 1.0), 0.0)
+        phi = np.clip(phi, -_MAX_AR, _MAX_AR)
+        resid = psi[1:] - phi * psi[:-1]
+        resid = resid - resid.mean(axis=0)
+        back = 1.0 / (1.0 - phi)
+        lrv = _newey_west(resid, n_lags) * np.outer(back, back)
+    else:
+        lrv = _newey_west(psi, n_lags)
     cov = lrv / t_obs
     cov = (cov + cov.T) / 2.0
     return pd.Series(sr, index=mat.columns, name="sharpe"), pd.DataFrame(cov, index=mat.columns, columns=mat.columns)
+
+
+def _newey_west(x: np.ndarray, n_lags: int) -> np.ndarray:
+    """Long-run covariance of the columns of ``x`` (already centred) with Bartlett weights."""
+    t_obs = x.shape[0]
+    out = x.T @ x / t_obs
+    for j in range(1, n_lags + 1):
+        gamma = x[j:].T @ x[:-j] / t_obs
+        out += (1.0 - j / (n_lags + 1.0)) * (gamma + gamma.T)
+    return out
 
 
 def sharpe_winner_inference(
@@ -444,6 +490,8 @@ def sharpe_winner_inference(
     ann_factor: float = 252,
     lags: Optional[int] = None,
     min_periods: int = 60,
+    dependence: str = "same_period",
+    prewhiten: bool = True,
     **kwargs: Any,
 ) -> pd.Series:
     """
@@ -451,15 +499,47 @@ def sharpe_winner_inference(
 
     The Sharpe ratios and the covariance of their errors come from `sharpe_vector_covariance`, and
     `winner_inference` does the rest; ``null_value`` (annual Sharpe ratio) and the other arguments are
-    passed on. The matrix must hold every trial that competed, on common dates.
+    passed on. The matrix must hold every trial that competed, in time order.
+
+    Parameters
+    ----------
+    dependence : how the errors of two trials are taken to move together.
+        ``"same_period"`` (default): as their influence functions do within a period, and the whole
+        matrix is scaled by the ratio of the winner's long-run to its one-period variance. The winner's
+        standard error is then the long-run one, and how much a rival's Sharpe ratio moves with the
+        winner's is read from same-day returns. For variants of one strategy this is what keeps the
+        correction in the right direction: the estimated Sharpe ratios of two near-copies move one for
+        one, and the noise of the lag terms, small as it is, is larger than their difference. With 50
+        variants correlated 0.995 and 250 days, ``"long_run"`` puts a rival above the winner in nine
+        samples of ten and moves the corrected estimate up by more than half a standard error in one
+        of twenty; this setting moves it up in none, with the same coverage.
+        ``"long_run"``: every entry from the long-run covariance. The setting for trials whose returns
+        follow one another with a delay (markets that close at different hours, a rule and the same
+        rule a day late on slow prices). There ``"same_period"`` takes the trials for less related
+        than they are and corrects more than needed: the interval stays valid (coverage 94% in
+        simulation), the test becomes conservative.
+    prewhiten, lags, min_periods : as in `sharpe_vector_covariance`.
 
     Returns the Series of `winner_inference` with every Sharpe ratio annualized, plus ``n_obs`` and
-    ``runner_up`` (the trial with the second highest Sharpe ratio).
+    ``runner_up`` (the trial with the second highest Sharpe ratio, which is not always the one that
+    sets ``margin_se``: see ``margin_trial``).
     """
-    sr, cov = sharpe_vector_covariance(returns_matrix, lags=lags, min_periods=min_periods)
+    if dependence not in {"same_period", "long_run"}:
+        raise ValueError("dependence must be 'same_period' or 'long_run'.")
+    if not np.isfinite(ann_factor) or ann_factor <= 0.0:
+        raise ValueError("ann_factor must be a positive number.")
+    sr, cov = sharpe_vector_covariance(returns_matrix, lags=lags, min_periods=min_periods, prewhiten=prewhiten)
+    values = sr.to_numpy()
+    w = int(np.argmax(values))
+    if cov.iloc[w, w] <= 0.0:
+        raise ValueError(f"The best trial ({sr.index[w]!r}) has returns of zero throughout: no trial that traded has a "
+                         "positive Sharpe ratio, and there is no winner to correct.")
+    if dependence == "same_period":
+        _, same = sharpe_vector_covariance(returns_matrix, lags=0, min_periods=min_periods)
+        cov = same * (cov.iloc[w, w] / same.iloc[w, w])
     scale = float(np.sqrt(ann_factor))
     out = winner_inference(sr * scale, cov * scale ** 2, alpha=alpha, **kwargs)
     out["n_obs"] = int(returns_matrix.dropna(how="any").shape[0])
-    order = sr.sort_values(ascending=False)
-    out["runner_up"] = order.index[1] if len(order) > 1 else None
+    others = np.delete(np.arange(values.size), w)
+    out["runner_up"] = sr.index[others[int(np.argmax(values[others]))]] if others.size else None
     return out

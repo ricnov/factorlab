@@ -979,19 +979,51 @@ class TrialRegistry:
 
     def winner_inference(self, **kwargs: Any) -> pd.Series:
         """
-        Estimate and confidence interval of the annual Sharpe ratio of the best trial, valid given that it
-        was picked as the best of the trials logged (on their common dates). It answers "what is the
-        winner worth", where `deflated_sharpe` and `multiple_testing` answer "does it beat zero". Read
-        the `hybrid_` values, and `margin_se` for how much of a correction there is: the distance, in
-        standard errors, to the point at which the winner would lose first place, set by the trial
-        `margin_trial`. See `factorlab.research.selection_inference`.
+        Estimate and confidence interval of the annual Sharpe ratio of the best trial, corrected for
+        having been picked as the best of the trials logged. It answers "what is the winner worth", where
+        `deflated_sharpe` and `multiple_testing` answer "does it beat zero". Read the `hybrid_` values
+        (bounded, and valid over repeated selections; the `conditional_` values are the ones valid given
+        which trial won, and can be infinite in a close race), and `margin_se` for how much of a
+        correction there is: the distance, in standard errors, to the point at which the winner would
+        lose first place, set by the trial `margin_trial`. See `factorlab.research.selection_inference`.
+
+        Only the dates on which every trial has a return are used, so one short trial shortens the
+        sample for all, and the winner on those dates need not be `best()`. ``common_share`` in the
+        result is the number of rows used over the length of the longest trial; below one half a warning
+        names the shortest trial, and another warning says when the winner is not `best()`.
         """
         from factorlab.research.selection_inference import sharpe_winner_inference
 
         self._require(2)
-        out = sharpe_winner_inference(self.returns_matrix("inner"), ann_factor=self.ann_factor, **kwargs)
+        inner = self.returns_matrix("inner")
+        lengths = {t: int(r.notna().sum()) for t, r in self._returns.items()}
+        longest = max(lengths.values())
+        shortest = min(lengths, key=lengths.get)
+
+        def label(trial: str) -> str:
+            name = self._meta[trial].get("name")
+            return f"{name!r} ({trial})" if name else repr(trial)
+
+        share = len(inner) / longest if longest else 0.0
+        if share < 0.5:
+            warnings.warn(
+                f"Only {len(inner)} dates are common to all trials, against {longest} for the longest: the shortest "
+                f"trial, {label(shortest)}, has {lengths[shortest]}. The result describes that window only.",
+                RuntimeWarning, stacklevel=2)
+        try:
+            out = sharpe_winner_inference(inner, ann_factor=self.ann_factor, **kwargs)
+        except ValueError as exc:
+            message = str(exc)
+            for trial in inner.columns:                      # the message names trials by id: add their names
+                message = message.replace(f"'{trial}'", label(trial))
+            raise ValueError(message) from None
         for key in ("winner", "runner_up", "margin_trial"):
             out[key + "_name"] = self._meta[out[key]]["name"] if out[key] in self._meta else None
+        out["common_share"] = float(share)
+        if out["winner"] != self.best():
+            warnings.warn(
+                f"On the common dates the best trial is {label(out['winner'])}, not {label(self.best())}, which "
+                "best() names on each trial's own dates.", RuntimeWarning, stacklevel=2)
         return out
 
     def shrunk_sharpe(self, **kwargs: Any) -> pd.DataFrame:

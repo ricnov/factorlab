@@ -345,6 +345,28 @@ def test_sharpe_covariance_matches_the_closed_forms():
     assert np.linalg.eigvalsh(cov.to_numpy()).min() > -1e-15
 
 
+def test_sharpe_covariance_is_the_average_product_of_the_influence_functions_over_the_sample_size():
+    rng = np.random.default_rng(6)
+    t = 300
+    r = pd.DataFrame(rng.standard_normal((t, 3)) * 0.01 + [0.001, 0.0, -0.0005], columns=list("abc"))
+    z = (r - r.mean()) / r.std(ddof=1)
+    sr = r.mean() / r.std(ddof=1)
+    psi = z - 0.5 * sr * (z ** 2 - 1.0)
+    psi = psi - psi.mean()
+    _, cov = sharpe_vector_covariance(r, lags=0)
+    assert np.allclose(cov.to_numpy(), psi.to_numpy().T @ psi.to_numpy() / t / t, rtol=1e-12, atol=0.0)
+
+
+@pytest.mark.parametrize("t, lags", [(250, 4), (1000, 6), (3000, 8)])
+def test_the_default_number_of_lags_grows_slowly_with_the_sample(t, lags):
+    rng = np.random.default_rng(t)
+    r = pd.DataFrame(_ar_columns(rng, t, 2, 0.2, 0.3) * 0.01 + 0.0004)
+    default = sharpe_vector_covariance(r)[1].to_numpy()
+    assert np.array_equal(default, sharpe_vector_covariance(r, lags=lags)[1].to_numpy())      # floor(4 (T / 100) ** (2 / 9))
+    for other in (lags - 1, lags + 1):
+        assert not np.allclose(default, sharpe_vector_covariance(r, lags=other)[1].to_numpy(), rtol=1e-9)
+
+
 def test_sharpe_covariance_agrees_with_the_moment_formula_for_skewed_fat_tailed_returns():
     rng = np.random.default_rng(8)
     t = 6000
@@ -412,24 +434,339 @@ def test_sharpe_winner_with_one_real_strategy_is_recognised():
     assert out["std_error"] == pytest.approx(np.sqrt((1.0 + out["estimate"] ** 2 / 2.0 / 252.0) / 10.0), rel=0.1)
 
 
+def _ar_columns(rng, t, k, phi, rho):
+    """Unit-variance AR(1) columns whose shocks are correlated ``rho``."""
+    shocks = rng.standard_normal((t, k)) @ np.linalg.cholesky(np.full((k, k), rho) + (1.0 - rho) * np.eye(k)).T
+    x = np.empty_like(shocks)
+    x[0] = shocks[0]
+    for i in range(1, t):
+        x[i] = phi * x[i - 1] + np.sqrt(1.0 - phi ** 2) * shocks[i]
+    return x
+
+
+def test_sharpe_covariance_uses_only_the_dates_common_to_all_trials():
+    rng = np.random.default_rng(31)
+    dates = pd.bdate_range("2019-01-01", periods=400)
+    r = pd.DataFrame(rng.standard_normal((400, 3)) * 0.01 + 0.0005, index=dates, columns=["a", "late", "gap"])
+    r.iloc[:120, 1] = np.nan                        # a late starter
+    r.iloc[200:230, 2] = np.nan                     # a gap
+    clean = r.dropna(how="any")
+    assert len(clean) == 250
+    sr, cov = sharpe_vector_covariance(r)
+    sr_clean, cov_clean = sharpe_vector_covariance(clean)
+    assert np.allclose(sr, sr_clean, rtol=1e-12) and np.allclose(cov, cov_clean, rtol=1e-12)
+    assert sr["a"] == pytest.approx(clean["a"].mean() / clean["a"].std(ddof=1))       # not the 400 rows of "a"
+    assert cov.loc["a", "a"] == pytest.approx(1.0 / 250, rel=0.25)                     # and divided by 250, not 400
+    out = sharpe_winner_inference(r, n_sims=20_000)
+    assert out["n_obs"] == 250
+    assert out["hybrid_estimate"] == pytest.approx(sharpe_winner_inference(clean, n_sims=20_000)["hybrid_estimate"], rel=1e-9)
+
+
+@pytest.mark.parametrize("prewhiten", [True, False])
+def test_sharpe_covariance_is_positive_semidefinite_with_lags_and_many_trials(prewhiten):
+    # 40 trials on 120 days: a lag sum without declining weights has negative eigenvalues here
+    rng = np.random.default_rng(32)
+    r = pd.DataFrame(_ar_columns(rng, 120, 40, 0.3, 0.2) * 0.01 + 0.001)
+    _, cov = sharpe_vector_covariance(r, prewhiten=prewhiten)
+    eig = np.linalg.eigvalsh(cov.to_numpy())
+    assert eig[0] > -1e-10 * eig[-1]
+    _, plain = sharpe_vector_covariance(r, lags=0)
+    assert not np.allclose(cov, plain, rtol=0.05)            # the lags were used
+
+
+def test_sharpe_covariance_sees_a_trial_that_follows_another_with_a_delay():
+    rng = np.random.default_rng(33)
+    t = 4000
+    a = rng.standard_normal(t + 1)
+    r = pd.DataFrame({"first": a[1:], "day_late": 0.8 * a[:-1] + 0.6 * rng.standard_normal(t)}) * 0.01 + 0.0004
+    _, same = sharpe_vector_covariance(r, lags=0)
+    _, long = sharpe_vector_covariance(r, lags=4, prewhiten=False)
+    _, filtered = sharpe_vector_covariance(r, lags=4)
+    assert abs(same.loc["first", "day_late"]) < 0.06 / t     # unrelated within a day
+    # Bartlett weight of lag 1 with 4 lags is 0.8, times the correlation of 0.8 at that lag
+    assert long.loc["first", "day_late"] == pytest.approx(0.8 * 0.8 / t, rel=0.12)
+    assert filtered.loc["first", "day_late"] == pytest.approx(0.8 * 0.8 / t, rel=0.15)
+    assert long.loc["first", "first"] == pytest.approx(1.0 / t, rel=0.12)
+
+
+def test_the_filter_recovers_what_a_few_lags_miss_and_is_limited():
+    rng = np.random.default_rng(34)
+    t = 6000
+    frame = pd.DataFrame({"ar": _ar_columns(rng, t, 1, 0.3, 0.0)[:, 0] * 0.01 + 0.0002})
+    plain = sharpe_vector_covariance(frame, lags=0)[1].iloc[0, 0]
+    lags_only = sharpe_vector_covariance(frame, prewhiten=False)[1].iloc[0, 0]
+    filtered = sharpe_vector_covariance(frame)[1].iloc[0, 0]
+    assert filtered / plain == pytest.approx(1.3 / 0.7, rel=0.08)          # (1 + rho) / (1 - rho) = 1.86
+    assert 1.03 * lags_only < filtered                                      # Bartlett weights alone reach 1.74
+    assert sharpe_vector_covariance(frame, lags=0, prewhiten=True)[1].iloc[0, 0] == plain   # no lags, no filter
+    # strong serial correlation: the filter still recovers the factor (1 + 0.8) / (1 - 0.8) = 9, the lags alone about 5.4
+    strong = pd.DataFrame({"ar": _ar_columns(rng, t, 1, 0.8, 0.0)[:, 0] * 0.01 + 0.0002})
+    base = sharpe_vector_covariance(strong, lags=0)[1].iloc[0, 0]
+    assert 7.0 < sharpe_vector_covariance(strong)[1].iloc[0, 0] / base < 11.0
+    assert sharpe_vector_covariance(strong, prewhiten=False)[1].iloc[0, 0] / base < 6.5
+    # a nearly integrated series: the coefficient of the filter stops at 0.97, so the scaling back stops at (1 / 0.03) ** 2
+    walk = pd.DataFrame({"slow": _ar_columns(rng, 3000, 1, 0.999, 0.0)[:, 0]})
+    one_lag = sharpe_vector_covariance(walk, lags=1)[1].iloc[0, 0]
+    resid_var = float(np.var(np.diff(walk["slow"].to_numpy()) + 0.03 * walk["slow"].to_numpy()[:-1]))
+    assert one_lag < 3.0 * resid_var / walk["slow"].var() / 0.03 ** 2 / 3000
+
+
+def test_runner_up_is_the_second_best_and_never_the_winner():
+    rng = np.random.default_rng(35)
+    dates = pd.bdate_range("2017-01-02", periods=1500)
+    base = pd.DataFrame(rng.standard_normal((1500, 5)) * 0.01, index=dates, columns=list("abcde"))
+    base = base - base.mean()
+    base["c"] += 0.0012
+    base["e"] += 0.0007
+    out = sharpe_winner_inference(base, n_sims=20_000)
+    ranked = (base.mean() / base.std()).sort_values(ascending=False).index
+    assert (out["winner"], out["runner_up"]) == (ranked[0], ranked[1]) == ("c", "e")
+    # the same returns logged twice: the copy is the runner-up whichever comes first, never the winner itself
+    for names in (["c", "twin", "a", "b"], ["a", "twin", "b", "c"], ["twin", "a", "c", "b"]):
+        frame = base.assign(twin=base["c"])[names]
+        res = sharpe_winner_inference(frame, n_sims=20_000)
+        assert {res["winner"], res["runner_up"]} == {"c", "twin"}
+        assert res["n_copies"] == 1
+    assert sharpe_winner_inference(base[["c"]], n_sims=20_000)["runner_up"] is None
+    # among many trials a sort does not keep the order of equal values: with the copy in these places it names the
+    # winner as its own runner-up
+    many = pd.DataFrame(np.random.default_rng(35).standard_normal((300, 40)) * 0.01, columns=[f"t{i}" for i in range(40)])
+    many = many - many.mean()
+    many["t7"] += 0.002
+    for place in (0, 5, 6, 20, 40):
+        columns = list(many.columns)
+        columns.insert(place, "twin")
+        res = sharpe_winner_inference(many.assign(twin=many["t7"])[columns], n_sims=20_000)
+        assert {res["winner"], res["runner_up"]} == {"t7", "twin"}, place
+
+
+def test_sharpe_winner_passes_its_arguments_on_in_annual_units():
+    rng = np.random.default_rng(36)
+    r = pd.DataFrame(_ar_columns(rng, 700, 6, 0.15, 0.3) * 0.02 + np.linspace(0.0, 0.002, 6))
+    out = sharpe_winner_inference(r, alpha=0.10, ann_factor=52, lags=0, null_value=0.6, beta=0.02, n_sims=30_000, random_state=4)
+    sr, cov = sharpe_vector_covariance(r, lags=0)
+    direct = winner_inference(sr * np.sqrt(52), cov * 52, alpha=0.10, null_value=0.6, beta=0.02, n_sims=30_000, random_state=4)
+    for key in ("estimate", "std_error", "naive_low", "hybrid_low", "hybrid_estimate", "hybrid_high", "conditional_low",
+                "projection_high", "p_value", "truncation_low", "margin_se"):
+        assert out[key] == pytest.approx(direct[key], rel=1e-10), key
+    usual = sharpe_winner_inference(r, ann_factor=52, lags=0, n_sims=30_000, random_state=4)
+    assert usual["naive_high"] - usual["naive_low"] > out["naive_high"] - out["naive_low"]     # 95% against 90%
+    assert usual["p_value"] < out["p_value"]                                                   # null 0 against null 0.6
+    assert usual["projection_high"] != pytest.approx(out["projection_high"], rel=1e-3)         # beta
+    with_lags = sharpe_winner_inference(r, ann_factor=52, n_sims=30_000, random_state=4)
+    assert with_lags["std_error"] > 1.05 * usual["std_error"]                                  # lags
+    assert sharpe_winner_inference(r, ann_factor=52, prewhiten=False, n_sims=30_000, random_state=4)["std_error"] != pytest.approx(
+        with_lags["std_error"], rel=1e-4)
+    for dependence in ("same_period", "long_run"):
+        with pytest.raises(ValueError, match="at least 701"):
+            sharpe_winner_inference(r, min_periods=701, dependence=dependence)
+
+
+def test_same_period_dependence_is_the_one_period_matrix_at_the_winners_long_run_level():
+    rng = np.random.default_rng(37)
+    r = pd.DataFrame(_ar_columns(rng, 900, 8, 0.25, 0.5) * 0.01 + 0.0003, columns=[f"v{i}" for i in range(8)])
+    sr, long = sharpe_vector_covariance(r)
+    _, same = sharpe_vector_covariance(r, lags=0)
+    w = sr.idxmax()
+    assert long.loc[w, w] > 1.3 * same.loc[w, w]
+    out = sharpe_winner_inference(r, n_sims=30_000)
+    by_hand = winner_inference(sr * np.sqrt(252), same * (long.loc[w, w] / same.loc[w, w]) * 252, n_sims=30_000)
+    full = winner_inference(sr * np.sqrt(252), long * 252, n_sims=30_000)
+    for key in ("std_error", "hybrid_low", "hybrid_estimate", "hybrid_high", "truncation_low", "margin_se", "p_value"):
+        assert out[key] == pytest.approx(by_hand[key], rel=1e-10), key
+    assert out["std_error"] == pytest.approx(full["std_error"], rel=1e-12)          # the winner's own error is the long-run one
+    assert out["truncation_low"] != pytest.approx(full["truncation_low"], rel=1e-6)
+    everything = sharpe_winner_inference(r, dependence="long_run", n_sims=30_000)
+    assert everything["truncation_low"] == pytest.approx(full["truncation_low"], rel=1e-10)
+    with pytest.raises(ValueError, match="dependence"):
+        sharpe_winner_inference(r, dependence="none")
+
+
+def test_near_copies_do_not_move_the_winner_up():
+    # thirty variants of one strategy, correlated 0.995, one year: with every entry from the long-run covariance the
+    # noise of the lag terms files some variant as a bound from above, and the corrected value can exceed the estimate
+    flipped = moved_up = 0
+    for seed in range(12):
+        rng = np.random.default_rng(100 + seed)
+        r = pd.DataFrame(_ar_columns(rng, 250, 30, 0.0, 0.995) * 0.01 + 0.0006)
+        out = sharpe_winner_inference(r, n_sims=20_000)
+        assert not np.isfinite(out["truncation_high"])
+        assert out["margin_side"] == "below"
+        assert out["hybrid_estimate"] <= out["estimate"] + 1e-9
+        assert out["conditional_estimate"] <= out["estimate"] + 1e-9
+        long = sharpe_winner_inference(r, dependence="long_run", n_sims=20_000)
+        flipped += bool(np.isfinite(long["truncation_high"]))
+        moved_up += bool(long["hybrid_estimate"] > long["estimate"] + 1e-9)
+    assert flipped >= 8 and moved_up >= 1
+
+
+def test_a_trial_that_follows_the_winner_with_a_delay_is_closer_to_it_under_long_run_dependence():
+    rng = np.random.default_rng(38)
+    t = 3000
+    a = rng.standard_normal(t + 1)
+    r = pd.DataFrame({"first": a[1:] + 0.045, "day_late": 0.8 * a[:-1] + 0.6 * rng.standard_normal(t) + 0.03}) * 0.01
+    same = sharpe_winner_inference(r, n_sims=20_000)
+    long = sharpe_winner_inference(r, dependence="long_run", n_sims=20_000)
+    assert same["winner"] == long["winner"] == "first"
+    # the rival's Sharpe ratio moves about 0.6 for one with the winner's over time and not at all within a day, so its
+    # gap counts for 1 / (1 - 0.6) times as much
+    assert long["margin_se"] > 1.8 * same["margin_se"]
+    assert same["std_error"] == pytest.approx(long["std_error"], rel=1e-12)
+
+
+def test_a_trial_that_never_traded_has_a_sharpe_ratio_of_zero_and_stays_in_the_race():
+    rng = np.random.default_rng(39)
+    dates = pd.bdate_range("2018-01-01", periods=1000)
+    r = pd.DataFrame(rng.standard_normal((1000, 3)) * 0.01, index=dates, columns=["weak", "bad", "worse"])
+    r["weak"] += 0.0003 - r["weak"].mean()            # an annual Sharpe ratio near 0.5
+    r["bad"] -= 0.004 + r["bad"].mean()
+    r["worse"] -= 0.006 + r["worse"].mean()
+    r["idle"] = 0.0
+    sr, cov = sharpe_vector_covariance(r)
+    assert sr["idle"] == 0.0
+    assert (cov.loc["idle"] == 0.0).all() and (cov["idle"] == 0.0).all()
+    out = sharpe_winner_inference(r, n_sims=20_000)
+    assert out["winner"] == "weak" and out["n_trials"] == 4
+    assert out["truncation_low"] == 0.0 and out["margin_trial"] == "idle"      # winning means beating the idle trial
+    assert out["margin_se"] == pytest.approx(out["estimate"] / out["std_error"])
+    assert out["hybrid_estimate"] < out["estimate"]
+    without = sharpe_winner_inference(r.drop(columns="idle"), n_sims=20_000)
+    assert without["margin_se"] > 3.0 * out["margin_se"]
+    with pytest.raises(ValueError, match="zero throughout"):
+        sharpe_winner_inference(r.drop(columns="weak"), n_sims=20_000)       # the idle trial is the best
+    with pytest.raises(ValueError, match="constant"):
+        sharpe_vector_covariance(r.assign(flat=0.001))
+
+
+def test_sharpe_inputs_are_checked():
+    rng = np.random.default_rng(40)
+    dates = pd.bdate_range("2020-01-01", periods=300)
+    r = pd.DataFrame(rng.standard_normal((300, 3)) * 0.01, index=dates, columns=["a", "b", "c"])
+    broken = r.copy()
+    broken.iloc[17, 1] = np.inf
+    with pytest.raises(ValueError, match=r"infinite returns: \['b'\]"):
+        sharpe_vector_covariance(broken)
+    with pytest.raises(ValueError, match=r"infinite returns: \['b'\]"):
+        sharpe_winner_inference(broken)
+    with pytest.raises(ValueError, match="time order"):
+        sharpe_vector_covariance(r.iloc[::-1])
+    with pytest.raises(ValueError, match="time order"):
+        sharpe_winner_inference(r.sample(frac=1.0, random_state=0))
+    for bad in (0, -252, np.nan, np.inf):
+        with pytest.raises(ValueError, match="ann_factor"):
+            sharpe_winner_inference(r, ann_factor=bad)
+    assert sharpe_winner_inference(r.reset_index(drop=True), n_sims=20_000)["n_obs"] == 300
+
+
+def test_the_nearest_of_several_bounds_from_above_is_the_one_used():
+    # trials 1 and 2 both have a covariance with the winner above its variance: each gives a bound from above
+    cov = np.array([[1.0, 1.8, 1.4, 0.1], [1.8, 4.0, 2.0, 0.0], [1.4, 2.0, 3.0, 0.0], [0.1, 0.0, 0.0, 1.0]])
+    assert np.linalg.eigvalsh(cov).min() > 0
+    x = np.array([1.0, 0.7, 0.2, -0.5])
+    out = winner_inference(x, cov)
+    bounds = [(x[j] - cov[j, 0] * x[0]) / (1.0 - cov[j, 0]) for j in (1, 2)]
+    assert sorted(bounds) == pytest.approx([1.375, 3.0])
+    assert out["truncation_high"] == pytest.approx(1.375)
+    assert out["truncation_low"] == pytest.approx((x[3] - cov[3, 0] * x[0]) / (1.0 - cov[3, 0]))
+    assert out["margin_trial"] == 1 and out["margin_side"] == "above"
+
+
+def test_conditional_values_hold_for_a_trial_that_rarely_wins_and_hybrid_values_do_not():
+    # two independent trials with true values 0 and -4.5: the weak one wins 7 times in 10,000. Samples are drawn given
+    # that it won: its margin D = X2 - X1 is a normal truncated to positive values, independent of the sum X1 + X2.
+    rng = np.random.default_rng(41)
+    n = 400
+    margin = truncnorm.rvs((0.0 + 4.5) / np.sqrt(2.0), np.inf, loc=-4.5, scale=np.sqrt(2.0), size=n, random_state=rng)
+    total = rng.normal(-4.5, np.sqrt(2.0), n)
+    cond = hyb = above = 0
+    for d, s in zip(margin, total):
+        out = winner_inference(np.array([(s - d) / 2.0, (s + d) / 2.0]), np.eye(2), n_sims=20_000)
+        assert out["winner"] == 1
+        cond += out["conditional_low"] <= -4.5 <= out["conditional_high"]
+        hyb += out["hybrid_low"] <= -4.5 <= out["hybrid_high"]
+        above += out["conditional_estimate"] >= -4.5
+    assert 0.92 <= cond / n <= 0.98                  # 95% given the winner
+    assert 0.42 <= above / n <= 0.58                 # median unbiased given the winner
+    assert hyb / n < 0.88                            # the hybrid is valid on average, not for this winner
+
+
 def test_registry_reports_the_winner_with_its_name():
     from factorlab.research import TrialRegistry, sharpe_winner_inference, winner_inference  # noqa: F401
 
     rng = np.random.default_rng(5)
-    index = pd.bdate_range("2018-01-01", periods=900)
-    reg = TrialRegistry(ann_factor=252)
+    index = pd.date_range("2012-01-06", periods=700, freq="W-FRI")
+    reg = TrialRegistry(ann_factor=52)
     series = {}
-    for i, drift in enumerate((0.0, 0.0002, 0.0012, 0.0004)):
-        series[f"variant_{i}"] = pd.Series(rng.normal(drift, 0.01, len(index)), index=index)
+    starts = (0, 40, 0, 90)                           # warm-up periods of different lengths
+    for i, drift in enumerate((0.0, 0.0011, 0.0034, 0.0022)):
+        noise = rng.normal(0.0, 0.02, len(index))
+        noise -= noise[90:].mean()                    # the drift is exact on the common dates, so the ranking is known
+        series[f"variant_{i}"] = pd.Series(noise + drift, index=index).iloc[starts[i]:]
         reg.log(series[f"variant_{i}"], name=f"variant_{i}", params={"i": i})
-    out = reg.winner_inference()
-    direct = sharpe_winner_inference(reg.returns_matrix("inner"), ann_factor=252)
-    assert out["winner_name"] == "variant_2"
-    assert out["runner_up_name"] in {"variant_0", "variant_1", "variant_3"}
-    assert out["hybrid_estimate"] == pytest.approx(direct["hybrid_estimate"])
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = reg.winner_inference()
+        tuned = reg.winner_inference(alpha=0.10, null_value=0.4, lags=2, dependence="long_run", random_state=3)
+    common = reg.returns_matrix("inner")
+    assert len(common) == 610
+    direct = sharpe_winner_inference(common, ann_factor=52)
+    assert out["n_obs"] == 610 and out["common_share"] == pytest.approx(610 / 700)
+    assert (out["winner_name"], out["runner_up_name"]) == ("variant_2", "variant_3")
+    assert out["margin_trial_name"] in {"variant_0", "variant_1", "variant_3"}
+    for key in ("estimate", "std_error", "hybrid_low", "hybrid_estimate", "hybrid_high", "p_value", "margin_se"):
+        assert out[key] == pytest.approx(direct[key], rel=1e-10), key
+    # weekly data: ten years of 52 weeks give a standard error near sqrt(1 / (610 / 52)), not that of daily data
+    assert out["std_error"] == pytest.approx(np.sqrt(52 / 610), rel=0.15)
     assert out["hybrid_low"] <= out["hybrid_estimate"] <= out["hybrid_high"]
     assert out["n_trials"] == 4
+    direct_tuned = sharpe_winner_inference(common, ann_factor=52, alpha=0.10, null_value=0.4, lags=2, dependence="long_run", random_state=3)
+    for key in ("std_error", "hybrid_low", "hybrid_high", "p_value", "truncation_low"):
+        assert tuned[key] == pytest.approx(direct_tuned[key], rel=1e-10), key
+    assert tuned["p_value"] > out["p_value"] and tuned["hybrid_high"] - tuned["hybrid_low"] < out["hybrid_high"] - out["hybrid_low"]
     with pytest.raises(ValueError):
         solo = TrialRegistry()
         solo.log(series["variant_0"], name="only")
         solo.winner_inference()
+
+
+def test_registry_warns_when_one_short_trial_decides_the_sample_and_the_winner():
+    from factorlab.research import TrialRegistry
+
+    rng = np.random.default_rng(6)
+    index = pd.bdate_range("2015-01-01", periods=2000)
+    reg = TrialRegistry(ann_factor=252)
+    reg.log(pd.Series(rng.normal(0.0009, 0.01, 2000), index=index), name="real", params={"k": 0})
+    noise = rng.normal(0.0, 0.01, (2000, 3))
+    noise[-120:, 1] += 0.004 - noise[-120:, 1].mean()          # lucky in the last 120 days only
+    noise[:-120, 1] -= noise[:-120, 1].mean()
+    for j in range(3):
+        reg.log(pd.Series(noise[:, j], index=index), name=f"noise_{j}", params={"k": j + 1})
+    reg.log(pd.Series(rng.normal(0.0, 0.01, 120), index=index[-120:]), name="short", params={"k": 9})
+    assert reg._meta[reg.best()]["name"] == "real"
+    with pytest.warns(RuntimeWarning) as caught:
+        out = reg.winner_inference(n_sims=20_000)
+    messages = [str(w.message) for w in caught]
+    assert any("Only 120 dates are common" in m and "2000 for the longest" in m and "'short'" in m for m in messages)
+    assert any("'noise_1'" in m and "'real'" in m and "best()" in m for m in messages)
+    assert out["n_obs"] == 120 and out["common_share"] == pytest.approx(0.06)
+    assert out["winner_name"] == "noise_1"
+
+
+def test_registry_keeps_a_trial_that_never_traded_and_names_trials_in_errors():
+    from factorlab.research import TrialRegistry
+
+    rng = np.random.default_rng(7)
+    index = pd.bdate_range("2019-01-01", periods=800)
+    reg = TrialRegistry(ann_factor=252)
+    for j, drift in enumerate((0.0006, -0.003, -0.005)):
+        noise = rng.normal(0.0, 0.01, 800)
+        reg.log(pd.Series(noise - noise.mean() + drift, index=index), name=f"threshold_{j}", params={"j": j})
+    reg.log(pd.Series(0.0, index=index), name="never_met", params={"j": 99})
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = reg.winner_inference(n_sims=20_000)
+    assert out["n_trials"] == 4 and out["winner_name"] == "threshold_0"
+    assert out["margin_trial_name"] == "never_met" and out["truncation_low"] == 0.0
+    reg.log(pd.Series(0.0002, index=index), name="cash_rate", params={"j": 100})
+    with pytest.raises(ValueError, match=r"constant returns.*'cash_rate' \("):
+        reg.winner_inference(n_sims=20_000)
