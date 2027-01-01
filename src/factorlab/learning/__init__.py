@@ -10,6 +10,22 @@ from factorlab.learning.supervised_learning import (
     SupervisedLearning,
     add_lags,
 )
+from factorlab.learning.complexity_audit import (
+    add_reversal,
+    complexity_audit,
+    forecast_weight_profile,
+    rff_effective_parameters,
+    rff_forecast_weights,
+    ridge_effective_parameters,
+    ridge_forecast_weights,
+    volatility_timed_momentum,
+)
+from factorlab.learning.forecast_uncertainty import (
+    ForecastUncertainty,
+    panel_forecast_uncertainty,
+    significant_forecasts,
+    uncertainty_averse_weights,
+)
 from factorlab.learning.ipca import IPCA
 from factorlab.learning.rff import RandomFourierFeaturesRidge
 from factorlab.learning.time_series_analysis import TimeSeriesAnalysis, expanding_window, rolling_window
@@ -28,6 +44,18 @@ __all__ = [
     "Forecast",
     "add_lags",
     "IPCA",
+    "add_reversal",
+    "complexity_audit",
+    "forecast_weight_profile",
+    "rff_effective_parameters",
+    "rff_forecast_weights",
+    "ridge_effective_parameters",
+    "ridge_forecast_weights",
+    "volatility_timed_momentum",
+    "ForecastUncertainty",
+    "panel_forecast_uncertainty",
+    "significant_forecasts",
+    "uncertainty_averse_weights",
     "RandomFourierFeaturesRidge",
     "TimeSeriesAnalysis",
     "rolling_window",

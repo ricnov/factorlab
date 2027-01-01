@@ -48,6 +48,18 @@ from factorlab.research.portfolio_shrinkage import (
     upsa_weights,
     walk_forward_portfolios,
 )
+from factorlab.research.promotion import (
+    DEFAULT_BETS,
+    PromotionLedger,
+    decay_detector,
+    e_benjamini_hochberg,
+    grid_log_evidence,
+    plan_budget,
+    promotion_odds,
+    promotion_scale,
+    promotion_scores,
+    years_to_promotion,
+)
 from factorlab.research.regime import StatisticalJumpModel
 from factorlab.research.rebalance_timing import (
     rebalance_schedules,
@@ -195,4 +207,14 @@ __all__ = [
     "three_fund_rule",
     "upsa_weights",
     "walk_forward_portfolios",
+    "DEFAULT_BETS",
+    "PromotionLedger",
+    "decay_detector",
+    "e_benjamini_hochberg",
+    "grid_log_evidence",
+    "plan_budget",
+    "promotion_odds",
+    "promotion_scale",
+    "promotion_scores",
+    "years_to_promotion",
 ]
