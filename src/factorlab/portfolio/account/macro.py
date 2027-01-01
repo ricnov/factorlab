@@ -143,6 +143,10 @@ def account_macro_reading(
     series = series.loc[:, recent.notna().sum() >= _LEAST_HISTORY * min(int(window), len(recent))]
     if series.shape[1] == 0:
         raise ValueError("No macroeconomic series has a value on the days of the account.")
+    known = [t for t in w.index if t in assets.columns and assets[t].iloc[-int(window):].notna().any()]
+    covered = float(w.reindex(known).sum()) / float(w.sum())
+    if covered < _LEAST_WEIGHT:
+        raise ValueError(f"Only {covered:.0%} of the holdings have prices in the past year.")
     held = backcast_returns(w, assets, min_weight=_LEAST_WEIGHT) * invested
     return macro_reading(held, series, reference, window=window, return_bars=return_bars, horizon=horizon, as_of=day)
 

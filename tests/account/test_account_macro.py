@@ -96,6 +96,12 @@ def test_an_account_without_a_series_or_without_holdings_says_so(data):
         account_macro_reading(one, pd.Series(0.1, index=eu.ret.columns[:10]), None, day)
     with pytest.raises(ValueError, match="holds nothing"):
         account_macro_reading(data, pd.Series(dtype=float), None, day)
+    # a holding the account has no prices for: a small one is left out, a large one is named as the reason
+    some = pd.Series(0.09, index=eu.ret.columns[:10])
+    with_small = account_macro_reading(data, pd.concat([some, pd.Series({"UNKNOWN.L": 0.10})]), None, day)
+    assert with_small.observations == 252
+    with pytest.raises(ValueError, match="Only 50% of the holdings have prices"):
+        account_macro_reading(data, pd.concat([some.iloc[:5], pd.Series({"UNKNOWN.L": 0.45})]), None, day)
     assert {"rate", "oil", "dollar"} <= set(MACRO_LABELS)
     words = macro_block(account_macro_reading(data, pd.Series(0.1, index=eu.ret.columns[:10]), None, day), "EUR")["text"]
     assert "lean" in words
