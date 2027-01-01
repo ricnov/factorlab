@@ -149,7 +149,7 @@ def factor_comomentum(
     z_window: int = 252,
 ) -> pd.DataFrame:
     """
-    Lou & Polk (2022, *Journal of Financial Economics*) causal arbitrage crowding comomentum.
+    Lou & Polk (2022, *Review of Financial Studies* 35(7)) causal arbitrage crowding comomentum.
 
     Measures the average abnormal return correlation within the top-``quantile`` (long) and
     bottom-``quantile`` (short) signal cohorts formed strictly prior to the trailing correlation

@@ -98,25 +98,25 @@ def bbp_singular_value_edge(q1: float, q2: float, noise_scale: float = 1.0) -> f
 
 def _estimate_cross_noise_scale(singular_values: np.ndarray, q1: float, q2: float) -> float:
     """
-    Robust bulk-median noise scale calibration ``sigma_Y * sigma_X`` against the exact analytical
-    Quarter-Circle / Fuss-Catalan / rectangular Marchenko-Pastur median-to-edge ratio.
+    Noise scale ``sigma_Y * sigma_X`` from the second moment of the singular values.
+
+    For independent inputs every entry of ``(1 / T) Y' X`` has variance ``(sigma_Y sigma_X)^2 / T``, hence the mean of
+    the ``min(N1, N2)`` squared singular values is ``(sigma_Y sigma_X)^2 * max(q1, q2)`` whatever the shape. The
+    estimate reads 1.000 on white noise of unit variance (0.999 to 1.001 over four shapes). A true mode adds its own
+    square and so raises the estimate a little, which errs on the side of keeping fewer modes; leaving the largest
+    values out and estimating again does the opposite and can run away, so it is not done.
+
+    The median was used here before, through an interpolated ratio of median to edge. It read 0.77 to 0.89 on white
+    noise when both sides have about as many series, which kept 3 to 18 modes of pure noise in every sample.
     """
-    sv_pos = singular_values[singular_values > 1e-15]
-    if sv_pos.size == 0:
+    sv = np.asarray(singular_values, dtype=float)
+    q_max = max(float(q1), float(q2))
+    if sv.size == 0 or q_max <= 1e-18:
         return 1.0
-    edge_unit = bbp_singular_value_edge(q1, q2, noise_scale=1.0)
-    if edge_unit <= 1e-15:
+    second_moment = float(np.mean(sv ** 2))
+    if not np.isfinite(second_moment) or second_moment <= 1e-30:
         return 1.0
-    q_min, q_max = min(q1, q2), max(q1, q2)
-    asym = float(np.sqrt(q_min / max(q_max, 1e-12)))  # 1.0 when square, -> 0 when rectangular
-    # Exact Quarter-Circle median/edge is 0.40397 as q -> 0, ~0.345 at Fuss-Catalan q1=q2=1,
-    # and approaches 1 / (1 + asym) -> 1.0 in the extreme rectangular limit asym -> 0.
-    sq_ratio = 0.40397 / (1.0 + 0.17 * float(np.sqrt(q_min * q_max)))
-    rect_ratio = 1.0 / (1.0 + asym)
-    theo_med_ratio = float(np.clip(asym * sq_ratio + (1.0 - asym) * rect_ratio, 0.25, 0.98))
-    theo_med = max(theo_med_ratio * edge_unit, 1e-12)
-    emp_med = float(np.median(sv_pos))
-    return max(emp_med / theo_med, 1e-12)
+    return max(float(np.sqrt(second_moment / q_max)), 1e-12)
 
 
 def bbp_clean_cross_covariance(
@@ -140,11 +140,16 @@ def bbp_clean_cross_covariance(
         Effective sample size ``T >= 2``.
     noise_scale : float, optional
         Product of marginal noise standard deviations ``sigma_Y * sigma_X`` (``1.0`` when ``Y`` and
-        ``X`` have unit variance). When ``None`` (default), robustly calibrated from the bulk
-        singular-value median so residual heteroskedasticity or fat tails do not cause false spikes.
+        ``X`` have unit variance). When ``None`` (default), estimated from the second moment of the singular
+        values, which is exact for independent inputs of any shape. The edge is that of white noise: on white
+        Gaussian noise the largest singular value still passes it in 7% to 18% of samples (its finite-sample
+        spread), with Student-t(4) entries in 50% to 75%, and with a volatility common to all series of one side
+        in every sample. Divide each series by its own volatility forecast first, and read a single mode just above
+        the edge as noise.
     mode : {"optimal", "hard"}, default "optimal"
-        ``"optimal"`` applies continuous BBP Frobenius spike shrinkage
-        ``s_k * max(0, 1 - (s_+ / s_k)^2)``; ``"hard"`` hard-thresholds at ``s_+``.
+        ``"optimal"`` shrinks a singular value above the edge to ``s_k * max(0, 1 - (s_+ / s_k)^2)``, a simple
+        continuous rule that vanishes at the edge (not the estimator that is optimal in Frobenius norm);
+        ``"hard"`` keeps it as it is.
     max_rank : int, optional
         Optional cap on the number of retained super-critical singular modes.
     """

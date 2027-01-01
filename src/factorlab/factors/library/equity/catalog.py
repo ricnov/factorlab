@@ -346,12 +346,14 @@ def _specs() -> Dict[str, EquityFactorSpec]:
           ("sga_expense", "total_assets", "mkt_cap"), "Peters and Taylor (2017); Eisfeldt, Kim and Papanikolaou (2022)"),
         s("intangible_roe", f.intangible_roe, "profitability", "published", +1, "slow",
           ("net_income", "book_equity", "sga_expense", "total_assets"), "Lev and Srivastava (2019); Peters and Taylor (2017)"),
-        s("total_q_investment", f.total_q_investment, "investment", "published", -1, "slow",
-          ("sga_expense", "total_assets"), "Peters and Taylor (2017)"),
+        # Peters and Taylor (2017) relate investment to total q; they do not test this rate as a predictor of returns.
+        s("total_q_investment", f.total_q_investment, "investment", "new", -1, "slow",
+          ("sga_expense", "total_assets"), "factorlab (2026), after Peters and Taylor (2017)"),
         s("sec_8k_catalyst_drift", e.sec_8k_catalyst_drift, "filings", "published", +1, "medium",
           ("sec_catalyst_8k",), "Lerman and Livnat (2010)"),
-        s("sec_voluntary_8k_delta", _column("sec_voluntary_8k_delta"), "filings", "published", +1, "slow",
-          ("sec_voluntary_8k_delta",), "Guay, Samuels and Taylor (2016); Noh, So and Verdi (2019)", True),
+        # The two papers study why managers disclose voluntarily; neither tests the change as a predictor of returns.
+        s("sec_voluntary_8k_delta", _column("sec_voluntary_8k_delta"), "filings", "new", +1, "slow",
+          ("sec_voluntary_8k_delta",), "factorlab (2026), after Guay, Samuels and Taylor (2016) and Noh, So and Weber (2019)", True),
         # ---- new in factorlab (wave 6: subspace RMT lead-lag and credit impulse)
         s("bbp_intraday_network_lead", p.bbp_intraday_network_lead, "peers", "new", +1, "fast",
           _OHLC, "factorlab (2026), after Benaych-Georges, Bouchaud and Potters (2023) and Lou, Polk and Skouras (2019)"),

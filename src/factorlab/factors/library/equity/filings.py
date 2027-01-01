@@ -41,10 +41,10 @@ STRUCTURE_COLUMNS = ("tag_change", "restatement_share", "filing_delay_change", "
 RED_FLAG_ITEMS = ("2.05", "2.06", "3.01", "4.01", "4.02")
 #: Forms that report trouble: notices of a late annual or quarterly report.
 RED_FLAG_FORMS = ("NT 10-K", "NT 10-Q")
-#: Material non-earnings Form 8-K catalyst items (Lerman and Livnat 2010, *JAR*): material definitive agreements (1.01),
+#: Material non-earnings Form 8-K catalyst items (Lerman and Livnat 2010, *Review of Accounting Studies* 15(4)): material definitive agreements (1.01),
 #: asset acquisitions/dispositions (2.01), Regulation FD disclosures (7.01) and other material events (8.01).
 CATALYST_8K_ITEMS = ("1.01", "2.01", "7.01", "8.01")
-#: Voluntary Form 8-K disclosure items (Guay, Samuels and Taylor 2016, *JAE*; Noh, So and Verdi 2019, *JAE*).
+#: Voluntary Form 8-K disclosure items (Guay, Samuels and Taylor 2016, *JAE*; Noh, So and Weber 2019, *JAE* 68(1)).
 VOLUNTARY_8K_ITEMS = ("7.01", "8.01")
 
 _BENFORD = np.log10(1.0 + 1.0 / np.arange(1, 10))
@@ -184,14 +184,22 @@ def as_of_filing(
     """
     sessions = pd.DatetimeIndex(sessions)
     if count_window is not None:
-        counts = np.zeros(len(sessions))
+        # An event dated before the panel is counted while it is still inside the window and no longer: business days
+        # stand in for the sessions before the first one, which the panel's calendar does not hold. Placed on the first
+        # row instead, every event of the history read before the panel was counted for the first ``count_window``
+        # sessions.
+        window = max(int(count_window), 1)
+        before = (pd.bdate_range(end=sessions[0].normalize() - pd.Timedelta(days=1), periods=window + max(int(lag), 0))
+                  if len(sessions) else pd.DatetimeIndex([]))
+        calendar = before.append(sessions)
+        counts = np.zeros(len(calendar))
         if events is not None and len(events):
-            position = sessions.searchsorted(pd.to_datetime(events[date_col]).to_numpy(), side="left") + lag
-            position = position[position < len(sessions)]
+            position = calendar.searchsorted(pd.to_datetime(events[date_col]).to_numpy(), side="left") + lag
+            position = position[(position > 0) & (position < len(calendar))]
             np.add.at(counts, position, 1.0)
         total = np.concatenate([[0.0], np.cumsum(counts)])
-        rows = np.arange(len(sessions))
-        return pd.DataFrame({"count": total[rows + 1] - total[np.clip(rows + 1 - count_window, 0, None)]}, index=sessions)
+        rows = np.arange(len(before), len(calendar))
+        return pd.DataFrame({"count": total[rows + 1] - total[np.clip(rows + 1 - window, 0, None)]}, index=sessions)
     columns = list(columns if columns is not None else [c for c in events.columns if c in STRUCTURE_COLUMNS])
     out = pd.DataFrame(np.nan, index=sessions, columns=columns)
     if events is None or len(events) == 0:
@@ -227,10 +235,12 @@ def catalyst_8k_flags(
 ) -> pd.Series:
     """
     First tradable reaction session for standalone material non-earnings Form 8-K filings
-    (Lerman and Livnat 2010, *JAR*).
+    (Lerman and Livnat 2010, *Review of Accounting Studies* 15(4)).
 
     Returns 1.0 on sessions where a Form 8-K carrying any of ``items`` (and none of ``exclude_items``)
     first became actionable (same session if accepted before ``close_hour``, next session otherwise), else 0.0.
+    A filing made before the first session marks nothing
+    (:func:`~factorlab.factors.library.equity.events.reaction_sessions`).
     """
     sessions = pd.DatetimeIndex(sessions)
     flags = pd.Series(0.0, index=sessions)
@@ -242,16 +252,9 @@ def catalyst_8k_flags(
     chosen = filings[(form == "8-K") & numbers.map(lambda s: bool(s & wanted) and not bool(s & excluded))]
     if chosen.empty:
         return flags
-    stamp = pd.to_datetime(chosen["accepted"], errors="coerce") if "accepted" in chosen.columns else pd.Series(pd.NaT, index=chosen.index)
-    stamp = stamp.fillna(pd.to_datetime(chosen["filed"], errors="coerce") + pd.Timedelta(hours=close_hour))
-    stamp = stamp.dropna()
-    if stamp.empty:
-        return flags
-    day = stamp.dt.normalize()
-    late = (stamp - day) >= pd.Timedelta(hours=close_hour)
-    position = np.where(late, sessions.searchsorted(day.to_numpy(), side="right"),
-                        sessions.searchsorted(day.to_numpy(), side="left"))
-    position = position[(position >= 0) & (position < len(sessions))]
+    from factorlab.factors.library.equity.events import reaction_sessions
+
+    position = reaction_sessions(chosen, sessions, close_hour)
     if len(position):
         flags.iloc[np.unique(position)] = 1.0
     return flags
@@ -267,7 +270,7 @@ def voluntary_8k_delta(
     """
     Point-in-time change in voluntary Form 8-K disclosure frequency (items 7.01 and 8.01): count of actionable
     voluntary 8-Ks in the trailing ``window`` trading sessions minus the count in the preceding ``window``
-    sessions (Guay, Samuels and Taylor 2016, *JAE*; Noh, So and Verdi 2019, *JAE*).
+    sessions (Guay, Samuels and Taylor 2016, *JAE*; Noh, So and Weber 2019, *JAE* 68(1)).
 
     Uses an extended pre-session business-day calendar so short ``sessions`` slices supplied alongside pre-session
     ``filings`` history still evaluate full trailing and prior ``window`` counts cleanly.

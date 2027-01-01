@@ -11,7 +11,7 @@ point-in-time fundamentals, so they are computed on dense ``dates x assets`` arr
 """
 from factorlab.factors.library.equity._wide import PanelView
 from factorlab.factors.library.equity.catalog import EQUITY_FACTORS, HOLDING_BARS, EquityFactorSpec, equity_factor_table
-from factorlab.factors.library.equity.events import earnings_announcement_flags
+from factorlab.factors.library.equity.events import earnings_announcement_flags, reaction_sessions
 from factorlab.factors.library.equity.factor import EquityCharacteristic, available_equity_factors, compute_equity_factors
 from factorlab.factors.library.equity.filings import (
     CATALYST_8K_ITEMS, RED_FLAG_FORMS, RED_FLAG_ITEMS, SEC_PANEL_COLUMNS, STRUCTURE_COLUMNS, VOLUNTARY_8K_ITEMS,
@@ -29,6 +29,7 @@ __all__ = [
     "available_equity_factors",
     "compute_equity_factors",
     "earnings_announcement_flags",
+    "reaction_sessions",
     "filing_structure",
     "red_flag_filings",
     "catalyst_8k_flags",
