@@ -33,6 +33,8 @@ Built around a strict scikit-learn-style `fit()` / `transform()` pipeline contra
    - [5.18 Hedged Labels & Hedged Portfolios for Machine Learning](#518-hedged-labels--hedged-portfolios-for-machine-learning)
    - [5.19 Short Lists of Stocks to Buy](#519-short-lists-of-stocks-to-buy)
    - [5.20 A Short List of Top Picks: When to Replace a Pick, How Many, and the Odds](#520-a-short-list-of-top-picks-when-to-replace-a-pick-how-many-and-the-odds)
+   - [5.21 The Winner of Many Trials, Rebalance Timing Luck & Whole Shares](#521-the-winner-of-many-trials-rebalance-timing-luck--whole-shares)
+   - [5.22 Forecast Standard Errors, What a Complex Model Learned & the Promotion Ledger](#522-forecast-standard-errors-what-a-complex-model-learned--the-promotion-ledger)
 6. [Quickstart Walkthroughs](#6-quickstart-walkthroughs)
 7. [Comprehensive End-to-End Showcases (`examples/`)](#7-comprehensive-end-to-end-showcases-examples)
 8. [Repository Structure & Test Suite](#8-repository-structure--test-suite)
@@ -1429,6 +1431,64 @@ With an information coefficient of 0.02 planted into the returns of the S&P 500 
 
 Section 5.19 asks the same question from the other side: there a stock is sold at a fixed rank, tested on real forecasts; here the limit follows from the cost of a trade and from how fast the forecasts fade, tested on forecasts of known skill. The answers agree: sell late, and later the dearer a trade is.
 
+### 5.21 The Winner of Many Trials, Rebalance Timing Luck & Whole Shares
+
+Guide: `docs/winner_timing_whole_shares.md`, with the method of each, what it shows on the point-in-time S&P 500, the limits and what was checked against the papers.
+
+| Module | What it adds | Reference |
+| :--- | :--- | :--- |
+| `factorlab.research.selection_inference` | `winner_inference(estimates, covariance)`: an estimate and a confidence interval for the one trial that was picked as the best of many. The conditional version is exact given that this trial won; the hybrid bounds it by the interval valid for all trials at once and is the one to report. `p_value` given the winner, `margin_se` (how far the winner is from losing, in its standard errors) and the rival that sets it. `sharpe_winner_inference(returns_matrix)` does it for Sharpe ratios with a covariance that allows for fat tails, correlation between trials and serial correlation (`sharpe_vector_covariance`); `TrialRegistry.winner_inference()` for the logged trials. | **Andrews, Kitagawa & McCloskey (2024, *QJE*)**; **Lee, Sun, Sun & Taylor (2016, *AoS*)** |
+| `factorlab.research.rebalance_timing` | `timing_luck(returns_by_offset)`: the same strategy on every calendar it could have been rebalanced on, per calendar and as an account split over all of them, the spread of return and Sharpe ratio against the Sharpe ratio's standard error, and what is left of it with 1, 3, 7 ... tranches. `timing_luck_sweep(run, period)` calls your backtest for every offset; `tranche_returns`, `rebalance_schedules`. | **Blitz, van der Grient & van Vliet (2010)**; **Hoffstein, Sibears & Faber (2019)** |
+| `factorlab.portfolio.construction.whole_shares` | `whole_share_portfolio(target_weights, prices, capital, covariance=...)`: the whole shares a small account should hold. Share counts are chosen together, tracking variance against the target set against what the orders cost once (commission with its minimum, half the spread, a purchase tax), so that an order that does not pay its minimum commission is not sent and a position already held is kept when moving it is not worth an order. `OrderCosts`, lots, fractional shares, a cash buffer, a weight cap, substitutes; `round_to_whole_shares` gives the three usual rules for comparison. | **Kellerer, Mansini & Speranza (2000)**; **Bonami & Lejeune (2009, *OR*)** |
+
+```python
+from factorlab.research import sharpe_winner_inference, timing_luck_sweep
+from factorlab.portfolio.construction import OrderCosts, whole_share_portfolio
+
+out = sharpe_winner_inference(returns_matrix, ann_factor=252)               # dates x trials, every trial that competed
+out[["winner", "estimate", "hybrid_estimate", "hybrid_low", "hybrid_high", "p_value", "margin_se"]]
+
+luck = timing_luck_sweep(lambda offset: my_backtest(start=first_day + offset), period=21)
+luck["by_offset"].loc["all offsets"], luck["by_tranches"], luck["luck"]
+
+res = whole_share_portfolio(target_weights, prices, capital=2500.0, covariance=risk_model.covariance(date, names),
+                            current_shares=held, costs=OrderCosts(min_fee=1.0, per_share=0.005, max_fee_rate=0.01),
+                            risk_aversion=3.0, horizon=63.0)
+res.orders, res.cash, res.cost, res.tracking_error, res.comparison
+```
+
+On the point-in-time S&P 500: the best of 120 catalogue factors net of costs (`rd_to_market`, Sharpe ratio 0.77, usual interval 0.21 to 1.33) is worth 0.64 once its selection is allowed for, with an interval from -0.33 to 1.33; before costs the first two factors are so close that the data say almost nothing about the winner. A 20-stock momentum portfolio rebalanced every 21 days earns 10.3% to 13.7% a year depending on the day of the month alone (7.5% to 15.6% when rebalanced every 63 days): little against the noise of one track record, and most of the noise in a comparison between two variants of one strategy. With a covariance matrix the whole-share portfolio of a 2,500-dollar account tracks a 20-stock target with an error of 5.0% a year instead of 11.8% for the usual rounding rule, and with a one-dollar minimum commission it pays 1.2% of the account a year instead of 5.5%.
+
+### 5.22 Forecast Standard Errors, What a Complex Model Learned & the Promotion Ledger
+
+Guides: `docs/forecast_uncertainty_complexity_audit.md` and `docs/promotion_ledger.md`.
+
+| Module | What it adds | Reference |
+| :--- | :--- | :--- |
+| `factorlab.learning.forecast_uncertainty` | `panel_forecast_uncertainty(features, forward_returns, horizon=...)`: the standard error of every stock's expected-return forecast from a pooled regression, clustered by date (the stocks of one day share their surprises), with lags for targets that overlap and residuals from fits that leave each date out. `fit.table(latest)` (forecast, standard error, t), `fit.standard_errors` (the `alpha_se` of the optimizers), `fit.error_covariance`, `fit.portfolio_standard_error`. `uncertainty_averse_weights`: the portfolio that assumes the worst inside each forecast's interval, which holds a stock only when its expected return exceeds its own margin of error. `significant_forecasts`: the stocks whose forecast survives a false discovery rate. | **Liao, Ma, Neuhierl & Schilling (2025)**; **Driscoll & Kraay (1998, *REStat*)**; **MacKinnon, Nielsen & Webb (2023, *JoE*)**; **Benjamini & Yekutieli (2001, *AoS*)** |
+| `factorlab.learning.complexity_audit` | What a ridge model with many features does with the past: `ridge_forecast_weights` and `rff_forecast_weights` (every forecast as a weighted sum of the training targets), `forecast_weight_profile` (weights by lag, on the stock's own past, observations that carry a forecast), `ridge_effective_parameters`, `rff_effective_parameters`, and `complexity_audit` for a random-feature market-timing model: its weights, its alpha against a one-line volatility-timed momentum rule, and the same model on returns with reversal planted in them. | **Nagel (2025)**; **Kelly, Malamud & Zhou (2024, *JF*)** |
+| `factorlab.research.promotion` | `PromotionLedger`: when a rule followed on paper may start trading, for a research process that never ends. Each candidate is registered at birth with a frozen definition, a scale and a share of a lifetime budget; only returns after birth count; it is promoted when its betting evidence reaches `1 / (alpha * share)`. The chance of ever promoting any rule without an edge is at most `alpha`, however often the ledger is read and however the births react to what was seen. `years_to_promotion`, `promotion_odds`, `plan_budget` (how long a promotion takes and how to divide the budget), `decay_detector` (an alarm after promotion with a stated false-alarm rate), `shortlist()` (candidates worth a closer look at a false discovery rate). | **Benhamou, Ohana, Guez, Setrouk, Saadi & Jacquot (2026)**; **Shin, Ramdas & Rinaldo (2024, *NEJSDS*)**; **Wang & Ramdas (2022, *JRSS-B*)**; **Ville (1939)** |
+
+```python
+from factorlab.learning import panel_forecast_uncertainty, significant_forecasts, uncertainty_averse_weights, rff_effective_parameters
+from factorlab.research import PromotionLedger, years_to_promotion
+
+fit = panel_forecast_uncertainty(features, forward_returns, horizon=21, fill_value=0.0)      # rows (date, asset)
+table = fit.table(features.loc[[today]])                                                   # forecast, forecast_se, t_stat
+significant_forecasts(table["forecast"], table["forecast_se"], level=0.10, method="by")    # t, p, q, selected
+weights = uncertainty_averse_weights(table["forecast"], table["forecast_se"], covariance * 21, risk_aversion=2.5,
+                                     confidence=0.5, budget=1.0, long_only=True, max_weight=0.05)
+rff_effective_parameters(model, train)                                                     # parameters the penalty leaves free
+
+ledger = PromotionLedger(alpha=0.05, path="promotions.json")
+ledger.register("momentum_v1", definition=spec, birth="2026-12-31", share=0.25, pre_birth_returns=backtest_returns)
+ledger.record("momentum_v1", 0.0031, date="2027-01-04")                                    # every day the rule ran
+ledger.status(), ledger.promoted(), ledger.shortlist()
+years_to_promotion(sharpe=1.0, share=0.25)
+```
+
+On the point-in-time S&P 500: a pooled regression of 21-day returns on eight style characteristics that takes its 1.7 million rows as independent gives beta a t-statistic of 29; with the dependence within a day and the overlap allowed for, none of the eight reaches 2, and a split-sample check shows that the second set of standard errors is the right one (the first is too small by a factor of 10 to 23). On none of 129 monthly dates does a single stock's forecast pass a false discovery rate of 10%, and the portfolios built on those forecasts do no better than equal weights. The random-feature model of the daily example (128 features, `shrinkage=2.0`) has half an effective parameter: it is a smooth average, not a complex model, and adds nothing to a linear regression out of sample. Replayed over nine years of 120 catalogue factors with equal shares, the ledger promotes none, where a t-test read every day promotes 34, whose Sharpe ratio afterwards has a median of -0.05. The price is time: with a quarter of the budget a rule with a true annual Sharpe ratio of 2 is promoted after 2.9 years on average, one of 1 within ten years in 54% of cases, and one of 0.5 in 9%.
+
 ---
 
 ## 6. Quickstart Walkthroughs
@@ -2031,6 +2091,12 @@ factorlab/
 │   ├── test_beta_factor.py                   # The beta factor honours its window type
 │   ├── test_sharpe_statistics.py             # Sharpe variance with serial correlation against simulation, deflation, minimum track record, power, false discovery rates
 │   ├── test_data_snooping.py                 # Rademacher and simultaneous bounds, empirical-Bayes shrinkage and q-values on populations with a known truth
+│   ├── test_selection_inference.py           # Coverage and median-unbiasedness given the winner, truncation points against scipy, ties, copies, unit invariance
+│   ├── test_rebalance_timing.py              # Every table column recomputed independently, tranches, part of the offsets, refusals
+│   ├── test_whole_share_portfolio.py         # Whole-share search against every possible portfolio, order costs, cash, lots, holdings kept
+│   ├── test_forecast_uncertainty.py          # Interval coverage with shared shocks and overlapping targets, worst-case portfolio against a reference solver
+│   ├── test_complexity_audit.py              # Forecast weights that reproduce the forecasts, effective parameters, the planted reversal
+│   ├── test_promotion_ledger.py              # False promotions under daily reading and adaptive births, years to promotion against simulation, the alarm, the file
 │   ├── test_minimum_variance.py              # Minimum-variance weights against closed forms and KKT conditions, variance test size and power, walk-forward accounting
 │   ├── test_risk_dynamic_covariance.py       # Iterated EWMA against explicit sums, combination weights against CVXPY, missing values, the factor covariance overlay, no later data
 │   ├── test_epo_optimizer.py                 # EPO closed forms, equality with mean-variance at zero shrinkage, causal choice of the shrinkage, engine run
@@ -2126,6 +2192,7 @@ SEC_USER_AGENT="Your Name you@example.com" pytest tests/data -v
 FactorLab's estimators, optimizers, and statistical tests implement peer-reviewed formulations from the quantitative finance literature:
 
 - **Amihud, Y. (2002).** *Illiquidity and stock returns: cross-section and time-series effects.* Journal of Financial Markets, 5(1), 31–56.
+- **Andrews, I., Kitagawa, T., & McCloskey, A. (2024).** *Inference on Winners (`winner_inference`).* Quarterly Journal of Economics, 139(1), 305–358.
 - **Ang, A., Chen, J., & Xing, Y. (2006).** *Downside Risk (`DownsideBeta`).* Review of Financial Studies, 19(4), 1191–1239.
 - **Antonacci, G. (2014).** *Dual Momentum Investing: An Innovative Strategy for Higher Returns with Lower Risk.* McGraw-Hill.
 - **Antón, M., Cohen, R. B., & Polk, C. (2021).** *Best Ideas (`fund_conviction`).* Working paper.
@@ -2140,13 +2207,17 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Barroso, P., & Santa-Clara, P. (2015).** *Momentum has its moments (`constant_risk_weights`).* Journal of Financial Economics, 116(1), 111–120.
 - **Beaver, W. H. (1968).** *The Information Content of Annual Earnings Announcements (`event_col`).* Journal of Accounting Research, 6, 67–92.
 - **Beaver, W. H., McNichols, M. F., & Wang, Z. Z. (2018).** *The information content of earnings announcements: new insights from intertemporal and cross-sectional behavior (`event_col`).* Review of Accounting Studies, 23(1), 95–135.
+- **Benhamou, E., Ohana, J.-J., Guez, B., Setrouk, E., Saadi, C., & Jacquot, T. (2026).** *Can We Stop the Backtest Yet? Anytime-Valid Promotion Tests for Adaptive Financial Research Agents (`PromotionLedger`).* arXiv:2611.03384.
+- **Benjamini, Y., & Yekutieli, D. (2001).** *The Control of the False Discovery Rate in Multiple Testing under Dependency (`significant_forecasts`, the q-values of `evaluate_factor_zoo`).* Annals of Statistics, 29(4), 1165–1188.
 - **Bertsimas, D., & Cory-Wright, R. (2022).** *A Scalable Algorithm for Sparse Portfolio Selection (`max_names`).* INFORMS Journal on Computing, 34(3).
 - **Black, F., & Litterman, R. (1992).** *Global Portfolio Optimization (`BlackLittermanOptimizer`).* Financial Analysts Journal, 48(5), 28–43.
+- **Blitz, D., van der Grient, B., & van Vliet, P. (2010).** *Fundamental Indexation: Rebalancing Assumptions and Performance (`timing_luck`).* Journal of Index Investing, 1(2), 82–88.
 - **Boehmer, E., Jones, C. M., & Zhang, X. (2008).** *Which Shorts Are Informed? (`short_volume_ratio`).* Journal of Finance, 63(2), 491–527.
 - **Bollerslev, T. (1986).** *Generalized Autoregressive Conditional Heteroskedasticity (`fit_garch`, `GarchVolatility`).* Journal of Econometrics, 31(3), 307–327.
 - **Bollerslev, T., Li, S. Z., & Zhao, B. (2020).** *Good Volatility, Bad Volatility, and the Cross Section of Stock Returns (`signed_jump_asymmetry`).* Journal of Financial and Quantitative Analysis, 55(3), 751–781.
 - **Bollerslev, T., Patton, A. J., & Quaedvlieg, R. (2022).** *Realized Semibetas: Disentangling "Good" and "Bad" Downside Risks (`realized_semibeta`).* Journal of Financial Economics, 144(1), 227–246.
 - **Bollerslev, T., & Wooldridge, J. M. (1992).** *Quasi-Maximum Likelihood Estimation and Inference in Dynamic Models with Time-Varying Covariances (normal likelihood under fat tails, `fit_garch`).* Econometric Reviews, 11(2), 143–172.
+- **Bonami, P., & Lejeune, M. A. (2009).** *An Exact Solution Approach for Portfolio Optimization Problems Under Stochastic and Integer Constraints (`whole_share_portfolio`).* Operations Research, 57(3), 650–670.
 - **Brown, G., Howard, P., & Lundblad, C. (2022).** *Crowded Trades and Tail Risk (`fund_crowding`).* Review of Financial Studies, 35(7), 3231–3271.
 - **Brown, S. J., Goetzmann, W., Ibbotson, R. G., & Ross, S. A. (1992).** *Survivorship Bias in Performance Studies (`audit_survivorship`).* Review of Financial Studies, 5(4), 553–580.
 - **Chekhlov, A., Uryasev, S., & Zabarankin, M. (2005).** *Drawdown Measure in Portfolio Optimization (`CDaROptimizer`).* International Journal of Theoretical and Applied Finance, 8(1), 13–58.
@@ -2170,6 +2241,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Ding, Z., & Martin, R. D. (2017).** *The Fundamental Law of Active Management: Redux (`plan_top_picks`).* Journal of Empirical Finance, 43, 91–114.
 - **Dixit, A. (1989).** *Entry and Exit Decisions under Uncertainty (`replacement_band`).* Journal of Political Economy, 97(3), 620–638.
 - **Dom, M. S., Howard, C., Jansen, M., & Lohre, H. (2025).** *Beyond GMV: The Relevance of Covariance Matrix Estimation for Risk-Based Portfolio Construction (`minimum_variance_test`).* Quantitative Finance, 25(3), 403–419.
+- **Driscoll, J. C., & Kraay, A. C. (1998).** *Consistent Covariance Matrix Estimation with Spatially Dependent Panel Data (`panel_forecast_uncertainty`).* Review of Economics and Statistics, 80(4), 549–560.
 - **Dubinsky, A., Johannes, M., Kaeck, A., & Seeger, N. J. (2019).** *Option Pricing of Earnings Announcement Risks (`event_col`).* Review of Financial Studies, 32(2), 646–687.
 - **Engle, R., & Colacito, R. (2006).** *Testing and Valuing Dynamic Correlations for Asset Allocation (minimum-variance test in `evaluate_risk_model`).* Journal of Business & Economic Statistics, 24(2), 238–253.
 - **Engle, R., & Mezrich, J. (1996).** *GARCH for Groups (variance targeting, `fit_garch`).* Risk, 9(8), 36–40.
@@ -2187,6 +2259,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Harvey, C. R., & Siddique, A. (2000).** *Conditional Skewness in Asset Pricing Tests (`Coskewness`, `coskewness`).* Journal of Finance, 55(3), 1263–1295.
 - **Hentschel, L. (2025).** *The Best of Both: Hybrid Fundamental and Statistical Risk Models (statistical factors on a fundamental model's residuals, section 5.7).* Working paper, November 2025.
 - **Heston, S. L., & Sadka, R. (2008).** *Seasonality in the Cross-Section of Stock Returns (tested as a risk style, section 5.7).* Journal of Financial Economics, 87(2), 418–445.
+- **Hoffstein, C., Sibears, D., & Faber, N. (2019).** *Rebalance Timing Luck: The Difference between Hired and Fired (`timing_luck`).* Journal of Index Investing, 10(1), 27–36.
 - **Hong, C. Y., & Li, F. W. (2019).** *The Information Content of Sudden Insider Silence (`insider_silence`).* Journal of Financial and Quantitative Analysis, 54(4), 1499–1538.
 - **Hong, H., Li, W., Ni, S. X., Scheinkman, J. A., & Yan, P. (2015).** *Days to Cover and Stock Returns (`days_to_cover`).* NBER Working Paper 21166.
 - **Huang, D., Jiang, F., Tong, G., Tu, J., & Zhou, G. (2022).** *Scaled PCA: A New Approach to Dimension Reduction (`SPCA`).* Management Science, 68(3), 1678–1695.
@@ -2194,6 +2267,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Jagannathan, R., & Ma, T. (2003).** *Risk Reduction in Large Portfolios: Why Imposing the Wrong Constraints Helps (`ConstrainedMeanVarianceOptimizer`).* Journal of Finance, 58(4), 1651–1683.
 - **Jegadeesh, N., & Titman, S. (1993).** *Returns to Buying Winners and Selling Losers: Implications for Stock Market Efficiency (overlapping holding-period cohorts in `net_factor_returns`).* Journal of Finance, 48(1), 65–91.
 - **Johansson, K., Ogut, M. G., Pelger, M., Schmelzer, T., & Boyd, S. (2023).** *A Simple Method for Predicting Covariance Matrices of Financial Returns (`IteratedEWMA`, `CombinedIEWMA`, `FactorCovarianceOverlay`).* Foundations and Trends in Econometrics, 12(4), 324–407.
+- **Kellerer, H., Mansini, R., & Speranza, M. G. (2000).** *Selecting Portfolios with Fixed Costs and Minimum Transaction Lots (`whole_share_portfolio`).* Annals of Operations Research, 99, 287–304.
 - **Kelly, B. T., Malamud, S., & Pedersen, L. H. (2023).** *Principal Portfolios (`principal_portfolios`).* Journal of Finance, 78(1), 347–387.
 - **Kelly, B. T., Malamud, S., & Zhou, K. (2024).** *The Virtue of Complexity in Return Prediction (`RandomFourierFeaturesRidge`).* Journal of Finance, 79(1), 459–503.
 - **Kelly, B. T., Pruitt, S., & Su, Y. (2019).** *Characteristics are covariances: A unified model of risk and return (`IPCA`).* Journal of Financial Economics, 134(3), 501–524.
@@ -2210,7 +2284,9 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Ledoit, O., & Wolf, M. (2020).** *Analytical nonlinear shrinkage of large-dimensional covariance matrices.* Annals of Statistics, 48(5), 3043–3065.
 - **Ledoit, O., & Wolf, M. (2022).** *Quadratic shrinkage for large covariance matrices (`QIS`, `LIS`, `GIS`).* Bernoulli, 28(3), 1519–1547.
 - **Ledoit, O., Wolf, M., & Zhao, Z. (2019).** *Efficient sorting: a more powerful test for cross-sectional anomalies.* Journal of Financial Econometrics, 17(4), 645–686.
+- **Lee, J. D., Sun, D. L., Sun, Y., & Taylor, J. E. (2016).** *Exact Post-Selection Inference, with Application to the Lasso (`winner_inference`).* Annals of Statistics, 44(3), 907–927.
 - **Lee, J.-H., & Stefek, D. (2008).** *Do Risk Factors Eat Alphas? (`alignment_test`).* Journal of Portfolio Management, 34(4).
+- **Liao, Y., Ma, X., Neuhierl, A., & Schilling, L. (2025).** *The Uncertainty of Machine Learning Predictions in Asset Pricing (`panel_forecast_uncertainty`, `uncertainty_averse_weights`).* arXiv:2503.00549.
 - **López de Prado, M. (2016).** *Building Diversified Portfolios that Outperform Out-of-Sample (`HRP`).* Journal of Portfolio Management, 42(4), 59–69.
 - **López de Prado, M. (2018).** *Advances in Financial Machine Learning* (Triple-Barrier Method, Purged K-Fold, CPCV). Wiley.
 - **López de Prado, M. (2019).** *A Robust Estimator of the Efficient Frontier (`NCO`).* SSRN Working Paper 3469961.
@@ -2218,9 +2294,11 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **López de Prado, M., & Lewis, M. J. (2019).** *Detection of False Investment Strategies Using Unsupervised Learning Methods (`effective_n_trials`, ONC).* Quantitative Finance, 19(9), 1555–1565.
 - **López de Prado, M., Lipton, A., & Zoonekynd, V. (2026).** *Sharpe Ratio Inference: A New Standard for Decision Making and Reporting (`sharpe_inference`).* Journal of Portfolio Management, 52(6), 6–50.
 - **Lou, D., Polk, C., & Skouras, S. (2019).** *A Tug of War: Overnight Versus Intraday Expected Returns (`OvernightMomentum`, `overnight_reversal_1m`).* Journal of Financial Economics, 134(1), 192–213.
+- **MacKinnon, J. G., Nielsen, M. Ø., & Webb, M. D. (2023).** *Cluster-Robust Inference: A Guide to Empirical Practice (leave-one-date-out residuals of `panel_forecast_uncertainty`).* Journal of Econometrics, 232(2), 272–299.
 - **Menchero, J., Orr, D. J., & Wang, J. (2011).** *The Barra US Equity Model (USE4): Methodology Notes (`FactorRiskModel`).* MSCI.
 - **Menchero, J., Wang, J., & Orr, D. J. (2012).** *Improving Risk Forecasts for Optimized Portfolios (eigenfactor adjustment).* Financial Analysts Journal, 68(3), 40–50.
 - **Moreira, A., & Muir, T. (2017).** *Volatility-managed portfolios (scaled by the inverse of the variance; `constant_risk_weights` scales by the volatility).* Journal of Finance, 72(4), 1611–1644.
+- **Nagel, S. (2025).** *Seemingly Virtuous Complexity in Return Prediction (`complexity_audit`).* Becker Friedman Institute Working Paper 2025-104.
 - **Newey, W. K., & West, K. D. (1987).** *A Simple, Positive Semi-Definite, Heteroskedasticity and Autocorrelation Consistent Covariance Matrix (`nw_lags`, `corr_nw_lags`, `specific_nw_lags`).* Econometrica, 55(3), 703–708.
 - **Newey, W. K., & West, K. D. (1994).** *Automatic Lag Selection in Covariance Matrix Estimation (lags of the paired tests).* Review of Economic Studies, 61(4), 631–653.
 - **Novy-Marx, R., & Velikov, M. (2016).** *A Taxonomy of Anomalies and Their Trading Costs (`net_factor_returns`, `cost_sensitivity`).* Review of Financial Studies, 29(1), 104–147.
@@ -2242,6 +2320,7 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Ruelloux, P., Bongiorno, C., & Challet, D. (2025).** *Noise-proofing Universal Portfolio Shrinkage (`avg_upsa_mixture`).* arXiv:2511.10478.
 - **Saxena, A., & Stubbs, R. A. (2013).** *The Alpha Alignment Factor: A Solution to the Underestimation of Risk for Optimized Active Portfolios (`AlphaAlignedRiskModel`).* Journal of Risk, 15(3).
 - **Sheikh, A. (1996).** *BARRA's Risk Models (predicted against historical betas, `evaluate_predicted_beta`).* BARRA Research Insights.
+- **Shin, J., Ramdas, A., & Rinaldo, A. (2024).** *E-detectors: A Nonparametric Framework for Sequential Change Detection (`decay_detector`).* New England Journal of Statistics in Data Science, 2(2), 229–260.
 - **Shumway, T. (1997).** *The Delisting Bias in CRSP Data (`BacktestEngine(delisting_return=...)`).* Journal of Finance, 52(1), 327–340.
 - **Shu, Y., Yu, C., & Mulvey, J. M. (2024).** *Downside Risk Reduction Using Regime-Switching Signals: A Statistical Jump Model Approach (`StatisticalJumpModel`).* Journal of Asset Management, 25, 493–507.
 - **Sloan, R. G. (1996).** *Do Stock Prices Fully Reflect Information in Accruals and Cash Flows about Future Earnings? (`earnings_quality`).* The Accounting Review, 71(3), 289–315.
@@ -2253,8 +2332,12 @@ FactorLab's estimators, optimizers, and statistical tests implement peer-reviewe
 - **Titman, S., Wei, K. C. J., & Xie, F. (2004).** *Capital Investments and Stock Returns (`capex_growth`).* Journal of Financial and Quantitative Analysis, 39(4), 677–700.
 - **Treynor, J. L., & Black, F. (1973).** *How to Use Security Analysis to Improve Portfolio Selection (Appraisal Ratio).* Journal of Business, 46(1), 66–86.
 - **Tzikas, A. E., Candès, E. J., Hastie, T., Boyd, S. P., Kochenderfer, M. J., & Kahn, R. N. (2026).** *Enhancing a Risk Model by Adding Transient Statistical Factors (section 5.7).* arXiv:2605.12977.
+- **Ville, J. (1939).** *Étude critique de la notion de collectif (the inequality behind `PromotionLedger` and `factorlab.research.anytime`).* Gauthier-Villars.
+- **Wang, H., Dandapanthula, S., & Ramdas, A. (2025).** *Anytime-valid FDR control with the stopped e-BH procedure (`PromotionLedger.shortlist`).* arXiv:2502.08539.
+- **Wang, R., & Ramdas, A. (2022).** *False Discovery Rate Control with E-values (`PromotionLedger.shortlist`).* Journal of the Royal Statistical Society B, 84(3), 822–852.
 - **Whittle, P. (1988).** *Restless Bandits: Activity Allocation in a Changing World (`replacement_band`).* Journal of Applied Probability, 25(A), 287–298.
 - **Yang, D., & Zhang, Q. (2000).** *Drift-Independent Volatility Estimation Based on High, Low, Open, and Close Prices.* Journal of Business, 73(3), 477–492.
+- **Zarattini, C., & Pagani, A.** *The Tranching Dilemma: A Cost-Aware Approach to Mitigate Rebalance Timing Luck in Factor Portfolios (number of tranches for a small account; read in summary only).* SSRN Working Paper 5747964.
 
 ---
 

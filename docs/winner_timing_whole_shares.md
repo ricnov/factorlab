@@ -18,28 +18,30 @@ The corrections the library already had ask whether the best of many trials beat
 from factorlab.research import sharpe_winner_inference, winner_inference
 
 out = sharpe_winner_inference(returns_matrix, ann_factor=252)   # dates x trials, every trial that competed
-out[["winner", "estimate", "hybrid_estimate", "hybrid_low", "hybrid_high", "p_value", "margin_se"]]
+out[["winner", "estimate", "hybrid_estimate", "hybrid_low", "hybrid_high", "p_value", "margin_se", "margin_trial"]]
 
 registry.winner_inference()                                    # the same for the trials of a TrialRegistry
 winner_inference(estimates, covariance)                        # any jointly normal estimates: mean returns, ICs
 ```
 
-`sharpe_vector_covariance` supplies the covariance matrix of the Sharpe ratios' estimation errors (delta method on the influence functions with a Newey-West long-run covariance, so fat tails, skewness, correlation between trials and serial correlation are allowed for). `margin_se` is the distance of the winner from the point at which it would stop being the winner, in standard errors: below about 1 the correction is large, above about 3 it is negligible.
+`sharpe_vector_covariance` supplies the covariance matrix of the Sharpe ratios' estimation errors (delta method on the influence functions with a Newey-West long-run covariance, so fat tails, skewness, correlation between trials and serial correlation are allowed for). `margin_se` is the distance of the winner's estimate from the nearest point at which it would stop being the winner, in standard errors of that estimate: below about 1 the correction is large, above about 3 it is negligible. It is not the gap between the first two estimates: the point depends on how the winner's error moves with each rival's, and the rival that sets it (`margin_trial`) need not be the runner-up. With correlated trials of unequal precision the point can also lie above the estimate (`margin_side` says which).
+
+Three cases are handled apart. A trial whose returns are the winner's own up to rounding (the variance of their difference is below a millionth of the winner's) cannot lose to it or beat it in any sample, so it is left out of the race and counted in `n_copies`. An exact tie for the first place leaves nothing to condition on: the function returns the limits of the interval that is valid for all trials at once and says so in a warning. And the hybrid's critical value is simulated (200,000 draws by default, more when `beta` is small), so hybrid figures carry an error of about 0.01 in the units of the estimate and are comparable between calls only with the same `beta` and seed.
 
 **In simulation** (the tests): given the winner, the conditional interval covers the true value in 95% of cases and the conditional estimate is above it half of the time, with independent and with correlated trials, with equal and with unequal true values. The usual interval covers in fewer than 92% of cases when five equal trials compete, and the plain estimate is above the true value more than 60% of the time.
 
 **On 120 catalogue factors of the S&P 500** (long-short returns, 2,752 days, the run of 23 December 2026):
 
-| | Winner | Sharpe ratio | Usual 95% interval | Margin over the runner-up | Corrected estimate | Corrected 95% interval | p-value given the winner |
+| | Winner | Sharpe ratio | Usual 95% interval | Margin (`margin_se`) | Corrected estimate | Corrected 95% interval | p-value given the winner |
 | :--- | :--- | ---: | :--- | ---: | ---: | :--- | ---: |
 | Net of costs | `rd_to_market` | 0.77 | 0.21 to 1.33 | 0.84 standard errors | 0.64 | -0.33 to 1.33 | 0.11 |
-| Before costs | `residual_peer_lead` | 0.84 | 0.18 to 1.50 | 0.07 standard errors | not informative | -0.51 to 1.14 | 0.82 |
+| Before costs | `residual_peer_lead` | 0.84 | 0.18 to 1.50 | 0.07 standard errors | not informative | -0.50 to 1.14 | 0.82 |
 
-- Net of costs the winner is a little ahead of `overnight_intraday_vol_ratio`. A sixth of its Sharpe ratio is selection, and the interval that allows for the selection reaches well below zero where the usual one does not.
-- Before costs the first two factors are 0.07 standard errors apart. The data cannot say which is the better one, so they say almost nothing about the winner given that it won: the interval runs from -0.51 to 1.14 and the point estimate (-0.47) should not be read. This is the method working as intended, and the reason to read `margin_se` first.
+- Net of costs the winner would have lost to `overnight_intraday_vol_ratio` with an estimate 0.84 of its standard error lower (0.53 instead of 0.77). A sixth of its Sharpe ratio is selection, and the interval that allows for the selection reaches well below zero where the usual one does not.
+- Before costs the winner is 0.07 of its standard error above the point at which `rd_to_market` would have won (0.816 against 0.840). The data cannot say which is the better one, so they say almost nothing about the winner given that it won: the interval runs from -0.50 to 1.14 and the point estimate (-0.47) should not be read. This is the method working as intended, and the reason to read `margin_se` first.
 - The p-value given the winner (0.11) and the deflated p-value of the same factor (0.39, `docs/selection_shrinkage_adaptive_risk.md`) answer different questions. The deflated one asks how often the best of 120 factors without skill shows 0.77. The conditional one asks whether this factor's true Sharpe ratio is above zero, given that it was the one picked and by how much it won. Neither is below 5%.
 
-**Limits.** The result is asymptotic and takes the covariance matrix of the estimates as known. It covers selection by the highest value among exactly the trials in the matrix: trials that were dropped before, or a winner chosen by another rule, are not covered.
+**Limits.** The result is asymptotic and takes the covariance matrix of the estimates as known. It covers selection by the highest value among exactly the trials in the matrix: trials that were dropped before, or a winner chosen by another rule, are not covered. The figures of the table were computed again on 1 January 2027 with the code as it is after the independent review (section "What was checked"); one limit of one interval moved by 0.01.
 
 ## 2. Rebalance timing luck
 
@@ -49,8 +51,8 @@ A strategy that rebalances every `period` bars can start on `period` different b
 from factorlab.research import timing_luck, timing_luck_sweep
 
 res = timing_luck(returns_by_offset)                    # dates x offsets, the same strategy on every calendar
-res["by_offset"]      # per calendar, and "all offsets": the portfolio that holds every calendar in equal parts
-res["by_tranches"]    # what is left of the luck with 1, 3, 7 ... tranches
+res["by_offset"]      # per calendar, and "all offsets": an account split in equal parts over every calendar
+res["by_tranches"]    # what is left of the luck with 1, 3, 7 ... tranches; row 1 is the average single calendar
 res["luck"]           # range and dispersion of the Sharpe ratio, against its standard error
 
 res = timing_luck_sweep(lambda offset: my_backtest(start=first_day + offset), period=21)
@@ -60,7 +62,7 @@ res = timing_luck_sweep(lambda offset: my_backtest(start=first_day + offset), pe
 
 **On the S&P 500** (the 20 or 50 members with the highest return over months 2 to 12, equal weights that drift between rebalances, net of costs, January 2014 to December 2026):
 
-| Portfolio | Calendars | Annual return, lowest to highest | Sharpe ratio, lowest to highest | Final wealth, best over worst | All calendars together |
+| Portfolio | Calendars | Annual return, lowest to highest | Sharpe ratio, lowest to highest | Final wealth, best over worst | Account split over all calendars |
 | :--- | ---: | :--- | :--- | ---: | :--- |
 | 20 stocks, every 21 days | 21 | 10.3% to 13.7% | 0.48 to 0.59 | 1.47 | 11.9%, Sharpe ratio 0.54 |
 | 50 stocks, every 21 days | 21 | 10.4% to 12.2% | 0.55 to 0.63 | 1.23 | 11.5%, 0.60 |
@@ -71,7 +73,11 @@ res = timing_luck_sweep(lambda offset: my_backtest(start=first_day + offset), pe
 - **What it does change.** A comparison between variants of one strategy. Their returns are almost the same series, so the difference between them is measured far more precisely than either, and the calendar is most of what is left. The 20-stock and the 50-stock portfolios above differ by 0.06 in Sharpe ratio with all calendars together; on a single calendar the 20-stock one alone moves by 0.11. A parameter search on one calendar selects on this.
 - **Tranches remove it.** Three tranches cut the range of the annual return of the monthly 20-stock portfolio from 3.4 points to 2.0, and seven to 0.5. The distance from the all-calendar portfolio (tracking error) goes from 3.7% a year to 1.4% and 0.7%.
 
-**Use.** Never choose the calendar by its performance. Report a strategy by the row "all offsets", compare variants by it, and log it in the `TrialRegistry`, so that the calendar is not one more thing that was searched. In a live account tranches multiply the orders, which matters when each order pays a minimum commission: the cost model at the size of one tranche decides how many are worth having (Zarattini and Pagani find about two for an account of 25,000 dollars).
+**Use.** Never choose the calendar by its performance. Compare variants by the row "all offsets" and log it in the `TrialRegistry`, so that the calendar is not one more thing that was searched. That row is an account split over every calendar, not what one calendar earns: its volatility and drawdown are at or below a single calendar's, so its Sharpe ratio is a little above the average calendar's (0.538 against 0.534 for the monthly 20-stock portfolio, 0.528 against 0.520 for the quarterly one). A strategy that will run on one calendar is reported by row 1 of `by_tranches` (`ann_return_mean`, `sharpe_mean`).
+
+`timing_luck` refuses what it cannot measure: fewer than four dates, repeated dates, schedules that never vary, a column already called "all offsets". When only some of the calendars were run (`period=` says how many exist), the dispersion is measured on those, tracking errors are against the portfolio of those and are understated, and a row of `by_tranches` with one schedule measured where several exist has no spread (missing, not zero).
+
+In a live account tranches multiply the orders, which matters when each order pays a minimum commission: the cost model at the size of one tranche decides how many are worth having (Zarattini and Pagani find about two for an account of 25,000 dollars).
 
 ## 3. Whole shares for a small account
 
