@@ -180,3 +180,45 @@ def test_the_market_forecast_setting_is_passed_on(daily_runner):
         daily_runner.fit_fundamental_risk_model_and_regimes(
             pd.DataFrame(), None, pd.Series(dtype=float), pd.Timestamp(TODAY), market_vol="ewma"
         )
+
+
+def test_fifty_stocks_keep_their_sectors_when_finer_industries_are_known(daily_runner):
+    """
+    Where SIC codes are known the panel carries the 49 industries and stage 3 offers them to the model. Fifty
+    stocks have no room for them beside the styles, so their model is the one of the sectors, and the run says why.
+    """
+    def with_industries(panel):
+        # the technology and financial stocks of the simulated market as two industries of ten and five stocks
+        fine = panel["industry"].map({"Tech": "Softw", "Financials": "Banks"}).astype(object)
+        assets = panel.index.get_level_values(1)
+        two_banks = sorted(assets[(panel["industry"] == "Financials").to_numpy()].unique())[:2]
+        fine[assets.isin(two_banks)] = "Softw"
+        return panel.assign(industry_fine=fine)
+
+    ing, plain = _stage3(daily_runner, "us_50")
+    assert "industry_fine" not in ing["panel"].columns                # the simulated market has no SIC codes
+    _, bundle = _stage3(daily_runner, "us_50", panel_edit=with_industries)
+    structure, before = bundle["risk_structure"], plain["risk_structure"]
+    assert not structure.fine_industries
+    assert structure.left_out["fine industries"].startswith("50 stocks leave no room for ")
+    assert structure.group_info == before.group_info and bundle["style_columns"] == plain["style_columns"]
+    assert structure.n_free_factors == before.n_free_factors == 16
+    pd.testing.assert_frame_equal(bundle["cov_latest"], plain["cov_latest"])
+
+
+def test_chip_makers_are_an_industry_of_their_own(daily_runner):
+    """Semiconductor makers leave the electronic equipment industry of the 49; everything else is the published table."""
+    from factorlab.data.sources import sic_to_industry
+
+    codes = pd.Series({"chip maker": 3674, "defence electronics": 3812, "connectors": 3678, "software": "7372",
+                       "bank": 6021.0, "no code": np.nan})
+    fine = daily_runner.fine_industries_from_sic(codes)
+    assert fine.drop("no code").to_dict() == {
+        "chip maker": "Semis", "defence electronics": "Chips", "connectors": "Chips", "software": "Softw", "bank": "Banks",
+    }
+    assert pd.isna(fine["no code"]) and fine.index.equals(codes.index)
+    assert daily_runner.FINE_INDUSTRY_OWN_CODES == {3674: "Semis"}
+    every = pd.Series(range(10000))
+    published = sic_to_industry(every, scheme="ff49")
+    ours = daily_runner.fine_industries_from_sic(every)
+    assert (ours[every != 3674] == published[every != 3674]).all() and ours[3674] == "Semis" and published[3674] == "Chips"

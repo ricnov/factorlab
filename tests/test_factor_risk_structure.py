@@ -399,3 +399,121 @@ def test_the_default_priority_is_the_library_styles():
     assert len(STYLE_PRIORITY) == 18 and len(set(STYLE_PRIORITY)) == 18
     assert set(STYLE_PRIORITY) == set(STYLE_CHARACTERISTICS)
     assert STYLE_PRIORITY[:3] == ("beta", "momentum", "size")
+
+
+# ------------------------------------------------------------------- industries inside the sectors
+def _fine_panel():
+    """64 stocks in four sectors, one of them thin, with finer labels that three stocks do not have."""
+    panel = _panel(64, industries=[("Tech", 30), ("Money", 20), ("Utils", 10), ("Media", 4)])
+    fine = ([("Chips", 12), ("Softw", 11), ("Hardw", 4), (None, 3)]            # Tech
+            + [("Banks", 10), ("Insur", 6), ("RlEst", 4)]                       # Money
+            + [("Power", 6), ("Gas", 4)]                                        # Utils: no industry of ten
+            + [("Fun", 4)])                                                     # Media: too thin to be a sector
+    labels = [label for label, count in fine for _ in range(count)]
+    assets = panel.index.get_level_values(1)
+    panel["fine"] = assets.map(dict(zip(list(assets.unique()), labels))).astype(object)
+    return panel
+
+
+def test_large_industries_leave_their_sector_and_the_rest_stays_together():
+    panel = _fine_panel()
+    styles = _styles(panel, ["beta", "momentum", "size", "leverage"])
+    kwargs = dict(industry_col="industry", weight_col="mkt_cap")
+    sectors = size_factor_structure(panel, styles, **kwargs)
+    assert sectors.group_info["industry"]["labels"] == ["Money", "Other industries", "Tech", "Utils"]
+    assert not sectors.fine_industries and "fine industries" not in sectors.left_out
+
+    structure = size_factor_structure(panel, styles, fine_industry_col="fine", **kwargs)
+    info = structure.group_info["industry"]
+    assert structure.fine_industries and "fine industries" not in structure.left_out
+    # an industry of ten stocks is a factor; the rest of its sector stays one group under the sector's bar of five;
+    # a sector without such an industry keeps its name, and a sector that was too thin stays in the common pool
+    assert info["labels"] == ["Banks", "Chips", "Money: other", "Other industries", "Softw", "Tech: other", "Utils"]
+    assert info["names"] == {"Chips": 12, "Softw": 11, "Tech: other": 7, "Banks": 10, "Money: other": 10, "Utils": 10, "Other industries": 4}
+    assert info["pooled"] == ["Fun", "Gas", "Hardw", "Insur", "Power", "RlEst"]
+    assert structure.describe() == "market, 7 industries, 4 styles" and structure.n_free_factors == 1 + 6 + 4
+    assert structure.style_factors == sectors.style_factors
+
+    # the three stocks without a finer label stay with their sector
+    last = _dates(panel)[-1]
+    today = structure.groups["industry"].xs(last)
+    unlabelled = panel["fine"].xs(last).isna()
+    assert int(unlabelled.sum()) == 3 and set(today[unlabelled]) == {"Tech: other"}
+
+    # and a model can be fitted on it
+    risk_panel, chosen = structure.apply(panel, styles)
+    model = FactorRiskModel(**chosen, weight_col="mkt_cap").fit(risk_panel)
+    assert list(model.factor_returns_.columns) == ["market"] + info["labels"] + ["beta", "momentum", "size", "leverage"]
+
+
+def test_finer_labels_are_not_used_when_none_is_large_enough_or_the_styles_need_the_room():
+    panel = _fine_panel()
+    styles = _styles(panel, ["beta", "momentum", "size", "leverage"])
+    kwargs = dict(industry_col="industry", weight_col="mkt_cap")
+    sectors = size_factor_structure(panel, styles, **kwargs)
+
+    none = size_factor_structure(panel, styles, fine_industry_col="fine", min_fine_names=13, **kwargs)
+    assert not none.fine_industries and none.left_out["fine industries"] == "no label of fine has 13 stocks"
+    assert none.groups["industry"].equals(sectors.groups["industry"]) and none.group_info == sectors.group_info
+    assert none.style_factors == sectors.style_factors and none.n_free_factors == sectors.n_free_factors
+
+    # 64 stocks at seven per factor carry nine parameters: the market, four sectors and four styles fill them, and
+    # an industry never takes the place of a style that describes every stock
+    kwargs["names_per_factor"] = 7
+    tight_sectors = size_factor_structure(panel, styles, **kwargs)
+    tight = size_factor_structure(panel, styles, fine_industry_col="fine", **kwargs)
+    assert tight.left_out["fine industries"] == "64 stocks leave no room for 7 industries beside 4 styles"
+    assert not tight.fine_industries and tight.group_info == tight_sectors.group_info
+    assert tight.style_factors == ["beta", "momentum", "size", "leverage"] and tight.n_free_factors == 8
+
+    # the styles asked for by name count in the same way
+    asked = size_factor_structure(panel, styles, fine_industry_col="fine", use_styles=["beta"], **kwargs)
+    assert asked.fine_industries and asked.n_free_factors == 1 + 6 + 1
+
+    with pytest.raises(ValueError, match="fine_industry_col needs industry_col"):
+        size_factor_structure(panel, styles, fine_industry_col="fine")
+    with pytest.raises(ValueError, match="min_fine_names must be at least min_group_names"):
+        size_factor_structure(panel, styles, fine_industry_col="fine", min_fine_names=4, industry_col="industry")
+    with pytest.raises(ValueError, match="min_fine_names must be at least 2"):
+        size_factor_structure(panel, styles, fine_industry_col="fine", min_fine_names=1, min_group_names=1, industry_col="industry")
+    with pytest.raises(ValueError, match="missing column"):
+        size_factor_structure(panel, styles, fine_industry_col="finer", industry_col="industry")
+
+
+def test_the_finer_structure_reads_the_risk_of_one_industry():
+    """A market with industries inside its sectors: a portfolio of one industry against its sector is forecast too low by sectors alone."""
+    from factorlab.risk import evaluate_risk_model
+
+    panel, truth = simulate_factor_panel(n_dates=420, n_assets=300, n_industries=5, n_styles=3, n_subindustries=15, seed=SEED)
+    names = ["style0", "style1", "style2"]
+    kwargs = dict(industry_col="industry", weight_col="mkt_cap", use_styles=names)
+    coarse = size_factor_structure(panel, panel[names], **kwargs)
+    fine = size_factor_structure(panel, panel[names], fine_industry_col="subindustry", **kwargs)
+    assert fine.fine_industries and len(fine.group_info["industry"]["labels"]) > len(coarse.group_info["industry"]["labels"])
+
+    sizes = truth["subindustry"].value_counts()
+    sector_size = truth["industry"].value_counts()
+    wide, caps = panel["ret"].unstack(), panel["mkt_cap"].unstack()
+    first = panel.xs(_dates(panel)[0], level=0)
+    sub, sector = first["subindustry"].reindex(caps.columns), first["industry"].reindex(caps.columns)
+    portfolios = {}
+    for name, n in sizes.items():
+        parent = truth["subindustry_parent"][name]
+        if n < 10 or n == sector_size[parent]:
+            continue
+        inside, base = (sub == name).to_numpy(), (sector == parent).to_numpy()
+        long, short = caps * inside[None, :], caps * base[None, :]
+        portfolios[f"in:{name}"] = long.div(long.sum(axis=1), axis=0) - short.div(short.sum(axis=1), axis=0)
+    assert len(portfolios) >= 5
+
+    cards = {}
+    for key, structure in (("sectors", coarse), ("fine", fine)):
+        risk_panel, chosen = structure.apply(panel)
+        model = FactorRiskModel(**chosen, weight_col="mkt_cap").fit(risk_panel)
+        cards[key] = evaluate_risk_model(model, wide, start=model.first_date(), caps=caps, portfolios=portfolios, n_random=20)
+    rows = list(portfolios)
+    assert cards["sectors"].loc[rows, "bias"].mean() > 1.07
+    assert 0.90 < cards["fine"].loc[rows, "bias"].mean() < 1.07
+    assert cards["fine"].loc[rows, "qlike"].mean() < cards["sectors"].loc[rows, "qlike"].mean()
+    for test in ("cap_weight", "random_long_short", "min_variance"):
+        assert 0.85 < cards["fine"].loc[test, "bias"] < 1.15, test

@@ -7,6 +7,7 @@ import pytest
 
 from factorlab.data.sources import (
     FF12_DEFINITIONS,
+    FF49_DEFINITIONS,
     SIC_DIVISIONS,
     DataSourceError,
     FredClient,
@@ -100,6 +101,27 @@ def test_fama_french_12_assignment_of_well_known_sic_codes():
     assert FF12_DEFINITIONS["code"].nunique() == 12
     ranges = FF12_DEFINITIONS.dropna().sort_values("sic_start")
     assert (ranges["sic_start"].to_numpy()[1:] > ranges["sic_end"].to_numpy()[:-1]).all()   # no overlapping ranges
+
+
+def test_fama_french_49_ships_with_the_package():
+    """The 49 industries need no download: the risk model of a daily run must not depend on a web site."""
+    codes = pd.Series({"chips": 3674, "software": 7372, "computers": 3571, "pharma": 2834, "devices": 3841, "bank": 6021,
+                       "insurer": 6311, "property trust": 6798, "oil": 1311, "refiner": 2911, "utility": 4911, "autos": 3711,
+                       "restaurant": 5812, "retail": 5311, "airline": 4512, "unlisted": 9999, "unknown": np.nan})
+    industries = sic_to_industry(codes, scheme="ff49")
+    assert industries.drop("unknown").to_dict() == {
+        "chips": "Chips", "software": "Softw", "computers": "Hardw", "pharma": "Drugs", "devices": "MedEq", "bank": "Banks",
+        "insurer": "Insur", "property trust": "Fin", "oil": "Oil", "refiner": "Oil", "utility": "Util", "autos": "Autos",
+        "restaurant": "Meals", "retail": "Rtail", "airline": "Trans", "unlisted": "Other",
+    }
+    assert pd.isna(industries["unknown"])
+    assert FF49_DEFINITIONS["code"].nunique() == 49 and list(FF49_DEFINITIONS["industry_id"].unique()) == list(range(1, 50))
+    ranges = FF49_DEFINITIONS.sort_values("sic_start")
+    assert ranges[["sic_start", "sic_end"]].notna().all().all()                            # "Other" has ranges of its own here
+    assert (ranges["sic_start"].to_numpy()[1:] > ranges["sic_end"].to_numpy()[:-1]).all()   # no overlapping ranges
+    assert (ranges["sic_end"] >= ranges["sic_start"]).all()
+    # chip makers, software and computers are one industry of the twelve, banks and insurers another
+    assert set(sic_to_industry([3674, 7372, 3571])) == {"BusEq"} and set(sic_to_industry([6021, 6311, 6798])) == {"Money"}
 
 
 def test_sic_divisions_and_explicit_unclassified_label():

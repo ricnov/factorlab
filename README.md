@@ -323,11 +323,12 @@ Every label of `industry_col` becomes a factor, estimated each day from the stoc
 - nothing is tied to one classification or one market: labels and parents are columns of the panel. Without `parent_col` the thin labels (small countries, for example) go to `"Other"` directly.
 
 ```python
-from factorlab.data.sources import KenFrenchLibrary, sic_to_industry
+from factorlab.data.sources import sic_to_industry
 from factorlab.risk import FactorRiskModel, fold_thin_groups
 
-# 49 Fama-French industries from the SIC code, folded into the rest of their sector where they are thin
-panel["ff49"] = sic_to_industry(panel["sic"], definitions=KenFrenchLibrary().industry_definitions(49))
+# 49 Fama-French industries from the SIC code, folded into the rest of their sector where they are thin. The 12 and
+# the 49 ship with the package; the other schemes come from KenFrenchLibrary().industry_definitions(n)
+panel["ff49"] = sic_to_industry(panel["sic"], scheme="ff49")
 panel["industry49"], decisions = fold_thin_groups(panel, "ff49", parent_col="industry", min_names=10,
                                                   universe_col="in_universe", return_table=True)
 model = FactorRiskModel(styles, industry_col="industry49", weight_col="mkt_cap", universe_col="in_universe").fit(panel)
@@ -378,6 +379,7 @@ model = FactorRiskModel(**chosen, weight_col="mkt_cap").fit(risk_panel)
 
 - **Budget.** One free regression parameter per three stocks (`names_per_factor`). The stocks are those a day's regression can use, the median of the last year: a return, membership of `universe_col` and, when capitalizations are known for at least half of them, a capitalization. The market comes first.
 - **Groups.** An industry or a country with five stocks (`min_group_names`) is a factor and the others are pooled, point in time (`fold_thin_groups`). A column in which a single label is left gives no factor, because it would repeat the market, and when the labels need more parameters than there is room for, countries go before industries.
+- **Industries inside the sectors.** With `fine_industry_col` (the 49 Fama-French industries inside the 12, GICS industries inside sectors) an industry with ten stocks (`min_fine_names`) leaves its sector and becomes a factor of its own. The rest of the sector stays one group under the sector's bar of five stocks (`"<sector>: other"`; `fold_thin_groups(min_pool_names=...)`), a sector none of whose industries is large enough keeps its name, and a stock without a finer label stays with its sector. The finer labels are used only when the universe has room for them beside every style that qualifies, so an industry never takes the place of a style that describes every stock: 50 stocks keep their sectors, the S&P 500 gets 27 industry factors instead of 12. `left_out["fine industries"]` says why when they are not used, and `FactorStructure.fine_industries` whether they are.
 - **Styles.** What is left goes to the style characteristics in the order of `STYLE_PRIORITY`: how often the return of each was significant on S&P 500 stocks from 2016 to 2026 with all of them in the model. A style has to be known for four stocks in five on the dates that are checked (by default the middle of the history and the latest date), and its values a month apart have to correlate at least 0.80 across stocks (`style_stability`; the Barra USE4 notes call a factor below 0.80 too unstable to use). The second rule leaves out the 21-day reversal, whose exposures turn over within the month.
 - **What comes out.** 20 stocks carry the market and five styles, 50 stocks sixteen parameters, and the S&P 500 everything it is offered but the reversal. `min_assets` is 2.5 stocks per parameter. Fewer than six stocks leave room for the market alone; the caller decides whether that is a model worth fitting.
 - **What it returns.** A `FactorStructure`: the styles, the pooled labels by date, the counts behind the budget, the coverage and stability of every characteristic, and `left_out`, one sentence for every group and characteristic that is not a factor. `use_styles` takes a list of styles as given and `check_dates` and `stability_until` let a backtest choose with the data it had at the time.
@@ -403,6 +405,35 @@ Measured on the model of the daily alpha example (section 7.8), which until Dece
 - **Three stocks per parameter is in the flat part.** With the budget swept on the same panel, the structure chosen with the data before the first scored day, the mean QLIKE is 1.598, 1.599, 1.589, 1.585, 1.587 and 1.596 since 2024 for 10, 8, 6, 5, 4 and 2 parameters, and 1.522, 1.519, 1.515, 1.513, 1.513 and 1.519 since 2018. Two stocks per parameter cost the concentrated long-only portfolio 0.032 and 0.021 (t 2.4 and 3.8); the market and beta alone under-predict it by 8% to 11% and its tracking error by 11% to 19%.
 - **With more stocks the budget matters less.** On the 50 largest index members the example's old rule gave 18 parameters and the new one gives 16, with six industries instead of three and ten styles instead of fifteen: the mean QLIKE is 1.516 and 1.514 since 2024 and 1.500 and 1.501 since 2018, and with the budget swept from two to five stocks per parameter (18 to 10 parameters) it stays within 0.008. On the 100 largest the two rules give 21 and 22 or 23 parameters and score alike with the model's own market variance (1.566 and 1.576 since 2024, 1.591 and 1.589 since 2018; one of the sixteen cells is beyond chance, the optimized portfolios since 2024 at +0.016, t 2.0). On the whole index (point-in-time members, 12 sectors) they give 27 and 26, and the one difference is the 21-day reversal: the mean QLIKE is 1.471 and 1.462 since 2018, a little better without that factor for a long-only portfolio of the 40 stocks with the highest momentum and for its tracking error (-0.007 and -0.016, t -2.1 and -3.5) and within chance elsewhere.
 - **Limits.** One index and survivors: the 20 stocks were chosen today and the 50 and 100 on 1 June 2022. The order of the styles comes from the S&P 500 as well. The Eurozone universe has been run on the simulated market only.
+
+**What the industries inside the sectors change for a list of ten stocks.** The S&P 500 panel of section 7.5 with 18 styles and the library defaults, one-day forecasts on 2,752 days from 2016 to December 2026. Every day equal-weighted lists of ten members are drawn: 30 at random, 20 from one of the 12 sectors, 20 from one of the 49 industries that has ten members, and the ten stocks at each end of a style. A cell is the bias statistic with 12 sectors and with the industries (27 labels on a typical day: the 49 Fama-French industries that have ten members, chip makers apart, and the rest of each sector), then the QLIKE of the second less the first with the t-statistic of the difference by date (Newey-West, 5 lags). "Against the index" is the list less the capitalization-weighted members, the risk a long-only investor takes on top of the market.
+
+| Equal-weighted list of ten | Total risk | Against the index |
+| :--- | ---: | ---: |
+| Random | 1.016, 1.016, -0.000 (-0.7) | 1.048, 1.049, -0.001 (-1.0) |
+| One sector | 1.014, 1.018, +0.001 (+1.0) | 1.056, 1.063, +0.001 (+0.5) |
+| One of the 49 industries | 1.072, 1.026, -0.015 (-6.0) | 1.168, 1.066, -0.060 (-10.4) |
+| Highest momentum | 1.163, 1.173, +0.005 (+3.0) | 1.202, 1.213, +0.005 (+1.8) |
+| Lowest momentum | 1.088, 1.095, -0.003 (-2.9) | 1.117, 1.130, -0.002 (-1.1) |
+| Highest beta | 1.117, 1.115, -0.004 (-2.6) | 1.144, 1.137, -0.009 (-3.3) |
+| Lowest beta | 0.888, 0.885, -0.000 (-0.2) | 1.042, 1.041, -0.003 (-1.7) |
+| Highest book to price | 1.034, 1.055, +0.005 (+1.6) | 1.006, 1.043, +0.007 (+1.3) |
+| Largest | 1.074, 1.076, +0.001 (+1.4) | 1.128, 1.120, -0.005 (-1.5) |
+| Smallest | 1.059, 1.060, -0.001 (-1.1) | 1.075, 1.077, +0.000 (+0.1) |
+
+- **One industry.** Ten stocks of one industry had 17% more risk against the index than the model with 12 sectors forecast, and 7% more with the industries. Random lists and lists of one sector do not change.
+- **The one cost.** The ten stocks with the highest momentum are read 1% lower than before, and they were read too low already (t 3.0 on total risk). The lists of the highest momentum, beta or residual volatility stay under-predicted by 14% to 21% against the index with either structure: that gap is not one of industries.
+- **Chip makers are an industry of their own.** The published industry "Chips" is electronic equipment: semiconductor makers (SIC 3674, 16 of the index's members today) with defence electronics, connectors and navigation devices. With it as one factor the other companies are read 7% too high and chip makers too low. The daily alpha example therefore gives SIC 3674 a label of its own (`FINE_INDUSTRY_OWN_CODES`); nothing else departs from the published table. Bias statistic against the index, first and second half of the period:
+
+| | 12 sectors | 49 industries as published | Chip makers apart |
+| :--- | ---: | ---: | ---: |
+| Ten chip makers, equal weights | 1.52, 1.38 | 1.32, 1.21 | 1.13, 1.13 |
+| One chip maker | 1.13, 1.17 | 1.13, 1.16 | 1.07, 1.13 |
+| One other company of "Chips" | 0.99, 1.03 | 0.92, 0.95 | 1.00, 1.04 |
+
+  The QLIKE of ten chip makers against the index falls by 0.230 from 12 sectors to the published industries (t -12.5) and by another 0.099 with chip makers apart (t -7.4). Real estate trusts (SIC 6798), which the 49 industries keep with brokers and asset managers, were tested in the same way and gained nothing as a group of their own, so they stay where they are.
+- **In the daily alpha example.** Universes of hundreds of US stocks get the industries (S&P 500 with Nasdaq-100: 28 labels instead of 13), universes of 50 stocks keep their sectors, and so does the Eurozone, whose stocks have no SIC code. In the account mode on the prices of 31 December 2026 (3,000 euro, both markets) the ten picks and the ten orders are the same with either structure; the forecast of the account's risk against its index mix moves from 10.7% to 10.6%, that of single US stocks by -15% to +17% (chip makers, banks and transport up, hospitals and oil down), and no Eurozone figure changes.
+- **Limits.** SIC codes come from EDGAR, one per company, and are crude: a conglomerate has the code of one business, and the codes say nothing about what a company has become since it registered. One index, members only. The industries are US labels; the Eurozone has been given none.
 
 #### Risk-Model Scorecard (`evaluate_risk_model`, `compare_risk_models`)
 

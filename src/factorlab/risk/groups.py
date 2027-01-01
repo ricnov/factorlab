@@ -44,6 +44,7 @@ def fold_thin_groups(
     pool_suffix: str = ": other",
     return_table: bool = False,
     lookback_bars: int = 1,
+    min_pool_names: Optional[int] = None,
 ) -> Union[pd.Series, Tuple[pd.Series, pd.DataFrame]]:
     """
     Fold the labels of ``group_col`` that have too few stocks into larger groups, point in time.
@@ -53,6 +54,11 @@ def fold_thin_groups(
     on that date (or across the last ``lookback_bars`` trading days, taking each asset's latest
     observation so an exchange holiday on the review date never hides a country's stocks) and
     decides the labels of all rows until the next review, so nothing depends on later data.
+
+    ``min_pool_names`` is the number of stocks the rest of a parent (``"<parent>: other"``) needs to stay a
+    group of its own, ``min_names`` by default. The rest of a sector is a broad group, so it can be given
+    the lower bar of a sector while its industries keep the higher one; like a label it stays down to half
+    of its bar (three stocks at least).
     """
     if not isinstance(panel, pd.DataFrame) or not isinstance(panel.index, pd.MultiIndex) or panel.index.nlevels != 2:
         raise TypeError("panel must be a DataFrame indexed by (date, asset).")
@@ -68,6 +74,10 @@ def fold_thin_groups(
     if int(lookback_bars) < 1:
         raise ValueError("lookback_bars must be >= 1.")
     lookback_bars = int(lookback_bars)
+    min_pool = min_names if min_pool_names is None else int(min_pool_names)
+    if min_pool < 1:
+        raise ValueError("min_pool_names must be >= 1.")
+    min_pool_keep = min_keep if min_pool_names is None else min(min_pool, max(3, min_pool // 2))
     months = sorted({int(m) for m in review_months})
     if any(m < 1 or m > 12 for m in months):
         raise ValueError("review_months must hold calendar months, 1 to 12.")
@@ -147,7 +157,7 @@ def fold_thin_groups(
         if P:
             is_kept, has_p = kept_l[lab[day]], par[day] >= 0
             n_p = np.bincount(par[day][~is_kept & has_p], minlength=P)
-            kept_p = n_p >= np.where(kept_p, min_keep, min_names)
+            kept_p = n_p >= np.where(kept_p, min_pool_keep, min_pool)
             # a pool that is too small joins the kept label with the most stocks of the same parent
             pair = np.zeros((P, L), dtype=np.int64)
             np.add.at(pair, (par[day][is_kept & has_p], lab[day][is_kept & has_p]), 1)
