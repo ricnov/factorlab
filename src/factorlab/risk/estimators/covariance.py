@@ -445,9 +445,52 @@ class RiskMetrics:
         component: str = "turbulence",
         window_type: str = "fixed",
         window_size: int = 60,
+        min_coverage: float = 0.9,
     ) -> pd.DataFrame:
+        """Financial turbulence (Kritzman and Li 2010): how unusual a day's returns are against their history.
+
+        The reading is the squared Mahalanobis distance of the day's returns from the mean of the history,
+        divided by the number of assets, so that an ordinary day reads about one. ``component`` selects
+        ``"turbulence"``, ``"magnitude_surprise"`` (the same distance with every correlation set to zero) or
+        ``"correlation_surprise"`` (turbulence over magnitude surprise, Kinlaw and Turkington 2013).
+
+        ``window_type="fixed"`` measures every day against the whole sample: it looks ahead and is for
+        description only. ``"rolling"`` measures day t against the ``window_size`` days before it and
+        ``"expanding"`` against all the days before it (from ``window_size`` days on); both use the past alone.
+
+        Rolling and expanding, what decides a reading:
+
+        - An asset counts on day t if it has a return on that day and on at least ``min_coverage`` of the days
+          of the history. The history is then the days on which every counted asset has a return. An asset
+          without a return on day t leaves that day to the others; one with a hole in the history costs the day
+          of the hole. At 0.9 a stock enters a rolling window once it has nine tenths of it, and the history is
+          then a tenth shorter for a while. (At 0.5 it entered with half the window and halved the history of all
+          the others: the reading of 25 assets on 60 days fell by a quarter on that day, against 3% at 0.9.) In an
+          expanding window a stock listed late counts only once the history is ten times its days without a return.
+        - With many assets for the days of history the sample covariance is shrunk towards its diagonal, or its
+          inverse blows up. The weight on the diagonal is ``0.75 * (assets / days - 1/3)``, between zero and one
+          half: zero up to one asset for three days, one half from as many assets as days on.
+
+        What the reading is not:
+
+        - Level across numbers of assets. Unshrunk, normal returns average ``days / (days - assets - 2)``: 1.15 at
+          one asset for ten days and 1.5 at one for three. From there the shrinkage moves the average again, by
+          an amount that depends on how correlated the assets are (at as many assets as days: 1.3 for independent
+          returns, 0.8 with one common factor). There is no step from one number of assets to the next, but the
+          level is not flat: read a day against the index's own past (its percentile), and do not compare the
+          levels of universes of different width.
+        - Meaningful on a handful of days. With fewer than about five days of history the covariance is too poor
+          for the distance to be on the scale of one (two assets on two days: median 4, one day in a hundred
+          above 10,000). ``window_size`` of two to four is accepted and returns finite numbers, no more.
+
+        References: Kritzman and Li (2010), "Skulls, Financial Turbulence, and Risk Management", Financial
+        Analysts Journal 66(5); Kinlaw and Turkington (2013), "Correlation Surprise", Journal of Asset
+        Management 14(6).
+        """
         if component not in ["turbulence", "correlation_surprise", "magnitude_surprise"]:
             raise ValueError("Invalid component.")
+        if not 0.0 < float(min_coverage) <= 1.0:
+            raise ValueError(f"min_coverage must be in (0, 1], got {min_coverage!r}.")
         if window_type not in {"fixed", "rolling", "expanding"}:
             raise ValueError(f"window_type must be 'fixed', 'rolling', or 'expanding', got {window_type!r}.")
         if window_type == "fixed":
@@ -475,7 +518,7 @@ class RiskMetrics:
             hist_raw = arr[t - w_sz : t] if window_type == "rolling" else arr[:t]
             finite_t = np.isfinite(arr[t])
             finite_hist_counts = np.isfinite(hist_raw).sum(axis=0)
-            min_col_obs = max(2, int(np.ceil(0.5 * len(hist_raw))))
+            min_col_obs = max(2, int(np.ceil(float(min_coverage) * len(hist_raw) - 1e-9)))
             col_mask = finite_t & (finite_hist_counts >= min_col_obs)
             n_active = int(col_mask.sum())
             if n_active == 0:
