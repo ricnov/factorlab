@@ -509,3 +509,35 @@ def test_signals_on_trial_change_no_pick_and_no_order(account, first, monkeypatc
     assert any("signals on trial could not be followed" in text and kind == "info" for kind, text in broken["day"].status)
     pd.testing.assert_frame_equal(broken["day"].sheet, without["day"].sheet)
     assert (account.root / "trial" / name).read_text(encoding="utf-8") == '{"version": 0}'
+
+
+def test_the_page_says_what_rates_oil_and_the_dollar_did_to_the_holdings(first):
+    macro = first["macro"]
+    assert list(macro["table"].index) == ["US 10-year yield", "Oil price", "Dollar against the euro"]
+    assert {"move", "effect", "error", "expected", "reading", "held"} <= set(macro["table"].columns)
+    html = Path(first["paths"]["html"]).read_text(encoding="utf-8")
+    assert html.index("What the account holds afterwards") < html.index("What rates, oil and the dollar did to these holdings")
+    assert "Dollar against the euro" in html and "Direction held" in html
+    note = json.loads(Path(first["paths"]["json"]).read_text(encoding="utf-8"))["macro"]
+    assert set(note["series"]) == {"rate", "oil", "dollar"} and note["observations"] >= 200 and note["end"] == DAY
+    # the weights read are those after the orders: as a share of the account, cash included
+    held = first["day"].plan.positions
+    assert 0.0 < float(held.loc[held["shares"] > 0, "weight"].sum()) <= 1.0
+
+
+def test_a_reading_that_fails_does_not_stop_the_orders(account, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("no such luck")
+
+    # without yields and oil the holdings are read against the currency alone, and the page says so
+    monkeypatch.setattr(account.module, "account_macro_shocks", broken)
+    out = account("no_yields", capital=20_000.0)
+    assert list(out["macro"]["table"].index) == ["Dollar against the euro"]
+    assert any("Yields and the oil price could not be read today (RuntimeError: no such luck)" in n for n in out["day"].notes)
+    monkeypatch.setattr(account.module, "account_macro_reading", broken)
+    out = account("no_yields", capital=20_000.0)
+    assert out["macro"] is None and out["blocking"] == ["the prices are simulated, not real."] and len(out["day"].sheet)
+    assert any("could not be worked out (RuntimeError: no such luck)" in n for n in out["day"].notes)
+    html = Path(out["paths"]["html"]).read_text(encoding="utf-8")
+    assert "What rates, oil and the dollar did to these holdings" not in html and html.rstrip().endswith("</html>")
+    assert json.loads(Path(out["paths"]["json"]).read_text(encoding="utf-8"))["macro"] is None
