@@ -470,7 +470,9 @@ def _extract_earnings_announcements(
 
     Announcements at or after ``close_hour`` (in ``exchange_tz`` wall-clock time)
     map to the next trading session; future unannounced rows (after ``as_of_ts``)
-    are strictly excluded. Returns an all-``NaN`` series when the ticker object
+    are strictly excluded. A release made before ``trading_dates`` starts marks
+    nothing, unless it was made after the close of the last business day before
+    the first session. Returns an all-``NaN`` series when the ticker object
     provides no earnings date table.
     """
     nan_s = pd.Series(np.nan, index=trading_dates, dtype=float)
@@ -510,11 +512,22 @@ def _extract_earnings_announcements(
 
     days = stamps.normalize()
     late = (stamps - days) >= pd.Timedelta(hours=float(close_hour))
+    # A release made before the panel starts has no session in it: only one made after the close of the last
+    # business day before the first session reacts on that session. Without the extra day every earlier
+    # release of the table landed on the first session.
+    # Only the dates of the sessions are read: with a panel stamped at the close, a release made after that close
+    # would otherwise stay on the same session.
+    session_days = pd.DatetimeIndex(trading_dates)
+    if session_days.tz is not None:
+        session_days = session_days.tz_localize(None)
+    session_days = session_days.normalize()
+    before = pd.bdate_range(end=session_days[0] - pd.Timedelta(days=1), periods=1)
+    calendar = before.append(session_days)
     pos = np.where(
         late,
-        trading_dates.searchsorted(days.to_numpy(), side="right"),
-        trading_dates.searchsorted(days.to_numpy(), side="left"),
-    )
+        calendar.searchsorted(days.to_numpy(), side="right"),
+        calendar.searchsorted(days.to_numpy(), side="left"),
+    ) - len(before)
     pos = pos[(pos >= 0) & (pos < len(trading_dates))]
     flags = pd.Series(0.0, index=trading_dates, dtype=float)
     if len(pos):

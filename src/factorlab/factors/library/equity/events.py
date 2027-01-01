@@ -18,12 +18,54 @@ from factorlab.factors.library.equity._wide import PanelView, lagged, ratio, rol
 from factorlab.factors.library.equity.price import _day_night
 
 __all__ = [
-    "earnings_announcement_flags", "earnings_announcement_return", "earnings_reaction_intraday",
+    "reaction_sessions", "earnings_announcement_flags", "earnings_announcement_return", "earnings_reaction_intraday",
     "earnings_reaction_gap", "earnings_announcement_premium", "dividend_month",
     "post_earnings_conviction_drift", "sec_8k_catalyst_drift",
 ]
 
 EARNINGS_ITEM = "2.02"
+
+def reaction_sessions(filings: pd.DataFrame, sessions: pd.DatetimeIndex, close_hour: float = 16.0) -> np.ndarray:
+    """
+    Row of ``sessions`` on which the market could first react to each filing; filings outside the panel are left out.
+
+    A filing accepted before ``close_hour`` on a trading day belongs to that day, one accepted later or on a day without
+    trading to the next session. The time is ``accepted`` (US Eastern) and, where it is missing, the close of ``filed``.
+
+    A filing made before the panel starts has no row: the market reacted to it on a session before the first one, and
+    giving it the first row would mark an event there for every company with a history. The first session takes only
+    a filing made after the close of the last business day before it (that evening, or the weekend). The panel's own
+    calendar does not reach back, so that day is taken to be a session: where it was an exchange holiday, a filing made
+    between the close before the holiday and that day's close is left out, which loses an event and never invents one.
+
+    ``sessions`` must be sorted. Only their dates are read: a time of day or a time zone on them (a panel stamped at
+    the close) is dropped, so that a filing made after the close of a session goes to the next one.
+
+    Returns
+    -------
+    np.ndarray
+        One row number per filing that reacts inside the panel, unsorted and with repeats.
+    """
+    sessions = pd.DatetimeIndex(sessions)
+    if filings is None or len(filings) == 0 or len(sessions) == 0:
+        return np.zeros(0, dtype=int)
+    if sessions.tz is not None:
+        sessions = sessions.tz_localize(None)
+    sessions = sessions.normalize()
+    if not sessions.is_monotonic_increasing:
+        raise ValueError("sessions must be sorted in time.")
+    stamp = pd.to_datetime(filings["accepted"], errors="coerce") if "accepted" in filings.columns else pd.Series(pd.NaT, index=filings.index)
+    stamp = stamp.fillna(pd.to_datetime(filings["filed"], errors="coerce") + pd.Timedelta(hours=close_hour))
+    stamp = stamp.dropna()
+    if stamp.empty:
+        return np.zeros(0, dtype=int)
+    before = pd.bdate_range(end=sessions[0] - pd.Timedelta(days=1), periods=1)
+    calendar = before.append(sessions)
+    day = stamp.dt.normalize()
+    late = (stamp - day) >= pd.Timedelta(hours=close_hour)
+    position = np.where(late, calendar.searchsorted(day.to_numpy(), side="right"),
+                        calendar.searchsorted(day.to_numpy(), side="left")) - len(before)
+    return position[(position >= 0) & (position < len(sessions))].astype(int)
 
 
 def earnings_announcement_flags(
@@ -61,14 +103,7 @@ def earnings_announcement_flags(
     chosen = filings[(form == "8-K") & numbers.map(lambda s: item in s)]
     if chosen.empty:
         return flags
-    stamp = pd.to_datetime(chosen["accepted"], errors="coerce") if "accepted" in chosen.columns else pd.Series(pd.NaT, index=chosen.index)
-    stamp = stamp.fillna(pd.to_datetime(chosen["filed"], errors="coerce") + pd.Timedelta(hours=close_hour))
-    stamp = stamp.dropna()
-    day = stamp.dt.normalize()
-    late = (stamp - day) >= pd.Timedelta(hours=close_hour)
-    position = np.where(late, sessions.searchsorted(day.to_numpy(), side="right"),
-                        sessions.searchsorted(day.to_numpy(), side="left"))
-    position = position[position < len(sessions)]
+    position = reaction_sessions(chosen, sessions, close_hour)
     flags.iloc[np.unique(position)] = 1.0
     return flags
 
@@ -213,7 +248,7 @@ def sec_8k_catalyst_drift(
     max_age: int = 42,
 ) -> np.ndarray:
     """
-    Post-Form 8-K material corporate catalyst drift (Lerman and Livnat 2010, *JAR*, "The New Form 8-K
+    Post-Form 8-K material corporate catalyst drift (Lerman and Livnat 2010, *Review of Accounting Studies* 15(4), "The New Form 8-K
     Disclosures"): two-session market-adjusted abnormal return ``(r_t - r_{m,t}) + (r_{t+1} - r_{m,t+1})``
     around standalone non-earnings Form 8-K filings (items 1.01, 2.01, 7.01, 8.01), visible strictly from
     ``t + 1`` (``known_after=1``) and carried for ``max_age`` bars (``sign = +1``).

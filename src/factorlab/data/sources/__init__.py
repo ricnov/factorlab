@@ -103,9 +103,12 @@ from factorlab.data.sources.finra_api import (
 from factorlab.data.sources.cftc import (
     CFTC_TFF_URL_TEMPLATE,
     DEFAULT_TFF_CONTRACTS,
+    DELAYED_TFF_RELEASES,
+    FEDERAL_CLOSURES,
     CftcCotClient,
     cftc_positioning_features,
     parse_cftc_tff_table,
+    tff_publication_dates,
 )
 from factorlab.data.sources.fred import (
     ALFRED_MACRO_SURPRISE_SERIES,
@@ -280,6 +283,9 @@ __all__ = [
     "yield_to_period_return",
     "CFTC_TFF_URL_TEMPLATE",
     "DEFAULT_TFF_CONTRACTS",
+    "DELAYED_TFF_RELEASES",
+    "FEDERAL_CLOSURES",
+    "tff_publication_dates",
     "CftcCotClient",
     "parse_cftc_tff_table",
     "cftc_positioning_features",
